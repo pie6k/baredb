@@ -740,7 +740,10 @@ export class ClientCore implements EntityHost, CollectionHost {
     switch (part.kind) {
       case "update": {
         const rec = this.store(part.model).recs.get(part.id);
-        if (!rec?.visible) return;
+        if (!rec?.visible) {
+          skipped.push({ model: part.model, id: part.id, field: "*" });
+          return;
+        }
         const restore: RowData = {};
         for (const [field, value] of Object.entries(part.after)) {
           const current = rec.data[rec.store.meta.fieldIndex[field]!];
@@ -761,6 +764,7 @@ export class ClientCore implements EntityHost, CollectionHost {
       case "archive": {
         const rec = this.store(part.model).recs.get(part.id);
         if (rec?.visible) this.unarchive(rec);
+        else skipped.push({ model: part.model, id: part.id, field: "archivedAt" });
         return;
       }
       case "unarchive": {
