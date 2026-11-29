@@ -95,6 +95,8 @@ export class ClientCore implements EntityHost, CollectionHost {
   readonly clientId: string;
   readonly viewerId: string | null;
   readonly groups = new Set<string>();
+  /** Last applied sync id (from the server); used to resume after reconnecting. */
+  lastSyncId: string | null = null;
   private readonly classes: Record<string, new () => object> = {};
   private readonly pending: MutablePendingTx[] = [];
   private currentTx: MutablePendingTx | null = null;
@@ -849,6 +851,8 @@ export class ClientCore implements EntityHost, CollectionHost {
           for (const g of action.add) this.groups.add(g);
           for (const g of action.remove) this.groups.delete(g);
           if (action.remove.length) this.evictUnreachable(touched);
+          // New groups can add rows to partially loaded collections; their coverage is no longer complete.
+          else if (action.add.length) this.dropCoverage(() => true);
           continue;
         }
         const store = this.stores[action.model];
@@ -888,6 +892,7 @@ export class ClientCore implements EntityHost, CollectionHost {
       for (const rejection of packet.rejected ?? []) this.settle(rejection.clientTxId, rejection, touched);
       for (const rec of touched) this.recompute(rec);
       touched.clear();
+      if (packet.syncId !== null) this.lastSyncId = packet.syncId;
     });
   }
 
@@ -961,6 +966,7 @@ export interface ClientApi<S extends AnySchema> {
   readonly canRedo: boolean;
   readonly pendingCount: number;
   readonly groups: ReadonlySet<string>;
+  readonly lastSyncId: string | null;
   tx(fn: () => void): TxHandle;
   undo(): UndoResult | null;
   redo(): UndoResult | null;
@@ -999,6 +1005,7 @@ export function createClient<S extends AnySchema, const M extends ModelsOption<S
   Object.defineProperty(api, "canUndo", { get: () => core.canUndo });
   Object.defineProperty(api, "canRedo", { get: () => core.canRedo });
   Object.defineProperty(api, "pendingCount", { get: () => core.pendingCount });
+  Object.defineProperty(api, "lastSyncId", { get: () => core.lastSyncId });
 
   for (const name of Object.keys(options.schema.meta)) {
     const all = core.allCollection(name);

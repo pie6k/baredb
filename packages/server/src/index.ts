@@ -18,3 +18,6 @@ export { RuleInterpreter, type DataAccess, type RowObject } from "./permissions/
 export { compileAccess, describe, AccessCompileError, type AccessPlan, type GroupKind, type Route, type Watch } from "./permissions/compile";
 export { Router, groupKey } from "./permissions/routing";
 export { MemoryData } from "./permissions/memory";
+export { createEngine, SyncEngine, Connection, type ConnectOptions, type EngineOptions, type LogAction, type LogBatch, type MutatorApi, type Mutators } from "./engine";
+export { connectClient, type ConnectedClient } from "./testing";
+export { schemaDDL } from "./pg/ddl";

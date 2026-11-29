@@ -1,0 +1,687 @@
+import { resolveDefault, type AnySchema } from "@clientdb/schema";
+import type { Op, SyncAction, SyncPacket, TxRejection, WireTx } from "@clientdb/client";
+import type { Pool, PoolClient } from "pg";
+import { compileAccess, type AccessPlan } from "./permissions/compile";
+import { RuleInterpreter, type RowObject } from "./permissions/interpret";
+import type { Permissions, Value } from "./permissions/ir";
+import { Router } from "./permissions/routing";
+import { PgAccess, fromDb } from "./pg/access";
+import { quote, schemaDDL, tableName } from "./pg/ddl";
+
+/* ------------------------------------------------------------------------------------------------
+ * Log format
+ * ---------------------------------------------------------------------------------------------- */
+
+export type LogAction =
+  | {
+      readonly kind: "row";
+      readonly model: string;
+      readonly id: string;
+      readonly rev: number;
+      readonly op: "upsert" | "delete";
+      readonly data: RowObject | null;
+      readonly groups: readonly string[];
+      readonly oldGroups: readonly string[];
+    }
+  | { readonly kind: "groups"; readonly viewerId: string; readonly add: readonly string[]; readonly remove: readonly string[] };
+
+export interface LogBatch {
+  readonly syncId: number;
+  readonly tenantId: string;
+  readonly clientId: string | null;
+  readonly clientTxId: string | null;
+  readonly actions: readonly LogAction[];
+}
+
+export interface MutatorApi {
+  get(model: string, id: string): Promise<RowObject | null>;
+  find(model: string, field: string, value: unknown): Promise<RowObject[]>;
+  apply(op: Op): Promise<void>;
+  /** Applies ops without permission checks (explicit escalation, e.g. audit rows). */
+  asSystem(): { apply(op: Op): Promise<void> };
+  readonly viewerId: string | null;
+}
+
+export type Mutators = Record<string, { readonly validate?: (args: unknown) => string | null; run(api: MutatorApi, args: unknown): Promise<void> }>;
+
+export interface EngineOptions {
+  readonly schema: AnySchema;
+  readonly permissions: Permissions<any>;
+  readonly pool: Pool;
+  readonly mutators?: Mutators;
+  readonly batchSize?: number;
+  /** Test hook: observe every packet delivered to every connection. */
+  readonly onDeliver?: (connection: Connection, packet: SyncPacket) => void;
+}
+
+class Rejection extends Error {
+  constructor(
+    readonly code: TxRejection["code"],
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+const RETRYABLE = new Set(["40P01", "40001"]);
+
+/* ------------------------------------------------------------------------------------------------
+ * Write transaction
+ * ---------------------------------------------------------------------------------------------- */
+
+interface Written {
+  readonly model: string;
+  readonly id: string;
+  before: RowObject | null;
+  beforeGroups: string[];
+  after: RowObject | null;
+}
+
+class TxWriter {
+  private readonly written = new Map<string, Written>();
+  private readonly interpreter: RuleInterpreter;
+  private readonly router: Router;
+
+  constructor(
+    private readonly engine: SyncEngine,
+    private readonly db: PgAccess,
+    private readonly viewerId: string | null,
+    private readonly system: boolean,
+  ) {
+    this.interpreter = new RuleInterpreter(engine.permissions, db);
+    this.router = new Router(engine.permissions, engine.plan, db);
+  }
+
+  private get schema() {
+    return this.engine.schema;
+  }
+
+  private record(model: string, id: string, before: RowObject | null, beforeGroups: string[], after: RowObject | null) {
+    const key = `${model}:${id}`;
+    const existing = this.written.get(key);
+    if (existing) existing.after = after;
+    else this.written.set(key, { model, id, before, beforeGroups, after });
+  }
+
+  private async allow(model: string, kind: "create" | "update" | "delete" | "archive", row: RowObject) {
+    if (this.system) return;
+    const rule = this.engine.permissions.rule(model, kind);
+    if (!rule) throw new Rejection("Forbidden", `${kind} is not allowed on ${model}`);
+    if (!(await this.interpreter.check(rule, model, row, { id: this.viewerId }))) throw new Rejection("Forbidden", `Not allowed to ${kind} ${model} ${row.id}`);
+  }
+
+  private async validate(model: string, op: "create" | "update" | "delete" | "archive" | "unarchive", before: RowObject | null, after: RowObject | null) {
+    const validator = this.engine.permissions.validator(model);
+    if (!validator || this.system) return;
+    const error = await validator({ op, before, after, viewerId: this.viewerId, db: { find: (m, f, v) => this.db.find(m, f, v) } });
+    if (error) throw new Rejection("Validation", error);
+  }
+
+  private presetValue(value: Value): unknown {
+    return value.t === "viewerId" ? this.viewerId : value.v;
+  }
+
+  private assertModel(model: string) {
+    const meta = this.schema.meta[model];
+    if (!meta || meta.sync === false) throw new Rejection("Validation", `Unknown model "${model}"`);
+    return meta;
+  }
+
+  async apply(op: Op): Promise<void> {
+    switch (op.op) {
+      case "create":
+        return this.create(op.model, { ...op.data, id: op.id });
+      case "restore":
+        for (const row of op.rows) await this.create(row.model, row.data);
+        return;
+      case "update":
+        return this.update(op.model, op.id, op.data, "update");
+      case "archive":
+      case "unarchive": {
+        const meta = this.assertModel(op.model);
+        if (!meta.archivable) throw new Rejection("Validation", `${op.model} is not archivable`);
+        const patch = op.op === "archive" ? { archivedAt: op.archivedAt, archivedBy: this.system ? op.archivedBy : this.viewerId } : { archivedAt: null, archivedBy: null };
+        return this.update(op.model, op.id, patch, op.op);
+      }
+      case "delete":
+        return this.delete(op.model, op.id);
+      case "call": {
+        const mutator = this.engine.options.mutators?.[op.name];
+        if (!mutator) throw new Rejection("Validation", `Unknown mutator "${op.name}"`);
+        const error = mutator.validate?.(op.args);
+        if (error) throw new Rejection("Validation", error);
+        const systemWriter = new TxWriter(this.engine, this.db, this.viewerId, true);
+        await mutator.run(
+          {
+            viewerId: this.viewerId,
+            get: (m, id) => this.db.get(m, id),
+            find: (m, f, v) => this.db.find(m, f, v),
+            apply: (inner) => this.apply(inner),
+            asSystem: () => ({
+              apply: async (inner) => {
+                await systemWriter.apply(inner);
+                for (const entry of systemWriter.written.values()) this.record(entry.model, entry.id, entry.before, entry.beforeGroups, entry.after);
+                systemWriter.written.clear();
+              },
+            }),
+          },
+          op.args,
+        );
+        return;
+      }
+    }
+  }
+
+  private async create(model: string, data: RowObject) {
+    const meta = this.assertModel(model);
+    const row: RowObject = {};
+    for (const name of Object.keys(data)) if (!(name in meta.fields)) throw new Rejection("Validation", `Unknown field "${name}" on ${model}`);
+    for (const name of meta.fieldNames) {
+      const config = meta.fields[name]!;
+      if (data[name] !== undefined) row[name] = data[name];
+      else if (config.hasDefault && name !== "id") row[name] = resolveDefault(config);
+      else if (config.nullable) row[name] = null;
+      else throw new Rejection("Validation", `Missing field "${name}" on ${model}`);
+    }
+    if (!this.system) for (const [field, value] of Object.entries(this.engine.permissions.preset(model))) row[field] = this.presetValue(value);
+    if (await this.db.getStored(model, row.id as string, false)) throw new Rejection("Conflict", `${model} ${row.id} already exists`);
+    await this.allow(model, "create", row);
+    await this.validate(model, "create", null, row);
+    const [rev] = await this.db.nextRevs(1);
+    await this.db.insert(model, row, rev!, []);
+    this.record(model, row.id as string, null, [], row);
+  }
+
+  private async update(model: string, id: string, data: RowObject, kind: "update" | "archive" | "unarchive") {
+    const meta = this.assertModel(model);
+    const stored = await this.db.getStored(model, id, true);
+    if (!stored) throw new Rejection("NotFound", `${model} ${id} not found`);
+    const before = stored.row;
+    const patch: RowObject = {};
+    for (const [name, value] of Object.entries(data)) {
+      if (!(name in meta.fields) || name === "id") throw new Rejection("Validation", `Cannot write field "${name}" on ${model}`);
+      if (!Object.is(before[name], value)) patch[name] = value;
+    }
+    if (Object.keys(patch).length === 0) return;
+    const after = { ...before, ...patch };
+    if (kind === "update") {
+      await this.allow(model, "update", before);
+      if (!this.system) {
+        for (const field of Object.keys(patch)) {
+          const fieldRule = this.engine.permissions.fieldRule(model, field);
+          if (fieldRule === "forbidden") throw new Rejection("Forbidden", `Field "${field}" of ${model} is not writable`);
+          if (fieldRule && !(await this.interpreter.check(fieldRule, model, before, { id: this.viewerId }))) {
+            throw new Rejection("Forbidden", `Not allowed to change "${field}" of ${model} ${id}`);
+          }
+        }
+      }
+      await this.allow(model, "update", after);
+    } else {
+      await this.allow(model, "archive", before);
+    }
+    await this.validate(model, kind, before, after);
+    const [rev] = await this.db.nextRevs(1);
+    await this.db.update(model, id, patch, rev!);
+    this.record(model, id, before, stored.groups, after);
+  }
+
+  private async delete(model: string, id: string) {
+    this.assertModel(model);
+    const stored = await this.db.getStored(model, id, true);
+    if (!stored) throw new Rejection("NotFound", `${model} ${id} not found`);
+    await this.allow(model, "delete", stored.row);
+    await this.validate(model, "delete", stored.row, null);
+    const order: { model: string; row: RowObject; groups: string[] }[] = [];
+    const visited = new Set<string>();
+    const visit = async (m: string, row: RowObject, groups: string[]) => {
+      visited.add(`${m}:${row.id}`);
+      for (const childMeta of Object.values(this.schema.meta)) {
+        for (const relation of Object.values(childMeta.forward)) {
+          if (relation.target !== m) continue;
+          for (const child of await this.db.find(childMeta.name, relation.fk, row.id)) {
+            if (visited.has(`${childMeta.name}:${child.id}`)) continue;
+            if (relation.owned || relation.onDelete === "cascade") {
+              const childStored = await this.db.getStored(childMeta.name, child.id as string, true);
+              if (childStored) await visit(childMeta.name, childStored.row, childStored.groups);
+            } else if (relation.onDelete === "setNull") {
+              // Nulling a reference is a consequence of the delete, not a separate user edit.
+              const childStored = await this.db.getStored(childMeta.name, child.id as string, true);
+              if (!childStored || childStored.row[relation.fk] === null) continue;
+              const [rev] = await this.db.nextRevs(1);
+              await this.db.update(childMeta.name, child.id as string, { [relation.fk]: null }, rev!);
+              this.record(childMeta.name, child.id as string, childStored.row, childStored.groups, { ...childStored.row, [relation.fk]: null });
+            } else {
+              throw new Rejection("Conflict", `Cannot delete ${m} ${row.id}: referenced by ${childMeta.name}.${relation.fk}`);
+            }
+          }
+        }
+      }
+      order.push({ model: m, row, groups });
+    };
+    await visit(model, stored.row, stored.groups);
+    for (const entry of order) {
+      await this.db.delete(entry.model, entry.row.id as string);
+      this.record(entry.model, entry.row.id as string, entry.row, entry.groups, null);
+    }
+  }
+
+  /** Re-routes affected rows, computes membership deltas and returns the log actions. */
+  async finish(): Promise<LogAction[]> {
+    const plan = this.engine.plan;
+    const targets = new Map<string, Set<string>>();
+    const addTarget = (model: string, id: string) => {
+      let set = targets.get(model);
+      if (!set) targets.set(model, (set = new Set()));
+      set.add(id);
+    };
+    const viewers = new Set<string>();
+
+    for (const entry of this.written.values()) {
+      const changed =
+        entry.before && entry.after ? new Set(Object.keys(entry.after).filter((f) => !Object.is(entry.before![f], entry.after![f]))) : null;
+      if (entry.after) addTarget(entry.model, entry.id);
+      for (const watch of plan.watches) {
+        if (watch.model !== entry.model || watch.reverse.length === 0) continue;
+        if (changed && ![...watch.fields].some((f) => changed.has(f))) continue;
+        for (const row of [entry.before, entry.after]) {
+          if (!row) continue;
+          for (const id of await this.router.affected(watch, row)) addTarget(watch.target, id);
+        }
+      }
+      for (const viewer of this.router.affectedViewers(entry.model, entry.before, entry.after, changed)) viewers.add(viewer);
+    }
+
+    const actions: LogAction[] = [];
+    for (const entry of this.written.values()) {
+      if (entry.after) continue;
+      const [rev] = await this.db.nextRevs(1);
+      actions.push({ kind: "row", model: entry.model, id: entry.id, rev: rev!, op: "delete", data: null, groups: [], oldGroups: entry.beforeGroups });
+    }
+    for (const [model, ids] of targets) {
+      for (const id of ids) {
+        const stored = await this.db.getStored(model, id, false);
+        if (!stored) continue;
+        const groups = await this.router.rowGroups(model, stored.row);
+        const dataChanged = this.written.has(`${model}:${id}`);
+        const groupsChanged = groups.length !== stored.groups.length || groups.some((g, i) => g !== stored.groups[i]);
+        if (!dataChanged && !groupsChanged) continue;
+        const [rev] = await this.db.nextRevs(1);
+        await this.db.setGroups(model, id, groups, rev!);
+        actions.push({ kind: "row", model, id, rev: rev!, op: "upsert", data: stored.row, groups, oldGroups: stored.groups });
+      }
+    }
+    for (const viewerId of [...viewers].sort()) {
+      const lock = await this.db.client.query(`SELECT groups FROM _clientdb_viewer_groups WHERE tenant_id = $1 AND viewer_id = $2 FOR UPDATE`, [this.db.tenantId, viewerId]);
+      const old = new Set<string>((lock.rows[0]?.groups as string[] | undefined) ?? []);
+      const next = new Set(await this.router.viewerGroups(viewerId));
+      const add = [...next].filter((g) => !old.has(g));
+      const remove = [...old].filter((g) => !next.has(g));
+      if (!add.length && !remove.length) continue;
+      await this.db.client.query(
+        `INSERT INTO _clientdb_viewer_groups (tenant_id, viewer_id, groups) VALUES ($1, $2, $3) ON CONFLICT (tenant_id, viewer_id) DO UPDATE SET groups = EXCLUDED.groups`,
+        [this.db.tenantId, viewerId, [...next].sort()],
+      );
+      actions.push({ kind: "groups", viewerId, add, remove });
+    }
+    return actions;
+  }
+}
+
+/* ------------------------------------------------------------------------------------------------
+ * Connections and fanout
+ * ---------------------------------------------------------------------------------------------- */
+
+export interface ConnectOptions {
+  readonly tenantId: string;
+  readonly viewerId: string | null;
+  readonly clientId: string;
+  readonly send: (packet: SyncPacket) => void;
+  /** Resume from this sync id with these groups (reconnect); omit for a full bootstrap. */
+  readonly since?: number | null;
+  readonly knownGroups?: readonly string[];
+}
+
+export class Connection {
+  groups = new Set<string>();
+  cursor = 0;
+  private queue: Promise<void> = Promise.resolve();
+  closed = false;
+
+  constructor(
+    private readonly engine: SyncEngine,
+    readonly options: ConnectOptions,
+  ) {}
+
+  get tenantId() {
+    return this.options.tenantId;
+  }
+  get viewerId() {
+    return this.options.viewerId;
+  }
+
+  enqueue(task: () => Promise<void>) {
+    this.queue = this.queue.then(task).catch((error) => {
+      console.error("clientdb connection task failed", error);
+    });
+    return this.queue;
+  }
+
+  settled() {
+    return Promise.all([this.queue, this.mutations]).then(() => {});
+  }
+
+  send(packet: SyncPacket) {
+    if (this.closed) return;
+    this.engine.options.onDeliver?.(this, packet);
+    this.options.send(packet);
+  }
+
+  /** Sends transactions from this client; rejections are answered directly, confirmations arrive via the log. */
+  private mutations: Promise<void> = Promise.resolve();
+  mutate(txs: readonly WireTx[]): Promise<void> {
+    this.mutations = this.mutations.then(async () => {
+      for (const tx of txs) {
+        const result = await this.engine.mutate({ tenantId: this.tenantId, viewerId: this.viewerId, clientId: this.options.clientId }, tx);
+        if (!result.ok) this.send({ syncId: null, actions: [], rejected: [result.rejection] });
+      }
+    });
+    return this.mutations;
+  }
+
+  project(action: LogAction): SyncAction | null {
+    if (action.kind !== "row") return null;
+    const visible = action.groups.filter((g) => this.groups.has(g));
+    if (action.op === "upsert" && visible.length) {
+      return { type: "upsert", model: action.model, id: action.id, rev: action.rev, data: action.data!, full: true, groups: visible };
+    }
+    if (action.oldGroups.some((g) => this.groups.has(g))) return { type: "delete", model: action.model, id: action.id, rev: action.rev };
+    return null;
+  }
+
+  close() {
+    this.closed = true;
+    this.engine.disconnect(this);
+  }
+}
+
+/* ------------------------------------------------------------------------------------------------
+ * Engine
+ * ---------------------------------------------------------------------------------------------- */
+
+export class SyncEngine {
+  readonly plan: AccessPlan;
+  readonly schema: AnySchema;
+  readonly permissions: Permissions<any>;
+  private readonly connections = new Set<Connection>();
+  private leaseClient: PoolClient | null = null;
+  private leader = false;
+  private running = false;
+  private passRunning: Promise<number> | null = null;
+  private wakeRequested = false;
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private fanoutQueue: Promise<void> = Promise.resolve();
+  private lastPublished = 0;
+
+  constructor(readonly options: EngineOptions) {
+    this.schema = options.schema;
+    this.permissions = options.permissions;
+    this.plan = compileAccess(options.permissions);
+  }
+
+  get pool() {
+    return this.options.pool;
+  }
+
+  async install() {
+    for (const statement of schemaDDL(this.schema)) await this.pool.query(statement);
+  }
+
+  /** Starts the sequencer (if this instance wins the lease) or follows the log otherwise. */
+  async start() {
+    this.running = true;
+    this.leaseClient = await this.pool.connect();
+    const lease = await this.leaseClient.query(`SELECT pg_try_advisory_lock(hashtext('clientdb_sequencer')) AS ok`);
+    this.leader = lease.rows[0].ok === true;
+    const head = await this.pool.query(`SELECT head FROM _clientdb_head WHERE id = 1`);
+    this.lastPublished = Number(head.rows[0].head);
+    this.timer = setInterval(() => this.wake(), 250);
+  }
+
+  async stop() {
+    this.running = false;
+    if (this.timer) clearInterval(this.timer);
+    await this.passRunning;
+    await this.fanoutQueue;
+    if (this.leaseClient) {
+      if (this.leader) await this.leaseClient.query(`SELECT pg_advisory_unlock(hashtext('clientdb_sequencer'))`);
+      this.leaseClient.release();
+    }
+    this.leaseClient = null;
+  }
+
+  /** Wakeup hint after commits (out-of-band; a lost hint only adds poll latency). */
+  wake() {
+    if (!this.running) return;
+    if (this.passRunning) {
+      this.wakeRequested = true;
+      return;
+    }
+    this.passRunning = (this.leader ? this.sequencePass() : this.followPass()).finally(() => {
+      this.passRunning = null;
+      if (this.wakeRequested) {
+        this.wakeRequested = false;
+        this.wake();
+      }
+    });
+  }
+
+  private async sequencePass(): Promise<number> {
+    const client = await this.pool.connect();
+    let batches: LogBatch[] = [];
+    try {
+      await client.query("BEGIN");
+      const taken = await client.query(
+        `DELETE FROM _clientdb_outbox WHERE id IN (SELECT id FROM _clientdb_outbox ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED) RETURNING id, tenant_id, client_id, client_tx_id, actions`,
+        [this.options.batchSize ?? 500],
+      );
+      if (taken.rows.length === 0) {
+        await client.query("COMMIT");
+        return 0;
+      }
+      const rows = taken.rows.sort((a, b) => Number(a.id) - Number(b.id));
+      const head = await client.query(`UPDATE _clientdb_head SET head = head + $1 WHERE id = 1 RETURNING head`, [rows.length]);
+      const start = Number(head.rows[0].head) - rows.length + 1;
+      batches = rows.map((row, i) => ({ syncId: start + i, tenantId: row.tenant_id, clientId: row.client_id, clientTxId: row.client_tx_id, actions: row.actions }));
+      const values: unknown[] = [];
+      const placeholders = batches.map((b, i) => {
+        values.push(b.syncId, b.tenantId, b.clientId, b.clientTxId, JSON.stringify(b.actions));
+        return `($${i * 5 + 1}, $${i * 5 + 2}, $${i * 5 + 3}, $${i * 5 + 4}, $${i * 5 + 5})`;
+      });
+      await client.query(`INSERT INTO _clientdb_log (sync_id, tenant_id, client_id, client_tx_id, actions) VALUES ${placeholders.join(", ")}`, values);
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
+    this.publish(batches);
+    if (batches.length) this.wakeRequested = true;
+    return batches.length;
+  }
+
+  private async followPass(): Promise<number> {
+    const result = await this.pool.query(`SELECT sync_id, tenant_id, client_id, client_tx_id, actions FROM _clientdb_log WHERE sync_id > $1 ORDER BY sync_id LIMIT 1000`, [this.lastPublished]);
+    this.publish(result.rows.map((r) => ({ syncId: Number(r.sync_id), tenantId: r.tenant_id, clientId: r.client_id, clientTxId: r.client_tx_id, actions: r.actions })));
+    return result.rows.length;
+  }
+
+  private publish(batches: LogBatch[]) {
+    for (const batch of batches) {
+      if (batch.syncId <= this.lastPublished) continue;
+      this.lastPublished = batch.syncId;
+      for (const connection of this.connections) {
+        if (connection.tenantId !== batch.tenantId) continue;
+        connection.enqueue(() => this.deliver(connection, batch));
+      }
+    }
+  }
+
+  private async deliver(connection: Connection, batch: LogBatch) {
+    if (batch.syncId <= connection.cursor) return;
+    connection.cursor = batch.syncId;
+    const out: SyncAction[] = [];
+    const added: string[] = [];
+    for (const action of batch.actions) {
+      if (action.kind !== "groups" || action.viewerId !== connection.viewerId) continue;
+      for (const g of action.remove) connection.groups.delete(g);
+      for (const g of action.add) {
+        if (!connection.groups.has(g)) added.push(g);
+        connection.groups.add(g);
+      }
+      out.push({ type: "groups", add: action.add, remove: action.remove });
+    }
+    for (const action of batch.actions) {
+      const projected = connection.project(action);
+      if (projected) out.push(projected);
+    }
+    if (added.length) out.push(...(await this.snapshot(connection.tenantId, added, connection.groups)));
+    const own = batch.clientId !== null && batch.clientId === connection.options.clientId && batch.clientTxId;
+    if (out.length || own) connection.send({ syncId: String(batch.syncId), actions: out, confirmed: own ? [batch.clientTxId!] : [] });
+  }
+
+  private eagerModels(): string[] {
+    return Object.values(this.schema.meta)
+      .filter((m) => m.sync !== false && this.plan.routes[m.name] && typeof m.load !== "object" && m.load !== "lazy" && m.load !== "onDemand" && m.load !== "local")
+      .map((m) => m.name);
+  }
+
+  private async snapshot(tenantId: string, groups: readonly string[], visibleGroups: ReadonlySet<string>, client?: PoolClient): Promise<SyncAction[]> {
+    const out: SyncAction[] = [];
+    const runner = client ?? this.pool;
+    for (const model of this.eagerModels()) {
+      const meta = this.schema.meta[model]!;
+      const result = await runner.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND _groups && $2`, [tenantId, groups]);
+      for (const record of result.rows) {
+        out.push({ type: "upsert", model, id: record.id, rev: Number(record._rev), data: fromDb(meta, record), full: true, groups: (record._groups as string[]).filter((g) => visibleGroups.has(g)) });
+      }
+    }
+    return out;
+  }
+
+  async viewerGroups(tenantId: string, viewerId: string | null, client?: PoolClient): Promise<string[]> {
+    const own = client ?? (await this.pool.connect());
+    try {
+      return await new Router(this.permissions, this.plan, new PgAccess(own, this.schema, tenantId, false)).viewerGroups(viewerId);
+    } finally {
+      if (!client) own.release();
+    }
+  }
+
+  async connect(options: ConnectOptions): Promise<Connection> {
+    const connection = new Connection(this, options);
+    this.connections.add(connection);
+    await connection.enqueue(async () => {
+      const client = await this.pool.connect();
+      try {
+        await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+        const head = Number((await client.query(`SELECT head FROM _clientdb_head WHERE id = 1`)).rows[0].head);
+        const groups = await this.viewerGroups(options.tenantId, options.viewerId, client);
+        connection.groups = new Set(groups);
+        const actions: SyncAction[] = [];
+        if (options.since == null) {
+          actions.push({ type: "groups", add: groups, remove: [] });
+          actions.push(...(await this.snapshot(options.tenantId, groups, connection.groups, client)));
+          connection.cursor = head;
+        } else {
+          const known = new Set(options.knownGroups ?? []);
+          const add = groups.filter((g) => !known.has(g));
+          const remove = [...known].filter((g) => !connection.groups.has(g));
+          actions.push({ type: "groups", add, remove });
+          if (add.length) actions.push(...(await this.snapshot(options.tenantId, add, connection.groups, client)));
+          const log = await client.query(`SELECT sync_id, actions FROM _clientdb_log WHERE tenant_id = $1 AND sync_id > $2 AND sync_id <= $3 ORDER BY sync_id`, [options.tenantId, options.since, head]);
+          for (const row of log.rows) for (const action of row.actions as LogAction[]) {
+            const projected = connection.project(action);
+            if (projected) actions.push(projected);
+          }
+          connection.cursor = head;
+        }
+        await client.query("COMMIT");
+        connection.send({ syncId: String(head), actions });
+      } finally {
+        client.release();
+      }
+    });
+    return connection;
+  }
+
+  disconnect(connection: Connection) {
+    this.connections.delete(connection);
+  }
+
+  /** Rows of a partial model visible to the viewer (`field = key`, or all rows when `field` is null). */
+  async partial(tenantId: string, viewerId: string | null, model: string, field: string | null, key: unknown): Promise<SyncAction[]> {
+    const meta = this.schema.meta[model];
+    if (!meta || !this.plan.routes[model]) return [];
+    const groups = await this.viewerGroups(tenantId, viewerId);
+    const visible = new Set(groups);
+    const result =
+      field === null
+        ? await this.pool.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND _groups && $2`, [tenantId, groups])
+        : await this.pool.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND ${quote(field)} = $2 AND _groups && $3`, [tenantId, key, groups]);
+    return result.rows.map((record) => ({ type: "upsert", model, id: record.id, rev: Number(record._rev), data: fromDb(meta, record), full: true, groups: (record._groups as string[]).filter((g) => visible.has(g)) }));
+  }
+
+  async mutate(ctx: { tenantId: string; viewerId: string | null; clientId: string | null }, tx: WireTx, system = false): Promise<{ ok: true } | { ok: false; rejection: TxRejection }> {
+    for (let attempt = 0; ; attempt++) {
+      const client = await this.pool.connect();
+      try {
+        await client.query("BEGIN");
+        const writer = new TxWriter(this, new PgAccess(client, this.schema, ctx.tenantId, true), ctx.viewerId, system);
+        for (const op of tx.ops) await writer.apply(op);
+        const actions = await writer.finish();
+        if (actions.length || ctx.clientId) {
+          await client.query(`INSERT INTO _clientdb_outbox (tenant_id, client_id, client_tx_id, actions) VALUES ($1, $2, $3, $4)`, [ctx.tenantId, ctx.clientId, tx.clientTxId, JSON.stringify(actions)]);
+        }
+        await client.query("COMMIT");
+        this.wake();
+        return { ok: true };
+      } catch (error) {
+        await client.query("ROLLBACK").catch(() => {});
+        if (error instanceof Rejection) return { ok: false, rejection: { clientTxId: tx.clientTxId, code: error.code, message: error.message } };
+        const code = (error as { code?: string }).code;
+        if (code && RETRYABLE.has(code) && attempt < 5) continue;
+        return { ok: false, rejection: { clientTxId: tx.clientTxId, code: "Validation", message: (error as Error).message } };
+      } finally {
+        client.release();
+      }
+    }
+  }
+
+  /** Applies ops without permission checks (seeding, migrations, server jobs). */
+  async systemWrite(tenantId: string, ops: readonly Op[]): Promise<void> {
+    const result = await this.mutate({ tenantId, viewerId: null, clientId: null }, { clientId: "system", clientTxId: `system-${Date.now()}`, ops }, true);
+    if (!result.ok) throw new Error(`${result.rejection.code}: ${result.rejection.message}`);
+  }
+
+  /** Resolves when every committed write has been sequenced and delivered to every connection. */
+  async idle(): Promise<void> {
+    for (let i = 0; i < 1000; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await Promise.all([...this.connections].map((c) => c.settled()));
+      while (this.passRunning) await this.passRunning;
+      const pending = await this.pool.query(`SELECT count(*)::int AS n FROM _clientdb_outbox`);
+      if (pending.rows[0].n > 0 || (!this.leader && (await this.pool.query(`SELECT head FROM _clientdb_head WHERE id = 1`)).rows[0].head > this.lastPublished)) {
+        this.wake();
+        await this.passRunning;
+        continue;
+      }
+      await Promise.all([...this.connections].map((c) => c.settled()));
+      if (!this.passRunning) return;
+    }
+  }
+}
+
+export function createEngine(options: EngineOptions): SyncEngine {
+  return new SyncEngine(options);
+}
