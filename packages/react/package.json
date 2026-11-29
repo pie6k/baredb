@@ -1,0 +1,27 @@
+{
+  "name": "@clientdb/react",
+  "version": "0.0.0-dev",
+  "license": "SEE LICENSE IN LICENSE",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@clientdb/client": "workspace:*"
+  },
+  "devDependencies": {
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "@types/react": "^19",
+    "@testing-library/react": "^16.3.3",
+    "jsdom": "^31.0.1",
+    "@clientdb/schema": "workspace:*",
+    "@clientdb/mobx": "workspace:*",
+    "mobx": "^7.1.8",
+    "mobx-react-lite": "^5.1.4"
+  },
+  "peerDependencies": {
+    "react": ">=18"
+  }
+}
