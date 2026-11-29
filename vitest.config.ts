@@ -1,22 +1,22 @@
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 
-const pkg = (name: string) => fileURLToPath(new URL(`./packages/${name}/src/index.ts`, import.meta.url));
+const src = (path: string) => fileURLToPath(new URL(`./packages/${path}`, import.meta.url));
+const packages = ["schema", "client", "mobx", "react", "server", "fixtures"];
 
 export default defineConfig({
   resolve: {
-    alias: {
-      "@clientdb/schema": pkg("schema"),
-      "@clientdb/client": pkg("client"),
-      "@clientdb/mobx": pkg("mobx"),
-      "@clientdb/react": pkg("react"),
-      "@clientdb/server": pkg("server"),
-      "@clientdb/fixtures": pkg("fixtures"),
-    },
+    alias: [
+      { find: /^@clientdb\/client\/testing$/, replacement: src("client/src/testing/index.ts") },
+      ...packages.map((name) => ({ find: new RegExp(`^@clientdb/${name}$`), replacement: src(`${name}/src/index.ts`) })),
+    ],
   },
   test: {
-    include: ["packages/*/test/**/*.test.{ts,tsx}"],
-    typecheck: { enabled: false },
     testTimeout: 30_000,
+    projects: [
+      { extends: true, test: { name: "all", include: ["packages/*/test/**/*.test.{ts,tsx}"] } },
+      // Reactivity conformance: the whole client suite again on the MobX adapter.
+      { extends: true, test: { name: "client-mobx", include: ["packages/client/test/**/*.test.ts"], env: { CLIENTDB_REACTIVITY: "mobx" } } },
+    ],
   },
 });

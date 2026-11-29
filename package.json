@@ -17,7 +17,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "bench": "node --expose-gc --import tsx bench/run.ts"
+    "bench": "node --expose-gc --max-old-space-size=8192 --import tsx bench/run.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
@@ -26,7 +26,11 @@
     "mitata": "^1.0.34",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
-    "vitest": "^5.1.2"
+    "vitest": "^5.1.2",
+    "mobx": "^7.1.8",
+    "@clientdb/client": "workspace:*",
+    "@clientdb/mobx": "workspace:*",
+    "@clientdb/schema": "workspace:*"
   },
   "pnpm": {
     "onlyBuiltDependencies": [

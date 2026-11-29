@@ -1,0 +1,38 @@
+import type { Reactivity } from "@clientdb/client";
+
+/** The subset of the `mobx` module the adapter needs; pass the module itself: `mobxReactivity(mobx)`. */
+export interface MobxModule {
+  createAtom(name: string, onBecomeObserved?: () => void, onBecomeUnobserved?: () => void): { reportObserved(): boolean; reportChanged(): void };
+  computed<T>(fn: () => T, options?: { equals?: (a: T, b: T) => boolean; name?: string }): { get(): T };
+  runInAction<T>(fn: () => T): T;
+  untracked<T>(fn: () => T): T;
+  autorun(fn: () => void): () => void;
+  _getGlobalState?: () => { trackingDerivation: unknown };
+}
+
+/**
+ * Makes every client surface (entity fields, relations, collections, load status, dirty flags)
+ * MobX-observable. Components wrapped in `observer()` read entities directly; no hooks are needed.
+ * Public client types are identical with either reactivity.
+ */
+export function mobxReactivity(mobx: MobxModule): Reactivity {
+  const globalState = mobx._getGlobalState?.();
+  return {
+    name: "mobx",
+    atom(name = "clientdb", hooks) {
+      const atom = mobx.createAtom(name, hooks?.onObserved, hooks?.onUnobserved);
+      return {
+        report: () => void atom.reportObserved(),
+        changed: () => atom.reportChanged(),
+      };
+    },
+    computed(fn, equals) {
+      const value = mobx.computed(fn, equals ? { equals } : undefined);
+      return { get: () => value.get(), dispose() {} };
+    },
+    batch: (fn) => mobx.runInAction(fn),
+    untracked: (fn) => mobx.untracked(fn),
+    isTracking: globalState ? () => globalState.trackingDerivation != null : () => true,
+    effect: (fn) => mobx.autorun(fn),
+  };
+}

@@ -1,0 +1,124 @@
+import type { AnySchema, ForwardRelations, Insert, InverseRelations, ModelNames, Row, Update } from "@clientdb/schema";
+import type { TxRejection } from "./protocol";
+
+/**
+ * Register custom model classes once so relations return them everywhere:
+ *
+ * ```ts
+ * declare module "@clientdb/client" {
+ *   interface Register { schema: typeof s; models: { issue: Issue; team: Team } }
+ * }
+ * ```
+ */
+// eslint-disable-next-line @typescript-eslint/no-empty-interface
+export interface Register {}
+
+type RegisteredSchema = Register extends { schema: infer S } ? S : never;
+type RegisteredModels = Register extends { models: infer M } ? M : {};
+
+export type EntityOf<S extends AnySchema, N extends string> = [S] extends [RegisteredSchema]
+  ? N extends keyof RegisteredModels
+    ? RegisteredModels[N]
+    : BaseEntity<S, N & ModelNames<S>>
+  : BaseEntity<S, N & ModelNames<S>>;
+
+export type ForwardProps<S extends AnySchema, N extends string> = {
+  readonly [K in keyof ForwardRelations<S, N>]: ForwardRelations<S, N>[K] extends { target: infer T extends string; nullable: infer Null }
+    ? Null extends true
+      ? EntityOf<S, T> | null
+      : EntityOf<S, T>
+    : never;
+};
+
+export type InverseProps<S extends AnySchema, N extends string> = {
+  readonly [K in keyof InverseRelations<S, N>]: InverseRelations<S, N>[K] extends { source: infer T extends string }
+    ? Collection<EntityOf<S, T>>
+    : never;
+};
+
+export interface DeleteResult {
+  readonly handle: TxHandle;
+  readonly undoable: boolean;
+  readonly unloadedDescendants: number;
+}
+
+export interface EntityMethods<S extends AnySchema, N extends ModelNames<S>> {
+  readonly $model: N;
+  /** True while the entity has unsaved field changes. */
+  readonly isDirty: boolean;
+  readonly dirtyFields: readonly (keyof Row<S, N>)[];
+  /** True when archived directly or through an owning ancestor. */
+  readonly isArchived: boolean;
+  readonly isDeleted: boolean;
+  set(data: Update<S, N>): this;
+  save(): TxHandle | null;
+  revert(): void;
+  update(data: Update<S, N>): TxHandle;
+  archive(): TxHandle;
+  unarchive(): TxHandle;
+  delete(options?: { prefetchForUndo?: boolean }): DeleteResult;
+  toJSON(): Row<S, N>;
+}
+
+export type BaseEntity<S extends AnySchema, N extends ModelNames<S>> = Row<S, N> &
+  ForwardProps<S, N> &
+  InverseProps<S, N> &
+  EntityMethods<S, N>;
+
+export type SortKey<E> = { [K in keyof E]: E[K] extends string | number | boolean | null ? K : never }[keyof E];
+export type Filter<E> = { [K in SortKey<E>]?: E[K] | readonly E[K][] } | ((entity: E) => boolean);
+
+export type CollectionStatus = "complete" | "loading" | "partial";
+
+export interface Collection<E> {
+  readonly all: readonly E[];
+  readonly first: E | null;
+  readonly last: E | null;
+  readonly count: number;
+  readonly isEmpty: boolean;
+  readonly status: CollectionStatus;
+  findById(id: string): E | null;
+  where(filter: Filter<E>): Collection<E>;
+  orderBy(key: SortKey<E> | ((entity: E) => string | number | null), direction?: "asc" | "desc"): Collection<E>;
+  limit(count: number): Collection<E>;
+  includeArchived(): Collection<E>;
+  load(): Promise<void>;
+  [Symbol.iterator](): Iterator<E>;
+}
+
+export interface TxHandle {
+  readonly id: string;
+  readonly sent: Promise<void>;
+  readonly confirmed: Promise<void>;
+  readonly status: "pending" | "sent" | "confirmed" | "rejected";
+  readonly rejection: TxRejection | null;
+}
+
+export interface UndoResult {
+  readonly handle: TxHandle;
+  /** Fields that changed since (by someone else) and were therefore left alone. */
+  readonly skipped: readonly { readonly model: string; readonly id: string; readonly field: string }[];
+}
+
+export interface ModelAccessor<E, I, _N extends string = string> extends Collection<E> {
+  get(id: string): E | undefined;
+  create(data: I): E;
+  /** Archived rows only. */
+  readonly archived: Collection<E>;
+}
+
+export type AnyModelClass = abstract new () => object;
+
+export type ModelsOption<S extends AnySchema> = { [N in ModelNames<S>]?: new () => EntityOf<S, N> | BaseEntity<S, N> };
+
+type EntityFor<S extends AnySchema, M, N extends ModelNames<S>> = N extends keyof M
+  ? M[N] extends new () => infer I
+    ? I
+    : EntityOf<S, N>
+  : EntityOf<S, N>;
+
+export type ModelAccessors<S extends AnySchema, M> = {
+  readonly [N in ModelNames<S>]: ModelAccessor<EntityFor<S, M, N>, Insert<S, N>, N>;
+};
+
+export type { Insert, Update, Row };
