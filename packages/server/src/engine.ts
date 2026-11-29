@@ -428,6 +428,9 @@ export class SyncEngine {
     this.schema = options.schema;
     this.permissions = options.permissions;
     this.plan = compileAccess(options.permissions);
+    // Idle pooled connections can be terminated by the server (failover, restarts); without a listener
+    // node-postgres would crash the process.
+    options.pool.on("error", (error) => console.warn("clientdb: idle Postgres connection error", error.message));
   }
 
   get pool() {

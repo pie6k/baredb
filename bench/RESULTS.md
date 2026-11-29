@@ -20,3 +20,23 @@ Column notes:
 - **Hydrate** is the cost of materializing entity wrappers on first access (`db.dog.all`).
 - **`update()`** is slower than the legacy in-memory update (~10 µs vs ~5 µs) because every call is a full synced transaction with undo bookkeeping; the legacy update did no sync work.
 - **Observed field write** is one assignment while an effect observes the field and a collection that filters on that column. Collections track per-column dependencies, so the cost grows with the size of the observed index bucket (1,000 rows at 100k). Incremental view maintenance for filtered collections is the planned fix.
+
+
+# Server benchmark results
+
+`CLIENTDB_TEST_PG=… pnpm bench:server`: the issues example (design doc §3.5) with 20,000 visible and 5,000 hidden issues in one team, on local Postgres 16 (same machine, Node 22). The engine runs in-process, with one admin client and one member client connected.
+
+| Metric | Result |
+|---|---|
+| Seeding through the engine (routing + outbox, 500 rows/tx) | 2,522 rows/s |
+| Cold bootstrap, admin (25,000 issues) | 128 ms |
+| Cold bootstrap, member (20,000 issues) | 95.5 ms |
+| Mutation latency (permission checks + routing + outbox), p50 / p99 | 1.06 / 4.02 ms |
+| Commit → visible on another client, p50 / p99 | 1.65 / 5.63 ms |
+| Throughput, 16 concurrent writers: committed / delivered | 3,049 / 3,038 tx/s |
+| Catch-up after 1,000 changes offline | 5.3 ms |
+| Promote → all 5,000 hidden issues usable on the member's client | 31.6 ms |
+| Demote → hidden issues evicted | 13.3 ms |
+| Hide one issue → move-out on the member's client | 3.6 ms |
+
+Caveats: everything runs on one machine with no network latency. Bootstrap is a direct query here; the group snapshot cache and streaming NDJSON over HTTP are not implemented yet. Throughput is bounded by the single local Postgres and the in-process client.
