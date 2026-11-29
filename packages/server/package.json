@@ -10,12 +10,12 @@
   "dependencies": {
     "@clientdb/schema": "workspace:*",
     "pg": "^8.23.1",
-    "ws": "^8.23.1"
+    "ws": "^8.23.1",
+    "@clientdb/client": "workspace:*"
   },
   "devDependencies": {
     "@types/pg": "^8.23.1",
     "@types/ws": "^8.18.2",
-    "@clientdb/client": "workspace:*",
     "fake-indexeddb": "^6.2.8",
     "@clientdb/fixtures": "workspace:*"
   }

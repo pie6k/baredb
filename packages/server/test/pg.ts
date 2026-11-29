@@ -1,0 +1,32 @@
+import pg from "pg";
+import type { AnySchema } from "@clientdb/schema";
+import { createEngine, type EngineOptions, type Permissions, type SyncEngine } from "@clientdb/server";
+
+export const PG_URL = process.env.CLIENTDB_TEST_PG;
+export const describePg = PG_URL ? (await import("vitest")).describe : (await import("vitest")).describe.skip;
+
+/** A fresh database per call so test files and cases never share state. */
+export async function freshEngine(schema: AnySchema, permissions: Permissions<any>, extra: Partial<EngineOptions> = {}): Promise<{ engine: SyncEngine; close(): Promise<void> }> {
+  const name = `clientdb_t_${Math.random().toString(36).slice(2, 10)}`;
+  const admin = new pg.Client({ connectionString: PG_URL });
+  await admin.connect();
+  await admin.query(`CREATE DATABASE ${name}`);
+  await admin.end();
+  const url = new URL(PG_URL!);
+  url.pathname = `/${name}`;
+  const pool = new pg.Pool({ connectionString: url.toString(), max: 8 });
+  const engine = createEngine({ schema, permissions, pool, ...extra });
+  await engine.install();
+  await engine.start();
+  return {
+    engine,
+    async close() {
+      await engine.stop();
+      await pool.end();
+      const cleanup = new pg.Client({ connectionString: PG_URL });
+      await cleanup.connect();
+      await cleanup.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+      await cleanup.end();
+    },
+  };
+}
