@@ -882,6 +882,15 @@ export class ClientCore implements EntityHost, CollectionHost {
           if (store.applyServer(rec, next, action.rev)) {
             if (action.groups) rec.groups = action.groups;
             touched.add(rec);
+          } else if (action.rev === rec.rev && action.groups) {
+            // Same revision re-delivered through another group (e.g. a newly granted one).
+            rec.groups = action.groups;
+          }
+        } else if (action.moved) {
+          if (rec && action.rev > rec.rev) {
+            rec.base = null;
+            rec.rev = action.rev;
+            touched.add(rec);
           }
         } else {
           this.tombstones.set(tombstoneKey, Math.max(action.rev, this.tombstones.get(tombstoneKey) ?? 0));
@@ -917,7 +926,9 @@ export class ClientCore implements EntityHost, CollectionHost {
       for (const rec of store.recs.values()) {
         if (!rec.groups || rec.base === null) continue;
         if (rec.groups.some((g) => this.groups.has(g))) continue;
+        // Eviction is not a server delete: a later re-delivery with the same revision must apply.
         rec.base = null;
+        rec.rev = 0;
         touched.add(rec);
         for (const tx of rec.pending ?? []) {
           this.settle(tx.clientTxId, { clientTxId: tx.clientTxId, code: "AccessLost", message: `Lost access to ${store.name} ${rec.id}` }, touched);

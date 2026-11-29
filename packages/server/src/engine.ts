@@ -394,7 +394,9 @@ export class Connection {
     if (action.op === "upsert" && visible.length) {
       return { type: "upsert", model: action.model, id: action.id, rev: action.rev, data: action.data!, full: true, groups: visible };
     }
-    if (action.oldGroups.some((g) => this.groups.has(g))) return { type: "delete", model: action.model, id: action.id, rev: action.rev };
+    if (action.oldGroups.some((g) => this.groups.has(g))) {
+      return action.op === "upsert" ? { type: "delete", model: action.model, id: action.id, rev: action.rev, moved: true } : { type: "delete", model: action.model, id: action.id, rev: action.rev };
+    }
     return null;
   }
 
@@ -600,7 +602,21 @@ export class SyncEngine {
           actions.push({ type: "groups", add, remove });
           if (add.length) actions.push(...(await this.snapshot(options.tenantId, add, connection.groups, client)));
           const log = await client.query(`SELECT sync_id, actions FROM _clientdb_log WHERE tenant_id = $1 AND sync_id > $2 AND sync_id <= $3 ORDER BY sync_id`, [options.tenantId, options.since, head]);
-          for (const row of log.rows) for (const action of row.actions as LogAction[]) {
+          // Compact: only the latest action per row matters (each carries the full row and its groups at
+          // that point), so a reconnecting client never receives superseded historical states.
+          // The compacted action keeps the row's groups at the start of the range (the first action's
+          // `oldGroups`), so a row that left the viewer's groups mid-range still produces a move-out.
+          const latest = new Map<string, LogAction>();
+          for (const row of log.rows) {
+            for (const action of row.actions as LogAction[]) {
+              if (action.kind !== "row") continue;
+              const key = `${action.model}:${action.id}`;
+              const first = latest.get(key);
+              latest.delete(key);
+              latest.set(key, first && first.kind === "row" ? { ...action, oldGroups: first.oldGroups } : action);
+            }
+          }
+          for (const action of latest.values()) {
             const projected = connection.project(action);
             if (projected) actions.push(projected);
           }
