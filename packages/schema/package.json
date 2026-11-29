@@ -8,5 +8,7 @@
     ".": "./src/index.ts"
   },
   "dependencies": {},
-  "devDependencies": {}
+  "devDependencies": {
+    "@clientdb/fixtures": "workspace:*"
+  }
 }

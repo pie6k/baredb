@@ -1,0 +1,214 @@
+import type { ModelMeta } from "@clientdb/schema";
+import type { ReactiveAtom, Reactivity } from "./reactivity";
+import type { Op } from "./protocol";
+
+export interface PendingTx {
+  readonly clientTxId: string;
+  /** Wire ops sent to the server. */
+  readonly ops: readonly Op[];
+  /** Ops applied locally: wire ops plus locally expanded cascades and `setNull` effects. */
+  readonly localOps: readonly LocalOp[];
+  readonly recs: Set<Rec>;
+  sent: boolean;
+}
+
+export type LocalOp =
+  | { readonly kind: "create"; readonly rec: Rec; readonly data: unknown[] }
+  | { readonly kind: "set"; readonly rec: Rec; readonly fields: ReadonlyMap<number, unknown> }
+  | { readonly kind: "delete"; readonly rec: Rec };
+
+/**
+ * One row. `data` is the visible state; `base` is the last server-confirmed state (null when the
+ * row is not on the server yet). When nothing local overlays the row, `data === base`.
+ */
+export class Rec {
+  entity: object | undefined = undefined;
+  atoms: (ReactiveAtom | undefined)[] | undefined = undefined;
+  pending: PendingTx[] | undefined = undefined;
+  draft: Map<number, unknown> | undefined = undefined;
+  groups: readonly string[] | null = null;
+
+  constructor(
+    readonly store: ModelStore,
+    readonly id: string,
+    public data: unknown[],
+    public base: unknown[] | null,
+    public rev: number,
+    public visible: boolean,
+  ) {}
+
+  get hasOverlay(): boolean {
+    return this.pending !== undefined || this.draft !== undefined;
+  }
+}
+
+interface FieldIndex {
+  readonly field: number;
+  readonly buckets: Map<unknown, Set<Rec>>;
+  readonly atoms: Map<unknown, ReactiveAtom>;
+}
+
+export class ModelStore {
+  readonly recs = new Map<string, Rec>();
+  readonly indexes = new Map<number, FieldIndex>();
+  private membershipAtom: ReactiveAtom | undefined;
+  private readonly columnAtoms: (ReactiveAtom | undefined)[] = [];
+  visibleCount = 0;
+  readonly archivedAtIndex: number;
+
+  constructor(
+    readonly meta: ModelMeta,
+    private readonly reactivity: Reactivity,
+  ) {
+    for (const index of meta.indexes) {
+      const field = meta.fieldIndex[index[0]!]!;
+      if (!this.indexes.has(field)) this.indexes.set(field, { field, buckets: new Map(), atoms: new Map() });
+    }
+    this.archivedAtIndex = meta.archivable ? meta.fieldIndex.archivedAt! : -1;
+  }
+
+  get name() {
+    return this.meta.name;
+  }
+
+  ensureIndex(field: number): FieldIndex {
+    let index = this.indexes.get(field);
+    if (!index) {
+      index = { field, buckets: new Map(), atoms: new Map() };
+      for (const rec of this.recs.values()) this.addToBucket(index, rec, rec.data[field]);
+      this.indexes.set(field, index);
+    }
+    return index;
+  }
+
+  /* --------------------------------------------------------------------------------------------
+   * Dependency reporting. Atoms are created lazily and only while a derivation is tracking.
+   * ------------------------------------------------------------------------------------------ */
+
+  reportMembership() {
+    if (!this.reactivity.isTracking()) return;
+    (this.membershipAtom ??= this.reactivity.atom(`${this.name}.members`)).report();
+  }
+
+  reportColumn(field: number) {
+    if (!this.reactivity.isTracking()) return;
+    (this.columnAtoms[field] ??= this.reactivity.atom(`${this.name}.${this.meta.fieldNames[field]}[*]`)).report();
+  }
+
+  reportField(rec: Rec, field: number) {
+    if (!this.reactivity.isTracking()) return;
+    const atoms = (rec.atoms ??= []);
+    (atoms[field] ??= this.reactivity.atom(`${this.name}#${rec.id}.${this.meta.fieldNames[field]}`)).report();
+  }
+
+  reportBucket(index: FieldIndex, key: unknown) {
+    if (!this.reactivity.isTracking()) return;
+    let atom = index.atoms.get(key);
+    if (!atom) {
+      atom = this.reactivity.atom(`${this.name}.${this.meta.fieldNames[index.field]}=${String(key)}`, {
+        onUnobserved: () => index.atoms.delete(key),
+      });
+      index.atoms.set(key, atom);
+    }
+    atom.report();
+  }
+
+  /* --------------------------------------------------------------------------------------------
+   * Visible-state transitions. All changes to `rec.data` / `rec.visible` go through here so indexes
+   * and atoms stay consistent.
+   * ------------------------------------------------------------------------------------------ */
+
+  private addToBucket(index: FieldIndex, rec: Rec, key: unknown) {
+    let bucket = index.buckets.get(key);
+    if (!bucket) index.buckets.set(key, (bucket = new Set()));
+    bucket.add(rec);
+    index.atoms.get(key)?.changed();
+  }
+
+  private removeFromBucket(index: FieldIndex, rec: Rec, key: unknown) {
+    const bucket = index.buckets.get(key);
+    if (!bucket) return;
+    bucket.delete(rec);
+    if (bucket.size === 0) index.buckets.delete(key);
+    index.atoms.get(key)?.changed();
+  }
+
+  /** Bulk insert path for bootstrap: no per-row notifications, one membership change at the end. */
+  ingest(rows: readonly unknown[][], rev: number) {
+    const indexes = [...this.indexes.values()];
+    for (const data of rows) {
+      const id = data[0] as string;
+      const existing = this.recs.get(id);
+      if (existing) {
+        this.applyServer(existing, data, rev);
+        continue;
+      }
+      const rec = new Rec(this, id, data, data, rev, true);
+      this.recs.set(id, rec);
+      this.visibleCount++;
+      for (const index of indexes) {
+        const key = data[index.field];
+        let bucket = index.buckets.get(key);
+        if (!bucket) index.buckets.set(key, (bucket = new Set()));
+        bucket.add(rec);
+        index.atoms.get(key)?.changed();
+      }
+    }
+    this.membershipAtom?.changed();
+  }
+
+  /**
+   * Replaces the visible state of `rec` and notifies exactly what changed. Index buckets contain every
+   * rec in the store (visible or not, keyed by its latest data) so cascades can find hidden children;
+   * collections skip invisible recs.
+   */
+  setVisible(rec: Rec, data: unknown[], visible: boolean) {
+    const wasVisible = rec.visible;
+    const old = rec.data;
+    rec.data = data;
+    rec.visible = visible;
+    if (old !== data) this.notifyFields(rec, old, data);
+    if (wasVisible !== visible) {
+      this.visibleCount += visible ? 1 : -1;
+      for (const index of this.indexes.values()) index.atoms.get(data[index.field])?.changed();
+      this.membershipAtom?.changed();
+    }
+  }
+
+  private notifyFields(rec: Rec, old: unknown[], data: unknown[]) {
+    const count = this.meta.fieldNames.length;
+    for (let i = 0; i < count; i++) {
+      if (Object.is(old[i], data[i])) continue;
+      const index = this.indexes.get(i);
+      if (index) {
+        this.removeFromBucket(index, rec, old[i]);
+        this.addToBucket(index, rec, data[i]);
+      }
+      rec.atoms?.[i]?.changed();
+      this.columnAtoms[i]?.changed();
+    }
+  }
+
+  /** Applies confirmed server state; returns false when the action is stale (`rev` not newer). */
+  applyServer(rec: Rec, data: unknown[] | null, rev: number): boolean {
+    if (rev <= rec.rev) return false;
+    rec.rev = rev;
+    rec.base = data;
+    return true;
+  }
+
+  createRec(id: string, data: unknown[], base: unknown[] | null, rev: number, visible: boolean): Rec {
+    const rec = new Rec(this, id, data, base, rev, false);
+    this.recs.set(id, rec);
+    for (const index of this.indexes.values()) this.addToBucket(index, rec, data[index.field]);
+    if (visible) this.setVisible(rec, data, true);
+    return rec;
+  }
+
+  dropRec(rec: Rec) {
+    if (rec.visible) this.setVisible(rec, rec.data, false);
+    for (const index of this.indexes.values()) this.removeFromBucket(index, rec, rec.data[index.field]);
+    this.recs.delete(rec.id);
+  }
+
+}

@@ -17,6 +17,7 @@
     "paths": {
       "@clientdb/schema": ["./packages/schema/src/index.ts"],
       "@clientdb/client": ["./packages/client/src/index.ts"],
+      "@clientdb/client/testing": ["./packages/client/src/testing/index.ts"],
       "@clientdb/mobx": ["./packages/mobx/src/index.ts"],
       "@clientdb/react": ["./packages/react/src/index.ts"],
       "@clientdb/server": ["./packages/server/src/index.ts"],

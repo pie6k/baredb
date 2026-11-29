@@ -19,7 +19,8 @@
     "@clientdb/schema": "workspace:*",
     "@clientdb/mobx": "workspace:*",
     "mobx": "^7.1.8",
-    "mobx-react-lite": "^5.1.4"
+    "mobx-react-lite": "^5.1.4",
+    "@clientdb/fixtures": "workspace:*"
   },
   "peerDependencies": {
     "react": ">=18"
