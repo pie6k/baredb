@@ -30,7 +30,11 @@ export type SyncAction =
       readonly full: boolean;
       readonly groups?: readonly string[];
     }
-  | { readonly type: "delete"; readonly model: string; readonly id: string; readonly rev: number }
+  /**
+   * `moved`: the row still exists but left the viewer's groups (move-out); only that row is evicted.
+   * Otherwise it was deleted on the server and owned children cascade.
+   */
+  | { readonly type: "delete"; readonly model: string; readonly id: string; readonly rev: number; readonly moved?: boolean }
   /** Group membership change for the viewer (permission deltas). */
   | { readonly type: "groups"; readonly add: readonly string[]; readonly remove: readonly string[] };
 
