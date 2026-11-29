@@ -1,0 +1,113 @@
+import { describe, expect, expectTypeOf, it } from "vitest";
+import { diffSnapshots, generateId, model, schema, schemaSnapshot, t, type Insert, type InverseRelations, type ForwardRelations, type Row, type Update } from "@clientdb/schema";
+import { agencySchema, issuesSchema, type IssuesSchema } from "@clientdb/fixtures";
+
+describe("schema runtime metadata", () => {
+  it("orders fields with id first and auto-indexes foreign keys", () => {
+    const issue = issuesSchema.meta.issue;
+    expect(issue.fieldNames[0]).toBe("id");
+    expect(issue.fieldIndex.title).toBe(issue.fieldNames.indexOf("title"));
+    expect(issue.indexes).toEqual(expect.arrayContaining([["teamId"], ["assigneeId"], ["teamId", "updatedAt"]]));
+  });
+
+  it("adds archive fields to archivable models", () => {
+    expect(issuesSchema.meta.issue.fieldNames).toEqual(expect.arrayContaining(["archivedAt", "archivedBy"]));
+    expect(issuesSchema.meta.issue.archivable).toEqual({ retain: "forever" });
+    expect(issuesSchema.meta.comment.archivable).toBeNull();
+  });
+
+  it("records forward, inverse and ownership relations", () => {
+    expect(issuesSchema.meta.issue.forward.team).toMatchObject({ fk: "teamId", target: "team", nullable: false, owned: false, onDelete: "restrict" });
+    expect(issuesSchema.meta.issue.forward.assignee).toMatchObject({ nullable: true, onDelete: "setNull" });
+    expect(issuesSchema.meta.team.inverse.issues).toMatchObject({ source: "issue", fk: "teamId" });
+    expect(issuesSchema.meta.comment.owner).toMatchObject({ target: "issue", owned: true, inheritAccess: true, onDelete: "cascade" });
+    expect(issuesSchema.meta.issue.ownedChildren.map((c) => c.source)).toEqual(["comment"]);
+  });
+
+  it("supports owned relations that cascade without inheriting access", () => {
+    expect(agencySchema.meta.timeRate.owner).toMatchObject({ owned: true, inheritAccess: false });
+  });
+
+  it("rejects relation names that collide with fields or other relations at runtime", () => {
+    const a = model("a", { id: t.id(), bId: t.uuid(), name: t.string() });
+    const b = model("b", { id: t.id() });
+    expect(() =>
+      schema({ a, b }, (r) => [r.belongsTo(a, "bId", b, { as: "name", inverse: "as" })] as never),
+    ).toThrow(/collides/);
+    expect(() =>
+      schema({ a, b }, (r) => [r.belongsTo(a, "bId", b, { as: "b", inverse: "as" }), r.belongsTo(a, "bId", b, { as: "b2", inverse: "as" })] as never),
+    ).toThrow(/inverse "as" on "b" collides/);
+  });
+
+  it("rejects owned relations on nullable foreign keys", () => {
+    const a = model("a", { id: t.id(), bId: t.uuid().nullable() });
+    const b = model("b", { id: t.id() });
+    expect(() => schema({ a, b }, (r) => [r.belongsTo(a, "bId", b, { as: "b", inverse: "as", owned: true as never })])).toThrow(/non-null/);
+  });
+
+  it("produces stable hashes and diffs snapshots", () => {
+    const v1 = schema({ a: model("a", { id: t.id(), name: t.string() }) });
+    const v1Again = schema({ a: model("a", { id: t.id(), name: t.string() }) });
+    const v2 = schema({ a: model("a", { id: t.id(), name: t.string().nullable(), priority: t.number().default(0) }), b: model("b", { id: t.id() }) });
+    expect(v1.hash).toBe(v1Again.hash);
+    expect(v1.hash).not.toBe(v2.hash);
+    expect(diffSnapshots(schemaSnapshot(v1), schemaSnapshot(v2))).toEqual([
+      { kind: "changeField", model: "a", field: "name" },
+      { kind: "addField", model: "a", field: "priority" },
+      { kind: "addModel", model: "b" },
+    ]);
+  });
+
+  it("generates time-ordered UUIDv7 ids", () => {
+    const ids = Array.from({ length: 1000 }, generateId);
+    expect(new Set(ids).size).toBe(1000);
+    expect([...ids].sort()).toEqual(ids);
+    expect(ids[0]).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  });
+});
+
+describe("schema types", () => {
+  it("infers rows, inserts and updates", () => {
+    type IssueRow = Row<IssuesSchema, "issue">;
+    expectTypeOf<IssueRow["title"]>().toEqualTypeOf<string>();
+    expectTypeOf<IssueRow["assigneeId"]>().toEqualTypeOf<string | null>();
+    expectTypeOf<IssueRow["archivedAt"]>().toEqualTypeOf<number | null>();
+    type IssueInsert = Insert<IssuesSchema, "issue">;
+    expectTypeOf<IssueInsert>().toMatchTypeOf<{ teamId: string; title: string }>();
+    expectTypeOf<{ teamId: string; title: string }>().toMatchTypeOf<IssueInsert>();
+    expectTypeOf<Update<IssuesSchema, "issue">>().not.toHaveProperty("id");
+  });
+
+  it("infers forward and inverse relations with nullability", () => {
+    expectTypeOf<ForwardRelations<IssuesSchema, "issue">["team"]>().toEqualTypeOf<{ target: "team"; nullable: false; fk: "teamId" }>();
+    expectTypeOf<ForwardRelations<IssuesSchema, "issue">["assignee"]["nullable"]>().toEqualTypeOf<true>();
+    expectTypeOf<InverseRelations<IssuesSchema, "team">>().toHaveProperty("issues");
+    expectTypeOf<InverseRelations<IssuesSchema, "team">>().toHaveProperty("members");
+  });
+
+  it("rejects invalid edges at compile time", () => {
+    const a = model("a", { id: t.id(), bId: t.uuid(), name: t.string(), count: t.number(), maybeB: t.uuid().nullable() });
+    const b = model("b", { id: t.id() });
+    const other = model("other", { id: t.id() });
+    // Valid baseline.
+    schema({ a, b }, (r) => [r.belongsTo(a, "bId", b, { as: "b", inverse: "as" })]);
+    // The invalid cases below are type-level only; they would also throw at runtime.
+    const typeOnly = () => {
+    // @ts-expect-error unknown foreign key field
+    schema({ a, b }, (r) => [r.belongsTo(a, "nope", b, { as: "b", inverse: "as" })]);
+    // @ts-expect-error foreign key must be a string field
+    schema({ a, b }, (r) => [r.belongsTo(a, "count", b, { as: "b", inverse: "as" })]);
+    // @ts-expect-error target model is not part of this schema
+    schema({ a, b }, (r) => [r.belongsTo(a, "bId", other, { as: "b", inverse: "as" })]);
+    // @ts-expect-error relation name collides with a field
+    schema({ a, b }, (r) => [r.belongsTo(a, "bId", b, { as: "name", inverse: "as" })]);
+    // @ts-expect-error two inverses with the same name on b
+    schema({ a, b }, (r) => [r.belongsTo(a, "bId", b, { as: "b", inverse: "as" }), r.belongsTo(a, "maybeB", b, { as: "b2", inverse: "as" })]);
+    // @ts-expect-error owned requires a non-null foreign key
+    schema({ a, b }, (r) => [r.belongsTo(a, "maybeB", b, { as: "b", inverse: "as", owned: true })]);
+    // @ts-expect-error schema keys must match model names
+    schema({ x: a, b });
+    };
+    expect(typeof typeOnly).toBe("function");
+  });
+});

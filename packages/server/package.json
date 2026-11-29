@@ -1,0 +1,21 @@
+{
+  "name": "@clientdb/server",
+  "version": "0.0.0-dev",
+  "license": "SEE LICENSE IN LICENSE",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@clientdb/schema": "workspace:*",
+    "pg": "^8.23.1",
+    "ws": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.23.1",
+    "@types/ws": "^8.18.2",
+    "@clientdb/client": "workspace:*",
+    "fake-indexeddb": "^6.2.8"
+  }
+}

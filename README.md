@@ -1,79 +1,25 @@
-# ClientDB
+# clientdb v2 (work in progress)
 
-ClientDB is an open-source in-memory database for enabling real-time web apps. Build fast, scalable apps that feel silky smooth for users.
+A type-safe sync engine. The client store is fast and reactive; the server engine derives
+permission-aware sync deltas from a single typed permissions definition. The design is in the
+project design doc (`sync-engine-design.md`).
 
-## Installation
+## Packages
 
-Install clientdb with yarn
+| Package | Purpose |
+|---|---|
+| `@clientdb/schema` | Models, type-safe relation edges, schema metadata, hashes, snapshots and diffs |
+| `@clientdb/client` | In-memory store: runtime-generated entity classes, indexes, live collections, mutations, undo, archive/delete |
+| `@clientdb/mobx` | Reactivity adapter that makes every client surface MobX-observable (`mobx` is a peer dependency) |
+| `@clientdb/react` | `useLive` hooks for the default reactivity |
+| `@clientdb/server` | Permission compiler, routing, outbox sequencer, sync endpoints (Postgres) |
+| `@clientdb/fixtures` | Shared test schemas: the agency validation domain and the issues example |
 
-```bash
-  yarn add @clientdb/core
-```
-
-# Core parts of clientdb
-
-Clientdb is a suite of components that enable real-time web apps. Most of them can be used independently, but they're used together to cover all the aspects of building real-time applications.
-
-## `@clientdb/core`
-
-In-memory database for storing, modifying, and querying data. By itself, it is not synchronized with any server and it is not persisting any data offline.
-
-## `@clientdb/sync`
-
-Work in progress (https://github.com/acapela/clientdb/pull/10)
-
-Sync engine consists of 2 parts:
-
-Server - HTTP server with a socket that can connect to any database and can keep the in-memory database in sync with the server according to defined access permissions.
-
-Client - Wrapper on top of an in-memory database that connects to sync-server and can keep the in-memory database in sync with the server.
-
-Read more about sync engine - [engine/README.md](engine/README.md)
-
-## `@clientdb/codegen` (Work in progress)
-
-Set of dev-toolings for generating TypeScript types and synced client database with all relations, validations, etc. included.
-
----
-
-## Tech Stack
-
-The entire codebase is fully written in Typescript.
-
-## Build Locally
-
-Clone the project
+## Development
 
 ```bash
-  git clone git@github.com:acapela/clientdb.git
+pnpm install
+pnpm typecheck
+pnpm test          # server tests need Postgres: CLIENTDB_TEST_PG=postgres://… (skipped when unset)
+pnpm bench         # client benchmarks; compare with bench/baseline/legacy-core.results.ndjson
 ```
-
-Install dependencies
-
-```bash
-  yarn install
-```
-
-Build the client-side db
-
-```bash
-  yarn core build
-```
-
-## Running Tests
-
-To run tests, run the following command while in /core directory
-
-```bash
-  yarn test
-```
-
-## Used By
-
-This project is used by the following companies:
-
-- [Acapela](https://acapela.com)
-
-## License
-
-[Apache-2.0](https://choosealicense.com/licenses/apache-2.0/)

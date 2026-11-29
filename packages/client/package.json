@@ -1,0 +1,16 @@
+{
+  "name": "@clientdb/client",
+  "version": "0.0.0-dev",
+  "license": "SEE LICENSE IN LICENSE",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@clientdb/schema": "workspace:*"
+  },
+  "devDependencies": {
+    "fake-indexeddb": "^6.2.8"
+  }
+}
