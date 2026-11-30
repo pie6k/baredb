@@ -846,6 +846,30 @@ export class ClientCore implements EntityHost, CollectionHost {
     this.reactivity.batch(() => this.store(model).ingest(rows, rev));
   }
 
+  /** Bulk ingest of wire rows (`[...fields, rev, groups]`) from a streamed bootstrap or local storage. */
+  ingestWire(model: string, rows: readonly unknown[][]) {
+    const store = this.stores[model];
+    if (!store) return;
+    this.reactivity.batch(() => {
+      for (const rec of store.ingestWire(rows)) this.recompute(rec);
+    });
+  }
+
+  /** Transactions sent (or queued) but not yet confirmed; resent after a reconnect (the server dedupes). */
+  unconfirmed(): WireTx[] {
+    return this.pending.filter((tx) => tx.ready).map((tx) => ({ clientId: this.clientId, clientTxId: tx.clientTxId, ops: tx.ops }));
+  }
+
+  /** Marks every ready transaction as sent (used by transports that queue while offline). */
+  markAllSent() {
+    for (const tx of this.pending) {
+      if (!tx.ready || tx.sent) continue;
+      tx.sent = true;
+      tx.handle.status = "sent";
+      tx.handle.resolveSent();
+    }
+  }
+
   receive(packet: SyncPacket) {
     this.reactivity.batch(() => {
       const touched = this.dirtyRecs;
