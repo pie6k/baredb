@@ -8,6 +8,22 @@ export function groupKey(kind: string, anchor: string): string {
   return `${kind}|${anchor}`;
 }
 
+/** Row tags starting with `!` are deny tags: a viewer holding the denied group must not see the row. */
+export function isVisible(rowGroups: readonly string[], viewerGroups: ReadonlySet<string>): boolean {
+  let allowed = false;
+  for (const g of rowGroups) {
+    if (g.charCodeAt(0) === 33 /* ! */) {
+      if (viewerGroups.has(g.slice(1))) return false;
+    } else if (!allowed && viewerGroups.has(g)) allowed = true;
+  }
+  return allowed;
+}
+
+/** The row's allow tags the viewer holds (what the client stores for eviction). */
+export function visibleGroups(rowGroups: readonly string[], viewerGroups: ReadonlySet<string>): string[] {
+  return rowGroups.filter((g) => g.charCodeAt(0) !== 33 && viewerGroups.has(g));
+}
+
 /** Evaluates routing (row → groups) and membership (viewer → groups) against any data source. */
 export class Router {
   private readonly interpreter: RuleInterpreter;
@@ -52,9 +68,10 @@ export class Router {
         }
         frontier = next;
       }
+      const global = kind.anchor.t === "explicit" && route.userField === null;
       for (const item of frontier) {
-        const anchor = route.userField ? (item.row[route.userField] as string | null) : (item.row.id as string);
-        if (anchor != null) out.add(groupKey(route.kind, anchor));
+        const anchor = global ? "*" : route.userField ? (item.row[route.userField] as string | null) : (item.row.id as string);
+        if (anchor != null) out.add((route.deny ? "!" : "") + groupKey(route.kind, String(anchor)));
       }
     }
     return [...out].sort();
@@ -78,6 +95,9 @@ export class Router {
           break;
         case "user":
           out.add(groupKey(kind.id, viewerId));
+          break;
+        case "explicit":
+          for (const anchor of await this.permissions.groups[kind.anchor.name]!.members(viewerId, this.db)) out.add(groupKey(kind.id, anchor));
           break;
         case "members": {
           const anchor = kind.anchor;
@@ -115,9 +135,19 @@ export class Router {
     return ids;
   }
 
-  /** Viewers whose groups may change when `row` of `model` changes. */
+  /** Viewers whose groups may change when `row` of `model` changes. `"*"` means every viewer. */
   affectedViewers(model: string, before: RowObject | null, after: RowObject | null, changed: ReadonlySet<string> | null): string[] {
     const out = new Set<string>();
+    for (const group of Object.values(this.permissions.groups)) {
+      const affects = group.affects?.[model];
+      if (!affects) continue;
+      for (const row of [before, after]) {
+        if (!row) continue;
+        const result = affects(row);
+        if (result === null) continue;
+        for (const id of typeof result === "string" ? [result] : result) out.add(id);
+      }
+    }
     for (const source of this.plan.membershipSources) {
       if (source.model !== model) continue;
       if (changed && ![...source.fields].some((f) => changed.has(f))) continue;

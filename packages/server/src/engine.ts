@@ -4,7 +4,7 @@ import type { Pool, PoolClient } from "pg";
 import { compileAccess, type AccessPlan } from "./permissions/compile";
 import { RuleInterpreter, type RowObject } from "./permissions/interpret";
 import type { Permissions, Value } from "./permissions/ir";
-import { Router } from "./permissions/routing";
+import { Router, isVisible, visibleGroups } from "./permissions/routing";
 import { PgAccess, fromDb } from "./pg/access";
 import { quote, schemaDDL, tableName } from "./pg/ddl";
 import type { SnapshotStore } from "./snapshots";
@@ -304,7 +304,10 @@ class TxWriter {
           for (const id of await this.router.affected(watch, row)) addTarget(watch.target, id);
         }
       }
-      for (const viewer of this.router.affectedViewers(entry.model, entry.before, entry.after, changed)) viewers.add(viewer);
+      for (const viewer of this.router.affectedViewers(entry.model, entry.before, entry.after, changed)) {
+        if (viewer !== "*") viewers.add(viewer);
+        else for (const row of await this.db.client.query(`SELECT id FROM ${tableName(this.engine.permissions.viewerModel)} WHERE tenant_id = $1`, [this.db.tenantId]).then((r) => r.rows)) viewers.add(row.id);
+      }
     }
 
     const actions: LogAction[] = [];
@@ -417,11 +420,10 @@ export class Connection {
   project(action: LogAction): SyncAction | null {
     if (action.kind === "invalidate") return { type: "invalidate", model: action.model };
     if (action.kind !== "row") return null;
-    const visible = action.groups.filter((g) => this.groups.has(g));
-    if (action.op === "upsert" && visible.length) {
-      return { type: "upsert", model: action.model, id: action.id, rev: action.rev, data: action.data!, full: true, groups: visible };
+    if (action.op === "upsert" && isVisible(action.groups, this.groups)) {
+      return { type: "upsert", model: action.model, id: action.id, rev: action.rev, data: action.data!, full: true, groups: visibleGroups(action.groups, this.groups) };
     }
-    if (action.oldGroups.some((g) => this.groups.has(g))) {
+    if (isVisible(action.oldGroups, this.groups)) {
       return action.op === "upsert" ? { type: "delete", model: action.model, id: action.id, rev: action.rev, moved: true } : { type: "delete", model: action.model, id: action.id, rev: action.rev };
     }
     return null;
@@ -608,10 +610,10 @@ export class SyncEngine {
 
   readonly stats = { snapshotHits: 0, snapshotMisses: 0 };
 
-  private wireRow(model: string, record: Record<string, unknown>, visible: ReadonlySet<string>): unknown[] {
+  private wireRow(model: string, record: Record<string, unknown>, visible: ReadonlySet<string> | null): unknown[] {
     const meta = this.schema.meta[model]!;
-    const row = meta.fieldNames.map((f) => record[f] ?? null);
-    row.push(Number(record._rev), (record._groups as string[]).filter((g) => visible.has(g)));
+    const row: unknown[] = meta.fieldNames.map((f) => record[f] ?? null);
+    row.push(Number(record._rev), visible ? visibleGroups(record._groups as string[], visible) : record._groups);
     return row;
   }
 
@@ -642,17 +644,17 @@ export class SyncEngine {
             else {
               this.stats.snapshotMisses++;
               const result = await client.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND _groups && $2`, [tenantId, [group]]);
-              chunk = { syncId: head, rows: result.rows.map((record) => this.wireRow(model, record, new Set(record._groups as string[]))) };
+              chunk = { syncId: head, rows: result.rows.map((record) => this.wireRow(model, record, null)) };
               await store.put(key, chunk);
             }
             const fields = meta.fieldNames.length;
             const out: unknown[][] = [];
             for (const row of chunk.rows) {
               const id = row[0] as string;
-              if (sent.has(id)) continue;
+              if (sent.has(id) || !isVisible(row[fields + 1] as string[], visible)) continue;
               sent.add(id);
               const copy = row.slice();
-              copy[fields + 1] = (row[fields + 1] as string[]).filter((g) => visible.has(g));
+              copy[fields + 1] = visibleGroups(row[fields + 1] as string[], visible);
               out.push(copy);
               if (out.length >= batchSize) yield { t: "rows", model, rows: out.splice(0) };
             }
@@ -663,7 +665,8 @@ export class SyncEngine {
           for (;;) {
             const batch = await client.query(`FETCH ${batchSize} FROM clientdb_boot`);
             if (batch.rows.length === 0) break;
-            yield { t: "rows", model, rows: batch.rows.map((record) => this.wireRow(model, record, visible)) };
+            const rows = batch.rows.filter((record) => isVisible(record._groups as string[], visible)).map((record) => this.wireRow(model, record, visible));
+            if (rows.length) yield { t: "rows", model, rows };
           }
           await client.query(`CLOSE clientdb_boot`);
         }
@@ -686,7 +689,8 @@ export class SyncEngine {
       const meta = this.schema.meta[model]!;
       const result = await runner.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND _groups && $2`, [tenantId, groups]);
       for (const record of result.rows) {
-        out.push({ type: "upsert", model, id: record.id, rev: Number(record._rev), data: fromDb(meta, record), full: true, groups: (record._groups as string[]).filter((g) => visibleGroups.has(g)) });
+        if (!isVisible(record._groups as string[], visibleGroups)) continue;
+        out.push({ type: "upsert", model, id: record.id, rev: Number(record._rev), data: fromDb(meta, record), full: true, groups: filterVisible(record._groups as string[], visibleGroups) });
       }
     }
     return out;
@@ -772,7 +776,9 @@ export class SyncEngine {
       field === null
         ? await this.pool.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND _groups && $2`, [tenantId, groups])
         : await this.pool.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND ${quote(field)} = $2 AND _groups && $3`, [tenantId, key, groups]);
-    return result.rows.map((record) => ({ type: "upsert", model, id: record.id, rev: Number(record._rev), data: fromDb(meta, record), full: true, groups: (record._groups as string[]).filter((g) => visible.has(g)) }));
+    return result.rows
+      .filter((record) => isVisible(record._groups as string[], visible))
+      .map((record) => ({ type: "upsert", model, id: record.id, rev: Number(record._rev), data: fromDb(meta, record), full: true, groups: visibleGroups(record._groups as string[], visible) }));
   }
 
   async mutate(ctx: { tenantId: string; viewerId: string | null; clientId: string | null }, tx: WireTx, system = false): Promise<{ ok: true; duplicate?: boolean } | { ok: false; rejection: TxRejection }> {
@@ -892,6 +898,10 @@ export class SyncEngine {
       if (!this.passRunning) return;
     }
   }
+}
+
+function filterVisible(groups: readonly string[], viewer: ReadonlySet<string>) {
+  return visibleGroups(groups, viewer);
 }
 
 export function createEngine(options: EngineOptions): SyncEngine {
