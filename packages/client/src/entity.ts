@@ -14,7 +14,8 @@ export interface EntityHost {
   update(rec: Rec, data: Record<string, unknown>): TxHandle;
   archive(rec: Rec): TxHandle;
   unarchive(rec: Rec): TxHandle;
-  delete(rec: Rec, options?: { prefetchForUndo?: boolean }): DeleteResult;
+  delete(rec: Rec): DeleteResult;
+  loadSubtree(rec: Rec): Promise<void>;
   isDirty(rec: Rec): boolean;
   dirtyFields(rec: Rec): string[];
   isArchived(rec: Rec): boolean;
@@ -78,8 +79,11 @@ export abstract class EntityBase {
   unarchive(): TxHandle {
     return this.$host.unarchive(this.$rec);
   }
-  delete(options?: { prefetchForUndo?: boolean }): DeleteResult {
-    return this.$host.delete(this.$rec, options);
+  delete(): DeleteResult {
+    return this.$host.delete(this.$rec);
+  }
+  loadSubtree(): Promise<void> {
+    return this.$host.loadSubtree(this.$rec);
   }
   toJSON(): Record<string, unknown> {
     return this.$host.toJSON(this.$rec);

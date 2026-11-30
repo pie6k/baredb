@@ -264,6 +264,23 @@ describePg("agency scenarios (design doc §3.13)", () => {
     expect(c.adam.db.task.get(w.tR2)!.isArchived).toBe(true);
   });
 
+  it("16. a hard delete with comments is undone with original ids, visible again to the guest", async () => {
+    await c.gina.db.task.get(w.tN)!.comments.load();
+    await c.adam.db.task.get(w.tN)!.loadSubtree();
+    const result = c.adam.db.task.get(w.tN)!.delete();
+    expect(result.undoable).toBe(true);
+    await result.handle.confirmed;
+    await idle();
+    expect(has("gina", "task", w.tN)).toBe(false);
+    expect(has("gina", "comment", w.cPub)).toBe(false);
+    await c.adam.db.undo()!.handle.confirmed;
+    await idle();
+    expect(c.gina.db.task.get(w.tN)?.title).toBe("Normal visible");
+    await c.gina.db.task.get(w.tN)!.comments.load();
+    expect(c.gina.db.comment.all.map((x) => x.id)).toEqual([w.cPub]);
+    expect(c.adam.db.comment.all.map((x) => x.id).sort()).toEqual([w.cPub, w.cInt].sort());
+  });
+
   it("17. archiving keeps access unchanged; the project moves to the archive partition everywhere and comments still sync", async () => {
     await c.gina.db.task.get(w.tN)!.comments.load();
     await c.sam.db.project.get(w.apollo)!.archive().confirmed;

@@ -35,6 +35,8 @@ export type SyncAction =
    * Otherwise it was deleted on the server and owned children cascade.
    */
   | { readonly type: "delete"; readonly model: string; readonly id: string; readonly rev: number; readonly moved?: boolean }
+  /** Bulk change on the server: re-fetch every visible row of the model and drop rows no longer present. */
+  | { readonly type: "invalidate"; readonly model: string }
   /** Group membership change for the viewer (permission deltas). */
   | { readonly type: "groups"; readonly add: readonly string[]; readonly remove: readonly string[] };
 

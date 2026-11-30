@@ -27,6 +27,8 @@ export class Rec {
   pending: PendingTx[] | undefined = undefined;
   draft: Map<number, unknown> | undefined = undefined;
   groups: readonly string[] | null = null;
+  /** Generation of the last full model reload that saw this row (see `ClientCore.reloadModel`). */
+  seen = 0;
 
   constructor(
     readonly store: ModelStore,
@@ -54,6 +56,7 @@ export class ModelStore {
   private membershipAtom: ReactiveAtom | undefined;
   private readonly columnAtoms: (ReactiveAtom | undefined)[] = [];
   visibleCount = 0;
+  generation = 0;
   readonly archivedAtIndex: number;
 
   constructor(
@@ -174,6 +177,7 @@ export class ModelStore {
       const id = data[0] as string;
       const existing = this.recs.get(id);
       if (existing) {
+        existing.seen = this.generation;
         if (this.applyServer(existing, data, rev)) {
           existing.groups = groups;
           touched.push(existing);
@@ -183,6 +187,7 @@ export class ModelStore {
       }
       const rec = new Rec(this, id, data, data, rev, true);
       rec.groups = groups;
+      rec.seen = this.generation;
       applied.push(rec);
       this.recs.set(id, rec);
       this.visibleCount++;

@@ -56,7 +56,10 @@ export interface EntityMethods<S extends AnySchema, N extends ModelNames<S>> {
   update(data: Update<S, N>): TxHandle;
   archive(): TxHandle;
   unarchive(): TxHandle;
-  delete(options?: { prefetchForUndo?: boolean }): DeleteResult;
+  /** Hard delete. `undoable` is false when partially loaded descendants were never fetched (see `loadSubtree`). */
+  delete(): DeleteResult;
+  /** Loads all partially loaded owned descendants (makes a following `delete()` undoable). */
+  loadSubtree(): Promise<void>;
   toJSON(): Row<S, N>;
 }
 

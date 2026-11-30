@@ -636,7 +636,7 @@ export class ClientCore implements EntityHost, CollectionHost {
     return out;
   }
 
-  delete(rec: Rec, _options?: { prefetchForUndo?: boolean }): DeleteResult {
+  delete(rec: Rec): DeleteResult {
     this.assertWritable();
     if (!rec.visible) throw new Error(`${rec.store.name} ${rec.id} is already deleted`);
     const deleted: Rec[] = [];
@@ -675,6 +675,17 @@ export class ClientCore implements EntityHost, CollectionHost {
       }
     });
     return { handle, undoable: unloadedDescendants === 0, unloadedDescendants };
+  }
+
+  /** Loads every partially loaded owned descendant of `rec`, so a hard delete of it can be undone. */
+  async loadSubtree(rec: Rec): Promise<void> {
+    for (const child of rec.store.meta.ownedChildren) {
+      const store = this.store(child.source);
+      const field = store.meta.fieldIndex[child.fk]!;
+      await this.loadCoverage(store, field, rec.id);
+      const bucket = store.ensureIndex(field).buckets.get(rec.id);
+      for (const childRec of [...(bucket ?? [])]) if (childRec.visible) await this.loadSubtree(childRec);
+    }
   }
 
   call(name: string, args: unknown): TxHandle {
@@ -871,6 +882,29 @@ export class ClientCore implements EntityHost, CollectionHost {
     this.emitServerChanges();
   }
 
+  /**
+   * Re-fetches every visible row of a model (after a server-side bulk change) and drops rows the server
+   * no longer returns. Rows stay visible while the reload is in flight.
+   */
+  async reloadModel(model: string): Promise<void> {
+    const store = this.stores[model];
+    const loader = this.options.loader;
+    if (!store || !loader) return;
+    const generation = ++store.generation;
+    await loader(model, null, undefined);
+    if (store.generation !== generation) return;
+    this.reactivity.batch(() => {
+      for (const rec of [...store.recs.values()]) {
+        if (!rec.base || rec.seen === generation) continue;
+        rec.base = null;
+        rec.rev = 0;
+        this.serverChanged.add(rec);
+        this.recompute(rec);
+      }
+    });
+    this.emitServerChanges();
+  }
+
   /** Subscribes to server-confirmed row changes (for persistent storage). */
   onServerChanges(listener: (changes: ServerChange[], meta: { lastSyncId: string | null; groups: string[] }) => void) {
     this.serverListeners.add(listener);
@@ -972,6 +1006,10 @@ export class ClientCore implements EntityHost, CollectionHost {
           else if (action.add.length) this.dropCoverage(() => true);
           continue;
         }
+        if (action.type === "invalidate") {
+          void this.reloadModel(action.model);
+          continue;
+        }
         const store = this.stores[action.model];
         if (!store) continue;
         const tombstoneKey = `${action.model}:${action.id}`;
@@ -984,9 +1022,11 @@ export class ClientCore implements EntityHost, CollectionHost {
             const data = this.toArray(store.meta, action.data, false);
             const created = store.createRec(action.id, data, data, action.rev, true);
             created.groups = action.groups ?? null;
+            created.seen = store.generation;
             this.serverChanged.add(created);
             continue;
           }
+          rec.seen = store.generation;
           let next: unknown[];
           if (action.full) next = this.toArray(store.meta, action.data, false);
           else {
