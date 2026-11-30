@@ -36,6 +36,9 @@ export interface ModelMeta {
   readonly load: LoadStrategy;
   readonly archivable: ArchivableOptions | null;
   readonly sync: boolean;
+  /** Fields the `id` is derived from (joined with `|`), or null when `id` is stored as such. */
+  readonly idFrom: readonly string[] | null;
+  readonly updatedAtFields: readonly string[];
   readonly hash: string;
   readonly fieldHashes: Readonly<Record<string, string>>;
 }
@@ -128,6 +131,8 @@ function buildMeta(models: Record<string, AnyModel>, edges: readonly AnyEdge[]):
       load: def.options.load ?? "eager",
       archivable: def.options.archivable ?? null,
       sync: def.options.sync ?? true,
+      idFrom: def.options.idFrom ? [...def.options.idFrom] : null,
+      updatedAtFields: def.options.updatedAt ? [...def.options.updatedAt] : [],
       hash,
       fieldHashes,
     };

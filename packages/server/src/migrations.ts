@@ -2,8 +2,7 @@ import { diffSnapshots, hashString, schemaSnapshot, stableStringify, type Schema
 import type { PoolClient } from "pg";
 import type { LogAction, SyncEngine } from "./engine";
 import { Router } from "./permissions/routing";
-import { PgAccess, fromDb } from "./pg/access";
-import { tableName } from "./pg/ddl";
+import { PgAccess } from "./pg/access";
 
 export interface MigrationContext {
   /** The migration's own transaction. */
@@ -86,7 +85,13 @@ export async function runMigrations(engine: SyncEngine, migrations: readonly Mig
         throw new Error(`Schema changed without a migration: ${changes.map((c) => `${c.kind} ${c.model}${"field" in c ? `.${c.field}` : ""}`).join(", ")}`);
       }
     }
-    const rerouted = stored ? Object.keys(plan.models).filter((model) => stored.plan.models[model] !== plan.models[model]) : [];
+    // External tables (e.g. Prisma's) hold rows written before the engine existed: the first run adopts every
+    // row (writes routing metadata); later runs re-route models whose shape or access plan changed.
+    const external = engine.tables.kind === "external";
+    const rerouted = Object.keys(plan.models).filter((model) => {
+      if (!stored) return external && !!engine.plan.routes[model];
+      return stored.plan.models[model] !== plan.models[model] || (external && stored.snapshot.models[model]?.hash !== snapshot.models[model]?.hash);
+    });
     const viewersRecomputed = !!stored && stored.plan.kinds !== plan.kinds;
     for (const model of rerouted) await reroute(engine, model);
     if (viewersRecomputed) await recomputeViewers(engine);
@@ -102,44 +107,39 @@ export async function runMigrations(engine: SyncEngine, migrations: readonly Mig
 
 /** Recomputes `_groups` for every row of `model` in keyset batches and emits move-in/move-out actions. */
 export async function reroute(engine: SyncEngine, model: string, batchSize = 500): Promise<number> {
-  const meta = engine.schema.meta[model]!;
-  let after: [string, string] = ["", ""];
+  let after: { tenantId: string; id: string } | null = null;
   let changed = 0;
   for (;;) {
     const client = await engine.pool.connect();
     try {
       await client.query("BEGIN");
       await client.query(`SELECT set_config('clientdb.tenant', '*', true)`);
-      const page = await client.query(`SELECT * FROM ${tableName(model)} WHERE (tenant_id, id) > ($1, $2) ORDER BY tenant_id, id LIMIT $3 FOR UPDATE`, [after[0], after[1], batchSize]);
-      if (page.rows.length === 0) {
+      const page = await engine.tables.page(client, model, after, batchSize, { forUpdate: true });
+      if (page.length === 0) {
         await client.query("COMMIT");
         return changed;
       }
-      const byTenant = new Map<string, Record<string, unknown>[]>();
-      for (const record of page.rows) {
-        const list = byTenant.get(record.tenant_id) ?? [];
-        list.push(record);
-        byTenant.set(record.tenant_id, list);
-      }
+      const byTenant = new Map<string, typeof page>();
+      for (const record of page) byTenant.set(record.tenantId, [...(byTenant.get(record.tenantId) ?? []), record]);
       for (const [tenantId, records] of byTenant) {
-        const access = new PgAccess(client, engine.schema, tenantId, false);
+        const access = new PgAccess(client, engine.schema, tenantId, false, engine.tables);
         const router = new Router(engine.permissions, engine.plan, access);
         const actions: LogAction[] = [];
         for (const record of records) {
-          const row = fromDb(meta, record);
-          const groups = engine.plan.routes[model] ? await router.rowGroups(model, row) : [];
-          const old = record._groups as string[];
-          if (groups.length === old.length && groups.every((g, i) => g === old[i])) continue;
+          const groups = engine.plan.routes[model] ? await router.rowGroups(model, record.row) : [];
+          const old = record.groups;
+          // Rows without metadata (adopted from existing tables) always get it written.
+          if (record.rev > 0 && groups.length === old.length && groups.every((g, i) => g === old[i])) continue;
           const [rev] = await access.nextRevs(1);
-          await access.setGroups(model, row.id as string, groups, rev!);
-          actions.push({ kind: "row", model, id: row.id as string, rev: rev!, op: "upsert", data: row, groups, oldGroups: old });
+          await access.setGroups(model, record.id, groups, rev!, record.row);
+          actions.push({ kind: "row", model, id: record.id, rev: rev!, op: "upsert", data: record.row, groups, oldGroups: old });
         }
         changed += actions.length;
         await emit(client, engine, tenantId, actions);
       }
       await client.query("COMMIT");
-      const last = page.rows[page.rows.length - 1]!;
-      after = [last.tenant_id, last.id];
+      const last = page[page.length - 1]!;
+      after = { tenantId: last.tenantId, id: last.id };
     } catch (error) {
       await client.query("ROLLBACK").catch(() => {});
       throw error;
@@ -157,12 +157,19 @@ export async function recomputeViewers(engine: SyncEngine): Promise<void> {
   try {
     await client.query("BEGIN");
     await client.query(`SELECT set_config('clientdb.tenant', '*', true)`);
-    const viewers = await client.query(`SELECT tenant_id, id FROM ${tableName(viewerModel)} ORDER BY tenant_id, id`);
+    const viewers: { tenantId: string; id: string }[] = [];
+    let after: { tenantId: string; id: string } | null = null;
+    for (;;) {
+      const page = await engine.tables.page(client, viewerModel, after, 1000, {});
+      if (page.length === 0) break;
+      viewers.push(...page.map((r) => ({ tenantId: r.tenantId, id: r.id })));
+      after = viewers[viewers.length - 1]!;
+    }
     await client.query("COMMIT");
-    for (const { tenant_id: tenantId, id } of viewers.rows) {
+    for (const { tenantId, id } of viewers) {
       await client.query("BEGIN");
       await client.query(`SELECT set_config('clientdb.tenant', '*', true)`);
-      const router = new Router(engine.permissions, engine.plan, new PgAccess(client, engine.schema, tenantId, false));
+      const router = new Router(engine.permissions, engine.plan, new PgAccess(client, engine.schema, tenantId, false, engine.tables));
       const lock = await client.query(`SELECT groups FROM _clientdb_viewer_groups WHERE tenant_id = $1 AND viewer_id = $2 FOR UPDATE`, [tenantId, id]);
       const old = new Set<string>((lock.rows[0]?.groups as string[] | undefined) ?? []);
       const next = new Set(await router.viewerGroups(id));

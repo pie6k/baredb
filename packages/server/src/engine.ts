@@ -5,8 +5,8 @@ import { compileAccess, type AccessPlan } from "./permissions/compile";
 import { RuleInterpreter, type RowObject } from "./permissions/interpret";
 import type { Permissions, Value } from "./permissions/ir";
 import { Router, isVisible, visibleGroups } from "./permissions/routing";
-import { PgAccess, fromDb } from "./pg/access";
-import { quote, schemaDDL, tableName } from "./pg/ddl";
+import { PgAccess } from "./pg/access";
+import { NativeTables, type Queryable, type StoredRecord, type Tables } from "./pg/tables";
 import type { SnapshotStore } from "./snapshots";
 
 export type PullMessage =
@@ -72,6 +72,8 @@ export interface EngineOptions {
   readonly pool: Pool;
   readonly mutators?: Mutators;
   readonly batchSize?: number;
+  /** Where model rows live: engine-owned tables (default) or existing tables such as Prisma's (`ExternalTables`). */
+  readonly tables?: Tables;
   /** Optional bootstrap cache shared by all members of a group. */
   readonly snapshotStore?: SnapshotStore;
   /**
@@ -256,7 +258,7 @@ class TxWriter {
     }
     await this.validate(model, kind, before, after);
     const [rev] = await this.db.nextRevs(1);
-    await this.db.update(model, id, patch, rev!);
+    await this.db.update(model, id, patch, rev!, after);
     this.record(model, id, before, stored.groups, after);
   }
 
@@ -283,7 +285,7 @@ class TxWriter {
               const childStored = await this.db.getStored(childMeta.name, child.id as string, true);
               if (!childStored || childStored.row[relation.fk] === null) continue;
               const [rev] = await this.db.nextRevs(1);
-              await this.db.update(childMeta.name, child.id as string, { [relation.fk]: null }, rev!);
+              await this.db.update(childMeta.name, child.id as string, { [relation.fk]: null }, rev!, { ...childStored.row, [relation.fk]: null });
               this.record(childMeta.name, child.id as string, childStored.row, childStored.groups, { ...childStored.row, [relation.fk]: null });
             } else {
               throw new Rejection("Conflict", `Cannot delete ${m} ${row.id}: referenced by ${childMeta.name}.${relation.fk}`);
@@ -311,21 +313,14 @@ class TxWriter {
   ) {
     for (const [childModel, link] of Object.entries(inherit)) {
       if (link.parent !== model) continue;
-      const table = tableName(childModel);
-      const result = await this.db.client.query(
-        `WITH old AS (SELECT id, _groups FROM ${table} WHERE tenant_id = $1 AND ${quote(link.fk)} = ANY($2) FOR UPDATE)
-         UPDATE ${table} AS c SET _groups = $3, _rev = nextval('clientdb_rev') FROM old
-         WHERE c.tenant_id = $1 AND c.id = old.id AND old._groups IS DISTINCT FROM $3::text[]
-         RETURNING c.*, old._groups AS old_groups`,
-        [this.db.tenantId, parentIds, groups],
-      );
-      if (result.rows.length === 0) continue;
-      const meta = this.schema.meta[childModel]!;
-      for (const record of result.rows) {
-        emitted.add(`${childModel}:${record.id}`);
-        actions.push({ kind: "row", model: childModel, id: record.id, rev: Number(record._rev), op: "upsert", data: fromDb(meta, record), groups, oldGroups: record.old_groups });
+      const changed = await this.db.tables.cascadeGroups(this.db.client, this.db.tenantId, childModel, link.fk, parentIds, groups);
+      if (changed.length === 0) continue;
+      for (const record of changed) {
+        const id = String(record.row.id);
+        emitted.add(`${childModel}:${id}`);
+        actions.push({ kind: "row", model: childModel, id, rev: record.rev, op: "upsert", data: record.row, groups, oldGroups: record.oldGroups });
       }
-      await this.cascadeInherit(childModel, result.rows.map((r) => r.id as string), groups, inherit, actions, emitted);
+      await this.cascadeInherit(childModel, changed.map((r) => String(r.row.id)), groups, inherit, actions, emitted);
     }
   }
 
@@ -356,7 +351,7 @@ class TxWriter {
       }
       for (const viewer of this.router.affectedViewers(entry.model, entry.before, entry.after, changed)) {
         if (viewer !== "*") viewers.add(viewer);
-        else for (const row of await this.db.client.query(`SELECT id FROM ${tableName(this.engine.permissions.viewerModel)} WHERE tenant_id = $1`, [this.db.tenantId]).then((r) => r.rows)) viewers.add(row.id);
+        else for (const id of await this.db.tables.ids(this.db.client, this.db.tenantId, this.engine.permissions.viewerModel)) viewers.add(id);
       }
     }
 
@@ -380,7 +375,7 @@ class TxWriter {
       const groupsChanged = !sameGroups(groups, stored.groups);
       if (!dataChanged && !groupsChanged) return;
       const [rev] = await this.db.nextRevs(1);
-      await this.db.setGroups(model, id, groups, rev!);
+      await this.db.setGroups(model, id, groups, rev!, stored.row);
       emitted.add(`${model}:${id}`);
       actions.push({ kind: "row", model, id, rev: rev!, op: "upsert", data: stored.row, groups, oldGroups: stored.groups });
       if (groupsChanged) await this.cascadeInherit(model, [id], groups, inherit, actions, emitted);
@@ -494,6 +489,7 @@ export class SyncEngine {
   readonly plan: AccessPlan;
   readonly schema: AnySchema;
   readonly permissions: Permissions<any>;
+  readonly tables: Tables;
   private readonly connections = new Set<Connection>();
   private leaseClient: PoolClient | null = null;
   private leader = false;
@@ -508,6 +504,7 @@ export class SyncEngine {
     this.schema = options.schema;
     this.permissions = options.permissions;
     this.plan = compileAccess(options.permissions);
+    this.tables = options.tables ?? new NativeTables(options.schema);
     // Idle pooled connections can be terminated by the server (failover, restarts); without a listener
     // node-postgres would crash the process.
     options.pool.on("error", (error) => console.warn("clientdb: idle Postgres connection error", error.message));
@@ -518,17 +515,7 @@ export class SyncEngine {
   }
 
   async install() {
-    for (const statement of schemaDDL(this.schema)) await this.pool.query(statement);
-    if (this.options.rowLevelSecurity) {
-      const tables = [...Object.keys(this.schema.meta).map((model) => tableName(model)), "_clientdb_viewer_groups"];
-      const check = `current_setting('clientdb.tenant', true) IN (tenant_id, '*')`;
-      for (const table of tables) {
-        await this.pool.query(`ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`);
-        await this.pool.query(`ALTER TABLE ${table} FORCE ROW LEVEL SECURITY`);
-        await this.pool.query(`DROP POLICY IF EXISTS clientdb_tenant ON ${table}`);
-        await this.pool.query(`CREATE POLICY clientdb_tenant ON ${table} USING (${check}) WITH CHECK (${check})`);
-      }
-    }
+    await this.tables.install(this.pool, { rowLevelSecurity: this.options.rowLevelSecurity });
   }
 
   /** Runs `fn` in a transaction scoped to `tenantId` (`"*"` for system jobs across tenants). */
@@ -716,10 +703,10 @@ export class SyncEngine {
 
   readonly stats = { snapshotHits: 0, snapshotMisses: 0 };
 
-  private wireRow(model: string, record: Record<string, unknown>, visible: ReadonlySet<string> | null): unknown[] {
+  private wireRow(model: string, record: StoredRecord, visible: ReadonlySet<string> | null): unknown[] {
     const meta = this.schema.meta[model]!;
-    const row: unknown[] = meta.fieldNames.map((f) => record[f] ?? null);
-    row.push(Number(record._rev), visible ? visibleGroups(record._groups as string[], visible) : record._groups);
+    const row: unknown[] = meta.fieldNames.map((f) => record.row[f] ?? null);
+    row.push(record.rev, visible ? visibleGroups(record.groups, visible) : record.groups);
     return row;
   }
 
@@ -750,8 +737,8 @@ export class SyncEngine {
             if (chunk && chunk.syncId >= (touchedAt.get(group) ?? 0)) this.stats.snapshotHits++;
             else {
               this.stats.snapshotMisses++;
-              const result = await client.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND _groups && $2`, [tenantId, [group]]);
-              chunk = { syncId: head, rows: result.rows.map((record) => this.wireRow(model, record, null)) };
+              const records = await this.tables.selectByGroups(client, tenantId, model, [group]);
+              chunk = { syncId: head, rows: records.map((record) => this.wireRow(model, record, null)) };
               await store.put(key, chunk);
             }
             const fields = meta.fieldNames.length;
@@ -768,14 +755,10 @@ export class SyncEngine {
             if (out.length) yield { t: "rows", model, rows: out };
           }
         } else {
-          await client.query(`DECLARE clientdb_boot NO SCROLL CURSOR FOR SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND _groups && $2`, [tenantId, groups]);
-          for (;;) {
-            const batch = await client.query(`FETCH ${batchSize} FROM clientdb_boot`);
-            if (batch.rows.length === 0) break;
-            const rows = batch.rows.filter((record) => isVisible(record._groups as string[], visible)).map((record) => this.wireRow(model, record, visible));
+          for await (const batch of this.tables.scanByGroups(client, tenantId, model, groups, batchSize)) {
+            const rows = batch.filter((record) => isVisible(record.groups, visible)).map((record) => this.wireRow(model, record, visible));
             if (rows.length) yield { t: "rows", model, rows };
           }
-          await client.query(`CLOSE clientdb_boot`);
         }
         yield { t: "done", model, load: String(meta.load) };
       }
@@ -794,11 +777,9 @@ export class SyncEngine {
     const out: SyncAction[] = [];
     const runner = client;
     for (const model of this.eagerModels()) {
-      const meta = this.schema.meta[model]!;
-      const result = await runner.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND _groups && $2`, [tenantId, groups]);
-      for (const record of result.rows) {
-        if (!isVisible(record._groups as string[], visibleGroups)) continue;
-        out.push({ type: "upsert", model, id: record.id, rev: Number(record._rev), data: fromDb(meta, record), full: true, groups: filterVisible(record._groups as string[], visibleGroups) });
+      for (const record of await this.tables.selectByGroups(runner, tenantId, model, groups)) {
+        if (!isVisible(record.groups, visibleGroups)) continue;
+        out.push({ type: "upsert", model, id: String(record.row.id), rev: record.rev, data: record.row, full: true, groups: filterVisible(record.groups, visibleGroups) });
       }
     }
     return out;
@@ -806,7 +787,7 @@ export class SyncEngine {
 
   async viewerGroups(tenantId: string, viewerId: string | null, client?: PoolClient): Promise<string[]> {
     if (!client) return this.withTenant(tenantId, (own) => this.viewerGroups(tenantId, viewerId, own), "BEGIN READ ONLY");
-    return new Router(this.permissions, this.plan, new PgAccess(client, this.schema, tenantId, false)).viewerGroups(viewerId);
+    return new Router(this.permissions, this.plan, new PgAccess(client, this.schema, tenantId, false, this.tables)).viewerGroups(viewerId);
   }
 
   async connect(options: ConnectOptions): Promise<Connection> {
@@ -971,22 +952,19 @@ export class SyncEngine {
   async partial(tenantId: string, viewerId: string | null, model: string, field: string | null, key: unknown): Promise<SyncAction[]> {
     const meta = this.schema.meta[model];
     if (!meta || !this.plan.routes[model]) return [];
-    const { groups, result } = await this.withTenant(
+    const { groups, records } = await this.withTenant(
       tenantId,
       async (client) => {
         const groups = await this.viewerGroups(tenantId, viewerId, client);
-        const result =
-          field === null
-            ? await client.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND _groups && $2`, [tenantId, groups])
-            : await client.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND ${quote(field)} = $2 AND _groups && $3`, [tenantId, key, groups]);
-        return { groups, result };
+        const records = await this.tables.selectByGroups(client, tenantId, model, groups, field === null ? undefined : { field, value: key });
+        return { groups, records };
       },
       "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
     );
     const visible = new Set(groups);
-    return result.rows
-      .filter((record) => isVisible(record._groups as string[], visible))
-      .map((record) => ({ type: "upsert", model, id: record.id, rev: Number(record._rev), data: fromDb(meta, record), full: true, groups: visibleGroups(record._groups as string[], visible) }));
+    return records
+      .filter((record) => isVisible(record.groups, visible))
+      .map((record) => ({ type: "upsert", model, id: String(record.row.id), rev: record.rev, data: record.row, full: true, groups: visibleGroups(record.groups, visible) }));
   }
 
   async mutate(ctx: { tenantId: string; viewerId: string | null; clientId: string | null }, tx: WireTx, system = false): Promise<{ ok: true; duplicate?: boolean } | { ok: false; rejection: TxRejection }> {
@@ -1003,7 +981,7 @@ export class SyncEngine {
             return { ok: true, duplicate: true };
           }
         }
-        const writer = new TxWriter(this, new PgAccess(client, this.schema, ctx.tenantId, true), ctx.viewerId, system);
+        const writer = new TxWriter(this, new PgAccess(client, this.schema, ctx.tenantId, true, this.tables), ctx.viewerId, system);
         for (const op of tx.ops) await writer.apply(op);
         const actions = await writer.finish();
         if (actions.length || ctx.clientId) {
@@ -1041,44 +1019,42 @@ export class SyncEngine {
    * groups; below the threshold clients receive per-row actions, above it one invalidation per tenant.
    */
   async resync(model: string, options: { tenantId?: string } = {}): Promise<{ rows: number; mode: "rows" | "invalidate" }> {
-    const meta = this.schema.meta[model]!;
     const threshold = this.options.resyncInvalidateThreshold ?? 10_000;
-    const counts = await this.withTenant(options.tenantId ?? "*", (client) =>
-      client.query(`SELECT tenant_id, count(*)::int AS n FROM ${tableName(model)}${options.tenantId ? " WHERE tenant_id = $1" : ""} GROUP BY tenant_id`, options.tenantId ? [options.tenantId] : []),
-    );
+    const counts = await this.withTenant(options.tenantId ?? "*", (client) => this.tables.countByTenant(client, model, options.tenantId));
     let total = 0;
     let mode: "rows" | "invalidate" = "rows";
-    for (const { tenant_id: tenantId, n } of counts.rows) {
+    for (const { tenantId, n } of counts) {
       total += n;
       const invalidate = n > threshold;
       if (invalidate) mode = "invalidate";
-      let after = "";
+      let after: { tenantId: string; id: string } | null = null;
       const seenGroups = new Set<string>();
       for (;;) {
         const client = await this.pool.connect();
         try {
           await client.query("BEGIN");
           await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [tenantId]);
-          const page = await client.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND id > $2 ORDER BY id LIMIT 1000 FOR UPDATE`, [tenantId, after]);
-          if (page.rows.length === 0) {
+          const page = await this.tables.page(client, model, after, 1000, { tenantId, forUpdate: true });
+          if (page.length === 0) {
             if (invalidate) await client.query(`INSERT INTO _clientdb_outbox (tenant_id, client_id, client_tx_id, actions) VALUES ($1, NULL, NULL, $2)`, [tenantId, JSON.stringify([{ kind: "invalidate", model, groups: [...seenGroups] }])]);
             await client.query("COMMIT");
             break;
           }
-          const access = new PgAccess(client, this.schema, tenantId, false);
+          const access = new PgAccess(client, this.schema, tenantId, false, this.tables);
           const router = new Router(this.permissions, this.plan, access);
           const actions: LogAction[] = [];
-          for (const record of page.rows) {
-            const row = fromDb(meta, record);
+          for (const record of page) {
+            const row = record.row;
             const groups = this.plan.routes[model] ? await router.rowGroups(model, row) : [];
-            for (const g of [...groups, ...(record._groups as string[])]) seenGroups.add(g);
+            for (const g of [...groups, ...record.groups]) seenGroups.add(g);
             const [rev] = await access.nextRevs(1);
-            await access.setGroups(model, row.id as string, groups, rev!);
-            if (!invalidate) actions.push({ kind: "row", model, id: row.id as string, rev: rev!, op: "upsert", data: row, groups, oldGroups: record._groups as string[] });
+            await access.setGroups(model, record.id, groups, rev!, row);
+            if (!invalidate) actions.push({ kind: "row", model, id: record.id, rev: rev!, op: "upsert", data: row, groups, oldGroups: record.groups });
           }
           if (actions.length) await client.query(`INSERT INTO _clientdb_outbox (tenant_id, client_id, client_tx_id, actions) VALUES ($1, NULL, NULL, $2)`, [tenantId, JSON.stringify(actions)]);
           await client.query("COMMIT");
-          after = page.rows[page.rows.length - 1]!.id;
+          const last = page[page.length - 1]!;
+          after = { tenantId: last.tenantId, id: last.id };
         } catch (error) {
           await client.query("ROLLBACK").catch(() => {});
           throw error;

@@ -19,6 +19,13 @@ export interface ModelOptions<F> {
   readonly archivable?: ArchivableOptions;
   /** Server-only models never sync to clients. */
   readonly sync?: boolean;
+  /**
+   * When the stored primary key is not a single `id` column (composite or differently named keys), `id` is
+   * derived from these fields, joined with `|`.
+   */
+  readonly idFrom?: readonly (keyof F & string)[];
+  /** Fields set to the current time on every write (Prisma `@updatedAt`). */
+  readonly updatedAt?: readonly (keyof F & string)[];
 }
 
 export type ArchiveFields = {

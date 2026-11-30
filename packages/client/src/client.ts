@@ -162,6 +162,10 @@ export class ClientCore implements EntityHost, CollectionHost {
 
   toArray(meta: ModelMeta, data: RowData, fillDefaults: boolean): unknown[] {
     const out = new Array<unknown>(meta.fieldNames.length);
+    if (fillDefaults) {
+      const now = Date.now();
+      for (const field of meta.updatedAtFields) if (data[field] === undefined) data = { ...data, [field]: now };
+    }
     for (let i = 0; i < meta.fieldNames.length; i++) {
       const name = meta.fieldNames[i]!;
       if (name in data && data[name] !== undefined) {
@@ -170,7 +174,7 @@ export class ClientCore implements EntityHost, CollectionHost {
       }
       const config = meta.fields[name]!;
       if (!fillDefaults) throw new Error(`Missing field "${name}" for ${meta.name}`);
-      if (name === "id") out[i] = generateId();
+      if (name === "id") out[i] = meta.idFrom ? meta.idFrom.map((f) => String(data[f])).join("|") : generateId();
       else if (config.hasDefault) out[i] = resolveDefault(config);
       else if (config.nullable) out[i] = null;
       else throw new Error(`Missing required field "${name}" when creating ${meta.name}`);
