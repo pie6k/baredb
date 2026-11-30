@@ -57,4 +57,18 @@ Measured through the fetch-standard handler (the same code the Next.js route han
 
 Inline sequencing passes are serialized by a transaction-scoped advisory lock (that is what keeps ids in commit order). Under heavy concurrent writes this caps throughput below the background sequencer, which batches more per pass. Pulls also sequence before reading, so a quiet deployment needs no background process at all.
 
+## Prisma-managed tables (`pnpm bench:prisma`, ShareKit schema)
+
+The same schema and permissions on engine-owned tables (`m_*` with inline routing columns) and on Prisma's tables (routing metadata in the `clientdb_row` side table). The data is 10,000 uploads with one file each in one team.
+
+| Metric | Engine-owned tables | Prisma-managed tables |
+|---|---|---|
+| Bootstrap of a team member (20,000 rows) | 148.5 ms | 153.6 ms |
+| Client update, confirmed, p50 / p99 | 1.91 / 3.76 ms | 2.45 / 4.87 ms |
+| Client create until sequenced, p50 | 1.72 ms | 2.74 ms |
+| Adopting 20,000 rows written by Prisma before clientdb (`engine.migrate()`) | n/a | 1.95 s |
+| App write with Prisma (upload and file in `$transaction`), p50: plain / with `engine.track` | n/a | 1.34 / 4.67 ms |
+
+On Prisma tables, each write also updates a side-table row, and each read joins it, which costs about 0.5–1 ms per write. Adoption writes metadata with one statement per page of 500 rows and then runs `ANALYZE` on the side table. Without the `ANALYZE`, Postgres planned side-table lookups on stale statistics (5 ms per lookup instead of 0.2 ms).
+
 Caveats: everything runs on one machine with no network latency, so the numbers measure engine and database work, not the network. Throughput is bounded by the single local Postgres; it varies by roughly ±20% between runs.
