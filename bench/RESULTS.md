@@ -30,17 +30,31 @@ Column notes:
 
 | Metric | Result |
 |---|---|
-| Seeding through the engine (routing + outbox, 500 rows/tx) | 1,911 rows/s |
-| Cold bootstrap in-process, admin (25,000 issues) | 148.3 ms |
-| Cold bootstrap in-process, member (20,000 issues) | 125.5 ms |
-| HTTP NDJSON bootstrap into a client, admin: cold / warm snapshot cache | 199.1 / 113.6 ms |
-| Mutation latency (permission checks + routing + outbox), p50 / p99 | 1.41 / 2.66 ms |
-| Commit → visible on another client, p50 / p99 | 2.22 / 5.79 ms |
-| Throughput, 16 concurrent writers: committed / delivered | 2,305 / 2,301 tx/s |
-| Catch-up after 1,000 changes offline | 6.1 ms |
-| Promote → all 5,000 hidden issues usable on the member's client | 33.6 ms |
-| Demote → hidden issues evicted | 11.8 ms |
-| Hide one issue → move-out on the member's client | 6.3 ms |
-| Hide an issue with 2,000 comments: per-row re-route / set-based subtree re-tag | 464.4 / 44.4 ms |
+| Seeding through the engine (routing + outbox, 500 rows/tx) | 1,994 rows/s |
+| Cold bootstrap in-process, admin (25,000 issues) | 151.1 ms |
+| Cold bootstrap in-process, member (20,000 issues) | 105.6 ms |
+| HTTP NDJSON bootstrap into a client, admin: cold / warm snapshot cache | 195.9 / 92.1 ms |
+| Mutation latency (permission checks + routing + outbox), p50 / p99 | 1.17 / 2.74 ms |
+| Commit → visible on another client (WebSocket), p50 / p99 | 1.95 / 4.89 ms |
+| Throughput, background sequencer, 16 concurrent writers: committed / delivered | 2,855 / 2,848 tx/s |
+| Catch-up after 1,000 changes offline (WebSocket reconnect) | 7.1 ms |
+| Promote → all 5,000 hidden issues usable on the member's client | 31.5 ms |
+| Demote → hidden issues evicted | 12 ms |
+| Hide one issue → move-out on the member's client | 3.6 ms |
+| Hide an issue with 2,000 comments: per-row re-route / set-based subtree re-tag | 357.6 / 50.5 ms |
 
-Caveats: everything runs on one machine with no network latency, so the numbers measure engine and database work, not the network. Throughput is bounded by the single local Postgres and the in-process client; it varies by roughly ±20% between runs.
+## Socket-free mode (serverless: no `engine.start()`, sequencing inline in requests)
+
+Measured through the fetch-standard handler (the same code the Next.js route handlers use), without HTTP networking.
+
+| Metric | Result |
+|---|---|
+| Push of one transaction incl. inline sequencing, p50 / p99 | 2.23 / 4.5 ms |
+| Pull with nothing new, p50 / p99 | 0.77 / 3.8 ms |
+| Push + pull in one request (`POST …/pull` with `txs`), p50 / p99 | 2.75 / 4.86 ms |
+| Pull after 1,000 changes (compacted, streamed) | 10.2 ms, 369 KB |
+| Throughput, 8 concurrent serverless instances (each push sequences inline) | 1,357 tx/s |
+
+Inline sequencing passes are serialized by a transaction-scoped advisory lock (that is what keeps ids in commit order). Under heavy concurrent writes this caps throughput below the background sequencer, which batches more per pass. Pulls also sequence before reading, so a quiet deployment needs no background process at all.
+
+Caveats: everything runs on one machine with no network latency, so the numbers measure engine and database work, not the network. Throughput is bounded by the single local Postgres; it varies by roughly ±20% between runs.

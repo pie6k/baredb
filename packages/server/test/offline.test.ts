@@ -51,7 +51,7 @@ describePg("IndexedDB persistence and multi-tab", () => {
       if (String(input).includes("/bootstrap")) fetchCount++;
       return fetch(input, init);
     };
-    const client = (viewerId: string, extra: { multiTab?: { name: string; locks: TabLocks }; schema?: typeof issuesSchema } = {}) => {
+    const client = (viewerId: string, extra: { multiTab?: { name: string; locks: TabLocks }; schema?: typeof issuesSchema; realtime?: boolean } = {}) => {
       const c = createSyncClient({
         schema: extra.schema ?? issuesSchema,
         url,
@@ -61,6 +61,7 @@ describePg("IndexedDB persistence and multi-tab", () => {
         reconnect: { minDelayMs: 20, maxDelayMs: 100 },
         storage: indexedDbStorage({ name: `clientdb:${tenant}:${viewerId}`, schema: extra.schema ?? issuesSchema, indexedDB: idb }),
         multiTab: extra.multiTab,
+        realtime: extra.realtime,
       });
       cleanups.push(() => c.close());
       return c;
@@ -134,5 +135,23 @@ describePg("IndexedDB persistence and multi-tab", () => {
     await alice.db.issue.get(ids.i1)!.update({ title: "After handover too" }).confirmed;
     await until(() => tabB.db.issue.get(ids.i1)?.title === "After handover too");
     await engine.idle();
+  });
+
+  it("socket-free tabs: follower writes are pushed by the leader and follower sync() goes through it", async () => {
+    const { client, engine } = await boot();
+    const multiTab = { name: `tabs-${generateId()}`, locks: createMemoryLocks() };
+    const leader = client(ids.bob, { multiTab, realtime: false });
+    await leader.ready();
+    const follower = client(ids.bob, { multiTab, realtime: false });
+    await follower.ready("critical");
+    await until(() => leader.role === "leader");
+    const written = follower.db.issue.create({ teamId: ids.team, title: "From a socket-free follower" });
+    await until(() => follower.db.pendingCount === 0);
+    expect((await engine.pool.query(`SELECT count(*)::int AS n FROM m_issue WHERE id = $1`, [written.id])).rows[0].n).toBe(1);
+    const alice = client(ids.alice, { realtime: false });
+    await alice.ready();
+    await alice.db.issue.get(ids.i1)!.update({ title: "Pulled via the leader" }).confirmed;
+    await follower.sync();
+    expect(follower.db.issue.get(ids.i1)?.title).toBe("Pulled via the leader");
   });
 });

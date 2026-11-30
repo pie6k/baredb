@@ -2,13 +2,11 @@ import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { SyncPacket, WireTx } from "@clientdb/client";
+import { Readable } from "node:stream";
 import type { Connection, SyncEngine } from "./engine";
+import { createFetchHandler, type AuthContext } from "./fetch";
 
-export interface AuthContext {
-  readonly tenantId: string;
-  /** Member id; `null` for anonymous (public, read-only) sessions. */
-  readonly viewerId: string | null;
-}
+export type { AuthContext } from "./fetch";
 
 export interface AuthRequest {
   readonly headers: IncomingMessage["headers"];
@@ -19,6 +17,8 @@ export interface SyncServerOptions {
   /** Verifies credentials (header or `token` query parameter; browsers can't set WebSocket headers). Return null to refuse. */
   readonly authenticate: (request: AuthRequest) => Promise<AuthContext | null> | AuthContext | null;
   readonly basePath?: string;
+  /** Sequence inline after pushes and before pulls (default true; safe alongside a background sequencer). */
+  readonly inlineSequencing?: boolean;
 }
 
 /** Client → server WebSocket messages. */
@@ -28,10 +28,6 @@ export type ClientMessage =
 
 /** Server → client WebSocket messages. */
 export type ServerMessage = { readonly t: "packet"; readonly packet: SyncPacket } | { readonly t: "error"; readonly code: string; readonly message: string };
-
-async function writeLine(res: ServerResponse, value: unknown) {
-  if (!res.write(`${JSON.stringify(value)}\n`)) await new Promise((resolve) => res.once("drain", resolve));
-}
 
 /**
  * HTTP + WebSocket front for a `SyncEngine`:
@@ -50,35 +46,38 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
     return ctx ? { ctx, url } : null;
   }
 
+  const fetchHandler = createFetchHandler(engine, {
+    authenticate: (request) => options.authenticate({ headers: Object.fromEntries(request.headers) as IncomingMessage["headers"], url: new URL(request.url) }),
+    inlineSequencing: options.inlineSequencing,
+  });
+
+  /** Bridges a Node request to the fetch-standard handler (bootstrap, pull, push, partial). */
   async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
     const url = new URL(req.url ?? "/", "http://localhost");
     if (!url.pathname.startsWith(base)) return false;
-    const authed = await auth(req);
-    if (!authed) {
-      res.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ error: "unauthorized" }));
+    const hasBody = req.method !== "GET" && req.method !== "HEAD";
+    const headers = new Headers();
+    for (const [key, value] of Object.entries(req.headers)) if (typeof value === "string") headers.set(key, value);
+    const request = new Request(new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`), {
+      method: req.method,
+      headers,
+      body: hasBody ? (Readable.toWeb(req) as ReadableStream) : undefined,
+      duplex: hasBody ? "half" : undefined,
+    } as RequestInit);
+    const response = await fetchHandler(request);
+    res.writeHead(response.status, Object.fromEntries(response.headers));
+    if (!response.body) {
+      res.end();
       return true;
     }
-    const { ctx } = authed;
-    try {
-      if (url.pathname === `${base}/bootstrap` && req.method === "GET") {
-        res.writeHead(200, { "content-type": "application/x-ndjson", "cache-control": "no-store" });
-        for await (const message of engine.bootstrap(ctx.tenantId, ctx.viewerId)) await writeLine(res, message);
-        res.end();
-        return true;
-      }
-      if (url.pathname === `${base}/partial` && req.method === "GET") {
-        const model = url.searchParams.get("model") ?? "";
-        const field = url.searchParams.get("field");
-        const key = url.searchParams.get("key");
-        const actions = await engine.partial(ctx.tenantId, ctx.viewerId, model, field || null, key);
-        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(actions));
-        return true;
-      }
-      res.writeHead(404).end();
-    } catch (error) {
-      if (!res.headersSent) res.writeHead(500, { "content-type": "application/json" });
-      res.end(JSON.stringify({ error: (error as Error).message }));
+    const reader = response.body.getReader();
+    res.on("close", () => void reader.cancel().catch(() => {}));
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!res.write(value)) await new Promise((resolve) => res.once("drain", resolve));
     }
+    res.end();
     return true;
   }
 
