@@ -74,7 +74,7 @@ export class NativeTables implements Tables {
   async install(q: Queryable, options: { rowLevelSecurity?: boolean }) {
     for (const statement of schemaDDL(this.schema)) await q.query(statement);
     if (!options.rowLevelSecurity) return;
-    const tables = [...Object.keys(this.schema.meta).map((model) => tableName(model)), "_clientdb_viewer_groups"];
+    const tables = [...Object.keys(this.schema.meta).map((model) => tableName(model)), "clientdb_viewer_groups"];
     const check = `current_setting('clientdb.tenant', true) IN (tenant_id, '*')`;
     for (const table of tables) {
       await q.query(`ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`);
@@ -177,7 +177,7 @@ export class NativeTables implements Tables {
 }
 
 /* ------------------------------------------------------------------------------------------------
- * External: existing tables (e.g. Prisma-managed) + `_clientdb_row` side table for metadata
+ * External: existing tables (e.g. Prisma-managed) + `clientdb_row` side table for metadata
  * ---------------------------------------------------------------------------------------------- */
 
 /** How a stored column is converted between Postgres and clientdb values. */
@@ -202,12 +202,12 @@ export interface ExternalModel {
 
 export interface ExternalMapping {
   readonly models: Readonly<Record<string, ExternalModel>>;
-  /** Sequence for revisions (Prisma: the autoincrement sequence of `_clientdb_rev`). */
+  /** Sequence for revisions (Prisma: the autoincrement sequence of `clientdb_rev`). */
   readonly revSequence: string;
 }
 
-const META = "_clientdb_row";
-const INFRA = ["_clientdb_outbox", "_clientdb_log", "_clientdb_head", "_clientdb_viewer_groups", "_clientdb_group_touch", "_clientdb_tx", META];
+const META = "clientdb_row";
+const INFRA = ["clientdb_outbox", "clientdb_log", "clientdb_head", "clientdb_viewer_groups", "clientdb_group_touch", "clientdb_tx", META];
 
 export class ExternalTables implements Tables {
   readonly kind = "external" as const;
@@ -252,7 +252,11 @@ export class ExternalTables implements Tables {
 
   private selectList(model: string) {
     const m = this.model(model);
-    const fields = Object.keys(m.columns).map((f) => `${this.col(model, f)} AS ${quote(f)}`);
+    // pg reads `timestamp without time zone` in the process time zone; Prisma stores UTC wall time there.
+    const fields = Object.keys(m.columns).map((f) => {
+      const column = this.col(model, f);
+      return `${/^timestamp(\(\d+\))?$/.test(m.columns[f]!.sqlType) ? `(${column} AT TIME ZONE 'UTC')` : column} AS ${quote(f)}`;
+    });
     if (!("id" in m.columns)) fields.push(`${this.idExpr(model)} AS "id"`);
     return fields.join(", ");
   }
@@ -291,7 +295,7 @@ export class ExternalTables implements Tables {
       const exists = await q.query(`SELECT to_regclass($1) AS t`, [`public.${quote(table)}`]);
       if (!exists.rows[0].t) throw new Error(`Table ${table} is missing: add the clientdb models to schema.prisma (clientdbPrismaModels()) and run prisma migrate`);
     }
-    await q.query(`INSERT INTO _clientdb_head (id, head) VALUES (1, 0) ON CONFLICT DO NOTHING`);
+    await q.query(`INSERT INTO clientdb_head (id, head) VALUES (1, 0) ON CONFLICT DO NOTHING`);
   }
 
   async nextRevs(q: Queryable, count: number) {

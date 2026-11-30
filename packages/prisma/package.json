@@ -1,0 +1,26 @@
+{
+  "name": "@clientdb/prisma",
+  "version": "0.0.0-dev",
+  "license": "SEE LICENSE IN LICENSE",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "bin": {
+    "clientdb-prisma": "./bin/clientdb-prisma.mjs"
+  },
+  "dependencies": {
+    "@clientdb/schema": "workspace:*",
+    "@clientdb/server": "workspace:*",
+    "@prisma/generator-helper": "^7.10.1",
+    "tsx": "^4.23.15"
+  },
+  "devDependencies": {
+    "@clientdb/client": "workspace:*",
+    "@prisma/adapter-pg": "^7.10.1",
+    "@prisma/client": "^7.10.1",
+    "pg": "^8.23.1",
+    "prisma": "^7.10.1"
+  }
+}

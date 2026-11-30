@@ -21,7 +21,8 @@
       "@clientdb/mobx": ["./packages/mobx/src/index.ts"],
       "@clientdb/react": ["./packages/react/src/index.ts"],
       "@clientdb/server": ["./packages/server/src/index.ts"],
-      "@clientdb/fixtures": ["./packages/fixtures/src/index.ts"]
+      "@clientdb/fixtures": ["./packages/fixtures/src/index.ts"],
+      "@clientdb/prisma": ["./packages/prisma/src/index.ts"]
     }
   },
   "include": ["packages/*/src", "packages/*/test", "bench/*.ts", "bench/suites"]

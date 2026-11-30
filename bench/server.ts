@@ -205,7 +205,7 @@ async function main() {
       const response = await handler(new Request(`http://bench/sync/${path}`, { method: "POST", headers: { "content-type": "application/json", "x-viewer": alice }, body: JSON.stringify(body) }));
       return response.text();
     };
-    const headNow = async () => Number((await pool.query(`SELECT head FROM _clientdb_head WHERE id = 1`)).rows[0].head);
+    const headNow = async () => Number((await pool.query(`SELECT head FROM clientdb_head WHERE id = 1`)).rows[0].head);
     // Like a real client, send the groups we already hold (otherwise every pull re-sends a full snapshot).
     const groups = JSON.parse((await call("pull", { clientId: "bench-http", since: await headNow(), knownGroups: [] })).split("\n")[0]!).groups as string[];
     const pushTimes: number[] = [];

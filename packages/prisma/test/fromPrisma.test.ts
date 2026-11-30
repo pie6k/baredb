@@ -1,0 +1,105 @@
+import { readFile } from "node:fs/promises";
+import { expectTypeOf } from "expect-type";
+import { describe, expect, it } from "vitest";
+import type { Insert, Row } from "@clientdb/schema";
+import { clientdbPrismaModels, fromPrisma, prismaMapping } from "@clientdb/prisma";
+import { datamodel } from "./sharekit/generated/clientdb";
+import { sharekitSchema, type SharekitSchema } from "./sharekit/sharekit";
+
+describe("fromPrisma (ShareKit schema)", () => {
+  it("infers rows from schema.prisma: ids, nullability, enums, BigInt, DateTime, lists", () => {
+    type Team = Row<SharekitSchema, "team">;
+    expectTypeOf<Team["id"]>().toEqualTypeOf<string>();
+    expectTypeOf<Team["plan"]>().toEqualTypeOf<"FREE">();
+    expectTypeOf<Team["storageUsedBytes"]>().toEqualTypeOf<number>();
+    expectTypeOf<Team["disabledAt"]>().toEqualTypeOf<number | null>();
+    expectTypeOf<Team["logoObjectKey"]>().toEqualTypeOf<string | null>();
+    expectTypeOf<Row<SharekitSchema, "uploadLink">["allowedMimeTypes"]>().toEqualTypeOf<string[]>();
+    expectTypeOf<Row<SharekitSchema, "uploadLink">["maxFileSizeBytes"]>().toEqualTypeOf<number | null>();
+    expectTypeOf<Row<SharekitSchema, "teamMember">["role"]>().toEqualTypeOf<"OWNER" | "ADMIN" | "MEMBER">();
+    // Composite and non-`id` primary keys get a derived `id`.
+    expectTypeOf<Row<SharekitSchema, "uploadLinkSubscriber">>().toEqualTypeOf<{ id: string; linkId: string; memberId: string; createdAt: number }>();
+    expectTypeOf<Row<SharekitSchema, "notificationSettings">["userId"]>().toEqualTypeOf<string>();
+  });
+
+  it("infers inserts from defaults and @updatedAt", () => {
+    type NewLink = Insert<SharekitSchema, "uploadLink">;
+    expectTypeOf<NewLink>().toHaveProperty("teamId").toEqualTypeOf<string>();
+    // Columns with defaults (@default, @updatedAt) and nullable ones are optional.
+    const link: NewLink = { teamId: "t", slug: "s", title: "x" };
+    void link;
+    // @ts-expect-error title is required
+    const missing: NewLink = { teamId: "t", slug: "s" };
+    void missing;
+  });
+
+  it("drops excluded models and omitted fields from the types", () => {
+    expectTypeOf<keyof SharekitSchema["models"]>().toEqualTypeOf<
+      | "user"
+      | "team"
+      | "teamSlugRedirect"
+      | "teamMember"
+      | "teamInvite"
+      | "uploadLink"
+      | "uploadLinkSubscriber"
+      | "upload"
+      | "uploadFile"
+      | "notificationSettings"
+      | "notification"
+    >();
+    expectTypeOf<Row<SharekitSchema, "teamInvite">>().not.toHaveProperty("tokenHash");
+    expectTypeOf<Row<SharekitSchema, "upload">>().not.toHaveProperty("uploadTokenHash");
+    // @ts-expect-error Prisma model names only
+    expect(() => fromPrisma(datamodel, { exclude: ["Nope"] })).toThrow(/unknown model/);
+    // @ts-expect-error fields of the named model only
+    expect(() => fromPrisma(datamodel, { omit: { Team: ["tokenHash"] } })).toThrow(/no field/);
+    // @ts-expect-error owned takes Model.relation keys
+    expect(() => fromPrisma(datamodel, { owned: ["UploadFile.uploadId"] })).toThrow(/unknown relation/);
+  });
+
+  it("derives relations, inverses, ownership and onDelete from foreign keys", () => {
+    const meta = sharekitSchema.meta;
+    expect(meta.teamMember.forward.team).toMatchObject({ fk: "teamId", target: "team", onDelete: "cascade", nullable: false });
+    expect(meta.team.inverse.members).toMatchObject({ source: "teamMember", fk: "teamId" });
+    expect(meta.user.inverse.teamMemberships).toMatchObject({ source: "teamMember", fk: "userId" });
+    expect(meta.upload.forward.link).toMatchObject({ fk: "linkId", target: "uploadLink", nullable: true, onDelete: "setNull" });
+    expect(meta.uploadFile.owner).toMatchObject({ name: "upload", target: "upload", owned: true });
+    // Relations into excluded models are dropped; the FK stays a plain field.
+    expect(meta.notification.forward.email).toBeUndefined();
+    expect(meta.notification.fields.emailId).toMatchObject({ kind: "uuid", nullable: true });
+    expect(meta.uploadLinkSubscriber.idFrom).toEqual(["linkId", "memberId"]);
+    expect(meta.notificationSettings.idFrom).toEqual(["userId"]);
+    expect(meta.team.updatedAtFields).toEqual(["updatedAt"]);
+    expect(meta.user.fields.id).toMatchObject({ kind: "id" });
+    expect(meta.team.fields.plan).toMatchObject({ kind: "enum", values: ["FREE"], hasDefault: true, defaultValue: "FREE" });
+  });
+
+  it("maps models onto Prisma's tables and native column types", () => {
+    const mapping = prismaMapping(datamodel, sharekitSchema);
+    expect(mapping.models.team).toMatchObject({ table: "Team", key: ["id"], updatedAt: ["updatedAt"] });
+    expect(mapping.models.team!.columns.id).toEqual({ column: "id", sqlType: "uuid", conversion: "plain" });
+    expect(mapping.models.team!.columns.plan).toEqual({ column: "plan", sqlType: '"TeamPlan"', conversion: "plain" });
+    expect(mapping.models.team!.columns.storageUsedBytes).toEqual({ column: "storageUsedBytes", sqlType: "int8", conversion: "bigint" });
+    expect(mapping.models.team!.columns.createdAt).toEqual({ column: "createdAt", sqlType: "timestamptz", conversion: "timestamp" });
+    expect(mapping.models.uploadLink!.columns.allowedMimeTypes).toEqual({ column: "allowedMimeTypes", sqlType: "text[]", conversion: "plain" });
+    expect(mapping.models.uploadLinkSubscriber).toMatchObject({ key: ["linkId", "memberId"] });
+    expect(mapping.models.uploadLinkSubscriber!.columns.id).toBeUndefined();
+    expect(mapping.revSequence).toBe("clientdb_rev_id_seq");
+  });
+
+  it("rejects what cannot sync, with actionable errors", () => {
+    expect(() => fromPrisma(datamodel, { owned: ["Upload.link"] })).toThrow(/non-null foreign key/);
+    expect(() => fromPrisma(datamodel, { omit: { UploadLinkSubscriber: ["linkId"] } })).toThrow(/primary key/);
+    const autoincrement = {
+      models: [{ name: "Counter", dbName: null, primaryKey: null, fields: [{ ...datamodel.models[0]!.fields[0]!, type: "Int", default: { name: "autoincrement", args: [] }, hasDefaultValue: true }] }],
+      enums: [],
+    } as const;
+    expect(() => fromPrisma(autoincrement)).toThrow(/only String ids/);
+  });
+
+  it("ships the engine tables as Prisma models (the fixture embeds the current snippet)", async () => {
+    const fixture = await readFile(new URL("./sharekit/schema.prisma", import.meta.url), "utf8");
+    expect(fixture.endsWith(clientdbPrismaModels())).toBe(true);
+    expect(datamodel.models.filter((m) => m.dbName?.startsWith("clientdb_")).length).toBe(10);
+  });
+});

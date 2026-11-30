@@ -1,0 +1,505 @@
+// ShareKit's data model (the real app schema clientdb is integrated against), unchanged except for the
+// generator outputs, the clientdb generator and the clientdb engine models at the end.
+
+// ShareKit data model.
+//
+// Conventions:
+// - Domain ids are UUIDv7 (time-ordered, so inserts stay index-friendly). Auth tables use Better Auth's string ids.
+// - Every timestamp is `timestamptz(3)`.
+// - Byte counts are BigInt: single files go up to 5 GiB, past Int's range. API responses convert them to numbers.
+// - Object keys are derived from ids (`teams/{teamId}/uploads/{uploadId}/{fileId}`) and never from user input;
+//   the original filename only lives in `UploadFile.filename`.
+// - "Disabled" and "deleted" are timestamps, not booleans: they record when, and soft deletes need the age to purge.
+
+generator client {
+  provider = "prisma-client"
+  output   = "./generated/prisma"
+}
+
+generator clientdb {
+  provider = "node ../../bin/clientdb-prisma.mjs"
+  output   = "./generated/clientdb"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Auth (Better Auth core schema; the auth library owns these tables' shape)
+// ---------------------------------------------------------------------------------------------------------------------
+
+model User {
+  id            String   @id
+  name          String
+  email         String   @unique
+  emailVerified Boolean  @default(false)
+  image         String?
+  createdAt     DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime @updatedAt @db.Timestamptz(3)
+
+  sessions             Session[]
+  accounts             Account[]
+  teamMemberships      TeamMember[]
+  sentTeamInvites      TeamInvite[]
+  createdUploadLinks   UploadLink[]
+  notificationSettings NotificationSettings?
+  notifications        Notification[]
+  outboundEmails       OutboundEmail[]
+}
+
+model Session {
+  id        String   @id
+  userId    String
+  token     String   @unique
+  expiresAt DateTime @db.Timestamptz(3)
+  ipAddress String?
+  userAgent String?
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model Account {
+  id                    String    @id
+  userId                String
+  accountId             String
+  providerId            String
+  accessToken           String?
+  refreshToken          String?
+  idToken               String?
+  accessTokenExpiresAt  DateTime? @db.Timestamptz(3)
+  refreshTokenExpiresAt DateTime? @db.Timestamptz(3)
+  scope                 String?
+  password              String?
+  createdAt             DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt             DateTime  @updatedAt @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model Verification {
+  id         String   @id
+  identifier String
+  value      String
+  expiresAt  DateTime @db.Timestamptz(3)
+  createdAt  DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt  DateTime @updatedAt @db.Timestamptz(3)
+
+  @@index([identifier])
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Teams
+// ---------------------------------------------------------------------------------------------------------------------
+
+enum TeamPlan {
+  FREE
+}
+
+/// Mirrored by TEAM_ROLES in @sk/shared/teams/roles, which also defines their order.
+enum TeamRole {
+  OWNER
+  ADMIN
+  MEMBER
+}
+
+model Team {
+  id               String    @id @default(uuid(7)) @db.Uuid
+  /// The upload host's DNS label (`<slug>.sharekit.com`). Validated by @sk/shared/teams/slug.
+  slug             String    @unique
+  name             String
+  logoObjectKey    String?
+  /// `#rrggbb`
+  brandColor       String?
+  plan             TeamPlan  @default(FREE)
+  /// Sum of COMPLETE, non-deleted files. Maintained transactionally with UploadFile changes.
+  storageUsedBytes BigInt    @default(0)
+  /// Kill switch: a disabled team's upload pages and links stop accepting files.
+  disabledAt       DateTime? @db.Timestamptz(3)
+  createdAt        DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt        DateTime  @updatedAt @db.Timestamptz(3)
+
+  members        TeamMember[]
+  invites        TeamInvite[]
+  slugRedirects  TeamSlugRedirect[]
+  uploadLinks    UploadLink[]
+  uploads        Upload[]
+  files          UploadFile[]
+  notifications  Notification[]
+  outboundEmails OutboundEmail[]
+}
+
+/// A slug the team used before renaming. Its host keeps redirecting to the team's current slug, and no other team
+/// can claim it.
+model TeamSlugRedirect {
+  slug      String   @id
+  teamId    String   @db.Uuid
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  team Team @relation(fields: [teamId], references: [id], onDelete: Cascade)
+
+  @@index([teamId])
+}
+
+model TeamMember {
+  id        String   @id @default(uuid(7)) @db.Uuid
+  teamId    String   @db.Uuid
+  userId    String
+  role      TeamRole @default(MEMBER)
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+
+  team                    Team                   @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  user                    User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  uploadLinkSubscriptions UploadLinkSubscriber[]
+
+  @@unique([teamId, userId])
+  @@index([userId])
+}
+
+model TeamInvite {
+  id              String    @id @default(uuid(7)) @db.Uuid
+  teamId          String    @db.Uuid
+  email           String
+  role            TeamRole  @default(MEMBER)
+  /// SHA-256 of the token in the invite link; the token itself is never stored.
+  tokenHash       String    @unique
+  invitedByUserId String?
+  expiresAt       DateTime  @db.Timestamptz(3)
+  acceptedAt      DateTime? @db.Timestamptz(3)
+  revokedAt       DateTime? @db.Timestamptz(3)
+  createdAt       DateTime  @default(now()) @db.Timestamptz(3)
+
+  team      Team  @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  invitedBy User? @relation(fields: [invitedByUserId], references: [id], onDelete: SetNull)
+
+  @@index([teamId])
+  @@index([email])
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Uploads
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// A page on the team's host that accepts files. The team's default page has the empty slug.
+model UploadLink {
+  id                     String    @id @default(uuid(7)) @db.Uuid
+  teamId                 String    @db.Uuid
+  slug                   String
+  title                  String
+  instructions           String?
+  requireEmail           Boolean   @default(false)
+  requireName            Boolean   @default(false)
+  /// Empty means any type. Entries are MIME types or wildcards such as `image/*`.
+  allowedMimeTypes       String[]  @default([])
+  /// Null means the product default (@sk/shared/limits).
+  maxFileSizeBytes       BigInt?
+  /// Null means the product default (@sk/shared/limits).
+  maxSubmissionSizeBytes BigInt?
+  expiresAt              DateTime? @db.Timestamptz(3)
+  disabledAt             DateTime? @db.Timestamptz(3)
+  /// Email whoever sent files a receipt, when they gave an address. Off by default: that address is unverified.
+  sendsReceipt           Boolean   @default(false)
+  createdByUserId        String?
+  createdAt              DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt              DateTime  @updatedAt @db.Timestamptz(3)
+
+  team        Team                   @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  createdBy   User?                  @relation(fields: [createdByUserId], references: [id], onDelete: SetNull)
+  subscribers UploadLinkSubscriber[]
+  uploads     Upload[]
+
+  @@unique([teamId, slug])
+}
+
+/// A team member who gets an email when a submission through the link completes.
+model UploadLinkSubscriber {
+  linkId    String   @db.Uuid
+  memberId  String   @db.Uuid
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  link   UploadLink @relation(fields: [linkId], references: [id], onDelete: Cascade)
+  member TeamMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@id([linkId, memberId])
+  @@index([memberId])
+}
+
+enum UploadStatus {
+  PENDING
+  COMPLETE
+  ABORTED
+}
+
+/// One submission: the files someone sent in a single go, with their optional identity and message.
+model Upload {
+  id              String       @id @default(uuid(7)) @db.Uuid
+  teamId          String       @db.Uuid
+  /// Kept when the link is deleted, so the submission stays in the team's inbox.
+  linkId          String?      @db.Uuid
+  uploaderEmail   String?
+  uploaderName    String?
+  message         String?
+  status          UploadStatus @default(PENDING)
+  /// Declared sizes while PENDING; stored sizes once COMPLETE. Both counters cover the files not deleted: moving a
+  /// file to the trash lowers them, restoring it raises them again.
+  totalBytes      BigInt       @default(0)
+  fileCount       Int          @default(0)
+  /// Salted hash of the uploader's IP, for abuse handling without storing the address.
+  ipHash          String?
+  /// SHA-256 of the upload token: the secret, handed to the uploader once, that authorizes every later call for
+  /// this submission. The token itself is never stored.
+  uploadTokenHash String       @unique
+  /// Bumped by every protocol call; the cleanup cron discards PENDING submissions idle for too long.
+  lastActivityAt  DateTime     @default(now()) @db.Timestamptz(3)
+  createdAt       DateTime     @default(now()) @db.Timestamptz(3)
+  completedAt     DateTime?    @db.Timestamptz(3)
+  /// Set when its last file goes to the trash, so lists skip it; cleared when any file is restored.
+  deletedAt       DateTime?    @db.Timestamptz(3)
+
+  team           Team            @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  link           UploadLink?     @relation(fields: [linkId], references: [id], onDelete: SetNull)
+  files          UploadFile[]
+  notifications  Notification[]
+  outboundEmails OutboundEmail[]
+
+  @@index([teamId, createdAt(sort: Desc)])
+  @@index([linkId])
+  // The cleanup cron scans for idle PENDING submissions.
+  @@index([status, lastActivityAt])
+}
+
+enum UploadFileStatus {
+  PENDING
+  COMPLETE
+  FAILED
+}
+
+model UploadFile {
+  id                String           @id @default(uuid(7)) @db.Uuid
+  uploadId          String           @db.Uuid
+  /// Denormalized from the upload so team-wide file queries and authorization need no join.
+  teamId            String           @db.Uuid
+  objectKey         String           @unique
+  filename          String
+  /// Folder path inside a dropped directory (`photos/2026`), empty for loose files.
+  relativePath      String           @default("")
+  mimeType          String
+  /// Declared by the client at start; replaced by the stored object's size on completion.
+  sizeBytes         BigInt
+  status            UploadFileStatus @default(PENDING)
+  /// Null: the file goes up in one presigned PUT. Otherwise it is a multipart upload of `ceil(sizeBytes /
+  /// partSizeBytes)` parts, every one this size but the last.
+  partSizeBytes     BigInt?
+  /// Set while a multipart upload is in progress. Opened lazily, when the first part URL is signed.
+  multipartUploadId String?
+  /// Hex SHA-256, when the client computed one.
+  sha256            String?
+  createdAt         DateTime         @default(now()) @db.Timestamptz(3)
+  completedAt       DateTime?        @db.Timestamptz(3)
+  deletedAt         DateTime?        @db.Timestamptz(3)
+
+  upload Upload @relation(fields: [uploadId], references: [id], onDelete: Cascade)
+  team   Team   @relation(fields: [teamId], references: [id], onDelete: Cascade)
+
+  @@index([uploadId])
+  @@index([teamId, createdAt(sort: Desc)])
+  // The purge cron scans for files past their soft-delete retention.
+  @@index([deletedAt])
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Notifications
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// How often someone hears about new submissions by email. Mirrored by SUBMISSION_EMAIL_CADENCES in
+/// @sk/shared/notifications/settings.
+enum SubmissionEmailCadence {
+  /// Soon after they arrive, one email per burst: a folder of 2,000 files or five submissions in a row is one email.
+  IMMEDIATE
+  /// At most one email an hour, summing up what arrived.
+  HOURLY
+  OFF
+}
+
+/// One person's notification choices, the same in all their teams. No row means the defaults.
+model NotificationSettings {
+  userId                 String                 @id
+  submissionEmailCadence SubmissionEmailCadence @default(IMMEDIATE)
+  updatedAt              DateTime               @updatedAt @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+enum NotificationKind {
+  SUBMISSION_RECEIVED
+}
+
+/// Something a person should hear about, recorded in the same transaction as the event itself. Channel-agnostic:
+/// email delivers it today, batched per person and team; push and in-app lists can read the same rows later.
+model Notification {
+  id             String           @id @default(uuid(7)) @db.Uuid
+  userId         String
+  teamId         String           @db.Uuid
+  kind           NotificationKind
+  uploadId       String           @db.Uuid
+  createdAt      DateTime         @default(now()) @db.Timestamptz(3)
+  /// The email that covers it, once a delivery run batched it.
+  emailId        String?          @db.Uuid
+  /// Set instead of `emailId` when it won't be emailed (email turned off, or no longer in the team).
+  emailSkippedAt DateTime?        @db.Timestamptz(3)
+
+  user   User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  team   Team           @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  upload Upload         @relation(fields: [uploadId], references: [id], onDelete: Cascade)
+  email  OutboundEmail? @relation(fields: [emailId], references: [id], onDelete: SetNull)
+
+  // One per person and event, so recording an event twice is harmless.
+  @@unique([userId, kind, uploadId])
+  // Delivery scans for notifications no email has taken yet.
+  @@index([emailId, emailSkippedAt])
+  @@index([teamId])
+  @@index([uploadId])
+}
+
+enum OutboundEmailKind {
+  SUBMISSIONS_RECEIVED
+  UPLOADER_RECEIPT
+}
+
+/// An email sent in the background, recorded before it is sent (a transactional outbox): a crash neither loses it nor,
+/// as its id is the provider's idempotency key, sends it twice. Its content is rendered when it is sent.
+model OutboundEmail {
+  id            String            @id @default(uuid(7)) @db.Uuid
+  kind          OutboundEmailKind
+  teamId        String            @db.Uuid
+  /// The team member it goes to; null for receipts, which go to whoever sent the files.
+  userId        String?
+  toEmail       String
+  /// The submission a receipt is about. Notification emails list theirs through `notifications`.
+  uploadId      String?           @db.Uuid
+  createdAt     DateTime          @default(now()) @db.Timestamptz(3)
+  nextAttemptAt DateTime          @default(now()) @db.Timestamptz(3)
+  /// A delivery run owns the email until then, so overlapping runs don't send it at the same time.
+  lockedUntil   DateTime?         @db.Timestamptz(3)
+  attemptCount  Int               @default(0)
+  lastError     String?
+  sentAt        DateTime?         @db.Timestamptz(3)
+  /// Given up on: out of attempts, or nothing left to say (everything it was about was deleted).
+  abandonedAt   DateTime?         @db.Timestamptz(3)
+
+  team          Team           @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  user          User?          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  upload        Upload?        @relation(fields: [uploadId], references: [id], onDelete: Cascade)
+  notifications Notification[]
+
+  // One receipt per submission (nulls are distinct, so notification emails aren't constrained).
+  @@unique([kind, uploadId])
+  // Delivery scans for emails due to be sent.
+  @@index([sentAt, abandonedAt, nextAttemptAt])
+  @@index([teamId])
+  @@index([userId])
+}
+// ---------------------------------------------------------------------------------------------------------------------
+// clientdb sync engine tables (from `npx clientdb-prisma models`; do not edit)
+// ---------------------------------------------------------------------------------------------------------------------
+
+model ClientdbOutbox {
+  id         BigInt              @id @default(autoincrement())
+  tenantId   String              @map("tenant_id")
+  xid        Unsupported("xid8") @default(dbgenerated("pg_current_xact_id()"))
+  clientId   String?             @map("client_id")
+  clientTxId String?             @map("client_tx_id")
+  actions    Json
+
+  @@map("clientdb_outbox")
+}
+
+model ClientdbLog {
+  syncId     BigInt  @id @map("sync_id")
+  tenantId   String  @map("tenant_id")
+  clientId   String? @map("client_id")
+  clientTxId String? @map("client_tx_id")
+  actions    Json
+
+  @@index([tenantId, syncId], map: "clientdb_log_tenant")
+  @@map("clientdb_log")
+}
+
+model ClientdbHead {
+  id   Int    @id
+  head BigInt
+
+  @@map("clientdb_head")
+}
+
+model ClientdbGroupTouch {
+  tenantId   String @map("tenant_id")
+  groupKey   String @map("group_key")
+  lastSyncId BigInt @map("last_sync_id")
+
+  @@id([tenantId, groupKey])
+  @@map("clientdb_group_touch")
+}
+
+model ClientdbTx {
+  tenantId   String   @map("tenant_id")
+  clientId   String   @map("client_id")
+  clientTxId String   @map("client_tx_id")
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@id([tenantId, clientId, clientTxId])
+  @@map("clientdb_tx")
+}
+
+model ClientdbViewerGroups {
+  tenantId String   @map("tenant_id")
+  viewerId String   @map("viewer_id")
+  groups   String[]
+
+  @@id([tenantId, viewerId])
+  @@map("clientdb_viewer_groups")
+}
+
+/// Revision, routing groups and last synced value of every synced row of the app's tables.
+model ClientdbRow {
+  tenantId String   @map("tenant_id")
+  model    String
+  id       String
+  rev      BigInt
+  groups   String[]
+  data     Json
+
+  @@id([tenantId, model, id])
+  @@index([groups], map: "clientdb_row_groups", type: Gin)
+  @@map("clientdb_row")
+}
+
+/// Its id sequence (clientdb_rev_id_seq) issues row revisions.
+model ClientdbRev {
+  id BigInt @id @default(autoincrement())
+
+  @@map("clientdb_rev")
+}
+
+model ClientdbMigration {
+  version   Int      @id
+  name      String?
+  appliedAt DateTime @default(now()) @map("applied_at") @db.Timestamptz(6)
+
+  @@map("clientdb_migrations")
+}
+
+model ClientdbSchema {
+  id       Int  @id
+  snapshot Json
+  plan     Json
+
+  @@map("clientdb_schema")
+}
