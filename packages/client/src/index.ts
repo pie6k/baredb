@@ -16,5 +16,7 @@ export type {
   TxHandle,
   UndoResult,
 } from "./types";
-export { createSyncClient, SchemaOutdatedError, type SyncClient, type SyncClientOptions, type SyncStatus } from "./sync";
-export type { ClientStorage, StoredMeta } from "./storage";
+export { createMemoryLocks, createSyncClient, SchemaOutdatedError, type MultiTabOptions, type SyncClient, type SyncClientOptions, type SyncStatus, type TabLocks } from "./sync";
+export type { ClientStorage } from "./storage";
+export { indexedDbStorage, type IndexedDbStorageOptions } from "./indexeddb";
+export type { ServerChange } from "./client";

@@ -23,7 +23,7 @@ export interface SyncServerOptions {
 
 /** Client → server WebSocket messages. */
 export type ClientMessage =
-  | { readonly t: "hello"; readonly clientId: string; readonly since: string | null; readonly knownGroups: readonly string[] }
+  | { readonly t: "hello"; readonly clientId: string; readonly since: string | null; readonly knownGroups: readonly string[]; readonly clientIds?: readonly string[] }
   | { readonly t: "txs"; readonly txs: readonly WireTx[] };
 
 /** Server → client WebSocket messages. */
@@ -121,6 +121,7 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
           clientId: message.clientId,
           since: message.since === null ? null : Number(message.since),
           knownGroups: message.knownGroups,
+          clientIds: message.clientIds,
           send: (packet) => send({ t: "packet", packet }),
         });
         for (const queued of pending.splice(0)) if (queued.t === "txs") void connection.mutate(queued.txs);
