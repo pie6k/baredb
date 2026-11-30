@@ -28,6 +28,7 @@ export {
   type ExternalColumn,
   type ExternalMapping,
   type ExternalModel,
+  type MetaItem,
   type PagedRecord,
   type Queryable,
   type StoredRecord,

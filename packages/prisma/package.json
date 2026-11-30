@@ -22,5 +22,8 @@
     "@prisma/client": "^7.10.1",
     "pg": "^8.23.1",
     "prisma": "^7.10.1"
+  },
+  "scripts": {
+    "generate": "cd test/sharekit && prisma generate --config prisma.config.ts"
   }
 }

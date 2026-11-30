@@ -16,7 +16,7 @@ export type SharekitSchema = typeof sharekitSchema;
 export const sharekitPermissions = definePermissions(sharekitSchema, { viewer: "user" }, ({ viewer, and, or, named }) => {
   const memberOf = (t: RowRef<SharekitSchema, "team">) => named("team.member", t.members.some((m) => m.userId.is(viewer.id)));
   const adminOf = (t: RowRef<SharekitSchema, "team">) =>
-    named("team.admin", t.members.some((m) => and(m.userId.is(viewer.id), or(m.role.is("OWNER"), m.role.is("ADMIN")))));
+    named("team.admin", t.members.some((m) => and(m.userId.is(viewer.id), m.role.in(["OWNER", "ADMIN"]))));
   return {
     user: { read: (u) => or(u.id.is(viewer.id), u.teamMemberships.some((m) => memberOf(m.team))), update: { when: (u) => u.id.is(viewer.id), fields: ["name", "image"] } },
     team: { read: (t) => memberOf(t), update: { when: (t) => adminOf(t), fields: ["name", "brandColor", "logoObjectKey"] } },
