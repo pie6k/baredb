@@ -1,31 +1,9 @@
 import { afterEach, expect, it } from "vitest";
-import { issuesSchema, type IssuesSchema } from "@clientdb/fixtures";
+import { issuesSchema } from "@clientdb/fixtures";
 import { generateId } from "@clientdb/schema";
-import { connectClient, definePermissions, type RowRef, type SyncEngine } from "@clientdb/server";
+import { connectClient, type SyncEngine } from "@clientdb/server";
+import { issuesPermissions as permissions } from "./issuesPermissions";
 import { describePg, freshEngine } from "./pg";
-
-const permissions = definePermissions(issuesSchema, { viewer: "user" }, ({ viewer, and, or, not, named }) => {
-  const memberOf = (t: RowRef<IssuesSchema, "team">) => named("team.member", t.members.some((m) => m.userId.is(viewer.id)));
-  const adminOf = (t: RowRef<IssuesSchema, "team">) => named("team.admin", t.members.some((m) => and(m.userId.is(viewer.id), m.role.is("admin"))));
-  return {
-    user: { read: (u) => or(u.id.is(viewer.id), u.memberships.some((m) => memberOf(m.team))) },
-    team: { read: (t) => memberOf(t) },
-    teamMember: {
-      read: (m) => memberOf(m.team),
-      create: { when: (m) => adminOf(m.team) },
-      update: { when: (m) => adminOf(m.team), fields: ["role"] },
-      delete: { when: (m) => or(adminOf(m.team), m.userId.is(viewer.id)) },
-    },
-    issue: {
-      read: (i) => or(and(not(i.hidden), memberOf(i.team)), and(i.hidden, adminOf(i.team))),
-      create: { when: (i) => memberOf(i.team) },
-      update: { when: (i) => memberOf(i.team), fields: { title: true, assigneeId: true, updatedAt: true, teamId: true, hidden: (i) => adminOf(i.team) } },
-      archive: { when: (i) => memberOf(i.team) },
-      delete: { when: (i) => memberOf(i.team) },
-    },
-    comment: { read: (c) => c.issue.canRead(), create: { when: (c) => c.issue.canRead() }, delete: { when: (c) => c.issue.canRead() } },
-  };
-});
 
 const tenant = "acme";
 const ids = { alice: generateId(), bob: generateId(), teamT: generateId(), teamU: generateId(), i1: generateId(), i2: generateId(), mAlice: generateId(), mBob: generateId() };

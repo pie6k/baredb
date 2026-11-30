@@ -7,6 +7,14 @@ import type { Permissions, Value } from "./permissions/ir";
 import { Router } from "./permissions/routing";
 import { PgAccess, fromDb } from "./pg/access";
 import { quote, schemaDDL, tableName } from "./pg/ddl";
+import type { SnapshotStore } from "./snapshots";
+
+export type BootstrapMessage =
+  | { readonly t: "meta"; readonly syncId: string; readonly groups: readonly string[]; readonly schemaHash: string }
+  /** Rows as arrays in schema field order, followed by `_rev` and the viewer-visible groups. */
+  | { readonly t: "rows"; readonly model: string; readonly rows: readonly unknown[][] }
+  | { readonly t: "done"; readonly model: string; readonly load: string }
+  | { readonly t: "end" };
 
 /* ------------------------------------------------------------------------------------------------
  * Log format
@@ -50,6 +58,8 @@ export interface EngineOptions {
   readonly pool: Pool;
   readonly mutators?: Mutators;
   readonly batchSize?: number;
+  /** Optional bootstrap cache shared by all members of a group. */
+  readonly snapshotStore?: SnapshotStore;
   /** Test hook: observe every packet delivered to every connection. */
   readonly onDeliver?: (connection: Connection, packet: SyncPacket) => void;
 }
@@ -383,6 +393,8 @@ export class Connection {
       for (const tx of txs) {
         const result = await this.engine.mutate({ tenantId: this.tenantId, viewerId: this.viewerId, clientId: this.options.clientId }, tx);
         if (!result.ok) this.send({ syncId: null, actions: [], rejected: [result.rejection] });
+        // Already applied earlier (resend after reconnect): its confirmation may have been missed.
+        else if (result.duplicate) this.send({ syncId: null, actions: [], confirmed: [tx.clientTxId] });
       }
     });
     return this.mutations;
@@ -503,6 +515,21 @@ export class SyncEngine {
         return `($${i * 5 + 1}, $${i * 5 + 2}, $${i * 5 + 3}, $${i * 5 + 4}, $${i * 5 + 5})`;
       });
       await client.query(`INSERT INTO _clientdb_log (sync_id, tenant_id, client_id, client_tx_id, actions) VALUES ${placeholders.join(", ")}`, values);
+      // Record, per group, the last sync id that changed its contents (snapshot-cache validity).
+      const touched = new Map<string, { tenant: string; group: string; syncId: number }>();
+      for (const batch of batches) {
+        for (const action of batch.actions) {
+          if (action.kind !== "row") continue;
+          for (const group of [...action.groups, ...action.oldGroups]) touched.set(`${batch.tenantId}\u0000${group}`, { tenant: batch.tenantId, group, syncId: batch.syncId });
+        }
+      }
+      if (touched.size) {
+        const entries = [...touched.values()];
+        await client.query(
+          `INSERT INTO _clientdb_group_touch (tenant_id, group_key, last_sync_id) SELECT * FROM unnest($1::text[], $2::text[], $3::bigint[]) ON CONFLICT (tenant_id, group_key) DO UPDATE SET last_sync_id = GREATEST(_clientdb_group_touch.last_sync_id, EXCLUDED.last_sync_id)`,
+          [entries.map((e) => e.tenant), entries.map((e) => e.group), entries.map((e) => e.syncId)],
+        );
+      }
       await client.query("COMMIT");
     } catch (error) {
       await client.query("ROLLBACK").catch(() => {});
@@ -555,10 +582,85 @@ export class SyncEngine {
     if (out.length || own) connection.send({ syncId: String(batch.syncId), actions: out, confirmed: own ? [batch.clientTxId!] : [] });
   }
 
-  private eagerModels(): string[] {
+  /** Eagerly synced models, `eager:critical` first. */
+  eagerModels(): string[] {
     return Object.values(this.schema.meta)
       .filter((m) => m.sync !== false && this.plan.routes[m.name] && typeof m.load !== "object" && m.load !== "lazy" && m.load !== "onDemand" && m.load !== "local")
+      .sort((a, b) => Number(b.load === "eager:critical") - Number(a.load === "eager:critical"))
       .map((m) => m.name);
+  }
+
+  readonly stats = { snapshotHits: 0, snapshotMisses: 0 };
+
+  private wireRow(model: string, record: Record<string, unknown>, visible: ReadonlySet<string>): unknown[] {
+    const meta = this.schema.meta[model]!;
+    const row = meta.fieldNames.map((f) => record[f] ?? null);
+    row.push(Number(record._rev), (record._groups as string[]).filter((g) => visible.has(g)));
+    return row;
+  }
+
+  /**
+   * Streams a full bootstrap: meta (sync id, groups, schema hash), then rows per eager model in batches,
+   * critical models first. With a snapshot store, rows come from per-group chunks that are valid while
+   * no action has touched the group since the chunk was built.
+   */
+  async *bootstrap(tenantId: string, viewerId: string | null, batchSize = 2000): AsyncGenerator<BootstrapMessage> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      const head = Number((await client.query(`SELECT head FROM _clientdb_head WHERE id = 1`)).rows[0].head);
+      const groups = await this.viewerGroups(tenantId, viewerId, client);
+      const visible = new Set(groups);
+      yield { t: "meta", syncId: String(head), groups, schemaHash: this.schema.hash };
+      const store = this.options.snapshotStore;
+      for (const model of this.eagerModels()) {
+        const meta = this.schema.meta[model]!;
+        if (store) {
+          const sent = new Set<string>();
+          const touches = await client.query(`SELECT group_key, last_sync_id FROM _clientdb_group_touch WHERE tenant_id = $1 AND group_key = ANY($2)`, [tenantId, groups]);
+          const touchedAt = new Map(touches.rows.map((r) => [r.group_key as string, Number(r.last_sync_id)]));
+          for (const group of groups) {
+            const key = `${tenantId}/${model}/${group}`;
+            let chunk = await store.get(key);
+            if (chunk && chunk.syncId >= (touchedAt.get(group) ?? 0)) this.stats.snapshotHits++;
+            else {
+              this.stats.snapshotMisses++;
+              const result = await client.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND _groups && $2`, [tenantId, [group]]);
+              chunk = { syncId: head, rows: result.rows.map((record) => this.wireRow(model, record, new Set(record._groups as string[]))) };
+              await store.put(key, chunk);
+            }
+            const fields = meta.fieldNames.length;
+            const out: unknown[][] = [];
+            for (const row of chunk.rows) {
+              const id = row[0] as string;
+              if (sent.has(id)) continue;
+              sent.add(id);
+              const copy = row.slice();
+              copy[fields + 1] = (row[fields + 1] as string[]).filter((g) => visible.has(g));
+              out.push(copy);
+              if (out.length >= batchSize) yield { t: "rows", model, rows: out.splice(0) };
+            }
+            if (out.length) yield { t: "rows", model, rows: out };
+          }
+        } else {
+          await client.query(`DECLARE clientdb_boot NO SCROLL CURSOR FOR SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND _groups && $2`, [tenantId, groups]);
+          for (;;) {
+            const batch = await client.query(`FETCH ${batchSize} FROM clientdb_boot`);
+            if (batch.rows.length === 0) break;
+            yield { t: "rows", model, rows: batch.rows.map((record) => this.wireRow(model, record, visible)) };
+          }
+          await client.query(`CLOSE clientdb_boot`);
+        }
+        yield { t: "done", model, load: String(meta.load) };
+      }
+      await client.query("COMMIT");
+      yield { t: "end" };
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
   private async snapshot(tenantId: string, groups: readonly string[], visibleGroups: ReadonlySet<string>, client?: PoolClient): Promise<SyncAction[]> {
@@ -594,6 +696,7 @@ export class SyncEngine {
         const groups = await this.viewerGroups(options.tenantId, options.viewerId, client);
         connection.groups = new Set(groups);
         const actions: SyncAction[] = [];
+        const confirmed: string[] = [];
         if (options.since == null) {
           actions.push({ type: "groups", add: groups, remove: [] });
           actions.push(...(await this.snapshot(options.tenantId, groups, connection.groups, client)));
@@ -604,7 +707,8 @@ export class SyncEngine {
           const remove = [...known].filter((g) => !connection.groups.has(g));
           actions.push({ type: "groups", add, remove });
           if (add.length) actions.push(...(await this.snapshot(options.tenantId, add, connection.groups, client)));
-          const log = await client.query(`SELECT sync_id, actions FROM _clientdb_log WHERE tenant_id = $1 AND sync_id > $2 AND sync_id <= $3 ORDER BY sync_id`, [options.tenantId, options.since, head]);
+          const log = await client.query(`SELECT sync_id, client_id, client_tx_id, actions FROM _clientdb_log WHERE tenant_id = $1 AND sync_id > $2 AND sync_id <= $3 ORDER BY sync_id`, [options.tenantId, options.since, head]);
+          for (const row of log.rows) if (row.client_id === options.clientId && row.client_tx_id) confirmed.push(row.client_tx_id);
           // Compact: only the latest action per row matters (each carries the full row and its groups at
           // that point), so a reconnecting client never receives superseded historical states.
           // The compacted action keeps the row's groups at the start of the range (the first action's
@@ -626,7 +730,7 @@ export class SyncEngine {
           connection.cursor = head;
         }
         await client.query("COMMIT");
-        connection.send({ syncId: String(head), actions });
+        connection.send({ syncId: String(head), actions, confirmed });
       } finally {
         client.release();
       }
@@ -651,11 +755,19 @@ export class SyncEngine {
     return result.rows.map((record) => ({ type: "upsert", model, id: record.id, rev: Number(record._rev), data: fromDb(meta, record), full: true, groups: (record._groups as string[]).filter((g) => visible.has(g)) }));
   }
 
-  async mutate(ctx: { tenantId: string; viewerId: string | null; clientId: string | null }, tx: WireTx, system = false): Promise<{ ok: true } | { ok: false; rejection: TxRejection }> {
+  async mutate(ctx: { tenantId: string; viewerId: string | null; clientId: string | null }, tx: WireTx, system = false): Promise<{ ok: true; duplicate?: boolean } | { ok: false; rejection: TxRejection }> {
     for (let attempt = 0; ; attempt++) {
       const client = await this.pool.connect();
       try {
         await client.query("BEGIN");
+        if (ctx.clientId && !system) {
+          // Idempotency: a client resending after a reconnect must not apply a transaction twice.
+          const fresh = await client.query(`INSERT INTO _clientdb_tx (tenant_id, client_id, client_tx_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING 1`, [ctx.tenantId, ctx.clientId, tx.clientTxId]);
+          if (fresh.rowCount === 0) {
+            await client.query("ROLLBACK");
+            return { ok: true, duplicate: true };
+          }
+        }
         const writer = new TxWriter(this, new PgAccess(client, this.schema, ctx.tenantId, true), ctx.viewerId, system);
         for (const op of tx.ops) await writer.apply(op);
         const actions = await writer.finish();

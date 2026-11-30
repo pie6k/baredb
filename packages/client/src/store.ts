@@ -158,6 +158,45 @@ export class ModelStore {
   }
 
   /**
+   * Bulk path for wire rows: `[...fields, rev, groups]`. Existing rows only update when `rev` is newer.
+   * Returns existing recs whose server state changed (they need a recompute).
+   */
+  ingestWire(rows: readonly unknown[][]): Rec[] {
+    const fields = this.meta.fieldNames.length;
+    const indexes = [...this.indexes.values()];
+    const touched: Rec[] = [];
+    let added = false;
+    for (const row of rows) {
+      const data = row.slice(0, fields);
+      const rev = row[fields] as number;
+      const groups = (row[fields + 1] as string[] | undefined) ?? null;
+      const id = data[0] as string;
+      const existing = this.recs.get(id);
+      if (existing) {
+        if (this.applyServer(existing, data, rev)) {
+          existing.groups = groups;
+          touched.push(existing);
+        } else if (rev === existing.rev && groups) existing.groups = groups;
+        continue;
+      }
+      const rec = new Rec(this, id, data, data, rev, true);
+      rec.groups = groups;
+      this.recs.set(id, rec);
+      this.visibleCount++;
+      added = true;
+      for (const index of indexes) {
+        const key = data[index.field];
+        let bucket = index.buckets.get(key);
+        if (!bucket) index.buckets.set(key, (bucket = new Set()));
+        bucket.add(rec);
+        index.atoms.get(key)?.changed();
+      }
+    }
+    if (added) this.membershipAtom?.changed();
+    return touched;
+  }
+
+  /**
    * Replaces the visible state of `rec` and notifies exactly what changed. Index buckets contain every
    * rec in the store (visible or not, keyed by its latest data) so cascades can find hidden children;
    * collections skip invisible recs.

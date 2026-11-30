@@ -16,3 +16,5 @@ export type {
   TxHandle,
   UndoResult,
 } from "./types";
+export { createSyncClient, SchemaOutdatedError, type SyncClient, type SyncClientOptions, type SyncStatus } from "./sync";
+export type { ClientStorage, StoredMeta } from "./storage";
