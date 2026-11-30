@@ -5,7 +5,8 @@
   "type": "module",
   "sideEffects": false,
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./next": "./src/next.ts"
   },
   "dependencies": {
     "@clientdb/schema": "workspace:*",
@@ -17,6 +18,7 @@
     "@types/pg": "^8.23.1",
     "@types/ws": "^8.18.2",
     "fake-indexeddb": "^6.2.8",
-    "@clientdb/fixtures": "workspace:*"
+    "@clientdb/fixtures": "workspace:*",
+    "next": "^16"
   }
 }

@@ -1,0 +1,187 @@
+import { NextRequest } from "next/server";
+import { afterEach, expect, it } from "vitest";
+import { createSyncClient, type WireTx } from "@clientdb/client";
+import { issuesSchema } from "@clientdb/fixtures";
+import { generateId } from "@clientdb/schema";
+import { clientdbHandler, connectClient, type SyncEngine } from "@clientdb/server";
+import { issuesPermissions } from "./issuesPermissions";
+import { describePg, freshEngine } from "./pg";
+
+const tenant = "pull";
+const cleanups: (() => Promise<void> | void)[] = [];
+afterEach(async () => {
+  for (const c of cleanups.splice(0).reverse()) await c();
+});
+
+const until = async (predicate: () => boolean, timeoutMs = 5000) => {
+  const start = Date.now();
+  while (!predicate()) {
+    if (Date.now() - start > timeoutMs) throw new Error("timed out waiting for condition");
+    await new Promise((r) => setTimeout(r, 5));
+  }
+};
+
+async function seed(engine: SyncEngine) {
+  const ids = { alice: generateId(), bob: generateId(), team: generateId(), i1: generateId() };
+  await engine.systemWrite(tenant, [
+    { op: "create", model: "user", id: ids.alice, data: { id: ids.alice, name: "Alice" } },
+    { op: "create", model: "user", id: ids.bob, data: { id: ids.bob, name: "Bob" } },
+    { op: "create", model: "team", id: ids.team, data: { id: ids.team, name: "T" } },
+    { op: "create", model: "teamMember", id: generateId(), data: { id: generateId(), userId: ids.alice, teamId: ids.team, role: "admin" } },
+    { op: "create", model: "teamMember", id: generateId(), data: { id: generateId(), userId: ids.bob, teamId: ids.team, role: "member" } },
+    { op: "create", model: "issue", id: ids.i1, data: { id: ids.i1, teamId: ids.team, title: "First", hidden: false, assigneeId: null, updatedAt: 0, archivedAt: null, archivedBy: null } },
+  ]);
+  await engine.sequenceNow();
+  return ids;
+}
+
+/** A serverless deployment: no `engine.start()`, sequencing happens inside requests. */
+async function serverless() {
+  const env = await freshEngine(issuesSchema, issuesPermissions);
+  cleanups.push(env.close);
+  await env.engine.stop();
+  const engine = env.another(issuesPermissions);
+  const ids = await seed(engine);
+  // The route module: `export const { GET, POST } = clientdbHandler(engine, { auth })`.
+  const route = clientdbHandler(engine, {
+    auth: (request) => {
+      const token = request.headers.get("authorization")?.replace("Bearer ", "") ?? new URL(request.url).searchParams.get("token");
+      return token ? { tenantId: tenant, viewerId: token } : null;
+    },
+  });
+  let online = true;
+  const pulls: string[][] = [];
+  // Routes client fetches into the route handlers exactly as Next does (Request in, Response out).
+  const fetchVia: typeof fetch = async (input, init) => {
+    if (!online) throw new TypeError("fetch failed");
+    const request = new NextRequest(input instanceof URL ? input : String(input), init as ConstructorParameters<typeof NextRequest>[1]);
+    const response = await (request.method === "GET" ? route.GET(request) : route.POST(request));
+    if (request.nextUrl.pathname.endsWith("/pull")) {
+      const text = await response.clone().text();
+      pulls.push(text.trim().split("\n").map((line) => JSON.parse(line).t));
+    }
+    return response;
+  };
+  const focus = new EventTarget();
+  const client = (viewerId: string) => {
+    const c = createSyncClient({ schema: issuesSchema, url: "http://app.test/api/sync", auth: () => viewerId, viewerId, realtime: false, fetch: fetchVia, focusTarget: focus });
+    cleanups.push(() => c.close());
+    return c;
+  };
+  return { env, engine, ids, route, client, focus, pulls, setOnline: (value: boolean) => (online = value) };
+}
+
+const tx = (clientId: string, ops: WireTx["ops"]): WireTx => ({ clientId, clientTxId: generateId(), ops });
+
+describePg("socket-free sync (HTTP pull/push, Next.js route handlers)", () => {
+  it("Next.js route handlers: auth, NDJSON bootstrap, idempotent push, pull with confirmations", async () => {
+    const { route, ids } = await serverless();
+    const req = (path: string, init?: RequestInit & { token?: string | null }) =>
+      new NextRequest(`http://app.test/api/sync/${path}`, { ...init, headers: { ...(init?.token === null ? {} : { authorization: `Bearer ${init?.token ?? ids.alice}` }), "content-type": "application/json" } } as never);
+
+    expect((await route.GET(req("bootstrap", { token: null }))).status).toBe(401);
+    const boot = await route.GET(req("bootstrap"));
+    expect(boot.headers.get("content-type")).toBe("application/x-ndjson");
+    const lines = (await boot.text()).trim().split("\n").map((l) => JSON.parse(l));
+    expect(lines[0].t).toBe("meta");
+    expect(lines.at(-1).t).toBe("end");
+    const since = lines[0].syncId as string;
+
+    const update = tx("next-client", [{ op: "update", model: "issue", id: ids.i1, data: { title: "From a route handler" } }]);
+    const push = await route.POST(req("push", { method: "POST", body: JSON.stringify({ clientId: "next-client", txs: [update] }) }));
+    expect((await push.json()).results).toEqual([{ clientTxId: update.clientTxId, status: "ok" }]);
+    const again = await route.POST(req("push", { method: "POST", body: JSON.stringify({ clientId: "next-client", txs: [update] }) }));
+    expect((await again.json()).results[0].status).toBe("duplicate");
+    const forbidden = tx("next-client", [{ op: "update", model: "issue", id: ids.i1, data: { hidden: true } }]);
+    const bobPush = await route.POST(req("push", { method: "POST", token: ids.bob, body: JSON.stringify({ clientId: "bob-client", txs: [forbidden] }) }));
+    expect((await bobPush.json()).results[0]).toMatchObject({ status: "rejected", rejection: { code: "Forbidden" } });
+
+    const pull = await route.POST(req("pull", { method: "POST", body: JSON.stringify({ clientId: "next-client", since, knownGroups: lines[0].groups, pending: [update.clientTxId] }) }));
+    const messages = (await pull.text()).trim().split("\n").map((l) => JSON.parse(l));
+    expect(messages.map((m) => m.t)).toEqual(["meta", "actions", "end"]);
+    expect(messages[1].actions.some((a: { type: string; data?: { title?: string } }) => a.type === "upsert" && a.data?.title === "From a route handler")).toBe(true);
+    expect(messages[2].confirmed).toEqual([update.clientTxId]);
+    expect((await route.GET(req("nope"))).status).toBe(404);
+  });
+
+  it("socket-free clients: sync on load, push on write, sync on focus, rejections", async () => {
+    const { client, ids, focus } = await serverless();
+    const alice = client(ids.alice);
+    const bob = client(ids.bob);
+    await Promise.all([alice.ready(), bob.ready()]);
+    expect(bob.status).toBe("online");
+    expect(bob.db.issue.all.map((i) => i.title)).toEqual(["First"]);
+
+    await alice.db.issue.get(ids.i1)!.update({ title: "Pushed on write" }).confirmed;
+    expect(bob.db.issue.get(ids.i1)!.title).toBe("First");
+    focus.dispatchEvent(new Event("focus"));
+    await until(() => bob.db.issue.get(ids.i1)!.title === "Pushed on write");
+
+    const created = alice.db.issue.create({ teamId: ids.team, title: "Second" });
+    await until(() => alice.db.pendingCount === 0);
+    await bob.sync();
+    expect(bob.db.issue.get(created.id)?.title).toBe("Second");
+
+    await expect(bob.db.issue.get(ids.i1)!.update({ hidden: true }).confirmed).rejects.toMatchObject({ rejection: { code: "Forbidden" } });
+    expect(bob.db.issue.get(ids.i1)!.hidden).toBe(false);
+  });
+
+  it("works offline, then delivers queued writes exactly once; large catch-ups stream in chunks", async () => {
+    const { client, ids, engine, setOnline, pulls } = await serverless();
+    const bob = client(ids.bob);
+    await bob.ready();
+    setOnline(false);
+    const offline = bob.db.issue.create({ teamId: ids.team, title: "Written offline" });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(bob.status).toBe("offline");
+    expect(bob.db.pendingCount).toBe(1);
+    setOnline(true);
+    await bob.sync();
+    await bob.sync();
+    expect(bob.db.pendingCount).toBe(0);
+    const count = await engine.pool.query(`SELECT count(*)::int AS n FROM m_issue WHERE id = $1`, [offline.id]);
+    expect(count.rows[0].n).toBe(1);
+
+    const many = Array.from({ length: 2500 }, (_, i) => {
+      const id = generateId();
+      return { op: "create" as const, model: "issue", id, data: { id, teamId: ids.team, title: `bulk ${i}`, hidden: false, assigneeId: null, updatedAt: i, archivedAt: null, archivedBy: null } };
+    });
+    await engine.systemWrite(tenant, many);
+    pulls.length = 0;
+    await bob.sync();
+    expect(bob.db.issue.count).toBe(2502);
+    expect(pulls[0]!.filter((t) => t === "actions").length).toBeGreaterThan(1);
+  });
+
+  it("concurrent serverless invocations sequence safely: contiguous ids, each transaction once", async () => {
+    const { env, ids } = await serverless();
+    const instances = Array.from({ length: 4 }, () => env.another(issuesPermissions));
+    const txs = Array.from({ length: 200 }, (_, i) => tx(`client-${i % 7}`, [{ op: "update", model: "issue", id: ids.i1, data: { title: `concurrent ${i}`, updatedAt: i } }]));
+    await Promise.all(txs.map((t, i) => instances[i % instances.length]!.push({ tenantId: tenant, viewerId: ids.alice, clientId: t.clientId, txs: [t] })));
+    await Promise.all(instances.map((e) => e.sequenceNow()));
+    expect((await env.pool.query(`SELECT count(*)::int AS n FROM _clientdb_outbox`)).rows[0].n).toBe(0);
+    const log = await env.pool.query(`SELECT sync_id, client_id, client_tx_id FROM _clientdb_log ORDER BY sync_id`);
+    const syncIds = log.rows.map((r) => Number(r.sync_id));
+    expect(syncIds).toEqual(Array.from({ length: syncIds.length }, (_, i) => syncIds[0]! + i));
+    const logged = log.rows.filter((r) => r.client_id).map((r) => r.client_tx_id);
+    expect(new Set(logged).size).toBe(logged.length);
+    expect(logged.sort()).toEqual(txs.map((t) => t.clientTxId).sort());
+    // The final title is the last committed write, and a pull agrees with the table.
+    const row = await env.pool.query(`SELECT title FROM m_issue WHERE id = $1`, [ids.i1]);
+    const pulled = [];
+    for await (const m of instances[0]!.pull({ tenantId: tenant, viewerId: ids.bob, clientId: "x", since: 0, knownGroups: [] })) pulled.push(m);
+    const upsert = pulled.flatMap((m) => (m.t === "actions" ? m.actions : [])).find((a) => a.type === "upsert" && a.id === ids.i1);
+    expect(upsert && upsert.type === "upsert" && upsert.data.title).toBe(row.rows[0].title);
+  });
+
+  it("WebSocket clients on a long-running engine see writes pushed through serverless instances", async () => {
+    const env = await freshEngine(issuesSchema, issuesPermissions);
+    cleanups.push(env.close);
+    const ids = await seed(env.engine);
+    await env.engine.idle();
+    const live = await connectClient(env.engine, { schema: issuesSchema, tenantId: tenant, viewerId: ids.bob });
+    const lambda = env.another(issuesPermissions);
+    await lambda.push({ tenantId: tenant, viewerId: ids.alice, clientId: "lambda", txs: [tx("lambda", [{ op: "update", model: "issue", id: ids.i1, data: { title: "From a lambda" } }])] });
+    await until(() => live.db.issue.get(ids.i1)?.title === "From a lambda");
+  });
+});

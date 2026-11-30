@@ -9,6 +9,18 @@ import { PgAccess, fromDb } from "./pg/access";
 import { quote, schemaDDL, tableName } from "./pg/ddl";
 import type { SnapshotStore } from "./snapshots";
 
+export type PullMessage =
+  | { readonly t: "meta"; readonly syncId: string; readonly groups: readonly string[]; readonly schemaHash: string }
+  | { readonly t: "actions"; readonly actions: readonly SyncAction[] }
+  | { readonly t: "end"; readonly syncId: string; readonly confirmed: readonly string[]; readonly rejected: readonly TxRejection[] }
+  | { readonly t: "reset"; readonly reason: string };
+
+export interface PushResult {
+  readonly clientTxId: string;
+  readonly status: "ok" | "duplicate" | "rejected";
+  readonly rejection?: TxRejection;
+}
+
 export type BootstrapMessage =
   | { readonly t: "meta"; readonly syncId: string; readonly groups: readonly string[]; readonly schemaHash: string }
   /** Rows as arrays in schema field order, followed by `_rev` and the viewer-visible groups. */
@@ -465,15 +477,7 @@ export class Connection {
   }
 
   project(action: LogAction): SyncAction | null {
-    if (action.kind === "invalidate") return { type: "invalidate", model: action.model };
-    if (action.kind !== "row") return null;
-    if (action.op === "upsert" && isVisible(action.groups, this.groups)) {
-      return { type: "upsert", model: action.model, id: action.id, rev: action.rev, data: action.data!, full: true, groups: visibleGroups(action.groups, this.groups) };
-    }
-    if (isVisible(action.oldGroups, this.groups)) {
-      return action.op === "upsert" ? { type: "delete", model: action.model, id: action.id, rev: action.rev, moved: true } : { type: "delete", model: action.model, id: action.id, rev: action.rev };
-    }
-    return null;
+    return projectFor(action, this.groups);
   }
 
   close() {
@@ -574,7 +578,9 @@ export class SyncEngine {
       this.wakeRequested = true;
       return;
     }
-    this.passRunning = (this.leader ? this.sequencePass() : this.followPass()).finally(() => {
+    // Publishing always tails the log, so batches sequenced by other processes (inline/serverless) reach
+    // this process's WebSocket connections too.
+    this.passRunning = (this.leader ? this.sequencePass().then((n) => this.followAll().then(() => n)) : this.followPass()).finally(() => {
       this.passRunning = null;
       if (this.wakeRequested) {
         this.wakeRequested = false;
@@ -583,11 +589,33 @@ export class SyncEngine {
     });
   }
 
+  /**
+   * One sequencing pass: moves committed outbox rows into the log with monotonic sync ids. Safe to call
+   * from any number of processes or serverless invocations at once: passes are serialized by a
+   * transaction-scoped advisory lock, so ids follow commit order and group changes keep their order.
+   */
+  async sequenceOnce(): Promise<number> {
+    return this.sequencePass();
+  }
+
+  /** Sequences until the outbox is empty (inline mode: after a push, before a pull). */
+  async sequenceNow(maxPasses = 100): Promise<number> {
+    let total = 0;
+    for (let i = 0; i < maxPasses; i++) {
+      const n = await this.sequencePass();
+      total += n;
+      if (n === 0) break;
+    }
+    if (this.connections.size) await this.followAll();
+    return total;
+  }
+
   private async sequencePass(): Promise<number> {
     const client = await this.pool.connect();
     let batches: LogBatch[] = [];
     try {
       await client.query("BEGIN");
+      await client.query(`SELECT pg_advisory_xact_lock(hashtext('clientdb_sequence_pass'))`);
       const taken = await client.query(
         `DELETE FROM _clientdb_outbox WHERE id IN (SELECT id FROM _clientdb_outbox ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED) RETURNING id, tenant_id, client_id, client_tx_id, actions`,
         [this.options.batchSize ?? 500],
@@ -629,9 +657,13 @@ export class SyncEngine {
     } finally {
       client.release();
     }
-    this.publish(batches);
     if (batches.length) this.wakeRequested = true;
     return batches.length;
+  }
+
+  /** Publishes every log batch after the last published one to this process's connections. */
+  private async followAll() {
+    while ((await this.followPass()) === 1000);
   }
 
   private async followPass(): Promise<number> {
@@ -795,35 +827,9 @@ export class SyncEngine {
           actions.push(...(await this.snapshot(options.tenantId, groups, connection.groups, client)));
           connection.cursor = head;
         } else {
-          const known = new Set(options.knownGroups ?? []);
-          const add = groups.filter((g) => !known.has(g));
-          const remove = [...known].filter((g) => !connection.groups.has(g));
-          actions.push({ type: "groups", add, remove });
-          if (add.length) actions.push(...(await this.snapshot(options.tenantId, add, connection.groups, client)));
-          const log = await client.query(`SELECT sync_id, client_id, client_tx_id, actions FROM _clientdb_log WHERE tenant_id = $1 AND sync_id > $2 AND sync_id <= $3 ORDER BY sync_id`, [options.tenantId, options.since, head]);
-          for (const row of log.rows) if (connection.clientIds.has(row.client_id) && row.client_tx_id) confirmed.push(row.client_tx_id);
-          // Compact: only the latest action per row matters (each carries the full row and its groups at
-          // that point), so a reconnecting client never receives superseded historical states.
-          // The compacted action keeps the row's groups at the start of the range (the first action's
-          // `oldGroups`), so a row that left the viewer's groups mid-range still produces a move-out.
-          const latest = new Map<string, LogAction>();
-          for (const row of log.rows) {
-            for (const action of row.actions as LogAction[]) {
-              if (action.kind === "invalidate") {
-                latest.set(`invalidate:${action.model}`, action);
-                continue;
-              }
-              if (action.kind !== "row") continue;
-              const key = `${action.model}:${action.id}`;
-              const first = latest.get(key);
-              latest.delete(key);
-              latest.set(key, first && first.kind === "row" ? { ...action, oldGroups: first.oldGroups } : action);
-            }
-          }
-          for (const action of latest.values()) {
-            const projected = connection.project(action);
-            if (projected) actions.push(projected);
-          }
+          const caught = await this.catchUp(client, { tenantId: options.tenantId, since: options.since, head, groups, knownGroups: options.knownGroups ?? [], clientIds: connection.clientIds, pending: [] });
+          actions.push(...caught.actions);
+          confirmed.push(...caught.confirmed);
           connection.cursor = head;
         }
         await client.query("COMMIT");
@@ -833,6 +839,128 @@ export class SyncEngine {
       }
     });
     return connection;
+  }
+
+  /**
+   * Actions that bring a client from `since` to `head` (inside the caller's REPEATABLE READ snapshot):
+   * group delta, snapshot of newly granted groups, the log range compacted to the latest action per row,
+   * and confirmations for the client's transactions (by client id in the range, or `pending` ids that are
+   * committed and already sequenced).
+   */
+  async catchUp(
+    client: PoolClient,
+    input: { tenantId: string; since: number; head: number; groups: readonly string[]; knownGroups: readonly string[]; clientIds: ReadonlySet<string>; pending: readonly string[] },
+  ): Promise<{ actions: SyncAction[]; confirmed: string[] }> {
+    const current = new Set(input.groups);
+    const known = new Set(input.knownGroups);
+    const add = input.groups.filter((g) => !known.has(g));
+    const remove = [...known].filter((g) => !current.has(g));
+    const actions: SyncAction[] = [{ type: "groups", add, remove }];
+    if (add.length) actions.push(...(await this.snapshot(input.tenantId, add, current, client)));
+    const log = await client.query(`SELECT sync_id, client_id, client_tx_id, actions FROM _clientdb_log WHERE tenant_id = $1 AND sync_id > $2 AND sync_id <= $3 ORDER BY sync_id`, [input.tenantId, input.since, input.head]);
+    const confirmed = new Set<string>();
+    for (const row of log.rows) if (input.clientIds.has(row.client_id) && row.client_tx_id) confirmed.add(row.client_tx_id);
+    if (input.pending.length) {
+      // Committed and already sequenced (no longer in the outbox): its effects are at or below head.
+      const done = await client.query(
+        `SELECT t.client_tx_id FROM _clientdb_tx t WHERE t.tenant_id = $1 AND t.client_id = ANY($2) AND t.client_tx_id = ANY($3)
+         AND NOT EXISTS (SELECT 1 FROM _clientdb_outbox o WHERE o.client_id = t.client_id AND o.client_tx_id = t.client_tx_id)`,
+        [input.tenantId, [...input.clientIds], input.pending],
+      );
+      for (const row of done.rows) confirmed.add(row.client_tx_id);
+    }
+    // Compact: only the latest action per row matters (each carries the full row and its groups), so a
+    // client never receives superseded historical states; the compacted action keeps the range-start
+    // groups (first action's oldGroups) so a row that left the viewer's groups mid-range still moves out.
+    const latest = new Map<string, LogAction>();
+    for (const row of log.rows) {
+      for (const action of row.actions as LogAction[]) {
+        if (action.kind === "invalidate") {
+          latest.set(`invalidate:${action.model}`, action);
+          continue;
+        }
+        if (action.kind !== "row") continue;
+        const key = `${action.model}:${action.id}`;
+        const first = latest.get(key);
+        latest.delete(key);
+        latest.set(key, first && first.kind === "row" ? { ...action, oldGroups: first.oldGroups } : action);
+      }
+    }
+    for (const action of latest.values()) {
+      const projected = projectFor(action, current);
+      if (projected) actions.push(projected);
+    }
+    return { actions, confirmed: [...confirmed] };
+  }
+
+  /**
+   * HTTP pull (socket-free mode): optional pushes first, inline sequencing, then a streamed catch-up from
+   * `since`. Messages: `meta`, `actions` chunks, `end` (with sync id, confirmations, rejections), or `reset`
+   * when the client's position is ahead of the server (restore) and it must bootstrap again.
+   */
+  async *pull(input: {
+    tenantId: string;
+    viewerId: string | null;
+    clientId: string;
+    since: number;
+    knownGroups: readonly string[];
+    clientIds?: readonly string[];
+    pending?: readonly string[];
+    txs?: readonly WireTx[];
+    sequenceInline?: boolean;
+    chunkSize?: number;
+  }): AsyncGenerator<PullMessage> {
+    const rejected: TxRejection[] = [];
+    const clientIds = new Set([input.clientId, ...(input.clientIds ?? [])]);
+    for (const tx of input.txs ?? []) {
+      if (input.viewerId === null) {
+        rejected.push({ clientTxId: tx.clientTxId, code: "Forbidden", message: "anonymous sessions are read-only" });
+        continue;
+      }
+      clientIds.add(tx.clientId);
+      const result = await this.mutate({ tenantId: input.tenantId, viewerId: input.viewerId, clientId: tx.clientId || input.clientId }, tx);
+      if (!result.ok) rejected.push(result.rejection);
+    }
+    if (input.sequenceInline !== false) await this.sequenceNow();
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [input.tenantId]);
+      const head = Number((await client.query(`SELECT head FROM _clientdb_head WHERE id = 1`)).rows[0].head);
+      if (input.since > head) {
+        await client.query("COMMIT");
+        yield { t: "reset", reason: "client is ahead of the server log" };
+        return;
+      }
+      const groups = await this.viewerGroups(input.tenantId, input.viewerId, client);
+      yield { t: "meta", syncId: String(head), groups, schemaHash: this.schema.hash };
+      const pending = [...(input.pending ?? []), ...(input.txs ?? []).map((tx) => tx.clientTxId)];
+      const { actions, confirmed } = await this.catchUp(client, { tenantId: input.tenantId, since: input.since, head, groups, knownGroups: input.knownGroups, clientIds, pending });
+      await client.query("COMMIT");
+      const size = input.chunkSize ?? 1000;
+      for (let i = 0; i < actions.length; i += size) yield { t: "actions", actions: actions.slice(i, i + size) };
+      yield { t: "end", syncId: String(head), confirmed: confirmed.filter((id) => !rejected.some((r) => r.clientTxId === id)), rejected };
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  /** HTTP push: applies transactions (idempotent per client and transaction id), then sequences inline. */
+  async push(input: { tenantId: string; viewerId: string | null; clientId: string; txs: readonly WireTx[]; sequenceInline?: boolean }): Promise<PushResult[]> {
+    const results: PushResult[] = [];
+    for (const tx of input.txs) {
+      if (input.viewerId === null) {
+        results.push({ clientTxId: tx.clientTxId, status: "rejected", rejection: { clientTxId: tx.clientTxId, code: "Forbidden", message: "anonymous sessions are read-only" } });
+        continue;
+      }
+      const result = await this.mutate({ tenantId: input.tenantId, viewerId: input.viewerId, clientId: tx.clientId || input.clientId }, tx);
+      results.push(result.ok ? { clientTxId: tx.clientTxId, status: result.duplicate ? "duplicate" : "ok" } : { clientTxId: tx.clientTxId, status: "rejected", rejection: result.rejection });
+    }
+    if (input.sequenceInline !== false) await this.sequenceNow();
+    return results;
   }
 
   disconnect(connection: Connection) {
@@ -965,6 +1093,14 @@ export class SyncEngine {
 
   /** Resolves when every committed write has been sequenced and delivered to every connection. */
   async idle(): Promise<void> {
+    if (!this.running) {
+      // Serverless mode: nothing runs in the background; sequence inline and drain connections.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await Promise.all([...this.connections].map((c) => c.settled()));
+      await this.sequenceNow();
+      await Promise.all([...this.connections].map((c) => c.settled()));
+      return;
+    }
     for (let i = 0; i < 1000; i++) {
       await new Promise((resolve) => setTimeout(resolve, 0));
       await Promise.all([...this.connections].map((c) => c.settled()));
@@ -979,6 +1115,19 @@ export class SyncEngine {
       if (!this.passRunning) return;
     }
   }
+}
+
+/** Per-recipient projection: full row, id-only delete (move-out or real delete), or nothing. */
+export function projectFor(action: LogAction, groups: ReadonlySet<string>): SyncAction | null {
+  if (action.kind === "invalidate") return { type: "invalidate", model: action.model };
+  if (action.kind !== "row") return null;
+  if (action.op === "upsert" && isVisible(action.groups, groups)) {
+    return { type: "upsert", model: action.model, id: action.id, rev: action.rev, data: action.data!, full: true, groups: visibleGroups(action.groups, groups) };
+  }
+  if (isVisible(action.oldGroups, groups)) {
+    return action.op === "upsert" ? { type: "delete", model: action.model, id: action.id, rev: action.rev, moved: true } : { type: "delete", model: action.model, id: action.id, rev: action.rev };
+  }
+  return null;
 }
 
 function filterVisible(groups: readonly string[], viewer: ReadonlySet<string>) {

@@ -6,7 +6,7 @@ import { generateId } from "@clientdb/schema";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createSyncClient } from "@clientdb/client";
-import { connectClient, createEngine, createSyncServer, definePermissions, MemorySnapshotStore, type RowRef } from "@clientdb/server";
+import { connectClient, createEngine, createFetchHandler, createSyncServer, definePermissions, MemorySnapshotStore, type RowRef } from "@clientdb/server";
 
 /**
  * Server benchmark on the issues example (design doc §3.5): one team, VISIBLE + HIDDEN issues.
@@ -197,6 +197,59 @@ async function main() {
       subtree[bulk ? "bulkMs" : "perRowMs"] = +percentile(times, 50).toFixed(1);
     }
     results.hideIssueWith2000CommentsMs = subtree;
+
+    // Socket-free (serverless) mode: separate engine instances without start(), sequencing inline.
+    const lambda = createEngine({ schema: issuesSchema, permissions, pool });
+    const handler = createFetchHandler(lambda, { authenticate: (request) => ({ tenantId: tenant, viewerId: request.headers.get("x-viewer") }) });
+    const call = async (path: string, body: unknown) => {
+      const response = await handler(new Request(`http://bench/sync/${path}`, { method: "POST", headers: { "content-type": "application/json", "x-viewer": alice }, body: JSON.stringify(body) }));
+      return response.text();
+    };
+    const headNow = async () => Number((await pool.query(`SELECT head FROM _clientdb_head WHERE id = 1`)).rows[0].head);
+    // Like a real client, send the groups we already hold (otherwise every pull re-sends a full snapshot).
+    const groups = JSON.parse((await call("pull", { clientId: "bench-http", since: await headNow(), knownGroups: [] })).split("\n")[0]!).groups as string[];
+    const pushTimes: number[] = [];
+    const emptyPull: number[] = [];
+    const roundTrip: number[] = [];
+    for (let i = 0; i < 100; i++) {
+      const t0 = performance.now();
+      await call("push", { clientId: "bench-http", txs: [{ clientId: "bench-http", clientTxId: generateId(), ops: [{ op: "update", model: "issue", id: issueIds[i]!, data: { title: `http ${i}` } }] }] });
+      pushTimes.push(performance.now() - t0);
+      const since = await headNow();
+      const t1 = performance.now();
+      await call("pull", { clientId: "bench-http", since, knownGroups: groups });
+      emptyPull.push(performance.now() - t1);
+      const t2 = performance.now();
+      await call("pull", { clientId: "bench-http", since, knownGroups: groups, txs: [{ clientId: "bench-http", clientTxId: generateId(), ops: [{ op: "update", model: "issue", id: issueIds[i]!, data: { title: `rt ${i}` } }] }] });
+      roundTrip.push(performance.now() - t2);
+    }
+    const before = await headNow();
+    for (let i = 0; i < 1000; i += 50) {
+      await lambda.systemWrite(tenant, Array.from({ length: 50 }, (_, j) => ({ op: "update" as const, model: "issue", id: issueIds[i + j]!, data: { title: `bulk ${i + j}` } })));
+    }
+    const pullStart = performance.now();
+    const pulled = await call("pull", { clientId: "bench-http", since: before, knownGroups: groups });
+    const pull1000Ms = performance.now() - pullStart;
+    const lambdas = Array.from({ length: 8 }, () => createEngine({ schema: issuesSchema, permissions, pool }));
+    const M = 1000;
+    let k = 0;
+    const lambdaStart = performance.now();
+    await Promise.all(
+      lambdas.map(async (instance) => {
+        while (k < M) {
+          const i = k++;
+          await instance.push({ tenantId: tenant, viewerId: alice, clientId: `lambda-${i % 8}`, txs: [{ clientId: `lambda-${i % 8}`, clientTxId: generateId(), ops: [{ op: "update", model: "issue", id: issueIds[i % VISIBLE]!, data: { title: `l${i}` } }] }] });
+        }
+      }),
+    );
+    results.socketFree = {
+      pushWithInlineSequencingMs: { p50: percentile(pushTimes, 50), p99: percentile(pushTimes, 99) },
+      emptyPullMs: { p50: percentile(emptyPull, 50), p99: percentile(emptyPull, 99) },
+      pushAndPullOneRoundTripMs: { p50: percentile(roundTrip, 50), p99: percentile(roundTrip, 99) },
+      pullAfter1000ChangesMs: +pull1000Ms.toFixed(1),
+      pullAfter1000ChangesBytes: pulled.length,
+      serverlessThroughput8Instances: Math.round(M / ((performance.now() - lambdaStart) / 1000)),
+    };
 
     console.log(JSON.stringify(results, null, 2));
     mkdirSync(new URL("./results/", import.meta.url), { recursive: true });
