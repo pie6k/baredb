@@ -62,6 +62,8 @@ export interface EngineOptions {
   readonly batchSize?: number;
   /** Optional bootstrap cache shared by all members of a group. */
   readonly snapshotStore?: SnapshotStore;
+  /** Re-tag pure-inherit owned children set-based when their owner's groups change (default true). */
+  readonly bulkInherit?: boolean;
   /** Bulk changes above this many rows (per tenant and model) emit one invalidation instead of per-row actions. */
   readonly resyncInvalidateThreshold?: number;
   /** Migrations applied by `migrate()`. */
@@ -281,6 +283,35 @@ class TxWriter {
     }
   }
 
+  /** Set-based re-tagging of pure-inherit children (and their children) of rows whose groups changed. */
+  private async cascadeInherit(
+    model: string,
+    parentIds: readonly string[],
+    groups: readonly string[],
+    inherit: Readonly<Record<string, { parent: string; fk: string }>>,
+    actions: LogAction[],
+    emitted: Set<string>,
+  ) {
+    for (const [childModel, link] of Object.entries(inherit)) {
+      if (link.parent !== model) continue;
+      const table = tableName(childModel);
+      const result = await this.db.client.query(
+        `WITH old AS (SELECT id, _groups FROM ${table} WHERE tenant_id = $1 AND ${quote(link.fk)} = ANY($2) FOR UPDATE)
+         UPDATE ${table} AS c SET _groups = $3, _rev = nextval('clientdb_rev') FROM old
+         WHERE c.tenant_id = $1 AND c.id = old.id AND old._groups IS DISTINCT FROM $3::text[]
+         RETURNING c.*, old._groups AS old_groups`,
+        [this.db.tenantId, parentIds, groups],
+      );
+      if (result.rows.length === 0) continue;
+      const meta = this.schema.meta[childModel]!;
+      for (const record of result.rows) {
+        emitted.add(`${childModel}:${record.id}`);
+        actions.push({ kind: "row", model: childModel, id: record.id, rev: Number(record._rev), op: "upsert", data: fromDb(meta, record), groups, oldGroups: record.old_groups });
+      }
+      await this.cascadeInherit(childModel, result.rows.map((r) => r.id as string), groups, inherit, actions, emitted);
+    }
+  }
+
   /** Re-routes affected rows, computes membership deltas and returns the log actions. */
   async finish(): Promise<LogAction[]> {
     const plan = this.engine.plan;
@@ -291,13 +322,15 @@ class TxWriter {
       set.add(id);
     };
     const viewers = new Set<string>();
+    const bulk = this.engine.options.bulkInherit !== false;
+    const inherit = bulk ? plan.inherit : {};
 
     for (const entry of this.written.values()) {
       const changed =
         entry.before && entry.after ? new Set(Object.keys(entry.after).filter((f) => !Object.is(entry.before![f], entry.after![f]))) : null;
       if (entry.after) addTarget(entry.model, entry.id);
       for (const watch of plan.watches) {
-        if (watch.model !== entry.model || watch.reverse.length === 0) continue;
+        if (watch.model !== entry.model || watch.reverse.length === 0 || inherit[watch.target]) continue;
         if (changed && ![...watch.fields].some((f) => changed.has(f))) continue;
         for (const row of [entry.before, entry.after]) {
           if (!row) continue;
@@ -316,19 +349,28 @@ class TxWriter {
       const [rev] = await this.db.nextRevs(1);
       actions.push({ kind: "row", model: entry.model, id: entry.id, rev: rev!, op: "delete", data: null, groups: [], oldGroups: entry.beforeGroups });
     }
-    for (const [model, ids] of targets) {
-      for (const id of ids) {
-        const stored = await this.db.getStored(model, id, false);
-        if (!stored) continue;
-        const groups = await this.router.rowGroups(model, stored.row);
-        const dataChanged = this.written.has(`${model}:${id}`);
-        const groupsChanged = groups.length !== stored.groups.length || groups.some((g, i) => g !== stored.groups[i]);
-        if (!dataChanged && !groupsChanged) continue;
-        const [rev] = await this.db.nextRevs(1);
-        await this.db.setGroups(model, id, groups, rev!);
-        actions.push({ kind: "row", model, id, rev: rev!, op: "upsert", data: stored.row, groups, oldGroups: stored.groups });
-      }
-    }
+    const emitted = new Set<string>();
+    const sameGroups = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((g, i) => g === b[i]);
+    const reroute = async (model: string, id: string) => {
+      if (emitted.has(`${model}:${id}`)) return;
+      const stored = await this.db.getStored(model, id, false);
+      if (!stored) return;
+      const parent = inherit[model];
+      const groups = parent
+        ? ((await this.db.getStored(parent.parent, stored.row[parent.fk] as string, false))?.groups ?? [])
+        : await this.router.rowGroups(model, stored.row);
+      const dataChanged = this.written.has(`${model}:${id}`);
+      const groupsChanged = !sameGroups(groups, stored.groups);
+      if (!dataChanged && !groupsChanged) return;
+      const [rev] = await this.db.nextRevs(1);
+      await this.db.setGroups(model, id, groups, rev!);
+      emitted.add(`${model}:${id}`);
+      actions.push({ kind: "row", model, id, rev: rev!, op: "upsert", data: stored.row, groups, oldGroups: stored.groups });
+      if (groupsChanged) await this.cascadeInherit(model, [id], groups, inherit, actions, emitted);
+    };
+    // Rows routed by their own rules first; pure-inherit rows then read their (already updated) owner.
+    for (const [model, ids] of targets) if (!inherit[model]) for (const id of ids) await reroute(model, id);
+    for (const [model, ids] of targets) if (inherit[model]) for (const id of ids) await reroute(model, id);
     for (const viewerId of [...viewers].sort()) {
       const lock = await this.db.client.query(`SELECT groups FROM _clientdb_viewer_groups WHERE tenant_id = $1 AND viewer_id = $2 FOR UPDATE`, [this.db.tenantId, viewerId]);
       const old = new Set<string>((lock.rows[0]?.groups as string[] | undefined) ?? []);

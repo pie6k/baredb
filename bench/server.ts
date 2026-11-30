@@ -148,6 +148,30 @@ async function main() {
     while (bobClient.db.issue.get(issueIds[0]!)) await new Promise((r) => setImmediate(r));
     results.hideToMoveOutMs = +(performance.now() - h0).toFixed(1);
 
+    // Owned subtree: one issue with 2,000 comments; hiding it re-tags every comment.
+    const parent = issueIds[1]!;
+    for (let start = 0; start < 2000; start += 500) {
+      const ops = Array.from({ length: 500 }, () => {
+        const id = generateId();
+        return { op: "create" as const, model: "comment", id, data: { id, issueId: parent, body: "c" } };
+      });
+      await engine.systemWrite(tenant, ops);
+    }
+    await engine.idle();
+    const subtree: Record<string, number> = {};
+    for (const bulk of [false, true]) {
+      (engine.options as { bulkInherit?: boolean }).bulkInherit = bulk;
+      const times: number[] = [];
+      for (let i = 0; i < 4; i++) {
+        const t0 = performance.now();
+        const r = await engine.mutate({ tenantId: tenant, viewerId: alice, clientId: null }, { clientId: "bench", clientTxId: generateId(), ops: [{ op: "update", model: "issue", id: parent, data: { hidden: i % 2 === 0 } }] });
+        if (!r.ok) throw new Error(r.rejection.message);
+        times.push(performance.now() - t0);
+      }
+      subtree[bulk ? "bulkMs" : "perRowMs"] = +percentile(times, 50).toFixed(1);
+    }
+    results.hideIssueWith2000CommentsMs = subtree;
+
     console.log(JSON.stringify(results, null, 2));
     mkdirSync(new URL("./results/", import.meta.url), { recursive: true });
     writeFileSync(new URL("./results/server.json", import.meta.url), JSON.stringify({ node: process.version, date: new Date().toISOString(), results }, null, 2));
