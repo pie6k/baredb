@@ -19,7 +19,7 @@ describe("access compiler", () => {
   });
 
   it("detects pure-inherit owned models for set-based re-tagging", () => {
-    expect(plan.inherit).toEqual({ attachment: { parent: "comment", fk: "commentId" } });
+    expect(plan.inherit).toEqual({ attachment: { parent: "comment", fk: "commentId" }, teamMembership: { parent: "team", fk: "teamId" } });
   });
 
   it("drops routes subsumed by broader ones", () => {
