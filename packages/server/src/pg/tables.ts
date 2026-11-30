@@ -1,0 +1,453 @@
+import type { AnySchema, ModelMeta } from "@clientdb/schema";
+import type { RowObject } from "../permissions/interpret";
+import { quote, schemaDDL, tableName } from "./ddl";
+
+/** Anything that runs SQL: a `pg` client, or a Prisma transaction through `prismaExecutor`. */
+export interface Queryable {
+  query(sql: string, params?: readonly unknown[]): Promise<{ rows: any[]; rowCount: number | null }>;
+}
+
+export interface StoredRecord {
+  readonly row: RowObject;
+  readonly rev: number;
+  readonly groups: string[];
+}
+
+export interface PagedRecord extends StoredRecord {
+  readonly tenantId: string;
+  readonly id: string;
+}
+
+/**
+ * Where model rows and their sync metadata (revision, groups) live. `NativeTables` uses engine-owned
+ * tables with inline metadata columns; `ExternalTables` maps models onto existing (e.g. Prisma-managed)
+ * tables and keeps metadata in a side table, never altering the mapped tables.
+ */
+export interface Tables {
+  readonly kind: "native" | "external";
+  /** Creates (native) or verifies (external) what the engine needs. */
+  install(q: Queryable, options: { rowLevelSecurity?: boolean }): Promise<void>;
+  nextRevs(q: Queryable, count: number): Promise<number[]>;
+  get(q: Queryable, tenantId: string, model: string, id: string, lock: "share" | "update" | null): Promise<StoredRecord | null>;
+  find(q: Queryable, tenantId: string, model: string, field: string, value: unknown): Promise<RowObject[]>;
+  insert(q: Queryable, tenantId: string, model: string, row: RowObject, rev: number, groups: string[]): Promise<void>;
+  update(q: Queryable, tenantId: string, model: string, id: string, patch: RowObject, rev: number, after: RowObject): Promise<void>;
+  /** Stores routing metadata (and, for external tables, the last synced row snapshot). */
+  setMeta(q: Queryable, tenantId: string, model: string, id: string, row: RowObject, rev: number, groups: string[]): Promise<void>;
+  delete(q: Queryable, tenantId: string, model: string, id: string): Promise<void>;
+  /** Drops metadata of a row deleted outside the engine (external tables). */
+  forget(q: Queryable, tenantId: string, model: string, id: string): Promise<void>;
+  /** The row as last synced (external tables), used as the "before" state of tracked writes. */
+  snapshot(q: Queryable, tenantId: string, model: string, id: string): Promise<StoredRecord | null>;
+  selectByGroups(q: Queryable, tenantId: string, model: string, groups: readonly string[], filter?: { field: string; value: unknown }): Promise<StoredRecord[]>;
+  /** Streams rows visible through `groups` in batches (needs an open transaction). */
+  scanByGroups(q: Queryable, tenantId: string, model: string, groups: readonly string[], batchSize: number): AsyncGenerator<StoredRecord[]>;
+  /** Keyset pagination over all rows (optionally one tenant), for re-routing and resync. */
+  page(q: Queryable, model: string, after: { tenantId: string; id: string } | null, limit: number, options: { tenantId?: string; forUpdate?: boolean }): Promise<PagedRecord[]>;
+  countByTenant(q: Queryable, model: string, tenantId?: string): Promise<{ tenantId: string; n: number }[]>;
+  ids(q: Queryable, tenantId: string, model: string): Promise<string[]>;
+  /** Sets `groups` on children of `parentIds` (pure-inherit re-tag), returning changed rows with old groups. */
+  cascadeGroups(q: Queryable, tenantId: string, model: string, fk: string, parentIds: readonly string[], groups: readonly string[]): Promise<(StoredRecord & { oldGroups: string[] })[]>;
+}
+
+/* ------------------------------------------------------------------------------------------------
+ * Native: engine-owned tables `m_<model>` with tenant_id, _rev and _groups columns
+ * ---------------------------------------------------------------------------------------------- */
+
+function nativeRow(meta: ModelMeta, record: Record<string, unknown>): RowObject {
+  const row: RowObject = {};
+  for (const field of meta.fieldNames) row[field] = record[field] ?? null;
+  return row;
+}
+
+export class NativeTables implements Tables {
+  readonly kind = "native" as const;
+  constructor(private readonly schema: AnySchema) {}
+
+  private meta(model: string) {
+    return this.schema.meta[model]!;
+  }
+  private record(model: string, record: Record<string, unknown>): StoredRecord {
+    return { row: nativeRow(this.meta(model), record), rev: Number(record._rev), groups: record._groups as string[] };
+  }
+
+  async install(q: Queryable, options: { rowLevelSecurity?: boolean }) {
+    for (const statement of schemaDDL(this.schema)) await q.query(statement);
+    if (!options.rowLevelSecurity) return;
+    const tables = [...Object.keys(this.schema.meta).map((model) => tableName(model)), "_clientdb_viewer_groups"];
+    const check = `current_setting('clientdb.tenant', true) IN (tenant_id, '*')`;
+    for (const table of tables) {
+      await q.query(`ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`);
+      await q.query(`ALTER TABLE ${table} FORCE ROW LEVEL SECURITY`);
+      await q.query(`DROP POLICY IF EXISTS clientdb_tenant ON ${table}`);
+      await q.query(`CREATE POLICY clientdb_tenant ON ${table} USING (${check}) WITH CHECK (${check})`);
+    }
+  }
+
+  async nextRevs(q: Queryable, count: number) {
+    if (count === 0) return [];
+    const result = await q.query(`SELECT nextval('clientdb_rev') AS rev FROM generate_series(1, $1)`, [count]);
+    return result.rows.map((r) => Number(r.rev));
+  }
+
+  async get(q: Queryable, tenantId: string, model: string, id: string, lock: "share" | "update" | null) {
+    const result = await q.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND id = $2${lock === "share" ? " FOR SHARE" : lock === "update" ? " FOR UPDATE" : ""}`, [tenantId, id]);
+    return result.rows[0] ? this.record(model, result.rows[0]) : null;
+  }
+
+  async find(q: Queryable, tenantId: string, model: string, field: string, value: unknown) {
+    const result = await q.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND ${quote(field)} = $2`, [tenantId, value]);
+    return result.rows.map((r) => nativeRow(this.meta(model), r));
+  }
+
+  async insert(q: Queryable, tenantId: string, model: string, row: RowObject, rev: number, groups: string[]) {
+    const meta = this.meta(model);
+    const columns = ["tenant_id", ...meta.fieldNames, "_rev", "_groups"];
+    const values = [tenantId, ...meta.fieldNames.map((f) => row[f] ?? null), rev, groups];
+    await q.query(`INSERT INTO ${tableName(model)} (${columns.map(quote).join(", ")}) VALUES (${columns.map((_, i) => `$${i + 1}`).join(", ")})`, values);
+  }
+
+  async update(q: Queryable, tenantId: string, model: string, id: string, patch: RowObject, rev: number) {
+    const fields = Object.keys(patch);
+    const sets = [...fields.map((f, i) => `${quote(f)} = $${i + 3}`), `_rev = $${fields.length + 3}`];
+    await q.query(`UPDATE ${tableName(model)} SET ${sets.join(", ")} WHERE tenant_id = $1 AND id = $2`, [tenantId, id, ...fields.map((f) => patch[f]), rev]);
+  }
+
+  async setMeta(q: Queryable, tenantId: string, model: string, id: string, _row: RowObject, rev: number, groups: string[]) {
+    await q.query(`UPDATE ${tableName(model)} SET _groups = $3, _rev = $4 WHERE tenant_id = $1 AND id = $2`, [tenantId, id, groups, rev]);
+  }
+
+  async delete(q: Queryable, tenantId: string, model: string, id: string) {
+    await q.query(`DELETE FROM ${tableName(model)} WHERE tenant_id = $1 AND id = $2`, [tenantId, id]);
+  }
+
+  async forget() {}
+
+  async snapshot() {
+    return null;
+  }
+
+  async selectByGroups(q: Queryable, tenantId: string, model: string, groups: readonly string[], filter?: { field: string; value: unknown }) {
+    const result = filter
+      ? await q.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND ${quote(filter.field)} = $2 AND _groups && $3`, [tenantId, filter.value, groups])
+      : await q.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND _groups && $2`, [tenantId, groups]);
+    return result.rows.map((r) => this.record(model, r));
+  }
+
+  async *scanByGroups(q: Queryable, tenantId: string, model: string, groups: readonly string[], batchSize: number) {
+    await q.query(`DECLARE clientdb_scan NO SCROLL CURSOR FOR SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND _groups && $2`, [tenantId, groups]);
+    try {
+      for (;;) {
+        const batch = await q.query(`FETCH ${batchSize} FROM clientdb_scan`);
+        if (batch.rows.length === 0) break;
+        yield batch.rows.map((r) => this.record(model, r));
+      }
+    } finally {
+      await q.query(`CLOSE clientdb_scan`);
+    }
+  }
+
+  async page(q: Queryable, model: string, after: { tenantId: string; id: string } | null, limit: number, options: { tenantId?: string; forUpdate?: boolean }) {
+    const params: unknown[] = [after?.tenantId ?? "", after?.id ?? "", limit];
+    const tenantFilter = options.tenantId ? ` AND tenant_id = $${params.push(options.tenantId)}` : "";
+    const result = await q.query(`SELECT * FROM ${tableName(model)} WHERE (tenant_id, id) > ($1, $2)${tenantFilter} ORDER BY tenant_id, id LIMIT $3${options.forUpdate ? " FOR UPDATE" : ""}`, params);
+    return result.rows.map((r) => ({ ...this.record(model, r), tenantId: r.tenant_id as string, id: r.id as string }));
+  }
+
+  async countByTenant(q: Queryable, model: string, tenantId?: string) {
+    const result = await q.query(`SELECT tenant_id, count(*)::int AS n FROM ${tableName(model)}${tenantId ? " WHERE tenant_id = $1" : ""} GROUP BY tenant_id`, tenantId ? [tenantId] : []);
+    return result.rows.map((r) => ({ tenantId: r.tenant_id as string, n: Number(r.n) }));
+  }
+
+  async ids(q: Queryable, tenantId: string, model: string) {
+    return (await q.query(`SELECT id FROM ${tableName(model)} WHERE tenant_id = $1`, [tenantId])).rows.map((r) => r.id as string);
+  }
+
+  async cascadeGroups(q: Queryable, tenantId: string, model: string, fk: string, parentIds: readonly string[], groups: readonly string[]) {
+    const table = tableName(model);
+    const result = await q.query(
+      `WITH old AS (SELECT id, _groups FROM ${table} WHERE tenant_id = $1 AND ${quote(fk)} = ANY($2) FOR UPDATE)
+       UPDATE ${table} AS c SET _groups = $3, _rev = nextval('clientdb_rev') FROM old
+       WHERE c.tenant_id = $1 AND c.id = old.id AND old._groups IS DISTINCT FROM $3::text[]
+       RETURNING c.*, old._groups AS old_groups`,
+      [tenantId, parentIds, groups],
+    );
+    return result.rows.map((r) => ({ ...this.record(model, r), oldGroups: r.old_groups as string[] }));
+  }
+}
+
+/* ------------------------------------------------------------------------------------------------
+ * External: existing tables (e.g. Prisma-managed) + `_clientdb_row` side table for metadata
+ * ---------------------------------------------------------------------------------------------- */
+
+/** How a stored column is converted between Postgres and clientdb values. */
+export type ColumnConversion = "plain" | "timestamp" | "bigint" | "json" | "decimal";
+
+export interface ExternalColumn {
+  readonly column: string;
+  /** SQL type used to cast parameters, e.g. `uuid`, `timestamptz`, `"TeamRole"`, `text[]`. */
+  readonly sqlType: string;
+  readonly conversion: ColumnConversion;
+}
+
+export interface ExternalModel {
+  readonly table: string;
+  /** Mapped fields (the virtual `id` of composite/renamed keys is not a column). */
+  readonly columns: Readonly<Record<string, ExternalColumn>>;
+  /** Fields forming the primary key; a single `["id"]` when the key is the `id` column itself. */
+  readonly key: readonly string[];
+  /** Fields set to now() on every write (Prisma `@updatedAt`). */
+  readonly updatedAt: readonly string[];
+}
+
+export interface ExternalMapping {
+  readonly models: Readonly<Record<string, ExternalModel>>;
+  /** Sequence for revisions (Prisma: the autoincrement sequence of `_clientdb_rev`). */
+  readonly revSequence: string;
+}
+
+const META = "_clientdb_row";
+const INFRA = ["_clientdb_outbox", "_clientdb_log", "_clientdb_head", "_clientdb_viewer_groups", "_clientdb_group_touch", "_clientdb_tx", META];
+
+export class ExternalTables implements Tables {
+  readonly kind = "external" as const;
+  constructor(
+    private readonly schema: AnySchema,
+    readonly mapping: ExternalMapping,
+  ) {}
+
+  private model(model: string) {
+    const m = this.mapping.models[model];
+    if (!m) throw new Error(`Model "${model}" has no external table mapping`);
+    return m;
+  }
+
+  private col(model: string, field: string, alias = "t") {
+    return `${alias}.${quote(this.model(model).columns[field]!.column)}`;
+  }
+
+  private cast(model: string, field: string) {
+    return `::${this.model(model).columns[field]!.sqlType}`;
+  }
+
+  /** `id` as text: the key column, or key columns joined with `|`. */
+  private idExpr(model: string, alias = "t") {
+    const m = this.model(model);
+    return m.key.length === 1 ? `${this.col(model, m.key[0]!, alias)}::text` : m.key.map((k) => `${this.col(model, k, alias)}::text`).join(` || '|' || `);
+  }
+
+  /** Index-friendly equality on the key columns for an id parameter. */
+  private keyWhere(model: string, id: string, params: unknown[], alias = "t") {
+    const m = this.model(model);
+    const parts = m.key.length === 1 ? [id] : id.split("|");
+    return m.key.map((k, i) => `${this.col(model, k, alias)} = $${params.push(parts[i])}${this.cast(model, k)}`).join(" AND ");
+  }
+
+  /** Join of the side table `r` to the data table `t` on the key. */
+  private metaJoin(model: string) {
+    const m = this.model(model);
+    if (m.key.length === 1) return `${this.col(model, m.key[0]!)} = r.id${this.cast(model, m.key[0]!)}`;
+    return m.key.map((k, i) => `${this.col(model, k)} = split_part(r.id, '|', ${i + 1})${this.cast(model, k)}`).join(" AND ");
+  }
+
+  private selectList(model: string) {
+    const m = this.model(model);
+    const fields = Object.keys(m.columns).map((f) => `${this.col(model, f)} AS ${quote(f)}`);
+    if (!("id" in m.columns)) fields.push(`${this.idExpr(model)} AS "id"`);
+    return fields.join(", ");
+  }
+
+  private toRow(model: string, record: Record<string, unknown>): RowObject {
+    const meta = this.schema.meta[model]!;
+    const m = this.model(model);
+    const row: RowObject = {};
+    for (const field of meta.fieldNames) {
+      const value = record[field];
+      const conversion = m.columns[field]?.conversion ?? "plain";
+      if (value === null || value === undefined) row[field] = null;
+      else if (conversion === "timestamp") row[field] = value instanceof Date ? value.getTime() : new Date(value as string).getTime();
+      else if (conversion === "bigint") row[field] = Number(value);
+      else if (conversion === "decimal") row[field] = String(value);
+      else row[field] = value;
+    }
+    return row;
+  }
+
+  private param(model: string, field: string, value: unknown) {
+    const conversion = this.model(model).columns[field]!.conversion;
+    if (value === null || value === undefined) return null;
+    if (conversion === "timestamp") return new Date(value as number).toISOString();
+    if (conversion === "json") return JSON.stringify(value);
+    if (conversion === "bigint") return String(value);
+    return value;
+  }
+
+  private record(model: string, record: Record<string, unknown>): StoredRecord {
+    return { row: this.toRow(model, record), rev: Number(record._rev ?? 0), groups: (record._groups as string[] | null) ?? [] };
+  }
+
+  async install(q: Queryable) {
+    for (const table of INFRA) {
+      const exists = await q.query(`SELECT to_regclass($1) AS t`, [`public.${quote(table)}`]);
+      if (!exists.rows[0].t) throw new Error(`Table ${table} is missing: add the clientdb models to schema.prisma (clientdbPrismaModels()) and run prisma migrate`);
+    }
+    await q.query(`INSERT INTO _clientdb_head (id, head) VALUES (1, 0) ON CONFLICT DO NOTHING`);
+  }
+
+  async nextRevs(q: Queryable, count: number) {
+    if (count === 0) return [];
+    const result = await q.query(`SELECT nextval('${this.mapping.revSequence}')::text AS rev FROM generate_series(1, $1::int)`, [count]);
+    return result.rows.map((r) => Number(r.rev));
+  }
+
+  async get(q: Queryable, tenantId: string, model: string, id: string, lock: "share" | "update" | null) {
+    const params: unknown[] = [tenantId, model];
+    const where = this.keyWhere(model, id, params);
+    const result = await q.query(
+      `SELECT ${this.selectList(model)}, r.rev::text AS _rev, r.groups AS _groups FROM ${quote(this.model(model).table)} t
+       LEFT JOIN ${META} r ON r.tenant_id = $1 AND r.model = $2 AND ${this.metaJoin(model)}
+       WHERE ${where}${lock === "share" ? " FOR SHARE OF t" : lock === "update" ? " FOR UPDATE OF t" : ""}`,
+      params,
+    );
+    return result.rows[0] ? this.record(model, result.rows[0]) : null;
+  }
+
+  async find(q: Queryable, _tenantId: string, model: string, field: string, value: unknown) {
+    if (field === "id" && !("id" in this.model(model).columns)) {
+      const row = await this.get(q, _tenantId, model, String(value), null);
+      return row ? [row.row] : [];
+    }
+    const result = await q.query(`SELECT ${this.selectList(model)} FROM ${quote(this.model(model).table)} t WHERE ${this.col(model, field)} = $1${this.cast(model, field)}`, [this.param(model, field, value)]);
+    return result.rows.map((r) => this.toRow(model, r));
+  }
+
+  private async putMeta(q: Queryable, tenantId: string, model: string, id: string, row: RowObject, rev: number, groups: readonly string[]) {
+    await q.query(
+      `INSERT INTO ${META} (tenant_id, model, id, rev, groups, data) VALUES ($1, $2, $3, $4::bigint, $5::text[], $6::jsonb)
+       ON CONFLICT (tenant_id, model, id) DO UPDATE SET rev = EXCLUDED.rev, groups = EXCLUDED.groups, data = EXCLUDED.data`,
+      [tenantId, model, id, String(rev), groups, JSON.stringify(row)],
+    );
+  }
+
+  async insert(q: Queryable, tenantId: string, model: string, row: RowObject, rev: number, groups: string[]) {
+    const m = this.model(model);
+    const now = Date.now();
+    const fields = Object.keys(m.columns);
+    const params: unknown[] = [];
+    const values = fields.map((f) => `$${params.push(this.param(model, f, m.updatedAt.includes(f) ? (row[f] ?? now) : row[f]))}${this.cast(model, f)}`);
+    await q.query(`INSERT INTO ${quote(m.table)} (${fields.map((f) => quote(m.columns[f]!.column)).join(", ")}) VALUES (${values.join(", ")})`, params);
+    await this.putMeta(q, tenantId, model, String(row.id), row, rev, groups);
+  }
+
+  async update(q: Queryable, tenantId: string, model: string, id: string, patch: RowObject, rev: number, after: RowObject) {
+    const m = this.model(model);
+    const params: unknown[] = [];
+    const now = Date.now();
+    const fields = [...new Set([...Object.keys(patch), ...m.updatedAt])];
+    const sets = fields.map((f) => `${quote(m.columns[f]!.column)} = $${params.push(this.param(model, f, m.updatedAt.includes(f) && !(f in patch) ? now : patch[f]))}${this.cast(model, f)}`);
+    const where = this.keyWhere(model, id, params);
+    await q.query(`UPDATE ${quote(m.table)} t SET ${sets.join(", ")} WHERE ${where}`, params);
+    await q.query(`UPDATE ${META} SET rev = $4::bigint, data = $5::jsonb WHERE tenant_id = $1 AND model = $2 AND id = $3`, [tenantId, model, id, String(rev), JSON.stringify(after)]);
+  }
+
+  async setMeta(q: Queryable, tenantId: string, model: string, id: string, row: RowObject, rev: number, groups: string[]) {
+    await this.putMeta(q, tenantId, model, id, row, rev, groups);
+  }
+
+  async delete(q: Queryable, tenantId: string, model: string, id: string) {
+    const params: unknown[] = [];
+    await q.query(`DELETE FROM ${quote(this.model(model).table)} t WHERE ${this.keyWhere(model, id, params)}`, params);
+    await this.forget(q, tenantId, model, id);
+  }
+
+  async forget(q: Queryable, tenantId: string, model: string, id: string) {
+    await q.query(`DELETE FROM ${META} WHERE tenant_id = $1 AND model = $2 AND id = $3`, [tenantId, model, id]);
+  }
+
+  async snapshot(q: Queryable, tenantId: string, model: string, id: string) {
+    const result = await q.query(`SELECT data, rev::text AS rev, groups FROM ${META} WHERE tenant_id = $1 AND model = $2 AND id = $3 FOR UPDATE`, [tenantId, model, id]);
+    const r = result.rows[0];
+    return r ? { row: (typeof r.data === "string" ? JSON.parse(r.data) : r.data) as RowObject, rev: Number(r.rev), groups: r.groups as string[] } : null;
+  }
+
+  private visibleQuery(model: string, filter?: { field: string; value: unknown }, params: unknown[] = []) {
+    const extra = filter ? ` AND ${this.col(model, filter.field)} = $${params.push(this.param(model, filter.field, filter.value))}${this.cast(model, filter.field)}` : "";
+    return `SELECT ${this.selectList(model)}, r.rev::text AS _rev, r.groups AS _groups FROM ${META} r JOIN ${quote(this.model(model).table)} t ON ${this.metaJoin(model)}
+            WHERE r.tenant_id = $1 AND r.model = $2 AND r.groups && $3::text[]${extra}`;
+  }
+
+  async selectByGroups(q: Queryable, tenantId: string, model: string, groups: readonly string[], filter?: { field: string; value: unknown }) {
+    const params: unknown[] = [tenantId, model, groups];
+    if (filter && filter.field === "id" && !("id" in this.model(model).columns)) {
+      const row = await this.get(q, tenantId, model, String(filter.value), null);
+      return row && row.groups.some((g) => groups.includes(g)) ? [row] : [];
+    }
+    const sql = this.visibleQuery(model, filter, params);
+    return (await q.query(sql, params)).rows.map((r) => this.record(model, r));
+  }
+
+  async *scanByGroups(q: Queryable, tenantId: string, model: string, groups: readonly string[], batchSize: number) {
+    const params: unknown[] = [tenantId, model, groups];
+    await q.query(`DECLARE clientdb_scan NO SCROLL CURSOR FOR ${this.visibleQuery(model, undefined, params)}`, params);
+    try {
+      for (;;) {
+        const batch = await q.query(`FETCH ${batchSize} FROM clientdb_scan`);
+        if (batch.rows.length === 0) break;
+        yield batch.rows.map((r) => this.record(model, r));
+      }
+    } finally {
+      await q.query(`CLOSE clientdb_scan`);
+    }
+  }
+
+  /** External tables hold one tenant's data; the engine's tenant id only scopes its own tables. */
+  readonly tenantId = "default";
+
+  async page(q: Queryable, model: string, after: { tenantId: string; id: string } | null, limit: number, options: { tenantId?: string; forUpdate?: boolean }) {
+    const m = this.model(model);
+    const tenantId = options.tenantId ?? this.tenantId;
+    const params: unknown[] = [tenantId, model, limit];
+    let where = "TRUE";
+    if (after) {
+      const parts = m.key.length === 1 ? [after.id] : after.id.split("|");
+      where = `(${m.key.map((k) => this.col(model, k)).join(", ")}) > (${m.key.map((k, i) => `$${params.push(parts[i])}${this.cast(model, k)}`).join(", ")})`;
+    }
+    const result = await q.query(
+      `SELECT ${this.selectList(model)}, r.rev::text AS _rev, r.groups AS _groups FROM ${quote(m.table)} t
+       LEFT JOIN ${META} r ON r.tenant_id = $1 AND r.model = $2 AND ${this.metaJoin(model)}
+       WHERE ${where} ORDER BY ${m.key.map((k) => this.col(model, k)).join(", ")} LIMIT $3${options.forUpdate ? " FOR UPDATE OF t" : ""}`,
+      params,
+    );
+    return result.rows.map((r) => ({ ...this.record(model, r), tenantId, id: String(r.id) }));
+  }
+
+  async countByTenant(q: Queryable, model: string) {
+    const result = await q.query(`SELECT count(*)::int AS n FROM ${quote(this.model(model).table)}`);
+    return [{ tenantId: this.tenantId, n: Number(result.rows[0].n) }];
+  }
+
+  async ids(q: Queryable, _tenantId: string, model: string) {
+    return (await q.query(`SELECT ${this.idExpr(model)} AS id FROM ${quote(this.model(model).table)} t`)).rows.map((r) => String(r.id));
+  }
+
+  async cascadeGroups(q: Queryable, tenantId: string, model: string, fk: string, parentIds: readonly string[], groups: readonly string[]) {
+    const m = this.model(model);
+    const fkCast = m.columns[fk]!.sqlType;
+    const result = await q.query(
+      `WITH old AS (
+         SELECT r.id, r.groups FROM ${META} r JOIN ${quote(m.table)} t ON ${this.metaJoin(model)}
+         WHERE r.tenant_id = $1 AND r.model = $2 AND ${this.col(model, fk)} = ANY($3::${fkCast}[]) FOR UPDATE OF r
+       )
+       UPDATE ${META} AS r SET groups = $4::text[], rev = nextval('${this.mapping.revSequence}') FROM old
+       WHERE r.tenant_id = $1 AND r.model = $2 AND r.id = old.id AND old.groups IS DISTINCT FROM $4::text[]
+       RETURNING r.id, r.rev::text AS rev, old.groups AS old_groups`,
+      [tenantId, model, parentIds, groups],
+    );
+    const out: (StoredRecord & { oldGroups: string[] })[] = [];
+    for (const r of result.rows) {
+      const current = await this.get(q, tenantId, model, r.id, null);
+      if (current) out.push({ row: current.row, rev: Number(r.rev), groups: [...groups], oldGroups: r.old_groups as string[] });
+    }
+    return out;
+  }
+}
