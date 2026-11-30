@@ -1,8 +1,12 @@
 import { agencySchema, type AgencySchema } from "@clientdb/fixtures";
 import { definePermissions, type RowRef } from "@clientdb/server";
 
-/** Agency read and write rules (design doc §3.13). */
-export const agencyPermissions = definePermissions(agencySchema, { viewer: "member" }, ({ viewer, and, or, not, named, public: anyone }) => {
+/**
+ * Agency read and write rules (design doc §3.13). `restrictedVisibleToTeam` is the "v2" rule used to
+ * test a permission-change deploy: restricted tasks become visible to the whole owning team.
+ */
+export const makeAgencyPermissions = (options: { restrictedVisibleToTeam?: boolean } = {}) =>
+  definePermissions(agencySchema, { viewer: "member" }, ({ viewer, and, or, not, named, public: anyone }) => {
   const active = viewer.row.status.is("active");
   const staff = and(active, viewer.row.role.in(["owner", "admin", "staff"]));
   const admin = named("ws.admin", and(active, viewer.row.role.in(["owner", "admin"])));
@@ -68,7 +72,7 @@ export const agencyPermissions = definePermissions(agencySchema, { viewer: "memb
         or(
           and(t.sensitivity.is("normal"), t.project.canRead({ except: ["org.guest", "public"] })),
           and(t.sensitivity.is("normal"), t.clientVisible, t.project.canRead()),
-          and(t.sensitivity.is("restricted"), teamLead(t.project.team)),
+          and(t.sensitivity.is("restricted"), options.restrictedVisibleToTeam ? teamMember(t.project.team) : teamLead(t.project.team)),
           and(t.sensitivity.is("restricted"), active, t.assigneeId.is(viewer.id)),
           and(t.sensitivity.is("restricted"), named("task.watcher", and(active, t.watchers.some((w) => w.memberId.is(viewer.id))))),
           and(not(t.sensitivity.is("normal")), admin),
@@ -106,3 +110,5 @@ export const agencyPermissions = definePermissions(agencySchema, { viewer: "memb
     },
   };
 });
+
+export const agencyPermissions = makeAgencyPermissions();

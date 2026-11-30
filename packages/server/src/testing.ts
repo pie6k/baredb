@@ -7,8 +7,8 @@ export interface ConnectedClient<S extends AnySchema> {
   readonly connection: Connection;
   /** Drops the connection (the client keeps its local state, like going offline). */
   disconnect(): void;
-  /** Reconnects with the client's last sync id and groups (catch-up instead of a full bootstrap). */
-  reconnect(): Promise<void>;
+  /** Reconnects with the client's last sync id and groups (catch-up), optionally to another engine (a deploy). */
+  reconnect(to?: SyncEngine): Promise<void>;
 }
 
 /**
@@ -35,15 +35,16 @@ export async function connectClient<S extends AnySchema>(
       },
     },
     loader: async (model, field, key) => {
-      const actions = await engine.partial(options.tenantId, options.viewerId, model, field, key);
+      const actions = await current.partial(options.tenantId, options.viewerId, model, field, key);
       db.receive({ syncId: null, actions });
     },
   }) as ClientDb<S>;
   const receive = (packet: SyncPacket) => {
     if (online) db.receive(packet);
   };
+  let current = engine;
   const open = async (resume: boolean) => {
-    connection = await engine.connect({
+    connection = await current.connect({
       tenantId: options.tenantId,
       viewerId: options.viewerId,
       clientId: db.clientId,
@@ -62,7 +63,8 @@ export async function connectClient<S extends AnySchema>(
       online = false;
       connection?.close();
     },
-    async reconnect() {
+    async reconnect(to?: SyncEngine) {
+      if (to) current = to;
       online = true;
       await open(true);
       for (const txs of queued.splice(0)) await connection!.mutate(txs);

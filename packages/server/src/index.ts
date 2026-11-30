@@ -24,3 +24,4 @@ export { schemaDDL } from "./pg/ddl";
 export { createSyncServer, type AuthContext, type AuthRequest, type ClientMessage, type ServerMessage, type SyncServerOptions } from "./http";
 export { MemorySnapshotStore, FsSnapshotStore, type SnapshotChunk, type SnapshotStore } from "./snapshots";
 export type { BootstrapMessage } from "./engine";
+export { migration, reroute, recomputeViewers, runMigrations, type MigrateResult, type Migration, type MigrationContext } from "./migrations";

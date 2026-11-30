@@ -31,7 +31,9 @@ export type LogAction =
       readonly groups: readonly string[];
       readonly oldGroups: readonly string[];
     }
-  | { readonly kind: "groups"; readonly viewerId: string; readonly add: readonly string[]; readonly remove: readonly string[] };
+  | { readonly kind: "groups"; readonly viewerId: string; readonly add: readonly string[]; readonly remove: readonly string[] }
+  /** Bulk change: every connection of the tenant re-fetches the model. Carries no row data. */
+  | { readonly kind: "invalidate"; readonly model: string; readonly groups: readonly string[] };
 
 export interface LogBatch {
   readonly syncId: number;
@@ -60,6 +62,10 @@ export interface EngineOptions {
   readonly batchSize?: number;
   /** Optional bootstrap cache shared by all members of a group. */
   readonly snapshotStore?: SnapshotStore;
+  /** Bulk changes above this many rows (per tenant and model) emit one invalidation instead of per-row actions. */
+  readonly resyncInvalidateThreshold?: number;
+  /** Migrations applied by `migrate()`. */
+  readonly migrations?: readonly import("./migrations").Migration[];
   /** Test hook: observe every packet delivered to every connection. */
   readonly onDeliver?: (connection: Connection, packet: SyncPacket) => void;
 }
@@ -409,6 +415,7 @@ export class Connection {
   }
 
   project(action: LogAction): SyncAction | null {
+    if (action.kind === "invalidate") return { type: "invalidate", model: action.model };
     if (action.kind !== "row") return null;
     const visible = action.groups.filter((g) => this.groups.has(g));
     if (action.op === "upsert" && visible.length) {
@@ -527,8 +534,9 @@ export class SyncEngine {
       const touched = new Map<string, { tenant: string; group: string; syncId: number }>();
       for (const batch of batches) {
         for (const action of batch.actions) {
-          if (action.kind !== "row") continue;
-          for (const group of [...action.groups, ...action.oldGroups]) touched.set(`${batch.tenantId}\u0000${group}`, { tenant: batch.tenantId, group, syncId: batch.syncId });
+          if (action.kind === "groups") continue;
+          const groups = action.kind === "row" ? [...action.groups, ...action.oldGroups] : action.groups;
+          for (const group of groups) touched.set(`${batch.tenantId}\u0000${group}`, { tenant: batch.tenantId, group, syncId: batch.syncId });
         }
       }
       if (touched.size) {
@@ -724,6 +732,10 @@ export class SyncEngine {
           const latest = new Map<string, LogAction>();
           for (const row of log.rows) {
             for (const action of row.actions as LogAction[]) {
+              if (action.kind === "invalidate") {
+                latest.set(`invalidate:${action.model}`, action);
+                continue;
+              }
               if (action.kind !== "row") continue;
               const key = `${action.model}:${action.id}`;
               const first = latest.get(key);
@@ -801,6 +813,67 @@ export class SyncEngine {
   async systemWrite(tenantId: string, ops: readonly Op[]): Promise<void> {
     const result = await this.mutate({ tenantId, viewerId: null, clientId: null }, { clientId: "system", clientTxId: `system-${Date.now()}`, ops }, true);
     if (!result.ok) throw new Error(`${result.rejection.code}: ${result.rejection.message}`);
+  }
+
+  /** Applies pending migrations and re-routes models whose access plan changed (see `migrations.ts`). */
+  async migrate() {
+    const { runMigrations } = await import("./migrations");
+    return runMigrations(this, this.options.migrations ?? []);
+  }
+
+  /**
+   * Announces a bulk change to `model` (backfills, repairs done in SQL): rows get fresh revisions and
+   * groups; below the threshold clients receive per-row actions, above it one invalidation per tenant.
+   */
+  async resync(model: string, options: { tenantId?: string } = {}): Promise<{ rows: number; mode: "rows" | "invalidate" }> {
+    const meta = this.schema.meta[model]!;
+    const threshold = this.options.resyncInvalidateThreshold ?? 10_000;
+    const counts = await this.pool.query(
+      `SELECT tenant_id, count(*)::int AS n FROM ${tableName(model)}${options.tenantId ? " WHERE tenant_id = $1" : ""} GROUP BY tenant_id`,
+      options.tenantId ? [options.tenantId] : [],
+    );
+    let total = 0;
+    let mode: "rows" | "invalidate" = "rows";
+    for (const { tenant_id: tenantId, n } of counts.rows) {
+      total += n;
+      const invalidate = n > threshold;
+      if (invalidate) mode = "invalidate";
+      let after = "";
+      const seenGroups = new Set<string>();
+      for (;;) {
+        const client = await this.pool.connect();
+        try {
+          await client.query("BEGIN");
+          const page = await client.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND id > $2 ORDER BY id LIMIT 1000 FOR UPDATE`, [tenantId, after]);
+          if (page.rows.length === 0) {
+            if (invalidate) await client.query(`INSERT INTO _clientdb_outbox (tenant_id, client_id, client_tx_id, actions) VALUES ($1, NULL, NULL, $2)`, [tenantId, JSON.stringify([{ kind: "invalidate", model, groups: [...seenGroups] }])]);
+            await client.query("COMMIT");
+            break;
+          }
+          const access = new PgAccess(client, this.schema, tenantId, false);
+          const router = new Router(this.permissions, this.plan, access);
+          const actions: LogAction[] = [];
+          for (const record of page.rows) {
+            const row = fromDb(meta, record);
+            const groups = this.plan.routes[model] ? await router.rowGroups(model, row) : [];
+            for (const g of [...groups, ...(record._groups as string[])]) seenGroups.add(g);
+            const [rev] = await access.nextRevs(1);
+            await access.setGroups(model, row.id as string, groups, rev!);
+            if (!invalidate) actions.push({ kind: "row", model, id: row.id as string, rev: rev!, op: "upsert", data: row, groups, oldGroups: record._groups as string[] });
+          }
+          if (actions.length) await client.query(`INSERT INTO _clientdb_outbox (tenant_id, client_id, client_tx_id, actions) VALUES ($1, NULL, NULL, $2)`, [tenantId, JSON.stringify(actions)]);
+          await client.query("COMMIT");
+          after = page.rows[page.rows.length - 1]!.id;
+        } catch (error) {
+          await client.query("ROLLBACK").catch(() => {});
+          throw error;
+        } finally {
+          client.release();
+        }
+      }
+    }
+    this.wake();
+    return { rows: total, mode };
   }
 
   /** Resolves when every committed write has been sequenced and delivered to every connection. */
