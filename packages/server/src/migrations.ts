@@ -94,6 +94,7 @@ export async function runMigrations(engine: SyncEngine, migrations: readonly Mig
     });
     const viewersRecomputed = !!stored && stored.plan.kinds !== plan.kinds;
     for (const model of rerouted) await reroute(engine, model);
+    if (external && rerouted.length) await engine.pool.query(`ANALYZE clientdb_row`);
     if (viewersRecomputed) await recomputeViewers(engine);
     for (const model of resyncModels) await engine.resync(model);
     await lock.query(`INSERT INTO clientdb_schema (id, snapshot, plan) VALUES (1, $1, $2) ON CONFLICT (id) DO UPDATE SET snapshot = EXCLUDED.snapshot, plan = EXCLUDED.plan`, [JSON.stringify(snapshot), JSON.stringify(plan)]);
@@ -124,16 +125,26 @@ export async function reroute(engine: SyncEngine, model: string, batchSize = 500
       for (const [tenantId, records] of byTenant) {
         const access = new PgAccess(client, engine.schema, tenantId, false, engine.tables);
         const router = new Router(engine.permissions, engine.plan, access);
-        const actions: LogAction[] = [];
+        const changes: { record: (typeof records)[number]; groups: string[] }[] = [];
         for (const record of records) {
           const groups = engine.plan.routes[model] ? await router.rowGroups(model, record.row) : [];
           const old = record.groups;
           // Rows without metadata (adopted from existing tables) always get it written.
           if (record.rev > 0 && groups.length === old.length && groups.every((g, i) => g === old[i])) continue;
-          const [rev] = await access.nextRevs(1);
-          await access.setGroups(model, record.id, groups, rev!, record.row);
-          actions.push({ kind: "row", model, id: record.id, rev: rev!, op: "upsert", data: record.row, groups, oldGroups: old });
+          changes.push({ record, groups });
         }
+        const revs = await access.nextRevs(changes.length);
+        await engine.tables.setMetaMany(client, tenantId, model, changes.map(({ record, groups }, i) => ({ id: record.id, row: record.row, rev: revs[i]!, groups })));
+        const actions: LogAction[] = changes.map(({ record, groups }, i) => ({
+          kind: "row",
+          model,
+          id: record.id,
+          rev: revs[i]!,
+          op: "upsert",
+          data: record.row,
+          groups,
+          oldGroups: record.groups,
+        }));
         changed += actions.length;
         await emit(client, engine, tenantId, actions);
       }

@@ -17,12 +17,18 @@ importers:
       '@clientdb/mobx':
         specifier: workspace:*
         version: link:packages/mobx
+      '@clientdb/prisma':
+        specifier: workspace:*
+        version: link:packages/prisma
       '@clientdb/schema':
         specifier: workspace:*
         version: link:packages/schema
       '@clientdb/server':
         specifier: workspace:*
         version: link:packages/server
+      '@prisma/adapter-pg':
+        specifier: ^7.10.1
+        version: 7.10.1
       '@types/node':
         specifier: ^26.6.11
         version: 26.6.11

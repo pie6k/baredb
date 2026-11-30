@@ -25,5 +25,6 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @clientdb/prisma generate
       - run: pnpm typecheck
       - run: pnpm test

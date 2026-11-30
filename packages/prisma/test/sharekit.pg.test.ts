@@ -1,0 +1,234 @@
+import { execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import pg from "pg";
+import { PrismaPg } from "@prisma/adapter-pg";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { prismaExecutor, prismaTables } from "@clientdb/prisma";
+import { connectClient, createEngine, type ConnectedClient, type SyncEngine } from "@clientdb/server";
+import { datamodel } from "./sharekit/generated/clientdb";
+import { PrismaClient } from "./sharekit/generated/prisma/client";
+import { sharekitPermissions, sharekitSchema, type SharekitSchema } from "./sharekit/sharekit";
+
+const PG_URL = process.env.CLIENTDB_TEST_PG;
+const describePg = PG_URL ? describe : describe.skip;
+const run = promisify(execFile);
+const SHAREKIT = fileURLToPath(new URL("./sharekit/", import.meta.url));
+const PRISMA_BIN = fileURLToPath(new URL("../node_modules/.bin/prisma", import.meta.url));
+
+async function prismaCli(args: string[], url: string): Promise<{ code: number; stdout: string }> {
+  try {
+    const { stdout } = await run(PRISMA_BIN, args, { cwd: SHAREKIT, env: { ...process.env, PRISMA_HIDE_UPDATE_MESSAGE: "1", SHAREKIT_DATABASE_URL: url } });
+    return { code: 0, stdout };
+  } catch (error) {
+    const e = error as { code?: number; stdout?: string; stderr?: string };
+    if (typeof e.code === "number") return { code: e.code, stdout: `${e.stdout}${e.stderr}` };
+    throw error;
+  }
+}
+
+type Client = ConnectedClient<SharekitSchema>;
+const GiB = 2 ** 30;
+
+describePg("ShareKit on Prisma-managed tables", () => {
+  const name = `clientdb_sk_${Math.random().toString(36).slice(2, 10)}`;
+  const url = (() => {
+    const u = new URL(PG_URL ?? "postgres://x@localhost/x");
+    u.pathname = `/${name}`;
+    return u.toString();
+  })();
+  let prisma: InstanceType<typeof PrismaClient>;
+  let pool: pg.Pool;
+  let engine: SyncEngine;
+  const clients: Client[] = [];
+  let alice: Client, bob: Client, carol: Client;
+  const ids = { alice: "user_alice", bob: "user_bob", carol: "user_carol" } as const;
+  let team1: string, team2: string, bobMember: string, aliceMember: string, link: string, upload: string, invite: string;
+
+  const connect = async (viewerId: string) => {
+    const client = await connectClient(engine, { schema: sharekitSchema, tenantId: "default", viewerId });
+    clients.push(client);
+    return client;
+  };
+  /** An app write the way ShareKit's tRPC routers do it, with the sync log committed in the same transaction. */
+  const appWrite = async (write: (tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0]) => Promise<{ model: string; id: string }[]>) => {
+    await prisma.$transaction(async (tx) => {
+      const changes = await write(tx);
+      await engine.track(prismaExecutor(tx), changes);
+    });
+    await engine.idle();
+  };
+
+  beforeAll(async () => {
+    const admin = new pg.Client({ connectionString: PG_URL });
+    await admin.connect();
+    await admin.query(`CREATE DATABASE ${name}`);
+    await admin.end();
+    // The database is created by Prisma's own migration SQL, engine tables included.
+    const ddl = await prismaCli(["migrate", "diff", "--from-empty", "--to-schema", "schema.prisma", "--script"], url);
+    expect(ddl.code).toBe(0);
+    pool = new pg.Pool({ connectionString: url, max: 8 });
+    await pool.query(ddl.stdout);
+    prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: url }) });
+
+    // Data that exists before clientdb is added to the app.
+    for (const [key, id] of Object.entries(ids)) await prisma.user.create({ data: { id, name: key, email: `${key}@example.com` } });
+    team1 = (await prisma.team.create({ data: { slug: "acme", name: "Acme" } })).id;
+    team2 = (await prisma.team.create({ data: { slug: "globex", name: "Globex" } })).id;
+    aliceMember = (await prisma.teamMember.create({ data: { teamId: team1, userId: ids.alice, role: "OWNER" } })).id;
+    bobMember = (await prisma.teamMember.create({ data: { teamId: team1, userId: ids.bob } })).id;
+    await prisma.teamMember.create({ data: { teamId: team2, userId: ids.carol, role: "OWNER" } });
+    await prisma.teamSlugRedirect.create({ data: { slug: "acme-old", teamId: team1 } });
+    invite = (await prisma.teamInvite.create({ data: { teamId: team1, email: "dan@example.com", tokenHash: "secret-hash", expiresAt: new Date(Date.now() + 86_400_000), invitedByUserId: ids.alice } })).id;
+    link = (await prisma.uploadLink.create({ data: { teamId: team1, slug: "inbox", title: "Inbox", allowedMimeTypes: ["application/pdf"], maxFileSizeBytes: BigInt(6 * GiB), createdByUserId: ids.alice } })).id;
+    upload = (
+      await prisma.upload.create({
+        data: {
+          teamId: team1,
+          linkId: link,
+          uploaderEmail: "client@example.com",
+          status: "COMPLETE",
+          totalBytes: BigInt(5.5 * GiB),
+          fileCount: 1,
+          uploadTokenHash: "upload-secret",
+          ipHash: "ip-secret",
+          files: { create: [{ teamId: team1, objectKey: "k/1", filename: "big.mov", mimeType: "video/quicktime", sizeBytes: BigInt(5.5 * GiB), status: "COMPLETE" }] },
+        },
+      })
+    ).id;
+    await prisma.upload.create({ data: { teamId: team2, uploadTokenHash: "other", status: "PENDING" } });
+    await prisma.notificationSettings.create({ data: { userId: ids.alice } });
+
+    engine = createEngine({ schema: sharekitSchema, permissions: sharekitPermissions, pool, tables: prismaTables(datamodel, sharekitSchema) });
+    await engine.migrate();
+    await engine.start();
+  }, 60_000);
+
+  afterAll(async () => {
+    for (const c of clients) c.disconnect();
+    await engine?.stop();
+    await prisma?.$disconnect();
+    await pool?.end();
+    const admin = new pg.Client({ connectionString: PG_URL });
+    await admin.connect();
+    await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+    await admin.end();
+  });
+
+  it("adopts existing rows and syncs them with permissions, native types and without omitted secrets", async () => {
+    alice = await connect(ids.alice);
+    carol = await connect(ids.carol);
+    expect(alice.db.team.all.map((t) => t.name)).toEqual(["Acme"]);
+    expect(alice.db.user.all.map((u) => u.name).sort()).toEqual(["alice", "bob"]);
+    expect(carol.db.team.all.map((t) => t.name)).toEqual(["Globex"]);
+    expect(carol.db.upload.all.map((u) => u.status)).toEqual(["PENDING"]);
+
+    const l = alice.db.uploadLink.get(link)!;
+    expect(l.allowedMimeTypes).toEqual(["application/pdf"]);
+    expect(l.maxFileSizeBytes).toBe(6 * GiB);
+    expect(typeof l.createdAt).toBe("number");
+    const u = alice.db.upload.get(upload)!;
+    expect(u.totalBytes).toBe(5.5 * GiB);
+    expect(u.files.all.map((f) => f.sizeBytes)).toEqual([5.5 * GiB]);
+    expect("uploadTokenHash" in u && u.uploadTokenHash).toBeFalsy();
+    const inv = alice.db.teamInvite.get(invite)!;
+    expect(inv.email).toBe("dan@example.com");
+    expect((inv as unknown as Record<string, unknown>).tokenHash).toBeUndefined();
+    expect(alice.db.notificationSettings.get(ids.alice)!.submissionEmailCadence).toBe("IMMEDIATE");
+    expect(alice.db.teamSlugRedirect.get("acme-old")!.teamId).toBe(team1);
+
+    bob = await connect(ids.bob);
+    expect(bob.db.teamInvite.all).toEqual([]);
+    expect(bob.db.notificationSettings.all).toEqual([]);
+    expect(bob.db.upload.all.map((x) => x.id)).toEqual([upload]);
+  });
+
+  it("writes client transactions into Prisma's tables", async () => {
+    const before = (await prisma.team.findUniqueOrThrow({ where: { id: team1 } })).updatedAt.getTime();
+    await alice.db.team.get(team1)!.update({ name: "Acme Inc" }).confirmed;
+    const team = await prisma.team.findUniqueOrThrow({ where: { id: team1 } });
+    expect(team.name).toBe("Acme Inc");
+    expect(team.updatedAt.getTime()).toBeGreaterThan(before);
+
+    const created = alice.db.uploadLink.create({ teamId: team1, slug: "big", title: "Big files", allowedMimeTypes: ["video/mp4"], maxFileSizeBytes: 5 * GiB });
+    await engine.idle();
+    const row = await prisma.uploadLink.findUniqueOrThrow({ where: { id: created.id } });
+    expect(row).toMatchObject({ slug: "big", allowedMimeTypes: ["video/mp4"], maxFileSizeBytes: BigInt(5 * GiB), requireEmail: false, createdByUserId: null });
+    expect(row.createdAt).toBeInstanceOf(Date);
+    await vi_waitFor(() => bob.db.uploadLink.get(created.id)?.title === "Big files");
+
+    // Composite primary key: the id is derived from the key fields on both sides.
+    const sub = alice.db.uploadLinkSubscriber.create({ linkId: link, memberId: aliceMember });
+    expect(sub.id).toBe(`${link}|${aliceMember}`);
+    await engine.idle();
+    expect(await prisma.uploadLinkSubscriber.findUnique({ where: { linkId_memberId: { linkId: link, memberId: aliceMember } } })).not.toBeNull();
+    await vi_waitFor(() => bob.db.uploadLinkSubscriber.get(sub.id) !== undefined);
+    await alice.db.notificationSettings.get(ids.alice)!.update({ submissionEmailCadence: "OFF" }).confirmed;
+    expect((await prisma.notificationSettings.findUniqueOrThrow({ where: { userId: ids.alice } })).submissionEmailCadence).toBe("OFF");
+
+    // Permission rules still apply: members cannot change roles.
+    const denied = bob.db.teamMember.get(bobMember)!.update({ role: "OWNER" });
+    await expect(denied.confirmed).rejects.toThrow(/Not allowed|Forbidden/);
+    expect((await prisma.teamMember.findUniqueOrThrow({ where: { id: bobMember } })).role).toBe("MEMBER");
+  });
+
+  it("syncs writes the app makes with Prisma Client (engine.track in the same transaction)", async () => {
+    let fresh = "";
+    await appWrite(async (tx) => {
+      const u = await tx.upload.create({
+        data: { teamId: team1, linkId: link, uploadTokenHash: "t2", files: { create: [{ teamId: team1, objectKey: "k/2", filename: "a.pdf", mimeType: "application/pdf", sizeBytes: 10n }] } },
+        include: { files: true },
+      });
+      fresh = u.id;
+      return [{ model: "upload", id: u.id }, ...u.files.map((f) => ({ model: "uploadFile", id: f.id }))];
+    });
+    await vi_waitFor(() => alice.db.upload.get(fresh)?.files.all.length === 1 && bob.db.upload.get(fresh) !== undefined);
+
+    // Promotion through Prisma: bob now sees the admin-only invites.
+    await appWrite(async (tx) => {
+      await tx.teamMember.update({ where: { id: bobMember }, data: { role: "ADMIN" } });
+      return [{ model: "teamMember", id: bobMember }];
+    });
+    await vi_waitFor(() => bob.db.teamInvite.get(invite) !== undefined);
+
+    // Deleting a link: Postgres sets Upload.linkId to NULL (onDelete: SetNull) and cascades subscribers.
+    await appWrite(async (tx) => {
+      await tx.uploadLink.delete({ where: { id: link } });
+      return [{ model: "uploadLink", id: link }];
+    });
+    await vi_waitFor(() => alice.db.uploadLink.get(link) === undefined && alice.db.upload.get(upload)?.linkId === null && alice.db.uploadLinkSubscriber.all.length === 0);
+
+    // Deleting an upload: Postgres cascades its files; clients drop both.
+    const fileIds = alice.db.upload.get(fresh)!.files.all.map((f) => f.id);
+    await appWrite(async (tx) => {
+      await tx.upload.delete({ where: { id: fresh } });
+      return [{ model: "upload", id: fresh }];
+    });
+    await vi_waitFor(() => alice.db.upload.get(fresh) === undefined && fileIds.every((id) => alice.db.uploadFile.get(id) === undefined));
+
+    // Removing bob from the team revokes everything team-scoped.
+    await appWrite(async (tx) => {
+      await tx.teamMember.delete({ where: { id: bobMember } });
+      return [{ model: "teamMember", id: bobMember }];
+    });
+    await vi_waitFor(() => bob.db.team.all.length === 0 && bob.db.upload.all.length === 0 && bob.db.uploadFile.all.length === 0);
+    expect(bob.db.user.all.map((u) => u.id)).toEqual([ids.bob]);
+    expect(alice.db.user.all.map((u) => u.id)).toEqual([ids.alice]);
+  });
+
+  it("leaves the database exactly as schema.prisma describes it (no drift) and re-runs migrate as a no-op", async () => {
+    const drift = await prismaCli(["migrate", "diff", "--from-config-datasource", "--to-schema", "schema.prisma", "--exit-code", "--config", "prisma.config.ts"], url);
+    expect(drift.stdout).toContain("No difference detected");
+    expect(drift.code).toBe(0);
+    const again = await engine.migrate();
+    expect(again.rerouted).toEqual([]);
+  });
+});
+
+async function vi_waitFor(check: () => boolean, timeout = 5000) {
+  const start = Date.now();
+  while (!check()) {
+    if (Date.now() - start > timeout) throw new Error("condition not met in time");
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}

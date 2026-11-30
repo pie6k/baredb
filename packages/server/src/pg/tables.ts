@@ -23,6 +23,13 @@ export interface PagedRecord extends StoredRecord {
  * tables with inline metadata columns; `ExternalTables` maps models onto existing (e.g. Prisma-managed)
  * tables and keeps metadata in a side table, never altering the mapped tables.
  */
+export interface MetaItem {
+  readonly id: string;
+  readonly row: RowObject;
+  readonly rev: number;
+  readonly groups: readonly string[];
+}
+
 export interface Tables {
   readonly kind: "native" | "external";
   /** Creates (native) or verifies (external) what the engine needs. */
@@ -34,6 +41,8 @@ export interface Tables {
   update(q: Queryable, tenantId: string, model: string, id: string, patch: RowObject, rev: number, after: RowObject): Promise<void>;
   /** Stores routing metadata (and, for external tables, the last synced row snapshot). */
   setMeta(q: Queryable, tenantId: string, model: string, id: string, row: RowObject, rev: number, groups: string[]): Promise<void>;
+  /** `setMeta` for many rows in one statement (re-routing, adoption). */
+  setMetaMany(q: Queryable, tenantId: string, model: string, items: readonly MetaItem[]): Promise<void>;
   delete(q: Queryable, tenantId: string, model: string, id: string): Promise<void>;
   /** Drops metadata of a row deleted outside the engine (external tables). */
   forget(q: Queryable, tenantId: string, model: string, id: string): Promise<void>;
@@ -115,6 +124,15 @@ export class NativeTables implements Tables {
 
   async setMeta(q: Queryable, tenantId: string, model: string, id: string, _row: RowObject, rev: number, groups: string[]) {
     await q.query(`UPDATE ${tableName(model)} SET _groups = $3, _rev = $4 WHERE tenant_id = $1 AND id = $2`, [tenantId, id, groups, rev]);
+  }
+
+  async setMetaMany(q: Queryable, tenantId: string, model: string, items: readonly MetaItem[]) {
+    if (items.length === 0) return;
+    await q.query(
+      `UPDATE ${tableName(model)} AS t SET _groups = v.groups, _rev = v.rev FROM jsonb_to_recordset($2::jsonb) AS v(id text, rev bigint, groups text[])
+       WHERE t.tenant_id = $1 AND t.id = v.id`,
+      [tenantId, JSON.stringify(items.map((i) => ({ id: i.id, rev: i.rev, groups: i.groups })))],
+    );
   }
 
   async delete(q: Queryable, tenantId: string, model: string, id: string) {
@@ -243,11 +261,14 @@ export class ExternalTables implements Tables {
     return m.key.map((k, i) => `${this.col(model, k, alias)} = $${params.push(parts[i])}${this.cast(model, k)}`).join(" AND ");
   }
 
-  /** Join of the side table `r` to the data table `t` on the key. */
+  /** Join of the side table `r` to the data table `t` on the key, index-usable from either side. */
   private metaJoin(model: string) {
     const m = this.model(model);
-    if (m.key.length === 1) return `${this.col(model, m.key[0]!)} = r.id${this.cast(model, m.key[0]!)}`;
-    return m.key.map((k, i) => `${this.col(model, k)} = split_part(r.id, '|', ${i + 1})${this.cast(model, k)}`).join(" AND ");
+    const toData =
+      m.key.length === 1
+        ? `${this.col(model, m.key[0]!)} = r.id${this.cast(model, m.key[0]!)}`
+        : m.key.map((k, i) => `${this.col(model, k)} = split_part(r.id, '|', ${i + 1})${this.cast(model, k)}`).join(" AND ");
+    return `r.id = ${this.idExpr(model)} AND ${toData}`;
   }
 
   private selectList(model: string) {
@@ -305,11 +326,11 @@ export class ExternalTables implements Tables {
   }
 
   async get(q: Queryable, tenantId: string, model: string, id: string, lock: "share" | "update" | null) {
-    const params: unknown[] = [tenantId, model];
+    const params: unknown[] = [tenantId, model, id];
     const where = this.keyWhere(model, id, params);
     const result = await q.query(
       `SELECT ${this.selectList(model)}, r.rev::text AS _rev, r.groups AS _groups FROM ${quote(this.model(model).table)} t
-       LEFT JOIN ${META} r ON r.tenant_id = $1 AND r.model = $2 AND ${this.metaJoin(model)}
+       LEFT JOIN ${META} r ON r.tenant_id = $1 AND r.model = $2 AND r.id = $3
        WHERE ${where}${lock === "share" ? " FOR SHARE OF t" : lock === "update" ? " FOR UPDATE OF t" : ""}`,
       params,
     );
@@ -356,6 +377,16 @@ export class ExternalTables implements Tables {
 
   async setMeta(q: Queryable, tenantId: string, model: string, id: string, row: RowObject, rev: number, groups: string[]) {
     await this.putMeta(q, tenantId, model, id, row, rev, groups);
+  }
+
+  async setMetaMany(q: Queryable, tenantId: string, model: string, items: readonly MetaItem[]) {
+    if (items.length === 0) return;
+    await q.query(
+      `INSERT INTO ${META} (tenant_id, model, id, rev, groups, data)
+       SELECT $1, $2, v.id, v.rev, v.groups, v.data FROM jsonb_to_recordset($3::jsonb) AS v(id text, rev bigint, groups text[], data jsonb)
+       ON CONFLICT (tenant_id, model, id) DO UPDATE SET rev = EXCLUDED.rev, groups = EXCLUDED.groups, data = EXCLUDED.data`,
+      [tenantId, model, JSON.stringify(items.map((i) => ({ id: i.id, rev: i.rev, groups: i.groups, data: i.row })))],
+    );
   }
 
   async delete(q: Queryable, tenantId: string, model: string, id: string) {
