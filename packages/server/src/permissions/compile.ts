@@ -8,6 +8,7 @@ import type { Expr, PathRef, Permissions, Value } from "./ir";
 export type AnchorStep = { readonly t: "fwd"; readonly rel: string } | { readonly t: "inv"; readonly inverse: string; readonly guard: Expr | null };
 
 export type GroupAnchor =
+  | { readonly t: "explicit"; readonly name: string }
   | { readonly t: "public" }
   | { readonly t: "authenticated" }
   | { readonly t: "viewer" }
@@ -35,8 +36,10 @@ export interface Route {
   /** Row-relative predicate without viewer references. */
   readonly guard: Expr | null;
   readonly steps: readonly AnchorStep[];
-  /** For `user` kinds: the field at the end of `steps` holding the member id. */
+  /** For `user` and anchored `explicit` kinds: the field at the end of `steps` holding the anchor value. */
   readonly userField: string | null;
+  /** Deny route: matching viewers must not see the row even if an allow route matches. */
+  readonly deny?: boolean;
 }
 
 /** When `model.fields` change (or a row is inserted/deleted), walk `reverse` to find affected rows. */
@@ -108,6 +111,8 @@ export function describe(expr: Expr | null): string {
       return `∃${[...expr.rels, expr.inverse].join(".")}(${describe(expr.where)})`;
     case "canRead":
       return `canRead(${expr.rels.join(".")})`;
+    case "explicit":
+      return `group(${expr.name}${expr.ref ? `@${[...expr.ref.rels, expr.ref.field].join(".")}` : ""})`;
   }
 }
 
@@ -123,6 +128,8 @@ function hasViewer(expr: Expr): boolean {
       return hasViewer(expr.item);
     case "some":
       return hasViewer(expr.where);
+    case "explicit":
+      return true;
     default:
       return false;
   }
@@ -218,7 +225,9 @@ class Compiler {
       }
       case "some": {
         if (negated) {
-          if (hasViewer(expr.where)) throw new AccessCompileError(`Negated membership (${describe(expr)}) is not supported yet (deny groups are planned)`);
+          if (hasViewer(expr.where) && this.dnf(expr.where, false, []).length !== 1) {
+            throw new AccessCompileError(`Negated membership (${describe(expr)}) must have a single condition per membership row`);
+          }
           return [[{ expr: { t: "not", item: expr }, names }]];
         }
         if (!hasViewer(expr.where)) return [[{ expr, names }]];
@@ -229,6 +238,9 @@ class Compiler {
       }
       case "canRead":
         throw new AccessCompileError("canRead must be expanded before DNF");
+      case "explicit":
+        if (negated) throw new AccessCompileError(`Negated explicit groups (${describe(expr)}) are not supported`);
+        return [[{ expr, names }]];
     }
   }
 
@@ -253,9 +265,10 @@ class Compiler {
     model: string,
     atoms: readonly Atom[],
     where: string,
-  ): { steps: AnchorStep[]; terminal: Terminal; guard: Expr[]; viewerFilter: Expr[]; names: readonly string[] } {
+  ): { steps: AnchorStep[]; terminal: Terminal; guard: Expr[]; viewerFilter: Expr[]; names: readonly string[]; denies: Atom[] } {
     const guard: Expr[] = [];
     const viewerFilter: Expr[] = [];
+    const denies: Atom[] = [];
     let anchor: { steps: AnchorStep[]; terminal: Terminal; names: readonly string[] } | null = null;
     const setAnchor = (value: { steps: AnchorStep[]; terminal: Terminal; names: readonly string[] }) => {
       if (anchor) throw new AccessCompileError(`${where}: a branch combines two viewer access paths (${describe(atomsToExpr(atoms))}); split it or use an explicit group`);
@@ -270,6 +283,15 @@ class Compiler {
       }
       if (!hasViewer(expr)) {
         guard.push(expr);
+        continue;
+      }
+      if (expr.t === "not" && expr.item.t === "some") {
+        denies.push({ expr: expr.item, names: atom.names });
+        continue;
+      }
+      if (expr.t === "explicit") {
+        const steps = (expr.ref?.rels ?? []).map((rel): AnchorStep => ({ t: "fwd", rel }));
+        setAnchor({ steps, terminal: { t: "explicit", name: expr.name, field: expr.ref?.field ?? null }, names: [expr.name] });
         continue;
       }
       if (expr.t === "cmp") {
@@ -326,9 +348,9 @@ class Compiler {
 
     const resolved = anchor as { steps: AnchorStep[]; terminal: Terminal; names: readonly string[] } | null;
     if (!resolved) {
-      return { steps: [], terminal: viewerFilter.length ? { t: "viewer" } : { t: "authenticated" }, guard, viewerFilter, names: atoms.flatMap((a) => a.names) };
+      return { steps: [], terminal: viewerFilter.length ? { t: "viewer" } : { t: "authenticated" }, guard, viewerFilter, names: atoms.flatMap((a) => a.names), denies };
     }
-    return { ...resolved, guard, viewerFilter };
+    return { ...resolved, guard, viewerFilter, denies };
   }
 
   compileModel(model: string) {
@@ -337,26 +359,51 @@ class Compiler {
     const expanded = this.expand(rule, model, [], new Set(), 0);
     const conjuncts = this.dnf(expanded, false, []);
     const routes: Route[] = [];
+    let denySignature: string | null = null;
     for (const atoms of conjuncts) {
       const c = this.classify(model, atoms, `read rule of "${model}"`);
+      const signature = JSON.stringify(c.denies.map((d) => d.expr).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
+      if (denySignature !== null && signature !== denySignature) {
+        throw new AccessCompileError(`read rule of "${model}": a negated membership must apply to the whole rule (every branch), e.g. and(not(…), or(…))`);
+      }
+      if (denySignature === null) {
+        denySignature = signature;
+        for (const deny of c.denies) {
+          const d = this.classify(model, [deny], `deny in read rule of "${model}"`);
+          if (d.terminal.t !== "members" && d.terminal.t !== "user") throw new AccessCompileError(`read rule of "${model}": deny must be a membership (${describe(deny.expr)})`);
+          // Denies are tagged per denied user, reached through the membership rows themselves, so adding or
+          // removing such a row re-routes this row (a move-out/move-in) instead of changing anyone's groups.
+          const steps: AnchorStep[] = d.terminal.t === "members" ? [...d.steps, { t: "inv", inverse: d.terminal.inverse, guard: d.terminal.filter }] : d.steps;
+          const userField = d.terminal.t === "members" ? d.terminal.viewerField : d.terminal.field;
+          const denyViewerFilter = d.viewerFilter.length ? and(d.viewerFilter) : null;
+          const structure = `user${denyViewerFilter ? `[${describe(denyViewerFilter)}]` : ""}`;
+          const kind = this.registerKind({ id: structure, anchor: { t: "user" }, viewerFilter: denyViewerFilter }, structure);
+          const route: Route = { kind, guard: d.guard.length ? and(d.guard) : null, steps, userField, deny: true };
+          routes.push(route);
+          this.collectRouteWatches(model, route);
+        }
+      }
       const viewerFilter = c.viewerFilter.length ? and(c.viewerFilter) : null;
-      const anchor: GroupAnchor = c.terminal.t === "user" ? { t: "user" } : c.terminal;
+      const anchor: GroupAnchor = c.terminal.t === "user" ? { t: "user" } : c.terminal.t === "explicit" ? { t: "explicit", name: c.terminal.name } : c.terminal;
       const structure = `${anchorDescription(anchor)}${viewerFilter ? `[${describe(viewerFilter)}]` : ""}`;
       const name = c.names.length ? c.names[c.names.length - 1]! : structure;
       const kind = this.registerKind({ id: name, anchor, viewerFilter }, structure);
-      if (anchor.t === "members") {
-        const source = this.membership.get(anchor.source + "." + anchor.viewerField) ?? { model: anchor.source, viewerField: anchor.viewerField, fields: new Set<string>() };
-        const fields = source.fields as Set<string>;
-        fields.add(anchor.viewerField);
-        fields.add(anchor.fk);
-        if (anchor.filter) collectFields(anchor.filter, fields);
-        this.membership.set(anchor.source + "." + anchor.viewerField, source);
-      }
-      const route: Route = { kind, guard: c.guard.length ? and(c.guard) : null, steps: c.steps, userField: c.terminal.t === "user" ? c.terminal.field : null };
+      if (anchor.t === "members") this.addMembershipSource(anchor);
+      const userField = c.terminal.t === "user" ? c.terminal.field : c.terminal.t === "explicit" ? c.terminal.field : null;
+      const route: Route = { kind, guard: c.guard.length ? and(c.guard) : null, steps: c.steps, userField };
       routes.push(route);
       this.collectRouteWatches(model, route);
     }
     this.routes[model] = dedupeRoutes(routes);
+  }
+
+  private addMembershipSource(anchor: Extract<GroupAnchor, { t: "members" }>) {
+    const source = this.membership.get(anchor.source + "." + anchor.viewerField) ?? { model: anchor.source, viewerField: anchor.viewerField, fields: new Set<string>() };
+    const fields = source.fields as Set<string>;
+    fields.add(anchor.viewerField);
+    fields.add(anchor.fk);
+    if (anchor.filter) collectFields(anchor.filter, fields);
+    this.membership.set(anchor.source + "." + anchor.viewerField, source);
   }
 
   private watch(target: string, model: string, fields: Iterable<string>, reverse: readonly ReverseStep[]) {
@@ -427,7 +474,7 @@ class Compiler {
   }
 }
 
-type Terminal = { t: "user"; field: string } | { t: "public" } | { t: "authenticated" } | { t: "viewer" } | Extract<GroupAnchor, { t: "members" }>;
+type Terminal = { t: "user"; field: string } | { t: "explicit"; name: string; field: string | null } | { t: "public" } | { t: "authenticated" } | { t: "viewer" } | Extract<GroupAnchor, { t: "members" }>;
 
 function namedWrap(atom: Atom): Expr {
   return atom.names.reduceRight<Expr>((item, name) => ({ t: "named", name, item }), atom.expr);
@@ -438,6 +485,7 @@ function atomsToExpr(atoms: readonly Atom[]): Expr {
 }
 
 function anchorDescription(anchor: GroupAnchor): string {
+  if (anchor.t === "explicit") return `explicit:${anchor.name}`;
   if (anchor.t !== "members") return anchor.t;
   return `${anchor.anchorModel}.${anchor.inverse}${anchor.filter ? `{${describe(anchor.filter)}}` : ""}`;
 }
@@ -456,7 +504,7 @@ function guardAtoms(guard: Expr | null): Set<string> {
 
 /** Drops duplicate routes and routes whose guard is a superset of another route to the same anchor. */
 function dedupeRoutes(routes: Route[]): Route[] {
-  const keyed = routes.map((route) => ({ route, anchor: JSON.stringify([route.kind, route.steps, route.userField]), atoms: guardAtoms(route.guard) }));
+  const keyed = routes.map((route) => ({ route, anchor: JSON.stringify([route.kind, route.steps, route.userField, !!route.deny]), atoms: guardAtoms(route.guard) }));
   return keyed
     .filter((a, i) =>
       !keyed.some((b, j) => {
@@ -501,7 +549,7 @@ export function compileAccess(permissions: Permissions<any>): AccessPlan {
         for (const route of list) {
           const path = stepsDescription(route.steps);
           const anchor = route.userField ? `${path ? path + "." : ""}${route.userField}` : path || (kinds.get(route.kind)!.anchor.t === "members" ? "id" : "*");
-          lines.push(`  ${model}  →  ${route.kind}(${anchor})${route.guard ? `  if ${describe(route.guard)}` : ""}`);
+          lines.push(`  ${model}  ${route.deny ? "⊘" : "→"}  ${route.kind}(${anchor})${route.guard ? `  if ${describe(route.guard)}` : ""}${route.deny ? "  (deny)" : ""}`);
         }
       }
       lines.push("", "membership sources");

@@ -40,8 +40,8 @@ describe("access compiler", () => {
     ).toThrow(/two viewer access paths/);
     // Inequality with the viewer.
     expect(() => build(({ viewer }) => ({ issue: { read: (i) => i.assigneeId.isNot(viewer.id) } }))).toThrow(AccessCompileError);
-    // Negated membership.
-    expect(() => build(({ viewer, not }) => ({ issue: { read: (i) => not(i.team.members.some((m) => m.userId.is(viewer.id))) } }))).toThrow(/Negated membership/);
+    // A deny (negated membership) that applies to only some branches.
+    expect(() => build(({ viewer, not, or }) => ({ issue: { read: (i) => or(i.assigneeId.is(viewer.id), not(i.team.members.some((m) => m.userId.is(viewer.id)))) } }))).toThrow(/whole rule/);
     // Same name for different access paths.
     expect(() =>
       build(({ viewer, named, or }) => ({

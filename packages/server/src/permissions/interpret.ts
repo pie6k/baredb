@@ -117,6 +117,17 @@ export class RuleInterpreter {
         }
         return false;
       }
+      case "explicit": {
+        if (viewer.id === null) return false;
+        let anchor = "*";
+        if (expr.ref) {
+          const resolved = await this.resolve(expr.ref, viewer, ctx);
+          if (!resolved.ok || resolved.value == null) return false;
+          anchor = String(resolved.value);
+        }
+        const members = await this.permissions.groups[expr.name]!.members(viewer.id, this.db);
+        return members.includes(anchor);
+      }
       case "canRead": {
         if (ctx.depth > 16) throw new Error("canRead() recursion too deep");
         const target = await this.walk(ctx.model, ctx.row, expr.rels);

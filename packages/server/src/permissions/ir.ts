@@ -26,7 +26,9 @@ export type Expr =
   /** The read rule of the model reached by `rels`, optionally without some named branches. */
   | { readonly t: "canRead"; readonly rels: readonly string[]; readonly except: readonly string[] }
   /** Names a branch so its group kind is stable and it can be excluded via `canRead({ except })`. */
-  | { readonly t: "named"; readonly name: string; readonly item: Expr };
+  | { readonly t: "named"; readonly name: string; readonly item: Expr }
+  /** Membership in an explicitly defined group (escape hatch), anchored at `ref` (or global when null). */
+  | { readonly t: "explicit"; readonly name: string; readonly ref: PathRef | null };
 
 const EXPR = Symbol.for("clientdb.expr");
 
@@ -168,6 +170,16 @@ export interface ValidateInput {
   readonly db: { find(model: string, field: string, value: unknown): Promise<Record<string, unknown>[]> };
 }
 
+/**
+ * An explicitly defined group (escape hatch for rules outside the routable fragment). `members` returns
+ * the anchor ids the viewer belongs to (`"*"` for a global group); `affects` maps writes to the viewers
+ * whose membership must be recomputed (`"*"` = every viewer of the tenant).
+ */
+export interface ExplicitGroup {
+  members(viewerId: string, db: import("./interpret").DataAccess): Promise<readonly string[]> | readonly string[];
+  readonly affects?: Readonly<Record<string, (row: Record<string, unknown>) => string | readonly string[] | null | "*">>;
+}
+
 export interface PermissionHelpers<S extends AnySchema, V extends string> {
   readonly viewer: Viewer<S, V>;
   and(...items: (ExprNode | boolean)[]): ExprNode;
@@ -177,6 +189,8 @@ export interface PermissionHelpers<S extends AnySchema, V extends string> {
   readonly public: ExprNode;
   /** Names a branch: stable group-kind name, excludable with `canRead({ except })`. */
   named(name: string, item: ExprNode | boolean): ExprNode;
+  /** Membership in an explicit group (see `groups` option), anchored at a field of the row or global. */
+  group(name: string, anchor?: FieldRef<string> | FieldRef<string | null>): ExprNode;
 }
 
 export type PermissionsInput<S extends AnySchema> = { readonly [N in ModelNames<S>]?: ModelPermissions<S, N> };
@@ -185,6 +199,7 @@ export interface Permissions<S extends AnySchema = AnySchema> {
   readonly schema: S;
   readonly viewerModel: string;
   readonly read: Readonly<Record<string, Expr>>;
+  readonly groups: Readonly<Record<string, ExplicitGroup>>;
   validator(model: string): ModelPermissions<AnySchema, string>["validate"] | undefined;
   rule(model: string, kind: "create" | "update" | "delete" | "archive"): Expr | null;
   fieldRule(model: string, field: string): Expr | null | "forbidden";
@@ -193,7 +208,7 @@ export interface Permissions<S extends AnySchema = AnySchema> {
 
 export function definePermissions<S extends AnySchema, const V extends ModelNames<S>>(
   schema: S,
-  options: { readonly viewer: V },
+  options: { readonly viewer: V; readonly groups?: Readonly<Record<string, ExplicitGroup>> },
   define: (helpers: PermissionHelpers<S, V>) => PermissionsInput<S>,
 ): Permissions<S> {
   const helpers: PermissionHelpers<S, V> = {
@@ -203,6 +218,11 @@ export function definePermissions<S extends AnySchema, const V extends ModelName
     not: (item) => node({ t: "not", item: toExpr(item) }),
     public: node({ t: "public" }),
     named: (name, item) => node({ t: "named", name, item: toExpr(item) }),
+    group: (name, anchor) => {
+      if (!options.groups?.[name]) throw new Error(`Unknown explicit group "${name}"`);
+      const ref = anchor ? ((toExpr(anchor as unknown as ExprNode) as Extract<Expr, { t: "cmp" }>).ref) : null;
+      return node({ t: "explicit", name, ref });
+    },
   };
   const input = define(helpers);
   const record = (model: string, fn: Rule<S, never> | undefined): Expr | null =>
@@ -234,6 +254,7 @@ export function definePermissions<S extends AnySchema, const V extends ModelName
     schema,
     viewerModel: options.viewer,
     read,
+    groups: options.groups ?? {},
     validator: (model) => (input as Record<string, { validate?: ModelPermissions<AnySchema, string>["validate"] } | undefined>)[model]?.validate,
     rule: (model, kind) => writes[model]?.[kind] ?? null,
     fieldRule: (model, field) => {
