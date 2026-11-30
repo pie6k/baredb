@@ -159,8 +159,8 @@ describePg("socket-free sync (HTTP pull/push, Next.js route handlers)", () => {
     const txs = Array.from({ length: 200 }, (_, i) => tx(`client-${i % 7}`, [{ op: "update", model: "issue", id: ids.i1, data: { title: `concurrent ${i}`, updatedAt: i } }]));
     await Promise.all(txs.map((t, i) => instances[i % instances.length]!.push({ tenantId: tenant, viewerId: ids.alice, clientId: t.clientId, txs: [t] })));
     await Promise.all(instances.map((e) => e.sequenceNow()));
-    expect((await env.pool.query(`SELECT count(*)::int AS n FROM _clientdb_outbox`)).rows[0].n).toBe(0);
-    const log = await env.pool.query(`SELECT sync_id, client_id, client_tx_id FROM _clientdb_log ORDER BY sync_id`);
+    expect((await env.pool.query(`SELECT count(*)::int AS n FROM clientdb_outbox`)).rows[0].n).toBe(0);
+    const log = await env.pool.query(`SELECT sync_id, client_id, client_tx_id FROM clientdb_log ORDER BY sync_id`);
     const syncIds = log.rows.map((r) => Number(r.sync_id));
     expect(syncIds).toEqual(Array.from({ length: syncIds.length }, (_, i) => syncIds[0]! + i));
     const logged = log.rows.filter((r) => r.client_id).map((r) => r.client_tx_id);

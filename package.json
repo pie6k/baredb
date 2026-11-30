@@ -39,7 +39,9 @@
   },
   "pnpm": {
     "onlyBuiltDependencies": [
-      "esbuild"
+      "esbuild",
+      "@prisma/engines",
+      "prisma"
     ]
   }
 }

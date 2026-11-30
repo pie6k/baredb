@@ -26,14 +26,14 @@ function columnType(config: FieldConfig): string {
 export function schemaDDL(schema: AnySchema): string[] {
   const statements: string[] = [
     `CREATE SEQUENCE IF NOT EXISTS clientdb_rev`,
-    `CREATE TABLE IF NOT EXISTS _clientdb_outbox (id bigserial PRIMARY KEY, tenant_id text NOT NULL, xid xid8 NOT NULL DEFAULT pg_current_xact_id(), client_id text, client_tx_id text, actions jsonb NOT NULL)`,
-    `CREATE TABLE IF NOT EXISTS _clientdb_log (sync_id bigint PRIMARY KEY, tenant_id text NOT NULL, client_id text, client_tx_id text, actions jsonb NOT NULL)`,
-    `CREATE INDEX IF NOT EXISTS _clientdb_log_tenant ON _clientdb_log (tenant_id, sync_id)`,
-    `CREATE TABLE IF NOT EXISTS _clientdb_head (id int PRIMARY KEY, head bigint NOT NULL)`,
-    `INSERT INTO _clientdb_head (id, head) VALUES (1, 0) ON CONFLICT DO NOTHING`,
-    `CREATE TABLE IF NOT EXISTS _clientdb_group_touch (tenant_id text NOT NULL, group_key text NOT NULL, last_sync_id bigint NOT NULL, PRIMARY KEY (tenant_id, group_key))`,
-    `CREATE TABLE IF NOT EXISTS _clientdb_tx (tenant_id text NOT NULL, client_id text NOT NULL, client_tx_id text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, client_id, client_tx_id))`,
-    `CREATE TABLE IF NOT EXISTS _clientdb_viewer_groups (tenant_id text NOT NULL, viewer_id text NOT NULL, groups text[] NOT NULL, PRIMARY KEY (tenant_id, viewer_id))`,
+    `CREATE TABLE IF NOT EXISTS clientdb_outbox (id bigserial PRIMARY KEY, tenant_id text NOT NULL, xid xid8 NOT NULL DEFAULT pg_current_xact_id(), client_id text, client_tx_id text, actions jsonb NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS clientdb_log (sync_id bigint PRIMARY KEY, tenant_id text NOT NULL, client_id text, client_tx_id text, actions jsonb NOT NULL)`,
+    `CREATE INDEX IF NOT EXISTS clientdb_log_tenant ON clientdb_log (tenant_id, sync_id)`,
+    `CREATE TABLE IF NOT EXISTS clientdb_head (id int PRIMARY KEY, head bigint NOT NULL)`,
+    `INSERT INTO clientdb_head (id, head) VALUES (1, 0) ON CONFLICT DO NOTHING`,
+    `CREATE TABLE IF NOT EXISTS clientdb_group_touch (tenant_id text NOT NULL, group_key text NOT NULL, last_sync_id bigint NOT NULL, PRIMARY KEY (tenant_id, group_key))`,
+    `CREATE TABLE IF NOT EXISTS clientdb_tx (tenant_id text NOT NULL, client_id text NOT NULL, client_tx_id text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, client_id, client_tx_id))`,
+    `CREATE TABLE IF NOT EXISTS clientdb_viewer_groups (tenant_id text NOT NULL, viewer_id text NOT NULL, groups text[] NOT NULL, PRIMARY KEY (tenant_id, viewer_id))`,
   ];
   for (const meta of Object.values(schema.meta)) {
     const table = tableName(meta.name);

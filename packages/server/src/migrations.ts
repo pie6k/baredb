@@ -39,7 +39,7 @@ function planFingerprint(engine: SyncEngine) {
 
 async function emit(client: PoolClient, engine: SyncEngine, tenantId: string, actions: LogAction[]) {
   if (actions.length === 0) return;
-  await client.query(`INSERT INTO _clientdb_outbox (tenant_id, client_id, client_tx_id, actions) VALUES ($1, NULL, NULL, $2)`, [tenantId, JSON.stringify(actions)]);
+  await client.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_tx_id, actions) VALUES ($1, NULL, NULL, $2)`, [tenantId, JSON.stringify(actions)]);
 }
 
 /**
@@ -51,9 +51,9 @@ export async function runMigrations(engine: SyncEngine, migrations: readonly Mig
   const lock = await engine.pool.connect();
   try {
     await lock.query(`SELECT pg_advisory_lock(hashtext('clientdb_migrate'))`);
-    await lock.query(`CREATE TABLE IF NOT EXISTS _clientdb_migrations (version int PRIMARY KEY, name text, applied_at timestamptz NOT NULL DEFAULT now())`);
-    await lock.query(`CREATE TABLE IF NOT EXISTS _clientdb_schema (id int PRIMARY KEY, snapshot jsonb NOT NULL, plan jsonb NOT NULL)`);
-    const done = new Set((await lock.query(`SELECT version FROM _clientdb_migrations`)).rows.map((r) => Number(r.version)));
+    await lock.query(`CREATE TABLE IF NOT EXISTS clientdb_migrations (version int PRIMARY KEY, name text, applied_at timestamptz NOT NULL DEFAULT now())`);
+    await lock.query(`CREATE TABLE IF NOT EXISTS clientdb_schema (id int PRIMARY KEY, snapshot jsonb NOT NULL, plan jsonb NOT NULL)`);
+    const done = new Set((await lock.query(`SELECT version FROM clientdb_migrations`)).rows.map((r) => Number(r.version)));
     const applied: number[] = [];
     const resyncModels = new Set<string>();
     for (const m of [...migrations].sort((a, b) => a.version - b.version)) {
@@ -64,7 +64,7 @@ export async function runMigrations(engine: SyncEngine, migrations: readonly Mig
         await client.query(`SELECT set_config('clientdb.tenant', '*', true)`);
         for (const statement of typeof m.sql === "string" ? [m.sql] : (m.sql ?? [])) await client.query(statement);
         await m.run?.({ client, engine });
-        await client.query(`INSERT INTO _clientdb_migrations (version, name) VALUES ($1, $2)`, [m.version, m.name ?? null]);
+        await client.query(`INSERT INTO clientdb_migrations (version, name) VALUES ($1, $2)`, [m.version, m.name ?? null]);
         await client.query("COMMIT");
       } catch (error) {
         await client.query("ROLLBACK").catch(() => {});
@@ -76,7 +76,7 @@ export async function runMigrations(engine: SyncEngine, migrations: readonly Mig
       for (const model of m.resync ?? []) resyncModels.add(model);
     }
 
-    const stored = (await lock.query(`SELECT snapshot, plan FROM _clientdb_schema WHERE id = 1`)).rows[0] as { snapshot: SchemaSnapshot; plan: ReturnType<typeof planFingerprint> } | undefined;
+    const stored = (await lock.query(`SELECT snapshot, plan FROM clientdb_schema WHERE id = 1`)).rows[0] as { snapshot: SchemaSnapshot; plan: ReturnType<typeof planFingerprint> } | undefined;
     const snapshot = schemaSnapshot(engine.schema);
     const plan = planFingerprint(engine);
     if (stored) {
@@ -96,7 +96,7 @@ export async function runMigrations(engine: SyncEngine, migrations: readonly Mig
     for (const model of rerouted) await reroute(engine, model);
     if (viewersRecomputed) await recomputeViewers(engine);
     for (const model of resyncModels) await engine.resync(model);
-    await lock.query(`INSERT INTO _clientdb_schema (id, snapshot, plan) VALUES (1, $1, $2) ON CONFLICT (id) DO UPDATE SET snapshot = EXCLUDED.snapshot, plan = EXCLUDED.plan`, [JSON.stringify(snapshot), JSON.stringify(plan)]);
+    await lock.query(`INSERT INTO clientdb_schema (id, snapshot, plan) VALUES (1, $1, $2) ON CONFLICT (id) DO UPDATE SET snapshot = EXCLUDED.snapshot, plan = EXCLUDED.plan`, [JSON.stringify(snapshot), JSON.stringify(plan)]);
     engine.wake();
     return { applied, rerouted, viewersRecomputed };
   } finally {
@@ -170,13 +170,13 @@ export async function recomputeViewers(engine: SyncEngine): Promise<void> {
       await client.query("BEGIN");
       await client.query(`SELECT set_config('clientdb.tenant', '*', true)`);
       const router = new Router(engine.permissions, engine.plan, new PgAccess(client, engine.schema, tenantId, false, engine.tables));
-      const lock = await client.query(`SELECT groups FROM _clientdb_viewer_groups WHERE tenant_id = $1 AND viewer_id = $2 FOR UPDATE`, [tenantId, id]);
+      const lock = await client.query(`SELECT groups FROM clientdb_viewer_groups WHERE tenant_id = $1 AND viewer_id = $2 FOR UPDATE`, [tenantId, id]);
       const old = new Set<string>((lock.rows[0]?.groups as string[] | undefined) ?? []);
       const next = new Set(await router.viewerGroups(id));
       const add = [...next].filter((g) => !old.has(g));
       const remove = [...old].filter((g) => !next.has(g));
       if (add.length || remove.length) {
-        await client.query(`INSERT INTO _clientdb_viewer_groups (tenant_id, viewer_id, groups) VALUES ($1, $2, $3) ON CONFLICT (tenant_id, viewer_id) DO UPDATE SET groups = EXCLUDED.groups`, [tenantId, id, [...next].sort()]);
+        await client.query(`INSERT INTO clientdb_viewer_groups (tenant_id, viewer_id, groups) VALUES ($1, $2, $3) ON CONFLICT (tenant_id, viewer_id) DO UPDATE SET groups = EXCLUDED.groups`, [tenantId, id, [...next].sort()]);
         await emit(client, engine, tenantId, [{ kind: "groups", viewerId: id, add, remove }]);
       }
       await client.query("COMMIT");

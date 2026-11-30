@@ -221,6 +221,11 @@ class TxWriter {
       else throw new Rejection("Validation", `Missing field "${name}" on ${model}`);
     }
     if (!this.system) for (const [field, value] of Object.entries(this.engine.permissions.preset(model))) row[field] = this.presetValue(value);
+    if (meta.idFrom) {
+      const derived = meta.idFrom.map((f) => String(row[f])).join("|");
+      if (data.id !== undefined && data.id !== derived) throw new Rejection("Validation", `${model} id must be ${meta.idFrom.join(" | ")}`);
+      row.id = derived;
+    }
     if (await this.db.getStored(model, row.id as string, false)) throw new Rejection("Conflict", `${model} ${row.id} already exists`);
     await this.allow(model, "create", row);
     await this.validate(model, "create", null, row);
@@ -236,7 +241,7 @@ class TxWriter {
     const before = stored.row;
     const patch: RowObject = {};
     for (const [name, value] of Object.entries(data)) {
-      if (!(name in meta.fields) || name === "id") throw new Rejection("Validation", `Cannot write field "${name}" on ${model}`);
+      if (!(name in meta.fields) || name === "id" || meta.idFrom?.includes(name)) throw new Rejection("Validation", `Cannot write field "${name}" on ${model}`);
       if (!Object.is(before[name], value)) patch[name] = value;
     }
     if (Object.keys(patch).length === 0) return;
@@ -302,6 +307,29 @@ class TxWriter {
     }
   }
 
+  /**
+   * Records a write made outside the engine (e.g. by Prisma Client in the same transaction): "before" is
+   * the last synced snapshot, "after" the row as it is now. Rows removed by `ON DELETE CASCADE` or nulled
+   * by `ON DELETE SET NULL` are found through the snapshots of referencing rows.
+   */
+  async recordExternal(model: string, id: string, seen = new Set<string>()) {
+    const key = `${model}:${id}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const before = await this.db.tables.snapshot(this.db.client, this.db.tenantId, model, id);
+    const current = await this.db.getStored(model, id, true);
+    if (!before && !current) return;
+    this.record(model, id, before?.row ?? null, before?.groups ?? [], current?.row ?? null);
+    if (current || !before) return;
+    for (const childMeta of Object.values(this.schema.meta)) {
+      for (const relation of Object.values(childMeta.forward)) {
+        if (relation.target !== model) continue;
+        const refs = await this.db.client.query(`SELECT id FROM clientdb_row WHERE tenant_id = $1 AND model = $2 AND data->>$3 = $4`, [this.db.tenantId, childMeta.name, relation.fk, id]);
+        for (const ref of refs.rows) await this.recordExternal(childMeta.name, ref.id as string, seen);
+      }
+    }
+  }
+
   /** Set-based re-tagging of pure-inherit children (and their children) of rows whose groups changed. */
   private async cascadeInherit(
     model: string,
@@ -358,6 +386,7 @@ class TxWriter {
     const actions: LogAction[] = [];
     for (const entry of this.written.values()) {
       if (entry.after) continue;
+      await this.db.tables.forget(this.db.client, this.db.tenantId, entry.model, entry.id);
       const [rev] = await this.db.nextRevs(1);
       actions.push({ kind: "row", model: entry.model, id: entry.id, rev: rev!, op: "delete", data: null, groups: [], oldGroups: entry.beforeGroups });
     }
@@ -384,14 +413,14 @@ class TxWriter {
     for (const [model, ids] of targets) if (!inherit[model]) for (const id of ids) await reroute(model, id);
     for (const [model, ids] of targets) if (inherit[model]) for (const id of ids) await reroute(model, id);
     for (const viewerId of [...viewers].sort()) {
-      const lock = await this.db.client.query(`SELECT groups FROM _clientdb_viewer_groups WHERE tenant_id = $1 AND viewer_id = $2 FOR UPDATE`, [this.db.tenantId, viewerId]);
+      const lock = await this.db.client.query(`SELECT groups FROM clientdb_viewer_groups WHERE tenant_id = $1 AND viewer_id = $2 FOR UPDATE`, [this.db.tenantId, viewerId]);
       const old = new Set<string>((lock.rows[0]?.groups as string[] | undefined) ?? []);
       const next = new Set(await this.router.viewerGroups(viewerId));
       const add = [...next].filter((g) => !old.has(g));
       const remove = [...old].filter((g) => !next.has(g));
       if (!add.length && !remove.length) continue;
       await this.db.client.query(
-        `INSERT INTO _clientdb_viewer_groups (tenant_id, viewer_id, groups) VALUES ($1, $2, $3) ON CONFLICT (tenant_id, viewer_id) DO UPDATE SET groups = EXCLUDED.groups`,
+        `INSERT INTO clientdb_viewer_groups (tenant_id, viewer_id, groups) VALUES ($1, $2, $3) ON CONFLICT (tenant_id, viewer_id) DO UPDATE SET groups = EXCLUDED.groups`,
         [this.db.tenantId, viewerId, [...next].sort()],
       );
       actions.push({ kind: "groups", viewerId, add, remove });
@@ -541,7 +570,7 @@ export class SyncEngine {
     this.leaseClient = await this.pool.connect();
     const lease = await this.leaseClient.query(`SELECT pg_try_advisory_lock(hashtext('clientdb_sequencer')) AS ok`);
     this.leader = lease.rows[0].ok === true;
-    const head = await this.pool.query(`SELECT head FROM _clientdb_head WHERE id = 1`);
+    const head = await this.pool.query(`SELECT head FROM clientdb_head WHERE id = 1`);
     this.lastPublished = Number(head.rows[0].head);
     this.timer = setInterval(() => this.wake(), 250);
   }
@@ -604,7 +633,7 @@ export class SyncEngine {
       await client.query("BEGIN");
       await client.query(`SELECT pg_advisory_xact_lock(hashtext('clientdb_sequence_pass'))`);
       const taken = await client.query(
-        `DELETE FROM _clientdb_outbox WHERE id IN (SELECT id FROM _clientdb_outbox ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED) RETURNING id, tenant_id, client_id, client_tx_id, actions`,
+        `DELETE FROM clientdb_outbox WHERE id IN (SELECT id FROM clientdb_outbox ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED) RETURNING id, tenant_id, client_id, client_tx_id, actions`,
         [this.options.batchSize ?? 500],
       );
       if (taken.rows.length === 0) {
@@ -612,7 +641,7 @@ export class SyncEngine {
         return 0;
       }
       const rows = taken.rows.sort((a, b) => Number(a.id) - Number(b.id));
-      const head = await client.query(`UPDATE _clientdb_head SET head = head + $1 WHERE id = 1 RETURNING head`, [rows.length]);
+      const head = await client.query(`UPDATE clientdb_head SET head = head + $1 WHERE id = 1 RETURNING head`, [rows.length]);
       const start = Number(head.rows[0].head) - rows.length + 1;
       batches = rows.map((row, i) => ({ syncId: start + i, tenantId: row.tenant_id, clientId: row.client_id, clientTxId: row.client_tx_id, actions: row.actions }));
       const values: unknown[] = [];
@@ -620,7 +649,7 @@ export class SyncEngine {
         values.push(b.syncId, b.tenantId, b.clientId, b.clientTxId, JSON.stringify(b.actions));
         return `($${i * 5 + 1}, $${i * 5 + 2}, $${i * 5 + 3}, $${i * 5 + 4}, $${i * 5 + 5})`;
       });
-      await client.query(`INSERT INTO _clientdb_log (sync_id, tenant_id, client_id, client_tx_id, actions) VALUES ${placeholders.join(", ")}`, values);
+      await client.query(`INSERT INTO clientdb_log (sync_id, tenant_id, client_id, client_tx_id, actions) VALUES ${placeholders.join(", ")}`, values);
       // Record, per group, the last sync id that changed its contents (snapshot-cache validity).
       const touched = new Map<string, { tenant: string; group: string; syncId: number }>();
       for (const batch of batches) {
@@ -633,7 +662,7 @@ export class SyncEngine {
       if (touched.size) {
         const entries = [...touched.values()];
         await client.query(
-          `INSERT INTO _clientdb_group_touch (tenant_id, group_key, last_sync_id) SELECT * FROM unnest($1::text[], $2::text[], $3::bigint[]) ON CONFLICT (tenant_id, group_key) DO UPDATE SET last_sync_id = GREATEST(_clientdb_group_touch.last_sync_id, EXCLUDED.last_sync_id)`,
+          `INSERT INTO clientdb_group_touch (tenant_id, group_key, last_sync_id) SELECT * FROM unnest($1::text[], $2::text[], $3::bigint[]) ON CONFLICT (tenant_id, group_key) DO UPDATE SET last_sync_id = GREATEST(clientdb_group_touch.last_sync_id, EXCLUDED.last_sync_id)`,
           [entries.map((e) => e.tenant), entries.map((e) => e.group), entries.map((e) => e.syncId)],
         );
       }
@@ -654,7 +683,7 @@ export class SyncEngine {
   }
 
   private async followPass(): Promise<number> {
-    const result = await this.pool.query(`SELECT sync_id, tenant_id, client_id, client_tx_id, actions FROM _clientdb_log WHERE sync_id > $1 ORDER BY sync_id LIMIT 1000`, [this.lastPublished]);
+    const result = await this.pool.query(`SELECT sync_id, tenant_id, client_id, client_tx_id, actions FROM clientdb_log WHERE sync_id > $1 ORDER BY sync_id LIMIT 1000`, [this.lastPublished]);
     this.publish(result.rows.map((r) => ({ syncId: Number(r.sync_id), tenantId: r.tenant_id, clientId: r.client_id, clientTxId: r.client_tx_id, actions: r.actions })));
     return result.rows.length;
   }
@@ -720,7 +749,7 @@ export class SyncEngine {
     try {
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
       await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [tenantId]);
-      const head = Number((await client.query(`SELECT head FROM _clientdb_head WHERE id = 1`)).rows[0].head);
+      const head = Number((await client.query(`SELECT head FROM clientdb_head WHERE id = 1`)).rows[0].head);
       const groups = await this.viewerGroups(tenantId, viewerId, client);
       const visible = new Set(groups);
       yield { t: "meta", syncId: String(head), groups, schemaHash: this.schema.hash };
@@ -729,7 +758,7 @@ export class SyncEngine {
         const meta = this.schema.meta[model]!;
         if (store) {
           const sent = new Set<string>();
-          const touches = await client.query(`SELECT group_key, last_sync_id FROM _clientdb_group_touch WHERE tenant_id = $1 AND group_key = ANY($2)`, [tenantId, groups]);
+          const touches = await client.query(`SELECT group_key, last_sync_id FROM clientdb_group_touch WHERE tenant_id = $1 AND group_key = ANY($2)`, [tenantId, groups]);
           const touchedAt = new Map(touches.rows.map((r) => [r.group_key as string, Number(r.last_sync_id)]));
           for (const group of groups) {
             const key = `${tenantId}/${model}/${group}`;
@@ -798,7 +827,7 @@ export class SyncEngine {
       try {
         await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
         await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [options.tenantId]);
-        const head = Number((await client.query(`SELECT head FROM _clientdb_head WHERE id = 1`)).rows[0].head);
+        const head = Number((await client.query(`SELECT head FROM clientdb_head WHERE id = 1`)).rows[0].head);
         const groups = await this.viewerGroups(options.tenantId, options.viewerId, client);
         connection.groups = new Set(groups);
         const actions: SyncAction[] = [];
@@ -838,14 +867,14 @@ export class SyncEngine {
     const remove = [...known].filter((g) => !current.has(g));
     const actions: SyncAction[] = [{ type: "groups", add, remove }];
     if (add.length) actions.push(...(await this.snapshot(input.tenantId, add, current, client)));
-    const log = await client.query(`SELECT sync_id, client_id, client_tx_id, actions FROM _clientdb_log WHERE tenant_id = $1 AND sync_id > $2 AND sync_id <= $3 ORDER BY sync_id`, [input.tenantId, input.since, input.head]);
+    const log = await client.query(`SELECT sync_id, client_id, client_tx_id, actions FROM clientdb_log WHERE tenant_id = $1 AND sync_id > $2 AND sync_id <= $3 ORDER BY sync_id`, [input.tenantId, input.since, input.head]);
     const confirmed = new Set<string>();
     for (const row of log.rows) if (input.clientIds.has(row.client_id) && row.client_tx_id) confirmed.add(row.client_tx_id);
     if (input.pending.length) {
       // Committed and already sequenced (no longer in the outbox): its effects are at or below head.
       const done = await client.query(
-        `SELECT t.client_tx_id FROM _clientdb_tx t WHERE t.tenant_id = $1 AND t.client_id = ANY($2) AND t.client_tx_id = ANY($3)
-         AND NOT EXISTS (SELECT 1 FROM _clientdb_outbox o WHERE o.client_id = t.client_id AND o.client_tx_id = t.client_tx_id)`,
+        `SELECT t.client_tx_id FROM clientdb_tx t WHERE t.tenant_id = $1 AND t.client_id = ANY($2) AND t.client_tx_id = ANY($3)
+         AND NOT EXISTS (SELECT 1 FROM clientdb_outbox o WHERE o.client_id = t.client_id AND o.client_tx_id = t.client_tx_id)`,
         [input.tenantId, [...input.clientIds], input.pending],
       );
       for (const row of done.rows) confirmed.add(row.client_tx_id);
@@ -907,7 +936,7 @@ export class SyncEngine {
     try {
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
       await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [input.tenantId]);
-      const head = Number((await client.query(`SELECT head FROM _clientdb_head WHERE id = 1`)).rows[0].head);
+      const head = Number((await client.query(`SELECT head FROM clientdb_head WHERE id = 1`)).rows[0].head);
       if (input.since > head) {
         await client.query("COMMIT");
         yield { t: "reset", reason: "client is ahead of the server log" };
@@ -975,7 +1004,7 @@ export class SyncEngine {
         await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [ctx.tenantId]);
         if (ctx.clientId && !system) {
           // Idempotency: a client resending after a reconnect must not apply a transaction twice.
-          const fresh = await client.query(`INSERT INTO _clientdb_tx (tenant_id, client_id, client_tx_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING 1`, [ctx.tenantId, ctx.clientId, tx.clientTxId]);
+          const fresh = await client.query(`INSERT INTO clientdb_tx (tenant_id, client_id, client_tx_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING 1`, [ctx.tenantId, ctx.clientId, tx.clientTxId]);
           if (fresh.rowCount === 0) {
             await client.query("ROLLBACK");
             return { ok: true, duplicate: true };
@@ -985,7 +1014,7 @@ export class SyncEngine {
         for (const op of tx.ops) await writer.apply(op);
         const actions = await writer.finish();
         if (actions.length || ctx.clientId) {
-          await client.query(`INSERT INTO _clientdb_outbox (tenant_id, client_id, client_tx_id, actions) VALUES ($1, $2, $3, $4)`, [ctx.tenantId, ctx.clientId, tx.clientTxId, JSON.stringify(actions)]);
+          await client.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_tx_id, actions) VALUES ($1, $2, $3, $4)`, [ctx.tenantId, ctx.clientId, tx.clientTxId, JSON.stringify(actions)]);
         }
         await client.query("COMMIT");
         this.wake();
@@ -1000,6 +1029,27 @@ export class SyncEngine {
         client.release();
       }
     }
+  }
+
+  /**
+   * Records writes the app made itself (outside `mutate`), inside the app's own transaction: pass that
+   * transaction as `q` (a `pg` client, or `prismaExecutor(tx)` for Prisma). Computes routing, access deltas
+   * and the log entry exactly like an engine write; returns the number of actions.
+   */
+  async track(q: Queryable, changes: readonly { readonly model: string; readonly id: string }[], options: { tenantId?: string } = {}): Promise<number> {
+    const tenantId = options.tenantId ?? (this.tables.kind === "external" ? "default" : undefined);
+    if (!tenantId) throw new Error("track() needs a tenantId with engine-owned tables");
+    await q.query(`SELECT set_config('clientdb.tenant', $1, true)`, [tenantId]);
+    const writer = new TxWriter(this, new PgAccess(q, this.schema, tenantId, true, this.tables), null, true);
+    const seen = new Set<string>();
+    for (const change of changes) {
+      if (!this.schema.meta[change.model]) throw new Error(`Unknown model "${change.model}"`);
+      await writer.recordExternal(change.model, change.id, seen);
+    }
+    const actions = await writer.finish();
+    if (actions.length) await q.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_tx_id, actions) VALUES ($1, NULL, NULL, $2::jsonb)`, [tenantId, JSON.stringify(actions)]);
+    this.wake();
+    return actions.length;
   }
 
   /** Applies ops without permission checks (seeding, migrations, server jobs). */
@@ -1036,7 +1086,7 @@ export class SyncEngine {
           await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [tenantId]);
           const page = await this.tables.page(client, model, after, 1000, { tenantId, forUpdate: true });
           if (page.length === 0) {
-            if (invalidate) await client.query(`INSERT INTO _clientdb_outbox (tenant_id, client_id, client_tx_id, actions) VALUES ($1, NULL, NULL, $2)`, [tenantId, JSON.stringify([{ kind: "invalidate", model, groups: [...seenGroups] }])]);
+            if (invalidate) await client.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_tx_id, actions) VALUES ($1, NULL, NULL, $2)`, [tenantId, JSON.stringify([{ kind: "invalidate", model, groups: [...seenGroups] }])]);
             await client.query("COMMIT");
             break;
           }
@@ -1051,7 +1101,7 @@ export class SyncEngine {
             await access.setGroups(model, record.id, groups, rev!, row);
             if (!invalidate) actions.push({ kind: "row", model, id: record.id, rev: rev!, op: "upsert", data: row, groups, oldGroups: record.groups });
           }
-          if (actions.length) await client.query(`INSERT INTO _clientdb_outbox (tenant_id, client_id, client_tx_id, actions) VALUES ($1, NULL, NULL, $2)`, [tenantId, JSON.stringify(actions)]);
+          if (actions.length) await client.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_tx_id, actions) VALUES ($1, NULL, NULL, $2)`, [tenantId, JSON.stringify(actions)]);
           await client.query("COMMIT");
           const last = page[page.length - 1]!;
           after = { tenantId: last.tenantId, id: last.id };
@@ -1081,8 +1131,8 @@ export class SyncEngine {
       await new Promise((resolve) => setTimeout(resolve, 0));
       await Promise.all([...this.connections].map((c) => c.settled()));
       while (this.passRunning) await this.passRunning;
-      const pending = await this.pool.query(`SELECT count(*)::int AS n FROM _clientdb_outbox`);
-      if (pending.rows[0].n > 0 || (!this.leader && (await this.pool.query(`SELECT head FROM _clientdb_head WHERE id = 1`)).rows[0].head > this.lastPublished)) {
+      const pending = await this.pool.query(`SELECT count(*)::int AS n FROM clientdb_outbox`);
+      if (pending.rows[0].n > 0 || (!this.leader && (await this.pool.query(`SELECT head FROM clientdb_head WHERE id = 1`)).rows[0].head > this.lastPublished)) {
         this.wake();
         await this.passRunning;
         continue;
