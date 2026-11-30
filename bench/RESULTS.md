@@ -26,19 +26,21 @@ Column notes:
 
 # Server benchmark results
 
-`CLIENTDB_TEST_PG=… pnpm bench:server`: the issues example (design doc §3.5) with 20,000 visible and 5,000 hidden issues in one team, on local Postgres 16 (same machine, Node 22). The engine runs in-process, with one admin client and one member client connected.
+`CLIENTDB_TEST_PG=… pnpm bench:server`: the issues example (design doc §3.5) with 20,000 visible and 5,000 hidden issues in one team, on local Postgres 16 (same machine, Node 22). One admin and one member client are connected.
 
 | Metric | Result |
 |---|---|
-| Seeding through the engine (routing + outbox, 500 rows/tx) | 2,522 rows/s |
-| Cold bootstrap, admin (25,000 issues) | 128 ms |
-| Cold bootstrap, member (20,000 issues) | 95.5 ms |
-| Mutation latency (permission checks + routing + outbox), p50 / p99 | 1.06 / 4.02 ms |
-| Commit → visible on another client, p50 / p99 | 1.65 / 5.63 ms |
-| Throughput, 16 concurrent writers: committed / delivered | 3,049 / 3,038 tx/s |
-| Catch-up after 1,000 changes offline | 5.3 ms |
-| Promote → all 5,000 hidden issues usable on the member's client | 31.6 ms |
-| Demote → hidden issues evicted | 13.3 ms |
-| Hide one issue → move-out on the member's client | 3.6 ms |
+| Seeding through the engine (routing + outbox, 500 rows/tx) | 1,911 rows/s |
+| Cold bootstrap in-process, admin (25,000 issues) | 148.3 ms |
+| Cold bootstrap in-process, member (20,000 issues) | 125.5 ms |
+| HTTP NDJSON bootstrap into a client, admin: cold / warm snapshot cache | 199.1 / 113.6 ms |
+| Mutation latency (permission checks + routing + outbox), p50 / p99 | 1.41 / 2.66 ms |
+| Commit → visible on another client, p50 / p99 | 2.22 / 5.79 ms |
+| Throughput, 16 concurrent writers: committed / delivered | 2,305 / 2,301 tx/s |
+| Catch-up after 1,000 changes offline | 6.1 ms |
+| Promote → all 5,000 hidden issues usable on the member's client | 33.6 ms |
+| Demote → hidden issues evicted | 11.8 ms |
+| Hide one issue → move-out on the member's client | 6.3 ms |
+| Hide an issue with 2,000 comments: per-row re-route / set-based subtree re-tag | 464.4 / 44.4 ms |
 
-Caveats: everything runs on one machine with no network latency. Bootstrap is a direct query here; the group snapshot cache and streaming NDJSON over HTTP are not implemented yet. Throughput is bounded by the single local Postgres and the in-process client.
+Caveats: everything runs on one machine with no network latency, so the numbers measure engine and database work, not the network. Throughput is bounded by the single local Postgres and the in-process client; it varies by roughly ±20% between runs.
