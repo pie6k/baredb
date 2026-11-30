@@ -79,7 +79,8 @@ export async function runMigrations(engine: SyncEngine, migrations: readonly Mig
     const stored = (await lock.query(`SELECT snapshot, plan FROM clientdb_schema WHERE id = 1`)).rows[0] as { snapshot: SchemaSnapshot; plan: ReturnType<typeof planFingerprint> } | undefined;
     const snapshot = schemaSnapshot(engine.schema);
     const plan = planFingerprint(engine);
-    if (stored) {
+    // With external tables the schema belongs to the app's migrations (e.g. `prisma migrate`), not to ours.
+    if (stored && engine.tables.kind !== "external") {
       const changes = diffSnapshots(stored.snapshot, snapshot);
       if (changes.length && applied.length === 0) {
         throw new Error(`Schema changed without a migration: ${changes.map((c) => `${c.kind} ${c.model}${"field" in c ? `.${c.field}` : ""}`).join(", ")}`);
