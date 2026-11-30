@@ -7,6 +7,18 @@ import type { ModelsOption } from "./types";
 
 export type SyncStatus = "idle" | "bootstrapping" | "connecting" | "online" | "offline" | "outdated" | "closed";
 
+/** `navigator.locks`-compatible subset: the callback holds the lock until its promise settles. */
+export interface TabLocks {
+  request(name: string, callback: () => Promise<void>): Promise<unknown>;
+}
+
+export interface MultiTabOptions {
+  /** Channel and lock name; use one per (user, tenant). */
+  readonly name: string;
+  readonly locks?: TabLocks;
+  readonly BroadcastChannel?: typeof globalThis.BroadcastChannel;
+}
+
 export interface SyncClientOptions<S extends AnySchema, M extends ModelsOption<S>> extends Omit<ClientOptions<S, M>, "transport" | "loader"> {
   /** HTTP base of the sync server, e.g. `https://api.example.com/sync`. */
   readonly url: string;
@@ -17,6 +29,8 @@ export interface SyncClientOptions<S extends AnySchema, M extends ModelsOption<S
   readonly reconnect?: { readonly minDelayMs?: number; readonly maxDelayMs?: number };
   /** Persistent local storage (IndexedDB). With stored data the client starts offline-first and resumes. */
   readonly storage?: ClientStorage;
+  /** Share one connection between tabs: a leader (elected with Web Locks) owns the socket and storage writes. */
+  readonly multiTab?: MultiTabOptions;
 }
 
 export interface SyncClient<S extends AnySchema, M> {
@@ -24,7 +38,9 @@ export interface SyncClient<S extends AnySchema, M> {
   /** Resolves when critical models (or everything) are usable, from local storage or the network. */
   ready(level?: "critical" | "all"): Promise<void>;
   readonly status: SyncStatus;
-  /** Drops the socket and reconnects immediately (also used by tests to simulate network loss). */
+  /** `leader` owns the connection; `follower` tabs relay through it. Single-tab clients are leaders. */
+  readonly role: "leader" | "follower";
+  /** Drops the socket and reconnects immediately. */
   reconnectNow(): void;
   /** Simulates going offline until `reconnectNow()`. */
   goOffline(): void;
@@ -45,7 +61,10 @@ class Deferred {
 }
 
 export class SchemaOutdatedError extends Error {
-  constructor(readonly serverHash: string, readonly clientHash: string) {
+  constructor(
+    readonly serverHash: string,
+    readonly clientHash: string,
+  ) {
     super(`Schema mismatch: server ${serverHash}, client ${clientHash}; reload the app`);
   }
 }
@@ -69,23 +88,33 @@ async function* ndjson(body: ReadableStream<Uint8Array>): AsyncGenerator<unknown
   if (buffer.trim()) yield JSON.parse(buffer);
 }
 
+type TabMessage =
+  | { readonly t: "packet"; readonly packet: SyncPacket }
+  | { readonly t: "txs"; readonly txs: readonly WireTx[] }
+  | { readonly t: "status"; readonly status: SyncStatus };
+
 /**
  * A client connected to a sync server: streamed bootstrap (critical models first), WebSocket live
  * channel with catch-up on reconnect, resend of unconfirmed transactions, partial loads over HTTP,
- * optional persistent storage.
+ * optional persistent storage and multi-tab sharing.
  */
 export function createSyncClient<S extends AnySchema, const M extends ModelsOption<S> = {}>(options: SyncClientOptions<S, M>): SyncClient<S, M> {
   const WS = options.WebSocket ?? globalThis.WebSocket;
   const doFetch = options.fetch ?? globalThis.fetch.bind(globalThis);
   let socket: WebSocket | null = null;
   let status: SyncStatus = "idle";
+  let role: "leader" | "follower" = options.multiTab ? "follower" : "leader";
   let closed = false;
   let offline = false;
   let attempt = 0;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   const critical = new Deferred();
   const all = new Deferred();
+  const closedSignal = new Deferred();
   let statusAtom: ReactiveAtom | null = null;
+  let channel: BroadcastChannel | null = null;
+  /** Leader only: follower transactions awaiting confirmation (persisted so they survive their tab). */
+  const relay = new Map<string, WireTx>();
 
   const withToken = async (path: string, params: Record<string, string> = {}) => {
     const token = (await options.auth?.()) ?? null;
@@ -95,12 +124,22 @@ export function createSyncClient<S extends AnySchema, const M extends ModelsOpti
     return url;
   };
 
+  const setStatus = (next: SyncStatus) => {
+    status = next;
+    statusAtom?.changed();
+    if (role === "leader") channel?.postMessage({ t: "status", status: next } satisfies TabMessage);
+  };
+
+  const sendToServer = (txs: readonly WireTx[]) => {
+    if (txs.length && socket?.readyState === 1) socket.send(JSON.stringify({ t: "txs", txs }));
+  };
+
   const db = createClient({
     ...options,
     transport: {
       send: (txs: readonly WireTx[]) => {
-        if (socket?.readyState === 1) socket.send(JSON.stringify({ t: "txs", txs }));
-        void options.storage?.saveOutbox(db.core.unconfirmed());
+        if (role === "leader") sendToServer(txs);
+        else channel?.postMessage({ t: "txs", txs } satisfies TabMessage);
       },
     },
     loader: async (model, field, key) => {
@@ -112,14 +151,15 @@ export function createSyncClient<S extends AnySchema, const M extends ModelsOpti
     },
   } as ClientOptions<S, M>) as ClientDb<S, M>;
 
-  const setStatus = (next: SyncStatus) => {
-    status = next;
-    statusAtom?.changed();
-  };
+  const persistRelay = () => void options.storage?.saveRelay([...relay.values()]);
 
-  const receive = (packet: SyncPacket) => {
+  const onServerPacket = (packet: SyncPacket) => {
     db.receive(packet);
-    void options.storage?.persistPacket(db.core, packet);
+    channel?.postMessage({ t: "packet", packet } satisfies TabMessage);
+    let changed = false;
+    for (const id of packet.confirmed ?? []) changed = relay.delete(id) || changed;
+    for (const rejection of packet.rejected ?? []) changed = relay.delete(rejection.clientTxId) || changed;
+    if (changed) persistRelay();
   };
 
   async function bootstrap() {
@@ -143,20 +183,18 @@ export function createSyncClient<S extends AnySchema, const M extends ModelsOpti
         db.receive({ syncId: null, actions: [{ type: "groups", add: message.groups, remove: [] }] });
       } else if (message.t === "rows") {
         db.core.ingestWire(message.model, message.rows);
-        await options.storage?.putRows(message.model, message.rows);
       } else if (message.t === "done") {
         criticalModels.delete(message.model);
         if (criticalModels.size === 0) critical.resolve();
       } else {
         critical.resolve();
         db.receive({ syncId, actions: [] });
-        await options.storage?.saveMeta({ lastSyncId: syncId, groups: [...db.groups], schemaHash: options.schema.hash });
       }
     }
   }
 
   async function open() {
-    if (closed || offline) return;
+    if (closed || offline || role !== "leader") return;
     setStatus("connecting");
     const url = await withToken("/live");
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
@@ -164,16 +202,16 @@ export function createSyncClient<S extends AnySchema, const M extends ModelsOpti
     socket = ws;
     ws.onopen = () => {
       attempt = 0;
-      ws.send(JSON.stringify({ t: "hello", clientId: db.clientId, since: db.lastSyncId, knownGroups: [...db.groups] }));
-      const pending = db.core.unconfirmed();
-      if (pending.length) ws.send(JSON.stringify({ t: "txs", txs: pending }));
+      const relayed = [...relay.values()];
+      ws.send(JSON.stringify({ t: "hello", clientId: db.clientId, since: db.lastSyncId, knownGroups: [...db.groups], clientIds: [...new Set(relayed.map((tx) => tx.clientId))] }));
+      sendToServer([...db.core.unconfirmed(), ...relayed]);
       db.core.markAllSent();
       setStatus("online");
       all.resolve();
     };
     ws.onmessage = (event) => {
       const message = JSON.parse(String(event.data)) as { t: "packet"; packet: SyncPacket } | { t: "error"; code: string; message: string };
-      if (message.t === "packet") receive(message.packet);
+      if (message.t === "packet") onServerPacket(message.packet);
     };
     ws.onclose = () => {
       if (socket === ws) socket = null;
@@ -188,18 +226,71 @@ export function createSyncClient<S extends AnySchema, const M extends ModelsOpti
     ws.onerror = () => {};
   }
 
-  async function start() {
-    const hydrated = (await options.storage?.hydrate(db.core)) ?? false;
-    if (hydrated) {
+  let loadedFromStorage = false;
+
+  /** Loads local data, or bootstraps from the network when there is none. */
+  async function loadData(asLeader: boolean) {
+    const loaded = (await options.storage?.load(db.core, { restoreOutbox: asLeader })) ?? false;
+    loadedFromStorage = loaded;
+    if (asLeader) options.storage?.attach(db.core);
+    if (loaded) {
       critical.resolve();
       all.resolve();
     } else {
       await bootstrap();
     }
+  }
+
+  async function becomeLeader() {
+    role = "leader";
+    options.storage?.attach(db.core, { dump: !loadedFromStorage });
+    for (const tx of (await options.storage?.loadRelay()) ?? []) relay.set(tx.clientTxId, tx);
     await open();
   }
 
-  start().catch((error: Error) => {
+  async function startSingle() {
+    await loadData(true);
+    await open();
+  }
+
+  async function startMultiTab(multi: MultiTabOptions) {
+    const BC = multi.BroadcastChannel ?? globalThis.BroadcastChannel;
+    const locks = multi.locks ?? (globalThis.navigator as { locks?: TabLocks } | undefined)?.locks;
+    if (!locks) throw new Error("multiTab needs Web Locks (navigator.locks) or an injected `locks`");
+    channel = new BC(multi.name);
+    const buffered: SyncPacket[] = [];
+    let loaded = false;
+    channel.onmessage = (event: MessageEvent<TabMessage>) => {
+      const message = event.data;
+      if (message.t === "packet" && role === "follower") {
+        if (loaded) db.receive(message.packet);
+        else buffered.push(message.packet);
+      } else if (message.t === "txs" && role === "leader") {
+        for (const tx of message.txs) relay.set(tx.clientTxId, tx);
+        persistRelay();
+        sendToServer(message.txs);
+      } else if (message.t === "status" && role === "follower") {
+        status = message.status;
+        statusAtom?.changed();
+        // A (new) leader came online: hand it our unconfirmed transactions; the server dedupes.
+        if (message.status === "online") {
+          const pending = db.core.unconfirmed();
+          if (pending.length) channel?.postMessage({ t: "txs", txs: pending } satisfies TabMessage);
+          all.resolve();
+        }
+      }
+    };
+    await loadData(false);
+    loaded = true;
+    for (const packet of buffered.splice(0)) db.receive(packet);
+    void locks.request(multi.name, async () => {
+      if (closed) return;
+      await becomeLeader();
+      await closedSignal.promise;
+    });
+  }
+
+  (options.multiTab ? startMultiTab(options.multiTab) : startSingle()).catch((error: Error) => {
     critical.reject(error);
     all.reject(error);
   });
@@ -210,6 +301,9 @@ export function createSyncClient<S extends AnySchema, const M extends ModelsOpti
     get status() {
       (statusAtom ??= db.reactivity.atom("sync.status")).report();
       return status;
+    },
+    get role() {
+      return role;
     },
     reconnectNow() {
       offline = false;
@@ -226,7 +320,23 @@ export function createSyncClient<S extends AnySchema, const M extends ModelsOpti
       if (reconnectTimer) clearTimeout(reconnectTimer);
       socket?.close();
       setStatus("closed");
+      channel?.close();
+      channel = null;
+      closedSignal.resolve();
       await options.storage?.close();
+    },
+  };
+}
+
+/** In-process `TabLocks` for tests and environments without Web Locks. */
+export function createMemoryLocks(): TabLocks {
+  const queues = new Map<string, Promise<unknown>>();
+  return {
+    request(name, callback) {
+      const previous = queues.get(name) ?? Promise.resolve();
+      const next = previous.then(() => callback()).catch(() => {});
+      queues.set(name, next);
+      return next;
     },
   };
 }

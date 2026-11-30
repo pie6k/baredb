@@ -349,10 +349,13 @@ export interface ConnectOptions {
   /** Resume from this sync id with these groups (reconnect); omit for a full bootstrap. */
   readonly since?: number | null;
   readonly knownGroups?: readonly string[];
+  /** Further client ids whose transactions this connection relays (multi-tab leader). */
+  readonly clientIds?: readonly string[];
 }
 
 export class Connection {
   groups = new Set<string>();
+  readonly clientIds: Set<string>;
   cursor = 0;
   private queue: Promise<void> = Promise.resolve();
   closed = false;
@@ -360,7 +363,9 @@ export class Connection {
   constructor(
     private readonly engine: SyncEngine,
     readonly options: ConnectOptions,
-  ) {}
+  ) {
+    this.clientIds = new Set([options.clientId, ...(options.clientIds ?? [])]);
+  }
 
   get tenantId() {
     return this.options.tenantId;
@@ -391,7 +396,10 @@ export class Connection {
   mutate(txs: readonly WireTx[]): Promise<void> {
     this.mutations = this.mutations.then(async () => {
       for (const tx of txs) {
-        const result = await this.engine.mutate({ tenantId: this.tenantId, viewerId: this.viewerId, clientId: this.options.clientId }, tx);
+        // Confirmations are routed by the transaction's own client id (a multi-tab leader relays others').
+        const clientId = tx.clientId || this.options.clientId;
+        this.clientIds.add(clientId);
+        const result = await this.engine.mutate({ tenantId: this.tenantId, viewerId: this.viewerId, clientId }, tx);
         if (!result.ok) this.send({ syncId: null, actions: [], rejected: [result.rejection] });
         // Already applied earlier (resend after reconnect): its confirmation may have been missed.
         else if (result.duplicate) this.send({ syncId: null, actions: [], confirmed: [tx.clientTxId] });
@@ -578,7 +586,7 @@ export class SyncEngine {
       if (projected) out.push(projected);
     }
     if (added.length) out.push(...(await this.snapshot(connection.tenantId, added, connection.groups)));
-    const own = batch.clientId !== null && batch.clientId === connection.options.clientId && batch.clientTxId;
+    const own = batch.clientId !== null && connection.clientIds.has(batch.clientId) && batch.clientTxId;
     if (out.length || own) connection.send({ syncId: String(batch.syncId), actions: out, confirmed: own ? [batch.clientTxId!] : [] });
   }
 
@@ -708,7 +716,7 @@ export class SyncEngine {
           actions.push({ type: "groups", add, remove });
           if (add.length) actions.push(...(await this.snapshot(options.tenantId, add, connection.groups, client)));
           const log = await client.query(`SELECT sync_id, client_id, client_tx_id, actions FROM _clientdb_log WHERE tenant_id = $1 AND sync_id > $2 AND sync_id <= $3 ORDER BY sync_id`, [options.tenantId, options.since, head]);
-          for (const row of log.rows) if (row.client_id === options.clientId && row.client_tx_id) confirmed.push(row.client_tx_id);
+          for (const row of log.rows) if (connection.clientIds.has(row.client_id) && row.client_tx_id) confirmed.push(row.client_tx_id);
           // Compact: only the latest action per row matters (each carries the full row and its groups at
           // that point), so a reconnecting client never receives superseded historical states.
           // The compacted action keeps the row's groups at the start of the range (the first action's

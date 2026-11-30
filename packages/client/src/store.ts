@@ -159,12 +159,13 @@ export class ModelStore {
 
   /**
    * Bulk path for wire rows: `[...fields, rev, groups]`. Existing rows only update when `rev` is newer.
-   * Returns existing recs whose server state changed (they need a recompute).
+   * Returns `touched` (existing recs needing a recompute) and `applied` (every rec whose server state was written).
    */
-  ingestWire(rows: readonly unknown[][]): Rec[] {
+  ingestWire(rows: readonly unknown[][]): { touched: Rec[]; applied: Rec[] } {
     const fields = this.meta.fieldNames.length;
     const indexes = [...this.indexes.values()];
     const touched: Rec[] = [];
+    const applied: Rec[] = [];
     let added = false;
     for (const row of rows) {
       const data = row.slice(0, fields);
@@ -176,11 +177,13 @@ export class ModelStore {
         if (this.applyServer(existing, data, rev)) {
           existing.groups = groups;
           touched.push(existing);
+          applied.push(existing);
         } else if (rev === existing.rev && groups) existing.groups = groups;
         continue;
       }
       const rec = new Rec(this, id, data, data, rev, true);
       rec.groups = groups;
+      applied.push(rec);
       this.recs.set(id, rec);
       this.visibleCount++;
       added = true;
@@ -193,7 +196,7 @@ export class ModelStore {
       }
     }
     if (added) this.membershipAtom?.changed();
-    return touched;
+    return { touched, applied };
   }
 
   /**

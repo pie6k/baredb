@@ -1,21 +1,21 @@
 import type { ClientCore } from "./client";
-import type { SyncPacket, WireTx } from "./protocol";
-
-export interface StoredMeta {
-  readonly lastSyncId: string | null;
-  readonly groups: readonly string[];
-  readonly schemaHash: string;
-}
+import type { WireTx } from "./protocol";
 
 /** Persistent client storage (see `indexedDbStorage`). */
 export interface ClientStorage {
-  /** Loads stored rows and outbox into the client. Returns false when there is nothing usable (first run, schema change). */
-  hydrate(core: ClientCore): Promise<boolean>;
-  /** Stores bootstrap rows (wire arrays). */
-  putRows(model: string, rows: readonly unknown[][]): Promise<void>;
-  /** Persists the server-confirmed effects of a packet the client just applied. */
-  persistPacket(core: ClientCore, packet: SyncPacket): Promise<void>;
-  saveMeta(meta: StoredMeta): Promise<void>;
+  /**
+   * Loads stored rows, groups, last sync id and outbox into the client. Returns false when there is
+   * nothing usable (first run or a schema change); the caller then bootstraps from the network.
+   */
+  load(core: ClientCore, options?: { restoreOutbox?: boolean }): Promise<boolean>;
+  /**
+   * Starts persisting the client's server-confirmed changes and outbox (only one tab, the leader, does
+   * this). `dump` first writes everything the client currently holds (a follower promoted to leader).
+   */
+  attach(core: ClientCore, options?: { dump?: boolean }): void;
   saveOutbox(txs: readonly WireTx[]): Promise<void>;
+  /** Transactions relayed by follower tabs that the leader must deliver even if their tab closes. */
+  loadRelay(): Promise<WireTx[]>;
+  saveRelay(txs: readonly WireTx[]): Promise<void>;
   close(): Promise<void>;
 }

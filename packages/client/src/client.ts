@@ -24,6 +24,15 @@ export interface ClientOptions<S extends AnySchema, M extends ModelsOption<S>> {
 
 const RESERVED = new Set(["tx", "undo", "redo", "undoGroup", "canUndo", "canRedo", "receive", "ingest", "schema", "reactivity", "viewerId", "pending", "call", "markCovered", "clientId", "groups", "flush"]);
 
+/** A server-confirmed row state, emitted for persistence. `row: null` means the row is gone locally. */
+export interface ServerChange {
+  readonly model: string;
+  readonly id: string;
+  readonly row: readonly unknown[] | null;
+  readonly rev: number;
+  readonly groups: readonly string[] | null;
+}
+
 /* ------------------------------------------------------------------------------------------------
  * Undo bookkeeping
  * ---------------------------------------------------------------------------------------------- */
@@ -114,6 +123,9 @@ export class ClientCore implements EntityHost, CollectionHost {
   private flushScheduled = false;
   private autoSaveScheduled = new Set<Rec>();
   private readonly dirtyRecs = new Set<Rec>();
+  private readonly serverChanged = new Set<Rec>();
+  private readonly serverListeners = new Set<(changes: ServerChange[], meta: { lastSyncId: string | null; groups: string[] }) => void>();
+  private readonly outboxListeners = new Set<() => void>();
 
   constructor(
     readonly schema: AnySchema,
@@ -487,6 +499,7 @@ export class ClientCore implements EntityHost, CollectionHost {
     for (const rec of tx.recs) this.recompute(rec);
     this.recordUndo(tx);
     this.scheduleFlush();
+    this.emitOutbox();
   }
 
   private draftToOps(tx: MutablePendingTx, rec: Rec) {
@@ -847,12 +860,88 @@ export class ClientCore implements EntityHost, CollectionHost {
   }
 
   /** Bulk ingest of wire rows (`[...fields, rev, groups]`) from a streamed bootstrap or local storage. */
-  ingestWire(model: string, rows: readonly unknown[][]) {
+  ingestWire(model: string, rows: readonly unknown[][], persist = true) {
     const store = this.stores[model];
     if (!store) return;
     this.reactivity.batch(() => {
-      for (const rec of store.ingestWire(rows)) this.recompute(rec);
+      const { touched, applied } = store.ingestWire(rows);
+      for (const rec of touched) this.recompute(rec);
+      if (persist) for (const rec of applied) this.serverChanged.add(rec);
     });
+    this.emitServerChanges();
+  }
+
+  /** Subscribes to server-confirmed row changes (for persistent storage). */
+  onServerChanges(listener: (changes: ServerChange[], meta: { lastSyncId: string | null; groups: string[] }) => void) {
+    this.serverListeners.add(listener);
+    return () => this.serverListeners.delete(listener);
+  }
+
+  /** Every server-confirmed row currently held (for a full storage dump). */
+  serverSnapshot(): ServerChange[] {
+    const out: ServerChange[] = [];
+    for (const store of Object.values(this.stores)) {
+      for (const rec of store.recs.values()) if (rec.base) out.push({ model: store.name, id: rec.id, row: rec.base, rev: rec.rev, groups: rec.groups });
+    }
+    return out;
+  }
+
+  /** Subscribes to outbox changes (transactions added, confirmed or rejected). */
+  onOutboxChange(listener: () => void) {
+    this.outboxListeners.add(listener);
+    return () => this.outboxListeners.delete(listener);
+  }
+
+  private emitOutbox() {
+    for (const listener of this.outboxListeners) listener();
+  }
+
+  private emitServerChanges() {
+    if (this.serverChanged.size === 0 && this.serverListeners.size === 0) return;
+    const changes: ServerChange[] = [];
+    for (const rec of this.serverChanged) changes.push({ model: rec.store.name, id: rec.id, row: rec.base, rev: rec.rev, groups: rec.groups });
+    this.serverChanged.clear();
+    if (this.serverListeners.size === 0) return;
+    const meta = { lastSyncId: this.lastSyncId, groups: [...this.groups] };
+    for (const listener of this.serverListeners) listener(changes, meta);
+  }
+
+  /** Re-applies persisted outbox transactions as pending local changes (after a reload). */
+  restoreOutbox(txs: readonly WireTx[]) {
+    this.reactivity.batch(() => {
+      for (const wire of txs) {
+        const tx = this.newTx("normal");
+        (tx as { clientTxId: string }).clientTxId = wire.clientTxId;
+        (tx.handle as { id: string }).id = wire.clientTxId;
+        this.pending.push(tx);
+        for (const op of wire.ops) {
+          tx.ops.push(op);
+          if (op.op === "create" || op.op === "restore") {
+            const rows = op.op === "create" ? [{ model: op.model, data: { ...op.data, id: op.id } }] : op.rows;
+            for (const row of rows) {
+              const store = this.store(row.model);
+              const data = this.toArray(store.meta, row.data, true);
+              const rec = store.recs.get(data[0] as string) ?? store.createRec(data[0] as string, data, null, 0, false);
+              this.addLocalOp(tx, { kind: "create", rec, data });
+            }
+          } else if (op.op === "update" || op.op === "archive" || op.op === "unarchive") {
+            const store = this.store(op.model);
+            const rec = store.recs.get(op.id);
+            if (!rec) continue;
+            const patch: RowData = op.op === "update" ? op.data : op.op === "archive" ? { archivedAt: op.archivedAt, archivedBy: op.archivedBy } : { archivedAt: null, archivedBy: null };
+            const fields = new Map<number, unknown>();
+            for (const [name, value] of Object.entries(patch)) fields.set(store.meta.fieldIndex[name]!, value);
+            this.addLocalOp(tx, { kind: "set", rec, fields });
+          } else if (op.op === "delete") {
+            const rec = this.store(op.model).recs.get(op.id);
+            if (rec) this.addLocalOp(tx, { kind: "delete", rec });
+          }
+        }
+        tx.ready = true;
+        for (const rec of tx.recs) this.recompute(rec);
+      }
+    });
+    this.scheduleFlush();
   }
 
   /** Transactions sent (or queued) but not yet confirmed; resent after a reconnect (the server dedupes). */
@@ -895,6 +984,7 @@ export class ClientCore implements EntityHost, CollectionHost {
             const data = this.toArray(store.meta, action.data, false);
             const created = store.createRec(action.id, data, data, action.rev, true);
             created.groups = action.groups ?? null;
+            this.serverChanged.add(created);
             continue;
           }
           let next: unknown[];
@@ -910,15 +1000,18 @@ export class ClientCore implements EntityHost, CollectionHost {
           if (store.applyServer(rec, next, action.rev)) {
             if (action.groups) rec.groups = action.groups;
             touched.add(rec);
+            this.serverChanged.add(rec);
           } else if (action.rev === rec.rev && action.groups) {
             // Same revision re-delivered through another group (e.g. a newly granted one).
             rec.groups = action.groups;
+            this.serverChanged.add(rec);
           }
         } else if (action.moved) {
           if (rec && action.rev > rec.rev) {
             rec.base = null;
             rec.rev = action.rev;
             touched.add(rec);
+            this.serverChanged.add(rec);
           }
         } else {
           this.tombstones.set(tombstoneKey, Math.max(action.rev, this.tombstones.get(tombstoneKey) ?? 0));
@@ -931,9 +1024,12 @@ export class ClientCore implements EntityHost, CollectionHost {
       touched.clear();
       if (packet.syncId !== null) this.lastSyncId = packet.syncId;
     });
+    this.emitServerChanges();
+    if ((packet.confirmed?.length ?? 0) + (packet.rejected?.length ?? 0) > 0) this.emitOutbox();
   }
 
   private serverDelete(rec: Rec, rev: number, touched: Set<Rec>) {
+    this.serverChanged.add(rec);
     rec.base = null;
     rec.rev = Math.max(rec.rev, rev);
     touched.add(rec);
@@ -955,6 +1051,7 @@ export class ClientCore implements EntityHost, CollectionHost {
         if (!rec.groups || rec.base === null) continue;
         if (rec.groups.some((g) => this.groups.has(g))) continue;
         // Eviction is not a server delete: a later re-delivery with the same revision must apply.
+        this.serverChanged.add(rec);
         rec.base = null;
         rec.rev = 0;
         touched.add(rec);
