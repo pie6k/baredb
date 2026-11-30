@@ -44,6 +44,9 @@ export class Rec {
   }
 }
 
+/** Called after a rec's visible state changed: `old` is the previous data, `wasVisible` the previous visibility. */
+export type RowListener = (rec: Rec, old: unknown[], wasVisible: boolean) => void;
+
 interface FieldIndex {
   readonly field: number;
   readonly buckets: Map<unknown, Set<Rec>>;
@@ -57,6 +60,10 @@ export class ModelStore {
   private readonly columnAtoms: (ReactiveAtom | undefined)[] = [];
   visibleCount = 0;
   generation = 0;
+  private readonly anyListeners = new Set<RowListener>();
+  private readonly bucketListeners = new Map<number, Map<unknown, Set<RowListener>>>();
+  private readonly resetListeners = new Set<() => void>();
+  private listenerCount = 0;
   readonly archivedAtIndex: number;
 
   constructor(
@@ -82,6 +89,57 @@ export class ModelStore {
       this.indexes.set(field, index);
     }
     return index;
+  }
+
+  /* --------------------------------------------------------------------------------------------
+   * Row change listeners (incremental collections)
+   * ------------------------------------------------------------------------------------------ */
+
+  subscribeAll(listener: RowListener, reset: () => void): () => void {
+    this.anyListeners.add(listener);
+    this.resetListeners.add(reset);
+    this.listenerCount++;
+    return () => {
+      this.anyListeners.delete(listener);
+      this.resetListeners.delete(reset);
+      this.listenerCount--;
+    };
+  }
+
+  /** Listens to recs whose `field` equals `key` before or after a change. */
+  subscribeBucket(field: number, key: unknown, listener: RowListener, reset: () => void): () => void {
+    let byKey = this.bucketListeners.get(field);
+    if (!byKey) this.bucketListeners.set(field, (byKey = new Map()));
+    let set = byKey.get(key);
+    if (!set) byKey.set(key, (set = new Set()));
+    set.add(listener);
+    this.resetListeners.add(reset);
+    this.listenerCount++;
+    return () => {
+      set!.delete(listener);
+      if (set!.size === 0) byKey!.delete(key);
+      this.resetListeners.delete(reset);
+      this.listenerCount--;
+    };
+  }
+
+  private emitRow(rec: Rec, old: unknown[], wasVisible: boolean) {
+    if (this.listenerCount === 0) return;
+    for (const listener of this.anyListeners) listener(rec, old, wasVisible);
+    for (const [field, byKey] of this.bucketListeners) {
+      const before = byKey.get(old[field]);
+      if (before) for (const listener of before) listener(rec, old, wasVisible);
+      if (!Object.is(old[field], rec.data[field])) {
+        const after = byKey.get(rec.data[field]);
+        if (after) for (const listener of after) listener(rec, old, wasVisible);
+      }
+    }
+  }
+
+  /** Bulk changes (ingest) skip per-row events; listeners recompute instead. */
+  private emitReset() {
+    if (this.listenerCount === 0) return;
+    for (const reset of [...this.resetListeners]) reset();
   }
 
   /* --------------------------------------------------------------------------------------------
@@ -158,6 +216,7 @@ export class ModelStore {
       }
     }
     this.membershipAtom?.changed();
+    this.emitReset();
   }
 
   /**
@@ -200,7 +259,10 @@ export class ModelStore {
         index.atoms.get(key)?.changed();
       }
     }
-    if (added) this.membershipAtom?.changed();
+    if (added) {
+      this.membershipAtom?.changed();
+      this.emitReset();
+    }
     return { touched, applied };
   }
 
@@ -220,6 +282,7 @@ export class ModelStore {
       for (const index of this.indexes.values()) index.atoms.get(data[index.field])?.changed();
       this.membershipAtom?.changed();
     }
+    if (old !== data || wasVisible !== visible) this.emitRow(rec, old, wasVisible);
   }
 
   private notifyFields(rec: Rec, old: unknown[], data: unknown[]) {
