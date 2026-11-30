@@ -1,4 +1,4 @@
-import type { ReactiveComputed } from "./reactivity";
+import type { ReactiveAtom, ReactiveComputed } from "./reactivity";
 import type { ModelStore, Rec } from "./store";
 import type { Collection, CollectionStatus, Filter, SortKey } from "./types";
 
@@ -27,6 +27,148 @@ export interface CollectionSpec {
   readonly archived: "exclude" | "include" | "only";
 }
 
+/**
+ * Incrementally maintained result of an observed collection: sorted membership updated from row change
+ * events in O(log n), notifying only when the visible window (respecting `limit`) changes.
+ */
+class IncrementalState {
+  private members: Rec[] = [];
+  private readonly set = new Set<Rec>();
+  private unsubscribe: (() => void) | null = null;
+  private windowCache: readonly Rec[] | null = null;
+
+  constructor(
+    private readonly store: ModelStore,
+    private readonly spec: CollectionSpec,
+    private readonly filters: readonly FilterSpec[],
+    private readonly bucket: { field: number; key: unknown } | null,
+    private readonly ownArchive: boolean,
+    private readonly notify: () => void,
+  ) {}
+
+  get active() {
+    return this.unsubscribe !== null;
+  }
+
+  private passes(rec: Rec): boolean {
+    if (!rec.visible) return false;
+    const data = rec.data;
+    if (this.bucket && !Object.is(data[this.bucket.field], this.bucket.key)) return false;
+    for (const filter of this.filters) {
+      if (filter.kind === "eq") {
+        if (!Object.is(data[filter.field], filter.value)) return false;
+      } else if (filter.kind === "in" && !filter.values.has(data[filter.field])) return false;
+    }
+    if (this.ownArchive) {
+      const archived = data[this.store.archivedAtIndex] != null;
+      if (this.spec.archived === "exclude" ? archived : !archived) return false;
+    }
+    return true;
+  }
+
+  private compare = (a: Rec, b: Rec): number => {
+    const sort = this.spec.sort as Extract<SortSpec, { kind: "field" }> | null;
+    if (sort) {
+      const c = compare(a.data[sort.field], b.data[sort.field]);
+      if (c !== 0) return sort.desc ? -c : c;
+    }
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  };
+
+  private search(rec: Rec): number {
+    let lo = 0;
+    let hi = this.members.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this.compare(this.members[mid]!, rec) < 0) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  private indexOf(rec: Rec, data: unknown[]): number {
+    // Locate by the sort key the rec had when it was inserted.
+    const current = rec.data;
+    rec.data = data;
+    let i = this.search(rec);
+    rec.data = current;
+    while (i < this.members.length && this.members[i] !== rec) i++;
+    return i < this.members.length ? i : this.members.indexOf(rec);
+  }
+
+  private inWindow(index: number) {
+    return this.spec.limit === null || index < this.spec.limit;
+  }
+
+  private changed() {
+    this.windowCache = null;
+    this.notify();
+  }
+
+  private rebuild = (silent = false) => {
+    const source: Iterable<Rec> = this.bucket ? (this.store.ensureIndex(this.bucket.field).buckets.get(this.bucket.key) ?? []) : this.store.recs.values();
+    const next: Rec[] = [];
+    for (const rec of source) if (this.passes(rec)) next.push(rec);
+    next.sort(this.compare);
+    const same = next.length === this.members.length && next.every((r, i) => r === this.members[i]);
+    this.members = next;
+    this.set.clear();
+    for (const rec of next) this.set.add(rec);
+    if (!same && !silent) this.changed();
+  };
+
+  private onRow = (rec: Rec, old: unknown[]) => {
+    const was = this.set.has(rec);
+    const now = this.passes(rec);
+    if (!was && !now) return;
+    if (was && !now) {
+      const index = this.indexOf(rec, old);
+      this.members.splice(index, 1);
+      this.set.delete(rec);
+      if (this.inWindow(index)) this.changed();
+      return;
+    }
+    if (!was && now) {
+      const index = this.search(rec);
+      this.members.splice(index, 0, rec);
+      this.set.add(rec);
+      if (this.inWindow(index)) this.changed();
+      return;
+    }
+    const sort = this.spec.sort as Extract<SortSpec, { kind: "field" }> | null;
+    if (!sort || Object.is(old[sort.field], rec.data[sort.field])) return;
+    const from = this.indexOf(rec, old);
+    this.members.splice(from, 1);
+    const to = this.search(rec);
+    this.members.splice(to, 0, rec);
+    if (from !== to && (this.inWindow(from) || this.inWindow(to))) this.changed();
+  };
+
+  activate() {
+    if (this.unsubscribe) return;
+    const reset = () => this.rebuild();
+    this.unsubscribe = this.bucket ? this.store.subscribeBucket(this.bucket.field, this.bucket.key, this.onRow, reset) : this.store.subscribeAll(this.onRow, reset);
+    this.members = [];
+    this.set.clear();
+    // The activating observer already read the current result through the computed path.
+    this.rebuild(true);
+    this.windowCache = null;
+  }
+
+  deactivate() {
+    this.unsubscribe?.();
+    this.unsubscribe = null;
+    this.members = [];
+    this.set.clear();
+    this.windowCache = null;
+  }
+
+  window(): readonly Rec[] {
+    if (!this.windowCache) this.windowCache = this.spec.limit === null ? this.members.slice() : this.members.slice(0, this.spec.limit);
+    return this.windowCache;
+  }
+}
+
 function shallowEqual<T>(a: readonly T[], b: readonly T[]) {
   if (a === b) return true;
   if (a.length !== b.length) return false;
@@ -43,6 +185,9 @@ function compare(a: unknown, b: unknown): number {
 
 export class LiveCollection<E> implements Collection<E> {
   private recsComputed: ReactiveComputed<readonly Rec[]> | undefined;
+  private incremental: IncrementalState | null | undefined;
+  private resultAtom: ReactiveAtom | undefined;
+  private parentArchived: ReactiveComputed<boolean> | undefined;
   private entitiesComputed: ReactiveComputed<readonly E[]> | undefined;
   private readonly derived = new Map<string, LiveCollection<E>>();
 
@@ -54,7 +199,53 @@ export class LiveCollection<E> implements Collection<E> {
 
   /* ------------------------------------------------------------------------------------------ */
 
+  /**
+   * Incremental maintenance applies when every filter is a plain field filter, sorting is by field, and
+   * archive state is either ignored, decided by the row's own `archivedAt`, or (for children in a bucket on
+   * their owner FK) by the single shared parent.
+   */
+  private setupIncremental(): IncrementalState | null {
+    const { spec, store } = this;
+    if (spec.filters.some((f) => f.kind === "fn") || spec.sort?.kind === "fn") return null;
+    let filters = spec.filters;
+    let bucket = spec.source.kind === "bucket" ? { field: spec.source.field, key: spec.source.key } : null;
+    if (!bucket) {
+      const indexed = filters.find((f) => f.kind === "eq" && store.indexes.has(f.field)) as Extract<FilterSpec, { kind: "eq" }> | undefined;
+      if (indexed) {
+        bucket = { field: indexed.field, key: indexed.value };
+        filters = filters.filter((f) => f !== indexed);
+      }
+    }
+    const owner = store.meta.owner;
+    if (spec.archived !== "include" && owner) {
+      const ownerFk = store.meta.fieldIndex[owner.fk]!;
+      if (!bucket || bucket.field !== ownerFk) return null;
+      const parentStore = (this.host as unknown as { stores: Record<string, ModelStore> }).stores[owner.target]!;
+      const parentId = bucket.key as string;
+      this.parentArchived = this.host.reactivity.computed(() => {
+        parentStore.reportMembership();
+        const parent = parentStore.recs.get(parentId);
+        return parent ? this.host.isEffectivelyArchived(parent, true) : false;
+      });
+    }
+    const ownArchive = spec.archived !== "include" && store.archivedAtIndex >= 0;
+    this.resultAtom = this.host.reactivity.atom(`collection(${store.name})`, {
+      onObserved: () => this.incremental?.activate(),
+      onUnobserved: () => this.incremental?.deactivate(),
+    });
+    return new IncrementalState(store, spec, filters, bucket, ownArchive, () => this.resultAtom!.changed());
+  }
+
   private recs(): readonly Rec[] {
+    if (this.incremental === undefined) this.incremental = this.setupIncremental();
+    const incremental = this.incremental;
+    if (incremental) {
+      this.resultAtom!.report();
+      if (incremental.active) {
+        if (this.parentArchived?.get()) return this.spec.archived === "only" ? incremental.window() : [];
+        return incremental.window();
+      }
+    }
     this.recsComputed ??= this.host.reactivity.computed(() => this.compute(), shallowEqual);
     return this.recsComputed.get();
   }
