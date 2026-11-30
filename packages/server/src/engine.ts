@@ -62,6 +62,11 @@ export interface EngineOptions {
   readonly batchSize?: number;
   /** Optional bootstrap cache shared by all members of a group. */
   readonly snapshotStore?: SnapshotStore;
+  /**
+   * Defense in depth: Postgres row-level security on model tables so a query can only touch the tenant
+   * set for its transaction (`clientdb.tenant`). Run the engine as a non-superuser role (superusers bypass RLS).
+   */
+  readonly rowLevelSecurity?: boolean;
   /** Re-tag pure-inherit owned children set-based when their owner's groups change (default true). */
   readonly bulkInherit?: boolean;
   /** Bulk changes above this many rows (per tenant and model) emit one invalidation instead of per-row actions. */
@@ -510,6 +515,33 @@ export class SyncEngine {
 
   async install() {
     for (const statement of schemaDDL(this.schema)) await this.pool.query(statement);
+    if (this.options.rowLevelSecurity) {
+      const tables = [...Object.keys(this.schema.meta).map((model) => tableName(model)), "_clientdb_viewer_groups"];
+      const check = `current_setting('clientdb.tenant', true) IN (tenant_id, '*')`;
+      for (const table of tables) {
+        await this.pool.query(`ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`);
+        await this.pool.query(`ALTER TABLE ${table} FORCE ROW LEVEL SECURITY`);
+        await this.pool.query(`DROP POLICY IF EXISTS clientdb_tenant ON ${table}`);
+        await this.pool.query(`CREATE POLICY clientdb_tenant ON ${table} USING (${check}) WITH CHECK (${check})`);
+      }
+    }
+  }
+
+  /** Runs `fn` in a transaction scoped to `tenantId` (`"*"` for system jobs across tenants). */
+  async withTenant<T>(tenantId: string, fn: (client: PoolClient) => Promise<T>, begin = "BEGIN"): Promise<T> {
+    const client = await this.pool.connect();
+    try {
+      await client.query(begin);
+      await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [tenantId]);
+      const result = await fn(client);
+      await client.query("COMMIT");
+      return result;
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
   /** Starts the sequencer (if this instance wins the lease) or follows the log otherwise. */
@@ -668,6 +700,7 @@ export class SyncEngine {
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [tenantId]);
       const head = Number((await client.query(`SELECT head FROM _clientdb_head WHERE id = 1`)).rows[0].head);
       const groups = await this.viewerGroups(tenantId, viewerId, client);
       const visible = new Set(groups);
@@ -725,8 +758,9 @@ export class SyncEngine {
   }
 
   private async snapshot(tenantId: string, groups: readonly string[], visibleGroups: ReadonlySet<string>, client?: PoolClient): Promise<SyncAction[]> {
+    if (!client) return this.withTenant(tenantId, (own) => this.snapshot(tenantId, groups, visibleGroups, own), "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
     const out: SyncAction[] = [];
-    const runner = client ?? this.pool;
+    const runner = client;
     for (const model of this.eagerModels()) {
       const meta = this.schema.meta[model]!;
       const result = await runner.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND _groups && $2`, [tenantId, groups]);
@@ -739,12 +773,8 @@ export class SyncEngine {
   }
 
   async viewerGroups(tenantId: string, viewerId: string | null, client?: PoolClient): Promise<string[]> {
-    const own = client ?? (await this.pool.connect());
-    try {
-      return await new Router(this.permissions, this.plan, new PgAccess(own, this.schema, tenantId, false)).viewerGroups(viewerId);
-    } finally {
-      if (!client) own.release();
-    }
+    if (!client) return this.withTenant(tenantId, (own) => this.viewerGroups(tenantId, viewerId, own), "BEGIN READ ONLY");
+    return new Router(this.permissions, this.plan, new PgAccess(client, this.schema, tenantId, false)).viewerGroups(viewerId);
   }
 
   async connect(options: ConnectOptions): Promise<Connection> {
@@ -754,6 +784,7 @@ export class SyncEngine {
       const client = await this.pool.connect();
       try {
         await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+        await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [options.tenantId]);
         const head = Number((await client.query(`SELECT head FROM _clientdb_head WHERE id = 1`)).rows[0].head);
         const groups = await this.viewerGroups(options.tenantId, options.viewerId, client);
         connection.groups = new Set(groups);
@@ -812,12 +843,19 @@ export class SyncEngine {
   async partial(tenantId: string, viewerId: string | null, model: string, field: string | null, key: unknown): Promise<SyncAction[]> {
     const meta = this.schema.meta[model];
     if (!meta || !this.plan.routes[model]) return [];
-    const groups = await this.viewerGroups(tenantId, viewerId);
+    const { groups, result } = await this.withTenant(
+      tenantId,
+      async (client) => {
+        const groups = await this.viewerGroups(tenantId, viewerId, client);
+        const result =
+          field === null
+            ? await client.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND _groups && $2`, [tenantId, groups])
+            : await client.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND ${quote(field)} = $2 AND _groups && $3`, [tenantId, key, groups]);
+        return { groups, result };
+      },
+      "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+    );
     const visible = new Set(groups);
-    const result =
-      field === null
-        ? await this.pool.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND _groups && $2`, [tenantId, groups])
-        : await this.pool.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND ${quote(field)} = $2 AND _groups && $3`, [tenantId, key, groups]);
     return result.rows
       .filter((record) => isVisible(record._groups as string[], visible))
       .map((record) => ({ type: "upsert", model, id: record.id, rev: Number(record._rev), data: fromDb(meta, record), full: true, groups: visibleGroups(record._groups as string[], visible) }));
@@ -828,6 +866,7 @@ export class SyncEngine {
       const client = await this.pool.connect();
       try {
         await client.query("BEGIN");
+        await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [ctx.tenantId]);
         if (ctx.clientId && !system) {
           // Idempotency: a client resending after a reconnect must not apply a transaction twice.
           const fresh = await client.query(`INSERT INTO _clientdb_tx (tenant_id, client_id, client_tx_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING 1`, [ctx.tenantId, ctx.clientId, tx.clientTxId]);
@@ -876,9 +915,8 @@ export class SyncEngine {
   async resync(model: string, options: { tenantId?: string } = {}): Promise<{ rows: number; mode: "rows" | "invalidate" }> {
     const meta = this.schema.meta[model]!;
     const threshold = this.options.resyncInvalidateThreshold ?? 10_000;
-    const counts = await this.pool.query(
-      `SELECT tenant_id, count(*)::int AS n FROM ${tableName(model)}${options.tenantId ? " WHERE tenant_id = $1" : ""} GROUP BY tenant_id`,
-      options.tenantId ? [options.tenantId] : [],
+    const counts = await this.withTenant(options.tenantId ?? "*", (client) =>
+      client.query(`SELECT tenant_id, count(*)::int AS n FROM ${tableName(model)}${options.tenantId ? " WHERE tenant_id = $1" : ""} GROUP BY tenant_id`, options.tenantId ? [options.tenantId] : []),
     );
     let total = 0;
     let mode: "rows" | "invalidate" = "rows";
@@ -892,6 +930,7 @@ export class SyncEngine {
         const client = await this.pool.connect();
         try {
           await client.query("BEGIN");
+          await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [tenantId]);
           const page = await client.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND id > $2 ORDER BY id LIMIT 1000 FOR UPDATE`, [tenantId, after]);
           if (page.rows.length === 0) {
             if (invalidate) await client.query(`INSERT INTO _clientdb_outbox (tenant_id, client_id, client_tx_id, actions) VALUES ($1, NULL, NULL, $2)`, [tenantId, JSON.stringify([{ kind: "invalidate", model, groups: [...seenGroups] }])]);

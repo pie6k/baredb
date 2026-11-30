@@ -62,6 +62,7 @@ export async function runMigrations(engine: SyncEngine, migrations: readonly Mig
       const client = await engine.pool.connect();
       try {
         await client.query("BEGIN");
+        await client.query(`SELECT set_config('clientdb.tenant', '*', true)`);
         for (const statement of typeof m.sql === "string" ? [m.sql] : (m.sql ?? [])) await client.query(statement);
         await m.run?.({ client, engine });
         await client.query(`INSERT INTO _clientdb_migrations (version, name) VALUES ($1, $2)`, [m.version, m.name ?? null]);
@@ -108,6 +109,7 @@ export async function reroute(engine: SyncEngine, model: string, batchSize = 500
     const client = await engine.pool.connect();
     try {
       await client.query("BEGIN");
+      await client.query(`SELECT set_config('clientdb.tenant', '*', true)`);
       const page = await client.query(`SELECT * FROM ${tableName(model)} WHERE (tenant_id, id) > ($1, $2) ORDER BY tenant_id, id LIMIT $3 FOR UPDATE`, [after[0], after[1], batchSize]);
       if (page.rows.length === 0) {
         await client.query("COMMIT");
@@ -153,9 +155,13 @@ export async function recomputeViewers(engine: SyncEngine): Promise<void> {
   const viewerModel = engine.permissions.viewerModel;
   const client = await engine.pool.connect();
   try {
+    await client.query("BEGIN");
+    await client.query(`SELECT set_config('clientdb.tenant', '*', true)`);
     const viewers = await client.query(`SELECT tenant_id, id FROM ${tableName(viewerModel)} ORDER BY tenant_id, id`);
+    await client.query("COMMIT");
     for (const { tenant_id: tenantId, id } of viewers.rows) {
       await client.query("BEGIN");
+      await client.query(`SELECT set_config('clientdb.tenant', '*', true)`);
       const router = new Router(engine.permissions, engine.plan, new PgAccess(client, engine.schema, tenantId, false));
       const lock = await client.query(`SELECT groups FROM _clientdb_viewer_groups WHERE tenant_id = $1 AND viewer_id = $2 FOR UPDATE`, [tenantId, id]);
       const old = new Set<string>((lock.rows[0]?.groups as string[] | undefined) ?? []);

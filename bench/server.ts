@@ -3,7 +3,10 @@ import { performance } from "node:perf_hooks";
 import pg from "pg";
 import { issuesSchema, type IssuesSchema } from "@clientdb/fixtures";
 import { generateId } from "@clientdb/schema";
-import { connectClient, createEngine, definePermissions, type RowRef } from "@clientdb/server";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { createSyncClient } from "@clientdb/client";
+import { connectClient, createEngine, createSyncServer, definePermissions, MemorySnapshotStore, type RowRef } from "@clientdb/server";
 
 /**
  * Server benchmark on the issues example (design doc §3.5): one team, VISIBLE + HIDDEN issues.
@@ -42,7 +45,8 @@ async function main() {
   const url = new URL(PG_URL!);
   url.pathname = `/${name}`;
   const pool = new pg.Pool({ connectionString: url.toString(), max: 20 });
-  const engine = createEngine({ schema: issuesSchema, permissions, pool });
+  const snapshotStore = new MemorySnapshotStore();
+  const engine = createEngine({ schema: issuesSchema, permissions, pool, snapshotStore });
   await engine.install();
   await engine.start();
   const tenant = "bench";
@@ -147,6 +151,28 @@ async function main() {
     await engine.mutate({ tenantId: tenant, viewerId: alice, clientId: null }, { clientId: "bench", clientTxId: generateId(), ops: [{ op: "update", model: "issue", id: issueIds[0]!, data: { hidden: true } }] });
     while (bobClient.db.issue.get(issueIds[0]!)) await new Promise((r) => setImmediate(r));
     results.hideToMoveOutMs = +(performance.now() - h0).toFixed(1);
+
+    // HTTP: streamed NDJSON bootstrap into a real client, cold cache vs warm snapshot cache.
+    const sync = createSyncServer(engine, { authenticate: ({ url }) => ({ tenantId: tenant, viewerId: url.searchParams.get("token") }) });
+    const server = createServer();
+    sync.attach(server);
+    await new Promise<void>((resolve) => server.listen(0, resolve));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/sync`;
+    const httpBootstrap = async () => {
+      const t0 = performance.now();
+      const client = createSyncClient({ schema: issuesSchema, url, auth: () => alice, viewerId: alice });
+      await client.ready();
+      const ms = performance.now() - t0;
+      const rows = client.db.issue.count;
+      await client.close();
+      return { ms: +ms.toFixed(1), rows };
+    };
+    const misses0 = engine.stats.snapshotMisses;
+    const cold = await httpBootstrap();
+    const warm = await httpBootstrap();
+    results.httpBootstrapAdmin = { coldMs: cold.ms, warmCacheMs: warm.ms, rows: warm.rows, cacheMissesCold: engine.stats.snapshotMisses - misses0 };
+    sync.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
 
     // Owned subtree: one issue with 2,000 comments; hiding it re-tags every comment.
     const parent = issueIds[1]!;
