@@ -18,6 +18,10 @@ describe("access compiler", () => {
     expect(plan.usesPublic).toBe(true);
   });
 
+  it("detects pure-inherit owned models for set-based re-tagging", () => {
+    expect(plan.inherit).toEqual({ attachment: { parent: "comment", fk: "commentId" } });
+  });
+
   it("drops routes subsumed by broader ones", () => {
     const taskRoutes = plan.routes.task!.filter((r) => r.kind === "team.member");
     expect(taskRoutes).toHaveLength(1);

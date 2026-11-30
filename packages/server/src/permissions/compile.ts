@@ -67,6 +67,11 @@ export interface AccessPlan {
   /** Viewer-row fields that affect the viewer's groups. */
   readonly viewerFields: ReadonlySet<string>;
   readonly usesPublic: boolean;
+  /**
+   * Owned models whose read rule is exactly `owner.canRead()`: their groups always equal their owner's,
+   * so the engine re-tags them set-based when the owner's groups change.
+   */
+  readonly inherit: Readonly<Record<string, { readonly parent: string; readonly fk: string }>>;
   explain(): string;
 }
 
@@ -527,7 +532,14 @@ export function compileAccess(permissions: Permissions<any>): AccessPlan {
   const routes = compiler.routes;
   const watches = dedupeWatches(compiler.watches);
   const membershipSources = [...compiler.membership.values()];
+  const inherit: Record<string, { parent: string; fk: string }> = {};
+  for (const [model, rule] of Object.entries(permissions.read)) {
+    const owner = permissions.schema.meta[model]?.owner;
+    if (!owner || !owner.inheritAccess || rule.t !== "canRead" || rule.except.length || rule.rels.length !== 1 || rule.rels[0] !== owner.name) continue;
+    inherit[model] = { parent: owner.target, fk: owner.fk };
+  }
   return {
+    inherit,
     kinds,
     routes,
     watches,
