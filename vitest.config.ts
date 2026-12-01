@@ -2,7 +2,7 @@ import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 
 const src = (path: string) => fileURLToPath(new URL(`./packages/${path}`, import.meta.url));
-const packages = ["schema", "client", "mobx", "react", "server", "fixtures", "prisma"];
+const packages = ["schema", "core", "client", "mobx", "react", "server", "fixtures", "prisma"];
 
 export default defineConfig({
   resolve: {

@@ -1,0 +1,148 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://clientdb.dev/spec/protocol.schema.json",
+  "title": "clientdb wire protocol v2",
+  "description": "Every message exchanged between clients and the server. See spec/protocol.md.",
+  "$defs": {
+    "RowData": { "type": "object", "description": "Field name → value." },
+    "Row": { "type": "array", "description": "Field values in schema field order (id first)." },
+    "WireRow": { "type": "array", "description": "[...fields, rev, groups]: a row with its revision and routing groups (null when unknown)." },
+    "Groups": { "type": "array", "items": { "type": "string" } },
+    "Op": {
+      "oneOf": [
+        { "type": "object", "required": ["op", "model", "id", "data"], "properties": { "op": { "const": "create" }, "model": { "type": "string" }, "id": { "type": "string" }, "data": { "$ref": "#/$defs/RowData" } }, "additionalProperties": false },
+        { "type": "object", "required": ["op", "model", "id", "data"], "properties": { "op": { "const": "update" }, "model": { "type": "string" }, "id": { "type": "string" }, "data": { "$ref": "#/$defs/RowData" } }, "additionalProperties": false },
+        { "type": "object", "required": ["op", "model", "id"], "properties": { "op": { "const": "delete" }, "model": { "type": "string" }, "id": { "type": "string" } }, "additionalProperties": false },
+        {
+          "type": "object",
+          "required": ["op", "model", "id", "archivedAt", "archivedBy"],
+          "properties": { "op": { "const": "archive" }, "model": { "type": "string" }, "id": { "type": "string" }, "archivedAt": { "type": "number" }, "archivedBy": { "type": ["string", "null"] } },
+          "additionalProperties": false
+        },
+        { "type": "object", "required": ["op", "model", "id"], "properties": { "op": { "const": "unarchive" }, "model": { "type": "string" }, "id": { "type": "string" } }, "additionalProperties": false },
+        {
+          "type": "object",
+          "required": ["op", "rows"],
+          "properties": {
+            "op": { "const": "restore" },
+            "rows": { "type": "array", "items": { "type": "object", "required": ["model", "data"], "properties": { "model": { "type": "string" }, "data": { "$ref": "#/$defs/RowData" } }, "additionalProperties": false } }
+          },
+          "additionalProperties": false
+        },
+        { "type": "object", "required": ["op", "name", "args"], "properties": { "op": { "const": "call" }, "name": { "type": "string" }, "args": {} }, "additionalProperties": false }
+      ]
+    },
+    "WireTx": {
+      "type": "object",
+      "required": ["clientId", "clientTxId", "ops"],
+      "properties": { "clientId": { "type": "string" }, "clientTxId": { "type": "string" }, "ops": { "type": "array", "items": { "$ref": "#/$defs/Op" } } },
+      "additionalProperties": false
+    },
+    "SyncAction": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["type", "model", "id", "rev", "row"],
+          "properties": { "type": { "const": "upsert" }, "model": { "type": "string" }, "id": { "type": "string" }, "rev": { "type": "number" }, "row": { "$ref": "#/$defs/Row" }, "groups": { "$ref": "#/$defs/Groups" } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["type", "model", "id", "rev"],
+          "properties": { "type": { "const": "delete" }, "model": { "type": "string" }, "id": { "type": "string" }, "rev": { "type": "number" }, "moved": { "type": "boolean" } },
+          "additionalProperties": false
+        },
+        { "type": "object", "required": ["type", "model"], "properties": { "type": { "const": "invalidate" }, "model": { "type": "string" } }, "additionalProperties": false },
+        { "type": "object", "required": ["type", "add", "remove"], "properties": { "type": { "const": "groups" }, "add": { "$ref": "#/$defs/Groups" }, "remove": { "$ref": "#/$defs/Groups" } }, "additionalProperties": false }
+      ]
+    },
+    "TxRejection": {
+      "type": "object",
+      "required": ["clientTxId", "code", "message"],
+      "properties": {
+        "clientTxId": { "type": "string" },
+        "code": { "enum": ["Forbidden", "AccessLost", "Conflict", "Validation", "SchemaOutdated", "NotFound"] },
+        "message": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "SyncPacket": {
+      "type": "object",
+      "required": ["syncId", "actions"],
+      "properties": {
+        "syncId": { "type": ["string", "null"] },
+        "actions": { "type": "array", "items": { "$ref": "#/$defs/SyncAction" } },
+        "confirmed": { "type": "array", "items": { "type": "string" } },
+        "rejected": { "type": "array", "items": { "$ref": "#/$defs/TxRejection" } }
+      },
+      "additionalProperties": false
+    },
+    "Hello": {
+      "type": "object",
+      "required": ["protocol", "clientId", "since", "knownGroups"],
+      "properties": {
+        "protocol": { "const": 2 },
+        "clientId": { "type": "string" },
+        "since": { "type": ["string", "null"] },
+        "knownGroups": { "$ref": "#/$defs/Groups" },
+        "clientIds": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "PullRequest": {
+      "allOf": [
+        { "$ref": "#/$defs/Hello" },
+        {
+          "type": "object",
+          "required": ["since"],
+          "properties": { "since": { "type": "string" }, "txs": { "type": "array", "items": { "$ref": "#/$defs/WireTx" } }, "pending": { "type": "array", "items": { "type": "string" } } }
+        }
+      ]
+    },
+    "StreamMessage": {
+      "description": "One NDJSON line of GET …/bootstrap or POST …/pull.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["t", "protocol", "syncId", "groups", "schemaHash"],
+          "properties": { "t": { "const": "meta" }, "protocol": { "const": 2 }, "syncId": { "type": "string" }, "groups": { "$ref": "#/$defs/Groups" }, "schemaHash": { "type": "string" } },
+          "additionalProperties": false
+        },
+        { "type": "object", "required": ["t", "model", "rows"], "properties": { "t": { "const": "rows" }, "model": { "type": "string" }, "rows": { "type": "array", "items": { "$ref": "#/$defs/WireRow" } } }, "additionalProperties": false },
+        { "type": "object", "required": ["t", "model"], "properties": { "t": { "const": "done" }, "model": { "type": "string" } }, "additionalProperties": false },
+        { "type": "object", "required": ["t", "actions"], "properties": { "t": { "const": "actions" }, "actions": { "type": "array", "items": { "$ref": "#/$defs/SyncAction" } } }, "additionalProperties": false },
+        {
+          "type": "object",
+          "required": ["t"],
+          "properties": {
+            "t": { "const": "end" },
+            "syncId": { "type": "string" },
+            "confirmed": { "type": "array", "items": { "type": "string" } },
+            "rejected": { "type": "array", "items": { "$ref": "#/$defs/TxRejection" } }
+          },
+          "additionalProperties": false
+        },
+        { "type": "object", "required": ["t", "reason"], "properties": { "t": { "const": "reset" }, "reason": { "type": "string" } }, "additionalProperties": false },
+        { "type": "object", "required": ["t", "code", "message"], "properties": { "t": { "const": "error" }, "code": { "type": "string" }, "message": { "type": "string" } }, "additionalProperties": false }
+      ]
+    },
+    "ClientMessage": {
+      "description": "WebSocket client → server.",
+      "oneOf": [
+        { "allOf": [{ "type": "object", "required": ["t"], "properties": { "t": { "const": "hello" } } }, { "$ref": "#/$defs/Hello" }] },
+        { "type": "object", "required": ["t", "txs"], "properties": { "t": { "const": "txs" }, "txs": { "type": "array", "items": { "$ref": "#/$defs/WireTx" } } }, "additionalProperties": false }
+      ]
+    },
+    "ServerMessage": {
+      "description": "WebSocket server → client.",
+      "oneOf": [
+        { "type": "object", "required": ["t", "packet"], "properties": { "t": { "const": "packet" }, "packet": { "$ref": "#/$defs/SyncPacket" } }, "additionalProperties": false },
+        { "type": "object", "required": ["t", "code", "message"], "properties": { "t": { "const": "error" }, "code": { "type": "string" }, "message": { "type": "string" } }, "additionalProperties": false }
+      ]
+    },
+    "PushResponse": {
+      "type": "object",
+      "required": ["results"],
+      "properties": { "results": { "type": "array" } }
+    }
+  }
+}

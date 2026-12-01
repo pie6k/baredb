@@ -1,0 +1,173 @@
+# Replica semantics (spec v1)
+
+The replica is the client-side state machine every clientdb client implements (`@clientdb/core` in TypeScript is the reference; the Swift `ClientDBCore` mirrors it). It is pure: no IO, clocks, randomness or reactivity. Shells feed it local transactions and server packets, and apply the change sets it returns.
+
+Conformance means passing every vector in `spec/vectors/` (§8).
+
+## 1. Schema
+
+The replica is built from the schema IR (`clientdb.schema.json`, `spec/schema-ir.schema.json`):
+
+- **Rows** are arrays in model field order; `id` is always field 0.
+- **Owned children** of a model are the relations with `owned: true` whose `parent` is that model.
+- **Indexes:** a model is indexed on every foreign key and on every declared index's first field. Buckets hold every *known* row (visible or not), keyed by its current `data` (§2).
+- **Partial sources:** `load: { partial: [f…] }` makes field `f` a partial source. `load: "lazy"` and `"onDemand"` make the whole model one (field `null`).
+
+## 2. Row state
+
+Each known row has:
+
+| Field | Meaning |
+|---|---|
+| `base` | last server-confirmed row, or null when the server copy is unknown or gone |
+| `rev` | revision of `base` (0 when none) |
+| `groups` | routing groups the server reported for the row, or null |
+| `txs` | pending local transactions that touch the row, in commit order |
+| `draft` | unsaved field values (field index → value), or none |
+| `data`, `visible` | the visible state, derived (§3) |
+| `archived` | effectively archived, derived (§5) |
+
+A row is *known* while it has a `base`, a pending transaction or a draft. Otherwise it is forgotten: removed from its table and its index buckets.
+
+The replica also holds the viewer's `groups`, the last applied `syncId`, tombstones (`model:id` → revision), coverage keys (§7), the pending transactions in commit order, and the undo and redo stacks (§6).
+
+## 3. Visible state
+
+```
+replay(row, withDraft):
+  exists = base != null;  data = copy(base ?? data)
+  for tx in row.txs, for effect of tx on row (in order):
+    create(d) → exists = true; data = copy(d)
+    delete    → exists = false
+    set(f→v)  → if exists: data[f] = v
+  if withDraft and draft and exists: apply draft
+  return (exists, data)
+
+recompute(row):
+  if no txs and no draft: base == null ? forget(row) : (data, visible) = (base, true)
+  else (visible, data) = replay(row, true); if !visible: discard draft
+```
+
+Every change to `data` or `visible` goes through one transition, which updates the index buckets, the visible count and `archived`.
+
+## 4. Local transactions and `expand`
+
+A transaction is `{ id, ops }`. The ops are protocol ops (`spec/protocol.md`). `begin(id)` opens one, `apply(op)` adds an op, `seal()` closes it, and `abort()` discards it. `commit(id, ops)` is begin, apply each op, then seal; any error aborts. Exactly one transaction is open at a time.
+
+`apply(op)` **expands** the op into row effects, applies them to the open transaction, and records undo steps. Errors carry a code: `Validation`, `Conflict`, `NotFound` or `Restrict`.
+
+- **create(model, id, data):** `data` must hold every field (shells complete inserts first, §4.1), otherwise `Validation`. If a visible row with this id exists → `Conflict`. Effect: `create(row)`. Undo step: delete the row.
+- **restore(rows):** each row gets effect `create(row)`. Undo step per row: delete it.
+- **update(model, id, data):** the row must be visible, otherwise `NotFound`. Unknown fields, `id`, or fields listed in `idFrom` → `Validation`. Effect: `set(fields)`. Undo step: `update(before, after)`, where `before` is the replay without draft.
+- **archive / unarchive:** the row must be visible and the model archivable (`Validation` otherwise). Effect: set `archivedAt`/`archivedBy` (null for unarchive). Undo step:
+  - if the row was archived before: `archive(previous archivedAt, archivedBy)`;
+  - else, for archive: `unarchive`;
+  - else (unarchiving a row that wasn't archived): none.
+- **delete(model, id):** the row must be visible. Visit it, then, for every relation pointing at the visited row's model, each *visible* referencing row in the bucket of that foreign key:
+  - owned or `onDelete: cascade` → visit it (recursively);
+  - `setNull` → effect `set(fk = null)` on it;
+  - `restrict` → error `Restrict`.
+
+  For each visited row, an owned child model that is a partial source on that foreign key and not covered for the row's id counts as one *unloaded descendant*. Effects: `delete` on every visited row (dropping its draft), then the `setNull` effects.
+
+  Undo steps, only when there are no unloaded descendants: one silent `update(fk: parent id, expect fk: null)` per nulled row, then `restore(all visited rows as they were)`. Otherwise the transaction is marked not undoable.
+- **call:** no local effect.
+
+`seal()` first turns the drafts of rows touched by the transaction into one `update` op per row, holding only fields that differ from the replay without draft. If the transaction then has no ops, it disappears. Otherwise it joins the outbox in commit order and its undo entry is recorded (§6).
+
+### 4.1 Completing inserts (shell responsibility, shared rules)
+
+`completeRow(model, input, env)`:
+
+- unknown fields → `Validation`;
+- `@updatedAt` fields default to `env.now()`;
+- other fields use their IR default: `now` → `env.now()`, `uuid` → `env.newId()`, `value` → the value; nullable fields default to null; otherwise `Validation`;
+- `id` = `idFrom` fields joined with `|`, else the given id, else `env.newId()` (UUIDv7).
+
+### 4.2 Drafts
+
+- `setDraft(model, id, data)` records unsaved values (`NotFound` if the row isn't visible; `Validation` for unknown fields or `id`).
+- Inside an open transaction, the row is included in it and its draft is saved when the transaction seals.
+- `revertDraft` drops the draft.
+- `includeDraft` adds a row's draft to the open transaction.
+- `abort` drops the drafts of rows included in the aborted transaction.
+
+## 5. Archived
+
+`archived(row)` = `visible` and (own `archivedAt` ≠ null, or the owner row, via the owned relation, is visible and archived). It is recomputed when the row changes, and propagated to owned children (through the bucket on their foreign key) whenever it flips. A row ingested or received before its owner is updated when the owner arrives.
+
+## 6. Undo and redo
+
+A sealed transaction with undo steps creates an entry `{ txIds, steps }`:
+
+| Mode | Where the entry goes |
+|---|---|
+| `normal` | the open undo group, if any; otherwise the undo stack (capped at `undoLimit`, default 100; the oldest is dropped), and the redo stack is cleared |
+| `undo` | the redo stack |
+| `redo` | the undo stack |
+| `replay` (outbox restore) | none |
+
+`undo(txId)` pops an entry and builds inverse ops, walking its steps from last to first:
+
+- **update(before, after):** for each field, if the row is visible and its current value equals `after` → restore `before`. Otherwise skip, and report `{model, id, field}` (or `field: "*"` if the row is gone), unless the step is silent.
+- **delete:** only if the row is visible.
+- **restore:** only rows not visible.
+- **unarchive:** if the row is visible; otherwise report `archivedAt`.
+- **archive:** if the row is visible.
+
+The ops are then committed as transaction `txId` in mode `undo`, skipping any op whose row is no longer visible by the time it applies (a cascade earlier in the same undo removed it). `redo` is the same with the redo stack and mode `redo`. A rejected transaction removes every entry that contains it.
+
+## 7. Server input
+
+**ingest(model, rows)** takes wire rows `[...fields, rev, groups]`; `rev` defaults to 1 and `groups` to null. For each row:
+
+- **Known row:** if `rev` > the row's `rev` → set `base`, `rev`, `groups`, then recompute. If `rev` equals the row's `rev` and groups are given → update groups only.
+- **Unknown row:** skip it if a tombstone ≥ `rev` exists. Otherwise create it visible with `base` = row. New rows are reported as a model *reset*, not per row.
+
+**receive(packet)** handles the actions in order, then `confirmed`, then `rejected`, then sets `syncId` if the packet carries one.
+
+- **groups(add, remove):** update the viewer's groups.
+  - If any were removed, *evict*: every row with non-null `groups` and a `base` whose groups no longer intersect the viewer's gets `base = null` and `rev = 0`, and each of its sealed pending transactions is settled with rejection `AccessLost`.
+  - If any were added or removed, drop all coverage.
+- **invalidate(model):** report `reload: [model]`. The shell then calls `startReload` (bumps the model's generation), fetches the rows (each received row is stamped with the generation), and calls `finishReload`, which sets `base = null, rev = 0` on rows not seen.
+- **upsert(model, id, rev, row, groups?):**
+  - skip if a tombstone ≥ `rev` exists;
+  - unknown row → create it visible;
+  - known row with `rev` > its `rev` → set `base`, `rev` and `groups` (if given);
+  - known row with equal `rev` and groups given → update groups only.
+- **delete(model, id, rev, moved: true):** if the row is known and `rev` > its `rev`: `base = null, rev = rev`. No tombstone, no cascade.
+- **delete(model, id, rev):** tombstone = max(existing, `rev`). The row gets `base = null` and `rev = max(rev, row.rev)`, and the same applies recursively to its owned children (each also tombstoned).
+- **confirmed / rejected:** settle the transaction: remove it and its effects, and recompute the touched rows. On rejection, also drop its undo entries. Settlements are reported in order.
+
+**load(state)** ingests the persisted rows (critical models first, without reporting persistence), sets `groups` and `syncId`, then commits each outbox transaction again in mode `replay`, **re-expanding its ops against the loaded rows**. An op that no longer applies locally is kept in the transaction without local effects; the server decides.
+
+**Coverage:** `markCovered(model, field, key)` records that every visible row of `(model, field = key)` is present (`field` null means the whole model). A source that is not partial is always covered.
+
+## 8. Change sets and conformance
+
+Each call's effects are collected until `take()`, which returns:
+
+- `rows`: per row, its state before the change set (data, visible, archived), coalesced;
+- `resets`: models with bulk-ingested new rows;
+- `settled`: in order;
+- `drafts`: rows whose draft changed;
+- `coverage`: changed coverage keys;
+- `reload`: invalidated models;
+- `persist`: server-confirmed rows (`{model, id, row: base | null, rev, groups}`) plus the current `syncId` and `groups`, or null when nothing changed that needs persisting.
+
+A conformance vector (`spec/vector.schema.json`) lists steps. After each step, the implementation calls `take()` and compares this observation with `expect`, using a canonical JSON comparison with sorted keys:
+
+- `error`: the step's error code or null;
+- `visible`: visible rows per model, sorted by id; models without visible rows are omitted;
+- `archived`: sorted `model:id`;
+- `drafts`: `model:id` → field → value;
+- `outbox`: wire transactions in commit order;
+- `settled`;
+- `persist`: rows sorted by model then id;
+- `syncId`;
+- `groups`: sorted;
+- `canUndo` / `canRedo`;
+- `skipped` (undo and redo) and `unloaded` (commits containing a delete), when present;
+- `reload`.
+
+Step kinds: `ingest`, `commit` (with optional mode), `draft`, `revertDraft`, `save` (begin, `includeDraft` the listed rows, seal), `receive`, `undo`, `redo`, `undoGroup` (nested steps, observed once), `markCovered`, `reload` (`startReload`, receive, `finishReload`) and `load`.

@@ -22,3 +22,4 @@ export {
 } from "./schema";
 export { generateId } from "./id";
 export { hashString, stableStringify } from "./hash";
+export { exportSchema, schemaFromIR, type DefaultIR, type FieldIR, type ModelIR, type RelationIR, type SchemaIR } from "./ir";

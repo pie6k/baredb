@@ -1,0 +1,89 @@
+/**
+ * Wire protocol v2, shared by every client implementation and the server (`spec/protocol.md`,
+ * `spec/protocol.schema.json`). Rows travel as arrays in schema field order; ops are keyed by field
+ * name so the server can validate every name it writes.
+ */
+export const PROTOCOL_VERSION = 2;
+
+export type RowData = Record<string, unknown>;
+
+export type Op =
+  | { readonly op: "create"; readonly model: string; readonly id: string; readonly data: RowData }
+  | { readonly op: "update"; readonly model: string; readonly id: string; readonly data: RowData }
+  | { readonly op: "delete"; readonly model: string; readonly id: string }
+  | { readonly op: "archive"; readonly model: string; readonly id: string; readonly archivedAt: number; readonly archivedBy: string | null }
+  | { readonly op: "unarchive"; readonly model: string; readonly id: string }
+  /** Re-creates hard-deleted rows (undo of a delete) with their original ids. */
+  | { readonly op: "restore"; readonly rows: readonly { readonly model: string; readonly data: RowData }[] }
+  /** Custom server mutator call. */
+  | { readonly op: "call"; readonly name: string; readonly args: unknown };
+
+export interface WireTx {
+  readonly clientId: string;
+  readonly clientTxId: string;
+  readonly ops: readonly Op[];
+}
+
+/** A row as stored and bootstrapped: `[...fields, rev, groups]`. */
+export type WireRow = readonly unknown[];
+
+export type SyncAction =
+  /** Full row (schema field order), its revision and the groups through which the viewer sees it. */
+  | { readonly type: "upsert"; readonly model: string; readonly id: string; readonly rev: number; readonly row: readonly unknown[]; readonly groups?: readonly string[] }
+  /**
+   * `moved`: the row still exists but left the viewer's groups (move-out); only that row is evicted.
+   * Otherwise it was deleted on the server and owned children cascade.
+   */
+  | { readonly type: "delete"; readonly model: string; readonly id: string; readonly rev: number; readonly moved?: boolean }
+  /** Bulk change on the server: re-fetch every visible row of the model and drop rows no longer present. */
+  | { readonly type: "invalidate"; readonly model: string }
+  /** Group membership change for the viewer (permission deltas). */
+  | { readonly type: "groups"; readonly add: readonly string[]; readonly remove: readonly string[] };
+
+export type RejectionCode = "Forbidden" | "AccessLost" | "Conflict" | "Validation" | "SchemaOutdated" | "NotFound";
+
+export interface TxRejection {
+  readonly clientTxId: string;
+  readonly code: RejectionCode;
+  readonly message: string;
+}
+
+export interface SyncPacket {
+  readonly syncId: string | null;
+  readonly actions: readonly SyncAction[];
+  readonly confirmed?: readonly string[];
+  readonly rejected?: readonly TxRejection[];
+}
+
+/** Resume point sent by `POST …/pull` and the WebSocket `hello`. */
+export interface Hello {
+  readonly protocol: number;
+  readonly clientId: string;
+  /** Last applied sync id; null for a client that needs a bootstrap. */
+  readonly since: string | null;
+  readonly knownGroups: readonly string[];
+  /** Other client ids whose transactions this connection carries (multi-tab). */
+  readonly clientIds?: readonly string[];
+}
+
+export interface PullRequest extends Hello {
+  readonly since: string;
+  /** Pushed before pulling, in one round trip. */
+  readonly txs?: readonly WireTx[];
+  /** Transaction ids the client awaits; the server confirms those already applied. */
+  readonly pending?: readonly string[];
+}
+
+/** NDJSON lines of `GET …/bootstrap` and `POST …/pull`. */
+export type StreamMessage =
+  | { readonly t: "meta"; readonly protocol: number; readonly syncId: string; readonly groups: readonly string[]; readonly schemaHash: string }
+  | { readonly t: "rows"; readonly model: string; readonly rows: readonly WireRow[] }
+  | { readonly t: "done"; readonly model: string }
+  | { readonly t: "actions"; readonly actions: readonly SyncAction[] }
+  | { readonly t: "end"; readonly syncId?: string; readonly confirmed?: readonly string[]; readonly rejected?: readonly TxRejection[] }
+  | { readonly t: "reset"; readonly reason: string }
+  | { readonly t: "error"; readonly code: string; readonly message: string };
+
+/** WebSocket messages. */
+export type ClientMessage = ({ readonly t: "hello" } & Hello) | { readonly t: "txs"; readonly txs: readonly WireTx[] };
+export type ServerMessage = { readonly t: "packet"; readonly packet: SyncPacket } | { readonly t: "error"; readonly code: string; readonly message: string };

@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://clientdb.dev/spec/vector.schema.json",
+  "title": "clientdb conformance vector",
+  "description": "A replica scenario: steps (inputs) and, after each, the observation every implementation must reproduce. See spec/replica.md §8.",
+  "type": "object",
+  "required": ["name", "description", "schema", "clientId", "steps"],
+  "properties": {
+    "name": { "type": "string" },
+    "description": { "type": "string" },
+    "schema": { "type": "string", "description": "File under spec/schemas/." },
+    "clientId": { "type": "string" },
+    "undoLimit": { "type": "integer" },
+    "steps": { "type": "array", "items": { "$ref": "#/$defs/Step" } }
+  },
+  "$defs": {
+    "Step": {
+      "type": "object",
+      "required": ["do"],
+      "properties": {
+        "do": { "enum": ["ingest", "commit", "draft", "revertDraft", "save", "receive", "undo", "redo", "undoGroup", "markCovered", "reload", "load"] },
+        "expect": { "$ref": "#/$defs/Observation" },
+        "packet": { "$ref": "protocol.schema.json#/$defs/SyncPacket" },
+        "ops": { "type": "array", "items": { "$ref": "protocol.schema.json#/$defs/Op" } },
+        "outbox": { "type": "array", "items": { "$ref": "protocol.schema.json#/$defs/WireTx" } },
+        "steps": { "type": "array", "items": { "$ref": "#/$defs/Step" } }
+      }
+    },
+    "Observation": {
+      "type": "object",
+      "required": ["error", "visible", "archived", "drafts", "outbox", "settled", "persist", "syncId", "groups", "canUndo", "canRedo", "reload"],
+      "properties": {
+        "error": { "enum": [null, "Validation", "Conflict", "NotFound", "Restrict", "ReadOnly"] },
+        "visible": { "type": "object", "additionalProperties": { "type": "array", "items": { "type": "array" } } },
+        "archived": { "type": "array", "items": { "type": "string" } },
+        "drafts": { "type": "object" },
+        "outbox": { "type": "array", "items": { "$ref": "protocol.schema.json#/$defs/WireTx" } },
+        "settled": {
+          "type": "array",
+          "items": { "type": "object", "required": ["txId", "rejection"], "properties": { "txId": { "type": "string" }, "rejection": { "oneOf": [{ "type": "null" }, { "$ref": "protocol.schema.json#/$defs/TxRejection" }] } } }
+        },
+        "persist": { "type": "array" },
+        "syncId": { "type": ["string", "null"] },
+        "groups": { "type": "array", "items": { "type": "string" } },
+        "canUndo": { "type": "boolean" },
+        "canRedo": { "type": "boolean" },
+        "skipped": { "type": "array" },
+        "unloaded": { "type": "integer" },
+        "reload": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  }
+}

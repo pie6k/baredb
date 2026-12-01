@@ -1,4 +1,4 @@
-import { generateId, model, schema, t, type AnyField, type AnyModel, type Edge, type Field, type LoadStrategy, type ModelDef, type OnDelete, type Schema } from "@clientdb/schema";
+import { model, schema, t, type AnyField, type AnyModel, type Edge, type Field, type LoadStrategy, type ModelDef, type OnDelete, type Schema } from "@clientdb/schema";
 import type { PrismaDatamodel, PrismaField, PrismaModel } from "./dmmf";
 
 /* ------------------------------------------------------------------------------------------------
@@ -97,20 +97,22 @@ export const modelKey = (name: string) => name.charAt(0).toLowerCase() + name.sl
 
 const isEngineModel = (m: PrismaModel) => (m.dbName ?? m.name).startsWith("clientdb_");
 
-function defaultValue(model: PrismaModel, f: PrismaField): unknown | (() => unknown) {
+type PrismaDefault = { readonly kind: "now" } | { readonly kind: "uuid" } | { readonly kind: "value"; readonly value: unknown };
+
+function defaultValue(model: PrismaModel, f: PrismaField): PrismaDefault {
   const value = f.default;
   if (value && typeof value === "object" && !Array.isArray(value) && "name" in value) {
     const name = (value as { name: string }).name;
-    if (name === "now") return () => Date.now();
-    if (name === "uuid" || name === "cuid" || name === "ulid" || name === "nanoid") return () => generateId();
+    if (name === "now") return { kind: "now" };
+    if (name === "uuid" || name === "cuid" || name === "ulid" || name === "nanoid") return { kind: "uuid" };
     throw new Error(
       `${model.name}.${f.name}: @default(${name}()) is computed by the database, so clients cannot create rows with it; omit the field or exclude the model`,
     );
   }
-  if (f.type === "DateTime" && typeof value === "string") return Date.parse(value);
-  if (f.type === "BigInt" && typeof value === "string") return Number(value);
-  if (f.type === "Json" && typeof value === "string") return JSON.parse(value);
-  return value;
+  if (f.type === "DateTime" && typeof value === "string") return { kind: "value", value: Date.parse(value) };
+  if (f.type === "BigInt" && typeof value === "string") return { kind: "value", value: Number(value) };
+  if (f.type === "Json" && typeof value === "string") return { kind: "value", value: JSON.parse(value) };
+  return { kind: "value", value };
 }
 
 function scalarField(dm: PrismaDatamodel, model: PrismaModel, f: PrismaField): AnyField {
@@ -147,8 +149,10 @@ function scalarField(dm: PrismaDatamodel, model: PrismaModel, f: PrismaField): A
     }
   }
   if (!f.isRequired) field = field.nullable();
-  if (f.hasDefaultValue) field = field.default(defaultValue(model, f) as never);
-  else if (f.isUpdatedAt) field = field.default((() => Date.now()) as never);
+  if (f.hasDefaultValue) {
+    const d = defaultValue(model, f);
+    field = d.kind === "now" ? (field as never as Field<number>).defaultNow() : d.kind === "uuid" ? (field as never as Field<string>).defaultUuid() : field.default(d.value as never);
+  } else if (f.isUpdatedAt) field = (field as never as Field<number>).defaultNow();
   return field;
 }
 

@@ -19,26 +19,29 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "bench": "node --expose-gc --max-old-space-size=8192 --import tsx bench/run.ts",
     "bench:server": "node --max-old-space-size=8192 --import tsx bench/server.ts",
-    "bench:prisma": "node --max-old-space-size=8192 --import tsx bench/prisma.ts"
+    "bench:prisma": "node --max-old-space-size=8192 --import tsx bench/prisma.ts",
+    "spec:generate": "node --import tsx spec/tools/generate.ts"
   },
   "devDependencies": {
+    "@clientdb/client": "workspace:*",
+    "@clientdb/core": "workspace:*",
+    "@clientdb/fixtures": "workspace:*",
+    "@clientdb/mobx": "workspace:*",
+    "@clientdb/prisma": "workspace:*",
+    "@clientdb/schema": "workspace:*",
+    "@clientdb/server": "workspace:*",
+    "@prisma/adapter-pg": "^7.10.1",
     "@types/node": "^26.6.11",
+    "@types/pg": "^8.23.1",
+    "ajv": "^8.20.0",
     "expect-type": "^1.4.0",
     "fast-check": "^4.11.0",
     "mitata": "^1.0.34",
+    "mobx": "^7.1.8",
+    "pg": "^8.23.1",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
-    "vitest": "^5.1.2",
-    "mobx": "^7.1.8",
-    "@clientdb/client": "workspace:*",
-    "@clientdb/mobx": "workspace:*",
-    "@clientdb/schema": "workspace:*",
-    "@clientdb/server": "workspace:*",
-    "@clientdb/fixtures": "workspace:*",
-    "pg": "^8.23.1",
-    "@types/pg": "^8.23.1",
-    "@clientdb/prisma": "workspace:*",
-    "@prisma/adapter-pg": "^7.10.1"
+    "vitest": "^5.1.2"
   },
   "pnpm": {
     "onlyBuiltDependencies": [

@@ -1,0 +1,13 @@
+{
+  "name": "@clientdb/core",
+  "version": "0.0.0-dev",
+  "license": "SEE LICENSE IN LICENSE",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@clientdb/schema": "workspace:*"
+  }
+}

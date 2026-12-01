@@ -1,0 +1,1028 @@
+import type { AnySchema, ModelMeta } from "@clientdb/schema";
+import type { Op, RowData, SyncAction, SyncPacket, TxRejection, WireRow, WireTx } from "./protocol";
+import { CoreError, toRowArray, toRowObject } from "./rows";
+
+/* ------------------------------------------------------------------------------------------------
+ * State
+ * ---------------------------------------------------------------------------------------------- */
+
+/**
+ * One row. `data` is the visible state (server base, then pending transactions in order, then the
+ * unsaved draft); `base` is the last server-confirmed state, null when the server has no copy.
+ * A row object stays the same while the row is known, so shells can hold on to it.
+ */
+export class RowState {
+  /** Reserved for the shell (entity instance, reactive atoms). The core never reads it. */
+  slot: unknown = undefined;
+  txs: Tx[] | undefined = undefined;
+  draft: Map<number, unknown> | undefined = undefined;
+  groups: readonly string[] | null = null;
+  /** Effectively archived: its own `archivedAt` is set, or its owner (transitively) is archived. */
+  archived = false;
+  /** Generation of the last model reload that saw this row. */
+  seen = 0;
+
+  constructor(
+    readonly table: Table,
+    readonly id: string,
+    public data: unknown[],
+    public base: unknown[] | null,
+    public rev: number,
+    public visible: boolean,
+  ) {}
+
+  get model(): string {
+    return this.table.meta.name;
+  }
+}
+
+export class Table {
+  readonly rows = new Map<string, RowState>();
+  /** field → key → rows. Buckets hold every known row (visible or not) keyed by its latest data. */
+  readonly indexes = new Map<number, Map<unknown, Set<RowState>>>();
+  readonly archivedAt: number;
+  visibleCount = 0;
+  generation = 0;
+
+  constructor(readonly meta: ModelMeta) {
+    for (const index of meta.indexes) this.ensureIndex(meta.fieldIndex[index[0]!]!);
+    this.archivedAt = meta.archivable ? meta.fieldIndex.archivedAt! : -1;
+  }
+
+  get name() {
+    return this.meta.name;
+  }
+
+  ensureIndex(field: number): Map<unknown, Set<RowState>> {
+    let index = this.indexes.get(field);
+    if (!index) {
+      index = new Map();
+      for (const row of this.rows.values()) addToBucket(index, row, row.data[field]);
+      this.indexes.set(field, index);
+    }
+    return index;
+  }
+
+  bucket(field: number, key: unknown): ReadonlySet<RowState> {
+    return this.ensureIndex(field).get(key) ?? EMPTY_SET;
+  }
+}
+
+const EMPTY_SET: ReadonlySet<RowState> = new Set();
+
+function addToBucket(index: Map<unknown, Set<RowState>>, row: RowState, key: unknown) {
+  let bucket = index.get(key);
+  if (!bucket) index.set(key, (bucket = new Set()));
+  bucket.add(row);
+}
+
+function removeFromBucket(index: Map<unknown, Set<RowState>>, row: RowState, key: unknown) {
+  const bucket = index.get(key);
+  if (!bucket) return;
+  bucket.delete(row);
+  if (bucket.size === 0) index.delete(key);
+}
+
+type Effect =
+  | { readonly kind: "create"; readonly data: unknown[] }
+  | { readonly kind: "set"; readonly fields: ReadonlyMap<number, unknown> }
+  | { readonly kind: "delete" };
+
+/** An undo step: the inverse op, applied only where the row still looks like the transaction left it. */
+export type UndoStep =
+  | { readonly kind: "update"; readonly model: string; readonly id: string; readonly before: RowData; readonly after: RowData; readonly silent?: boolean }
+  | { readonly kind: "delete"; readonly model: string; readonly id: string }
+  | { readonly kind: "restore"; readonly rows: readonly { readonly model: string; readonly data: RowData }[] }
+  | { readonly kind: "archive"; readonly model: string; readonly id: string; readonly archivedAt: number; readonly archivedBy: string | null }
+  | { readonly kind: "unarchive"; readonly model: string; readonly id: string };
+
+export type TxMode = "normal" | "undo" | "redo" | "replay";
+
+export interface Tx {
+  readonly id: string;
+  readonly ops: Op[];
+  readonly effects: Map<RowState, Effect[]>;
+  /** Inverse steps in application order (undo applies them from the last to the first). */
+  readonly undo: UndoStep[];
+  readonly draftRows: Set<RowState>;
+  readonly mode: TxMode;
+  undoable: boolean;
+  sealed: boolean;
+}
+
+export interface UndoEntry {
+  readonly txIds: Set<string>;
+  readonly steps: UndoStep[];
+}
+
+/* ------------------------------------------------------------------------------------------------
+ * Change sets
+ * ---------------------------------------------------------------------------------------------- */
+
+export interface RowChange {
+  readonly row: RowState;
+  /** State before this change set; the current state is on `row`. */
+  readonly prevData: readonly unknown[];
+  readonly prevVisible: boolean;
+  readonly prevArchived: boolean;
+}
+
+export interface PersistRow {
+  readonly model: string;
+  readonly id: string;
+  /** Server-confirmed row, or null when the row is gone. */
+  readonly row: readonly unknown[] | null;
+  readonly rev: number;
+  readonly groups: readonly string[] | null;
+}
+
+export interface PersistDelta {
+  readonly rows: readonly PersistRow[];
+  readonly syncId: string | null;
+  readonly groups: readonly string[];
+}
+
+export interface Settled {
+  readonly txId: string;
+  readonly rejection: TxRejection | null;
+}
+
+export interface ChangeSet {
+  readonly rows: readonly RowChange[];
+  /** Models that received many new rows at once (bulk ingest): rebuild instead of applying per row. */
+  readonly resets: readonly string[];
+  readonly settled: readonly Settled[];
+  /** Rows whose unsaved draft changed. */
+  readonly drafts: readonly RowState[];
+  readonly coverage: readonly string[];
+  /** Models the server invalidated: re-fetch them (`startReload` … `finishReload`). */
+  readonly reload: readonly string[];
+  readonly persist: PersistDelta | null;
+}
+
+interface Prev {
+  data: unknown[];
+  visible: boolean;
+  archived: boolean;
+}
+
+export interface ReplicaOptions {
+  readonly clientId: string;
+  readonly undoLimit?: number;
+}
+
+/* ------------------------------------------------------------------------------------------------
+ * Replica
+ * ---------------------------------------------------------------------------------------------- */
+
+/**
+ * The client-side replica as a pure state machine (`spec/replica.md`). No IO, timers, promises or
+ * reactivity: shells feed it local transactions and server packets and apply the returned change sets.
+ */
+export class Replica {
+  readonly tables: Record<string, Table> = {};
+  readonly clientId: string;
+  readonly groups = new Set<string>();
+  syncId: string | null = null;
+  private readonly pending: Tx[] = [];
+  private open: Tx | null = null;
+  private readonly tombstones = new Map<string, number>();
+  private readonly covered = new Set<string>();
+  private readonly undoStack: UndoEntry[] = [];
+  private readonly redoStack: UndoEntry[] = [];
+  private undoGroupEntry: UndoEntry | null = null;
+  private readonly undoLimit: number;
+
+  private changed = new Map<RowState, Prev>();
+  private resets = new Set<string>();
+  private settled: Settled[] = [];
+  private drafts = new Set<RowState>();
+  private coverageChanged = new Set<string>();
+  private reloads: string[] = [];
+  private persistRows = new Set<RowState>();
+  private persistDeleted: PersistRow[] = [];
+  private persistMeta = false;
+
+  constructor(
+    readonly schema: AnySchema,
+    options: ReplicaOptions,
+  ) {
+    this.clientId = options.clientId;
+    this.undoLimit = options.undoLimit ?? 100;
+    for (const meta of Object.values(schema.meta)) this.tables[meta.name] = new Table(meta);
+  }
+
+  table(model: string): Table {
+    const table = this.tables[model];
+    if (!table) throw new CoreError("Validation", `Unknown model "${model}"`);
+    return table;
+  }
+
+  /** The visible row, if any. */
+  get(model: string, id: string): RowState | undefined {
+    const row = this.tables[model]?.rows.get(id);
+    return row?.visible ? row : undefined;
+  }
+
+  /* --------------------------------------------------------------------------------------------
+   * Change collection
+   * ------------------------------------------------------------------------------------------ */
+
+  private touch(row: RowState) {
+    if (!this.changed.has(row)) this.changed.set(row, { data: row.data, visible: row.visible, archived: row.archived });
+  }
+
+  private persist(row: RowState) {
+    this.persistRows.add(row);
+  }
+
+  /** Returns everything that changed since the last call. */
+  take(): ChangeSet {
+    const rows: RowChange[] = [];
+    for (const [row, prev] of this.changed) {
+      if (prev.data === row.data && prev.visible === row.visible && prev.archived === row.archived) continue;
+      rows.push({ row, prevData: prev.data, prevVisible: prev.visible, prevArchived: prev.archived });
+    }
+    let persist: PersistDelta | null = null;
+    if (this.persistRows.size || this.persistDeleted.length || this.persistMeta) {
+      const out: PersistRow[] = [...this.persistDeleted];
+      for (const row of this.persistRows) out.push({ model: row.model, id: row.id, row: row.base, rev: row.rev, groups: row.groups });
+      persist = { rows: out, syncId: this.syncId, groups: [...this.groups] };
+    }
+    const result: ChangeSet = {
+      rows,
+      resets: [...this.resets],
+      settled: this.settled,
+      drafts: [...this.drafts],
+      coverage: [...this.coverageChanged],
+      reload: this.reloads,
+      persist,
+    };
+    this.changed = new Map();
+    this.resets = new Set();
+    this.settled = [];
+    this.drafts = new Set();
+    this.coverageChanged = new Set();
+    this.reloads = [];
+    this.persistRows = new Set();
+    this.persistDeleted = [];
+    this.persistMeta = false;
+    return result;
+  }
+
+  /* --------------------------------------------------------------------------------------------
+   * Visible state
+   * ------------------------------------------------------------------------------------------ */
+
+  private replay(row: RowState, withDraft: boolean): { exists: boolean; data: unknown[] } {
+    let exists = row.base !== null;
+    let data = (row.base ?? row.data).slice();
+    if (row.txs) {
+      for (const tx of row.txs) {
+        for (const effect of tx.effects.get(row) ?? []) {
+          if (effect.kind === "create") {
+            exists = true;
+            data = effect.data.slice();
+          } else if (effect.kind === "delete") exists = false;
+          else if (exists) for (const [field, value] of effect.fields) data[field] = value;
+        }
+      }
+    }
+    if (withDraft && row.draft && exists) for (const [field, value] of row.draft) data[field] = value;
+    return { exists, data };
+  }
+
+  private recompute(row: RowState) {
+    if (!row.txs && !row.draft) {
+      if (row.base === null) this.drop(row);
+      else this.setVisible(row, row.base, true);
+      return;
+    }
+    const { exists, data } = this.replay(row, true);
+    if (!exists && row.draft) {
+      row.draft = undefined;
+      this.drafts.add(row);
+    }
+    this.setVisible(row, data, exists);
+  }
+
+  /** The single place where visible data changes: keeps indexes, counts and archived flags consistent. */
+  private setVisible(row: RowState, data: unknown[], visible: boolean) {
+    const old = row.data;
+    if (old === data && row.visible === visible) return;
+    this.touch(row);
+    const table = row.table;
+    if (old !== data) {
+      for (const [field, index] of table.indexes) {
+        if (Object.is(old[field], data[field])) continue;
+        removeFromBucket(index, row, old[field]);
+        addToBucket(index, row, data[field]);
+      }
+    }
+    if (row.visible !== visible) table.visibleCount += visible ? 1 : -1;
+    row.data = data;
+    row.visible = visible;
+    this.updateArchived(row);
+  }
+
+  private computeArchived(row: RowState): boolean {
+    if (!row.visible) return false;
+    const table = row.table;
+    if (table.archivedAt >= 0 && row.data[table.archivedAt] != null) return true;
+    const owner = table.meta.owner;
+    if (!owner) return false;
+    const parent = this.tables[owner.target]!.rows.get(row.data[table.meta.fieldIndex[owner.fk]!] as string);
+    return parent?.visible ? parent.archived : false;
+  }
+
+  private updateArchived(row: RowState) {
+    const next = this.computeArchived(row);
+    if (next === row.archived) return;
+    this.touch(row);
+    row.archived = next;
+    for (const child of row.table.meta.ownedChildren) {
+      const childTable = this.tables[child.source]!;
+      for (const c of childTable.bucket(childTable.meta.fieldIndex[child.fk]!, row.id)) this.updateArchived(c);
+    }
+  }
+
+  private drop(row: RowState) {
+    if (row.visible) this.setVisible(row, row.data, false);
+    else this.touch(row);
+    const table = row.table;
+    for (const [field, index] of table.indexes) removeFromBucket(index, row, row.data[field]);
+    table.rows.delete(row.id);
+  }
+
+  private newRow(table: Table, id: string, data: unknown[], base: unknown[] | null, rev: number): RowState {
+    const row = new RowState(table, id, data, base, rev, false);
+    table.rows.set(id, row);
+    for (const [field, index] of table.indexes) addToBucket(index, row, data[field]);
+    return row;
+  }
+
+  /* --------------------------------------------------------------------------------------------
+   * Drafts (unsaved edits)
+   * ------------------------------------------------------------------------------------------ */
+
+  /** Records unsaved field values. Inside an open transaction they are saved when it seals. */
+  setDraft(model: string, id: string, data: RowData) {
+    const row = this.get(model, id);
+    if (!row) throw new CoreError("NotFound", `Cannot modify deleted ${model} ${id}`);
+    const meta = row.table.meta;
+    const draft = (row.draft ??= new Map());
+    for (const [name, value] of Object.entries(data)) {
+      const field = meta.fieldIndex[name];
+      if (field === undefined) throw new CoreError("Validation", `Unknown field "${name}" on ${meta.name}`);
+      if (field === 0) throw new CoreError("Validation", `Cannot change the id of ${meta.name}`);
+      draft.set(field, value);
+    }
+    this.drafts.add(row);
+    this.open?.draftRows.add(row);
+    this.recompute(row);
+  }
+
+  revertDraft(model: string, id: string) {
+    const row = this.tables[model]?.rows.get(id);
+    if (!row?.draft) return;
+    row.draft = undefined;
+    this.drafts.add(row);
+    this.recompute(row);
+  }
+
+  /** Field names with unsaved values. */
+  draftFields(row: RowState): string[] {
+    return row.draft ? [...row.draft.keys()].map((i) => row.table.meta.fieldNames[i]!) : [];
+  }
+
+  /** Includes a row's draft in the open transaction (saved when it seals). */
+  includeDraft(model: string, id: string) {
+    const row = this.tables[model]?.rows.get(id);
+    if (!this.open) throw new CoreError("Validation", "No open transaction");
+    if (row?.draft) this.open.draftRows.add(row);
+  }
+
+  /* --------------------------------------------------------------------------------------------
+   * Local transactions
+   * ------------------------------------------------------------------------------------------ */
+
+  get inTransaction(): boolean {
+    return this.open !== null;
+  }
+
+  begin(id: string, mode: TxMode = "normal") {
+    if (this.open) throw new CoreError("Validation", "A transaction is already open");
+    const tx: Tx = { id, ops: [], effects: new Map(), undo: [], draftRows: new Set(), mode, undoable: true, sealed: false };
+    this.open = tx;
+    this.pending.push(tx);
+  }
+
+  private addEffect(tx: Tx, row: RowState, effect: Effect) {
+    let list = tx.effects.get(row);
+    if (!list) {
+      tx.effects.set(row, (list = []));
+      (row.txs ??= []).push(tx);
+    }
+    list.push(effect);
+  }
+
+  /** Expands and applies one op to the open transaction. Returns the number of unloaded partial descendants of a delete. */
+  apply(op: Op): { unloaded: number } {
+    const tx = this.open;
+    if (!tx) throw new CoreError("Validation", "No open transaction");
+    const touched = new Set<RowState>();
+    const result = this.expand(tx, op, touched);
+    tx.ops.push(op);
+    for (const row of touched) this.recompute(row);
+    return result;
+  }
+
+  /**
+   * `expand` (`spec/replica.md` §4): turns one op into row effects plus its undo steps. The server
+   * implements the same rules in SQL and is checked against the same vectors.
+   */
+  private expand(tx: Tx, op: Op, touched: Set<RowState>): { unloaded: number } {
+    switch (op.op) {
+      case "create": {
+        const table = this.table(op.model);
+        const data = toRowArray(table.meta, { ...op.data, id: op.id });
+        const existing = table.rows.get(op.id);
+        if (existing?.visible) throw new CoreError("Conflict", `${op.model} ${op.id} already exists`);
+        const row = existing ?? this.newRow(table, op.id, data, null, 0);
+        this.addEffect(tx, row, { kind: "create", data });
+        touched.add(row);
+        tx.undo.push({ kind: "delete", model: op.model, id: op.id });
+        return { unloaded: 0 };
+      }
+      case "restore": {
+        for (const entry of op.rows) {
+          const table = this.table(entry.model);
+          const data = toRowArray(table.meta, entry.data);
+          const id = data[0] as string;
+          const row = table.rows.get(id) ?? this.newRow(table, id, data, null, 0);
+          this.addEffect(tx, row, { kind: "create", data });
+          touched.add(row);
+          tx.undo.push({ kind: "delete", model: entry.model, id });
+        }
+        return { unloaded: 0 };
+      }
+      case "update": {
+        const row = this.visibleRow(op.model, op.id);
+        const meta = row.table.meta;
+        const current = this.replay(row, false).data;
+        const fields = new Map<number, unknown>();
+        const before: RowData = {};
+        const after: RowData = {};
+        for (const [name, value] of Object.entries(op.data)) {
+          const field = meta.fieldIndex[name];
+          if (field === undefined) throw new CoreError("Validation", `Unknown field "${name}" on ${meta.name}`);
+          if (field === 0 || meta.idFrom?.includes(name)) throw new CoreError("Validation", `Cannot change key field "${name}" of ${meta.name}`);
+          fields.set(field, value);
+          before[name] = current[field];
+          after[name] = value;
+        }
+        this.addEffect(tx, row, { kind: "set", fields });
+        touched.add(row);
+        tx.undo.push({ kind: "update", model: op.model, id: op.id, before, after });
+        return { unloaded: 0 };
+      }
+      case "archive":
+      case "unarchive": {
+        const row = this.visibleRow(op.model, op.id);
+        const table = row.table;
+        if (!table.meta.archivable) throw new CoreError("Validation", `${op.model} is not archivable`);
+        const byField = table.meta.fieldIndex.archivedBy!;
+        const current = this.replay(row, false).data;
+        const fields = new Map<number, unknown>(
+          op.op === "archive"
+            ? [
+                [table.archivedAt, op.archivedAt],
+                [byField, op.archivedBy],
+              ]
+            : [
+                [table.archivedAt, null],
+                [byField, null],
+              ],
+        );
+        this.addEffect(tx, row, { kind: "set", fields });
+        touched.add(row);
+        // Undo restores the previous archive state exactly.
+        const previous = current[table.archivedAt] as number | null;
+        if (previous !== null) tx.undo.push({ kind: "archive", model: op.model, id: op.id, archivedAt: previous, archivedBy: current[byField] as string | null });
+        else if (op.op === "archive") tx.undo.push({ kind: "unarchive", model: op.model, id: op.id });
+        return { unloaded: 0 };
+      }
+      case "delete":
+        return this.expandDelete(tx, this.visibleRow(op.model, op.id), touched);
+      case "call":
+        return { unloaded: 0 };
+    }
+  }
+
+  private visibleRow(model: string, id: string): RowState {
+    const row = this.get(model, id);
+    if (!row) throw new CoreError("NotFound", `${model} ${id} not found`);
+    return row;
+  }
+
+  private expandDelete(tx: Tx, root: RowState, touched: Set<RowState>): { unloaded: number } {
+    const deleted: RowState[] = [];
+    const seen = new Set<RowState>();
+    const nulled: { row: RowState; field: number; value: string }[] = [];
+    let unloaded = 0;
+    const visit = (target: RowState) => {
+      deleted.push(target);
+      seen.add(target);
+      for (const child of target.table.meta.ownedChildren) {
+        const childTable = this.table(child.source);
+        if (this.isPartialSource(childTable.meta, child.fk) && !this.covered.has(coverageKey(child.source, child.fk, target.id))) unloaded++;
+      }
+      for (const childTable of Object.values(this.tables)) {
+        for (const relation of Object.values(childTable.meta.forward)) {
+          if (relation.target !== target.table.name) continue;
+          const field = childTable.meta.fieldIndex[relation.fk]!;
+          for (const ref of childTable.bucket(field, target.id)) {
+            if (!ref.visible || seen.has(ref)) continue;
+            if (relation.owned || relation.onDelete === "cascade") visit(ref);
+            else if (relation.onDelete === "setNull") nulled.push({ row: ref, field, value: target.id });
+            else throw new CoreError("Restrict", `Cannot delete ${target.table.name} ${target.id}: referenced by ${childTable.name}.${relation.fk} (onDelete: restrict)`);
+          }
+        }
+      }
+    };
+    visit(root);
+    const snapshots = deleted.map((row) => ({ model: row.model, data: toRowObject(row.table.meta, this.replay(row, false).data) }));
+    for (const row of deleted) {
+      if (row.draft) {
+        row.draft = undefined;
+        this.drafts.add(row);
+      }
+      this.addEffect(tx, row, { kind: "delete" });
+      touched.add(row);
+    }
+    for (const n of nulled) {
+      this.addEffect(tx, n.row, { kind: "set", fields: new Map([[n.field, null]]) });
+      touched.add(n.row);
+    }
+    if (unloaded === 0) {
+      // Undo runs steps last-first: rows come back before references to them are restored.
+      for (const n of nulled) {
+        const name = n.row.table.meta.fieldNames[n.field]!;
+        tx.undo.push({ kind: "update", model: n.row.model, id: n.row.id, before: { [name]: n.value }, after: { [name]: null }, silent: true });
+      }
+      tx.undo.push({ kind: "restore", rows: snapshots });
+    } else tx.undoable = false;
+    return { unloaded };
+  }
+
+  /**
+   * Seals the open transaction: unsaved drafts of the rows it touched become update ops. Returns null
+   * when it has no ops (nothing to send), otherwise the transaction, now in the outbox.
+   */
+  seal(): Tx | null {
+    const tx = this.open;
+    if (!tx) throw new CoreError("Validation", "No open transaction");
+    for (const row of tx.draftRows) {
+      if (!row.draft || !row.visible) continue;
+      const draft = row.draft;
+      row.draft = undefined;
+      this.drafts.add(row);
+      const current = this.replay(row, false).data;
+      const data: RowData = {};
+      for (const [field, value] of draft) if (!Object.is(current[field], value)) data[row.table.meta.fieldNames[field]!] = value;
+      if (Object.keys(data).length) this.apply({ op: "update", model: row.model, id: row.id, data });
+      else this.recompute(row);
+    }
+    this.open = null;
+    if (tx.ops.length === 0) {
+      this.remove(tx);
+      return null;
+    }
+    tx.sealed = true;
+    this.recordUndo(tx);
+    return tx;
+  }
+
+  /** Discards the open transaction and reverts its effects (and the drafts of rows it touched). */
+  abort() {
+    const tx = this.open;
+    if (!tx) return;
+    this.open = null;
+    for (const row of tx.draftRows) {
+      if (!row.draft) continue;
+      row.draft = undefined;
+      this.drafts.add(row);
+    }
+    this.remove(tx);
+    for (const row of tx.draftRows) this.recompute(row);
+  }
+
+  /** begin + apply each op + seal. */
+  commit(id: string, ops: readonly Op[], mode: TxMode = "normal"): Tx | null {
+    this.begin(id, mode);
+    try {
+      for (const op of ops) this.apply(op);
+    } catch (error) {
+      this.abort();
+      throw error;
+    }
+    return this.seal();
+  }
+
+  private remove(tx: Tx) {
+    const index = this.pending.indexOf(tx);
+    if (index >= 0) this.pending.splice(index, 1);
+    for (const row of tx.effects.keys()) {
+      if (row.txs) {
+        row.txs = row.txs.filter((t) => t !== tx);
+        if (row.txs.length === 0) row.txs = undefined;
+      }
+      this.recompute(row);
+    }
+  }
+
+  /** Sealed transactions not yet confirmed or rejected, in commit order. */
+  outbox(): WireTx[] {
+    return this.pending.filter((tx) => tx.sealed).map((tx) => ({ clientId: this.clientId, clientTxId: tx.id, ops: tx.ops }));
+  }
+
+  get pendingCount(): number {
+    return this.pending.filter((tx) => tx.sealed).length;
+  }
+
+  isPending(txId: string): boolean {
+    return this.pending.some((tx) => tx.id === txId && tx.sealed);
+  }
+
+  /* --------------------------------------------------------------------------------------------
+   * Undo / redo
+   * ------------------------------------------------------------------------------------------ */
+
+  private recordUndo(tx: Tx) {
+    if (tx.mode === "replay" || tx.undo.length === 0 || !tx.undoable) return;
+    if (tx.mode === "normal" && this.undoGroupEntry) {
+      this.undoGroupEntry.txIds.add(tx.id);
+      this.undoGroupEntry.steps.push(...tx.undo);
+      return;
+    }
+    const entry: UndoEntry = { txIds: new Set([tx.id]), steps: [...tx.undo] };
+    if (tx.mode === "undo") this.redoStack.push(entry);
+    else {
+      this.undoStack.push(entry);
+      if (this.undoStack.length > this.undoLimit) this.undoStack.shift();
+      if (tx.mode === "normal") this.redoStack.length = 0;
+    }
+  }
+
+  beginUndoGroup(): boolean {
+    if (this.undoGroupEntry) return false;
+    this.undoGroupEntry = { txIds: new Set(), steps: [] };
+    return true;
+  }
+
+  endUndoGroup() {
+    const entry = this.undoGroupEntry;
+    this.undoGroupEntry = null;
+    if (entry?.steps.length) {
+      this.undoStack.push(entry);
+      this.redoStack.length = 0;
+    }
+  }
+
+  get canUndo() {
+    return this.undoStack.length > 0;
+  }
+
+  get canRedo() {
+    return this.redoStack.length > 0;
+  }
+
+  /** Commits the inverse of the last undo entry as transaction `txId`. Null when there is nothing to undo. */
+  undo(txId: string): { tx: Tx | null; skipped: { model: string; id: string; field: string }[] } | null {
+    const entry = this.undoStack.pop();
+    return entry ? this.invert(entry, txId, "undo") : null;
+  }
+
+  redo(txId: string): { tx: Tx | null; skipped: { model: string; id: string; field: string }[] } | null {
+    const entry = this.redoStack.pop();
+    return entry ? this.invert(entry, txId, "redo") : null;
+  }
+
+  private invert(entry: UndoEntry, txId: string, mode: TxMode) {
+    const skipped: { model: string; id: string; field: string }[] = [];
+    const ops: Op[] = [];
+    for (const step of [...entry.steps].reverse()) {
+      switch (step.kind) {
+        case "update": {
+          const row = this.get(step.model, step.id);
+          if (!row) {
+            if (!step.silent) skipped.push({ model: step.model, id: step.id, field: "*" });
+            break;
+          }
+          const data: RowData = {};
+          for (const [name, value] of Object.entries(step.after)) {
+            if (Object.is(row.data[row.table.meta.fieldIndex[name]!], value)) data[name] = step.before[name];
+            else if (!step.silent) skipped.push({ model: step.model, id: step.id, field: name });
+          }
+          if (Object.keys(data).length) ops.push({ op: "update", model: step.model, id: step.id, data });
+          break;
+        }
+        case "delete":
+          if (this.get(step.model, step.id)) ops.push({ op: "delete", model: step.model, id: step.id });
+          break;
+        case "restore": {
+          const rows = step.rows.filter((r) => !this.get(r.model, r.data.id as string));
+          if (rows.length) ops.push({ op: "restore", rows });
+          break;
+        }
+        case "unarchive":
+          if (this.get(step.model, step.id)) ops.push({ op: "unarchive", model: step.model, id: step.id });
+          else skipped.push({ model: step.model, id: step.id, field: "archivedAt" });
+          break;
+        case "archive":
+          if (this.get(step.model, step.id)) ops.push({ op: "archive", model: step.model, id: step.id, archivedAt: step.archivedAt, archivedBy: step.archivedBy });
+          break;
+      }
+    }
+    // Each op is applied against the state left by the previous ones, so a cascade that already removed a row is skipped.
+    this.begin(txId, mode);
+    try {
+      for (const op of ops) {
+        if (op.op !== "restore" && op.op !== "create" && op.op !== "call" && !this.get(op.model, op.id)) continue;
+        this.apply(op);
+      }
+    } catch (error) {
+      this.abort();
+      throw error;
+    }
+    return { tx: this.seal(), skipped };
+  }
+
+  private dropUndoFor(txId: string) {
+    for (const stack of [this.undoStack, this.redoStack]) {
+      for (let i = stack.length - 1; i >= 0; i--) if (stack[i]!.txIds.has(txId)) stack.splice(i, 1);
+    }
+  }
+
+  /* --------------------------------------------------------------------------------------------
+   * Coverage (partially loaded models)
+   * ------------------------------------------------------------------------------------------ */
+
+  isPartialSource(meta: ModelMeta, field: string | null): boolean {
+    const load = meta.load;
+    if (typeof load === "object") return field !== null && load.partial.includes(field);
+    return load === "lazy" || load === "onDemand";
+  }
+
+  isCovered(model: string, field: string | null, key: unknown): boolean {
+    return !this.isPartialSource(this.table(model).meta, field) || this.covered.has(coverageKey(model, field, key));
+  }
+
+  /** Records that every row of `(model, field = key)` the viewer may see is present locally. */
+  markCovered(model: string, field: string | null, key: unknown) {
+    const k = coverageKey(model, field, key);
+    if (this.covered.has(k)) return;
+    this.covered.add(k);
+    this.coverageChanged.add(k);
+  }
+
+  private dropCoverage() {
+    for (const k of this.covered) this.coverageChanged.add(k);
+    this.covered.clear();
+  }
+
+  /* --------------------------------------------------------------------------------------------
+   * Server input
+   * ------------------------------------------------------------------------------------------ */
+
+  /** Bulk rows from a bootstrap or local storage: `[...fields, rev, groups]`. Existing rows update only when `rev` is newer. */
+  ingest(model: string, rows: readonly WireRow[], options: { persist?: boolean } = {}) {
+    const table = this.tables[model];
+    if (!table) return;
+    const width = table.meta.fieldNames.length;
+    const persist = options.persist !== false;
+    let added = false;
+    for (const wire of rows) {
+      const data = wire.slice(0, width);
+      const rev = (wire[width] as number | undefined) ?? 1;
+      const groups = (wire[width + 1] as string[] | null | undefined) ?? null;
+      const id = data[0] as string;
+      const existing = table.rows.get(id);
+      if (existing) {
+        existing.seen = table.generation;
+        if (this.applyServer(existing, data, rev)) {
+          existing.groups = groups;
+          if (persist) this.persist(existing);
+          this.recompute(existing);
+        } else if (rev === existing.rev && groups) {
+          existing.groups = groups;
+          if (persist) this.persist(existing);
+        }
+        continue;
+      }
+      const tomb = this.tombstones.get(`${model}:${id}`);
+      if (tomb !== undefined && tomb >= rev) continue;
+      const row = this.newRow(table, id, data, data, rev);
+      row.groups = groups;
+      row.seen = table.generation;
+      row.visible = true;
+      table.visibleCount++;
+      added = true;
+      if (persist) this.persist(row);
+      if (table.archivedAt >= 0 || table.meta.owner) {
+        const archived = this.computeArchived(row);
+        if (archived) {
+          row.archived = false;
+          this.updateArchived(row);
+        }
+      }
+      this.archiveChildren(row);
+    }
+    if (added) this.resets.add(model);
+  }
+
+  /** A newly arrived parent may archive children that arrived before it. */
+  private archiveChildren(row: RowState) {
+    if (!row.archived) return;
+    for (const child of row.table.meta.ownedChildren) {
+      const childTable = this.tables[child.source]!;
+      for (const c of childTable.bucket(childTable.meta.fieldIndex[child.fk]!, row.id)) this.updateArchived(c);
+    }
+  }
+
+  private applyServer(row: RowState, data: unknown[] | null, rev: number): boolean {
+    if (rev <= row.rev) return false;
+    row.rev = rev;
+    row.base = data;
+    return true;
+  }
+
+  receive(packet: SyncPacket) {
+    for (const action of packet.actions) this.receiveAction(action);
+    for (const id of packet.confirmed ?? []) this.settle(id, null);
+    for (const rejection of packet.rejected ?? []) this.settle(rejection.clientTxId, rejection);
+    if (packet.syncId !== null && packet.syncId !== this.syncId) {
+      this.syncId = packet.syncId;
+      this.persistMeta = true;
+    }
+  }
+
+  private receiveAction(action: SyncAction) {
+    if (action.type === "groups") {
+      for (const g of action.add) this.groups.add(g);
+      for (const g of action.remove) this.groups.delete(g);
+      this.persistMeta = true;
+      if (action.remove.length) this.evictUnreachable();
+      // New groups can add rows to partially loaded collections, so their coverage is no longer complete.
+      if (action.add.length || action.remove.length) this.dropCoverage();
+      return;
+    }
+    if (action.type === "invalidate") {
+      this.reloads.push(action.model);
+      return;
+    }
+    const table = this.tables[action.model];
+    if (!table) return;
+    const key = `${action.model}:${action.id}`;
+    const row = table.rows.get(action.id);
+    if (action.type === "upsert") {
+      const tomb = this.tombstones.get(key);
+      if (tomb !== undefined && tomb >= action.rev) return;
+      const data = action.row.slice();
+      if (!row) {
+        const created = this.newRow(table, action.id, data, data, action.rev);
+        created.groups = action.groups ?? null;
+        created.seen = table.generation;
+        this.persist(created);
+        this.setVisible(created, data, true);
+        this.archiveChildren(created);
+        return;
+      }
+      row.seen = table.generation;
+      if (this.applyServer(row, data, action.rev)) {
+        if (action.groups) row.groups = action.groups;
+        this.persist(row);
+        this.recompute(row);
+      } else if (action.rev === row.rev && action.groups) {
+        // Same revision re-delivered through another group (e.g. a newly granted one).
+        row.groups = action.groups;
+        this.persist(row);
+      }
+      return;
+    }
+    if (action.moved) {
+      if (row && action.rev > row.rev) {
+        row.base = null;
+        row.rev = action.rev;
+        this.persist(row);
+        this.recompute(row);
+      }
+      return;
+    }
+    this.tombstones.set(key, Math.max(action.rev, this.tombstones.get(key) ?? 0));
+    if (row) this.serverDelete(row, action.rev);
+    else this.persistDeleted.push({ model: action.model, id: action.id, row: null, rev: action.rev, groups: null });
+  }
+
+  private serverDelete(row: RowState, rev: number) {
+    row.base = null;
+    row.rev = Math.max(row.rev, rev);
+    this.persist(row);
+    for (const child of row.table.meta.ownedChildren) {
+      const childTable = this.tables[child.source]!;
+      for (const c of [...childTable.bucket(childTable.meta.fieldIndex[child.fk]!, row.id)]) {
+        const key = `${child.source}:${c.id}`;
+        this.tombstones.set(key, Math.max(rev, c.rev, this.tombstones.get(key) ?? 0));
+        this.serverDelete(c, rev);
+      }
+    }
+    this.recompute(row);
+  }
+
+  /** Drops rows whose groups no longer intersect the viewer's (demotion, removal) and rejects their pending writes. */
+  private evictUnreachable() {
+    for (const table of Object.values(this.tables)) {
+      for (const row of [...table.rows.values()]) {
+        if (!row.groups || row.base === null) continue;
+        if (row.groups.some((g) => this.groups.has(g))) continue;
+        // Eviction is not a server delete: a later re-delivery with the same revision must apply.
+        row.base = null;
+        row.rev = 0;
+        this.persist(row);
+        for (const tx of [...(row.txs ?? [])]) {
+          if (tx.sealed) this.settle(tx.id, { clientTxId: tx.id, code: "AccessLost", message: `Lost access to ${table.name} ${row.id}` });
+        }
+        this.recompute(row);
+      }
+    }
+  }
+
+  private settle(txId: string, rejection: TxRejection | null) {
+    const tx = this.pending.find((t) => t.id === txId && t.sealed);
+    if (!tx) return;
+    this.remove(tx);
+    if (rejection) this.dropUndoFor(txId);
+    this.settled.push({ txId, rejection });
+  }
+
+  /** Starts re-fetching a model after `invalidate`; rows the reload doesn't see are dropped by `finishReload`. */
+  startReload(model: string): number {
+    return ++this.table(model).generation;
+  }
+
+  finishReload(model: string, generation: number) {
+    const table = this.table(model);
+    if (table.generation !== generation) return;
+    for (const row of [...table.rows.values()]) {
+      if (!row.base || row.seen === generation) continue;
+      row.base = null;
+      row.rev = 0;
+      this.persist(row);
+      this.recompute(row);
+    }
+  }
+
+  /* --------------------------------------------------------------------------------------------
+   * Persistence
+   * ------------------------------------------------------------------------------------------ */
+
+  /** Restores persisted state: rows, groups, sync id, then the outbox (re-expanded against the loaded rows). */
+  load(state: { readonly rows: Readonly<Record<string, readonly WireRow[]>>; readonly groups: readonly string[]; readonly syncId: string | null; readonly outbox: readonly WireTx[] }) {
+    const order = Object.values(this.tables).sort((a, b) => Number(b.meta.load === "eager:critical") - Number(a.meta.load === "eager:critical"));
+    for (const table of order) {
+      const rows = state.rows[table.name];
+      if (rows?.length) this.ingest(table.name, rows, { persist: false });
+    }
+    for (const g of state.groups) this.groups.add(g);
+    this.syncId = state.syncId;
+    for (const wire of state.outbox) {
+      try {
+        this.commit(wire.clientTxId, wire.ops, "replay");
+      } catch {
+        // An op that no longer applies locally (e.g. its row is gone) is still sent; the server decides.
+        this.begin(wire.clientTxId, "replay");
+        for (const op of wire.ops) {
+          try {
+            this.apply(op);
+          } catch {
+            this.open!.ops.push(op);
+          }
+        }
+        this.seal();
+      }
+    }
+  }
+
+  /** Every server-confirmed row (a full storage dump). */
+  snapshot(): PersistRow[] {
+    const out: PersistRow[] = [];
+    for (const table of Object.values(this.tables)) {
+      for (const row of table.rows.values()) if (row.base) out.push({ model: table.name, id: row.id, row: row.base, rev: row.rev, groups: row.groups });
+    }
+    return out;
+  }
+}
+
+export function coverageKey(model: string, field: string | null, key: unknown): string {
+  return field === null ? `${model}:*` : `${model}.${field}=${String(key)}`;
+}

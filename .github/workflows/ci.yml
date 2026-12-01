@@ -27,4 +27,6 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @clientdb/prisma generate
       - run: pnpm typecheck
+      - name: Spec vectors are up to date
+        run: pnpm spec:generate && git diff --exit-code spec/
       - run: pnpm test
