@@ -4,6 +4,7 @@ import type { BaseEntity, Collection, DeleteResult, TxHandle } from "./types";
 
 /** The client operations entity accessors and methods call into. */
 export interface EntityHost {
+  readonly reactivity: { isTracking(): boolean };
   readField(row: RowState, field: number): unknown;
   writeField(row: RowState, field: number, value: unknown): void;
   setFields(row: RowState, data: Record<string, unknown>): void;
@@ -21,6 +22,20 @@ export interface EntityHost {
   isArchived(row: RowState): boolean;
   isDeleted(row: RowState): boolean;
   toJSON(row: RowState): Record<string, unknown>;
+}
+
+type UntrackedReadHook = (model: string, property: string) => void;
+let untrackedRead: UntrackedReadHook | null = null;
+
+/**
+ * Development aid: `hook` is called when an entity field (other than `id`) or relation is read outside a
+ * reactive derivation, e.g. during a React render outside `useLive`/`live()`. Returns a disposer.
+ */
+export function onUntrackedRead(hook: UntrackedReadHook): () => void {
+  untrackedRead = hook;
+  return () => {
+    if (untrackedRead === hook) untrackedRead = null;
+  };
 }
 
 /** Rows being instantiated (a stack, so a constructor may itself touch other entities). */
@@ -124,6 +139,7 @@ export function Model<S extends AnySchema, N extends ModelNames<S>>(schema: S, n
     Object.defineProperty(proto, field, {
       configurable: true,
       get(this: EntityBase) {
+        if (untrackedRead && index !== 0 && !this.$host.reactivity.isTracking()) untrackedRead(name, field);
         return this.$host.readField(this.$row, index);
       },
       set(this: EntityBase, value: unknown) {
@@ -138,6 +154,7 @@ export function Model<S extends AnySchema, N extends ModelNames<S>>(schema: S, n
     Object.defineProperty(proto, relation.name, {
       configurable: true,
       get(this: EntityBase) {
+        if (untrackedRead && !this.$host.reactivity.isTracking()) untrackedRead(name, relation.name);
         const id = this.$host.readField(this.$row, fkIndex) as string | null;
         return id == null ? null : (this.$host.getEntity(relation.target, id) ?? null);
       },
@@ -148,6 +165,7 @@ export function Model<S extends AnySchema, N extends ModelNames<S>>(schema: S, n
     Object.defineProperty(proto, relation.name, {
       configurable: true,
       get(this: EntityBase) {
+        if (untrackedRead && !this.$host.reactivity.isTracking()) untrackedRead(name, relation.name);
         return this.$host.inverseCollection(name, relation.name, this.$row.id);
       },
     });

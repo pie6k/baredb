@@ -1,5 +1,5 @@
 export { createClient, ClientView, TxError, EntityBase, Model, type ClientApi, type ClientDb, type ClientOptions } from "./client";
-export type { ModelClass } from "./entity";
+export { onUntrackedRead, type ModelClass } from "./entity";
 export { signals, type AtomHooks, type ReactiveAtom, type ReactiveComputed, type Reactivity } from "./reactivity";
 export type { Op, RowData, SyncAction, SyncPacket, Transport, TxRejection, WireTx } from "./protocol";
 export type {
