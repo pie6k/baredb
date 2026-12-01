@@ -73,6 +73,7 @@ final class SyncClient {
   private var live: (any LiveConnection)?
   private var sentTxIds = Set<String>()
   private var attempt = 0
+  private var realtimeUnavailable = false
   private var mainTask: Task<Void, Never>?
   private var pollTask: Task<Void, Never>?
 
@@ -114,8 +115,17 @@ final class SyncClient {
         refetch = nil
         try await pullNow()
         attempt = 0
-        if options.realtime {
-          try await runLive()
+        if options.realtime && !realtimeUnavailable {
+          do {
+            try await runLive()
+          } catch where Self.isUnsupported(error) {
+            // The platform can't open WebSockets (e.g. Linux with a libcurl built without them): poll instead.
+            realtimeUnavailable = true
+            db.report(error)
+            startPolling(fallback: true)
+            setStatus(.online)
+            return
+          }
         } else {
           startPolling()
           return
@@ -146,8 +156,13 @@ final class SyncClient {
     return true
   }
 
-  private func startPolling() {
-    guard let interval = options.pollInterval, pollTask == nil else { return }
+  private static func isUnsupported(_ error: Error) -> Bool {
+    let ns = error as NSError
+    return ns.domain == NSURLErrorDomain && ns.code == NSURLErrorUnsupportedURL
+  }
+
+  private func startPolling(fallback: Bool = false) {
+    guard let interval = options.pollInterval ?? (fallback ? .seconds(10) : nil), pollTask == nil else { return }
     pollTask = Task {
       while running && !Task.isCancelled {
         try? await Task.sleep(for: interval)
@@ -279,9 +294,11 @@ final class SyncClient {
     guard let db, running else { return }
     let connection = try await transport.connect(hello)
     live = connection
+    db.isLive = true
     sentTxIds = []
     defer {
       live = nil
+      db.isLive = false
       connection.close()
     }
     setStatus(.online)

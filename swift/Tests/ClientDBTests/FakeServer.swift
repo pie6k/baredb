@@ -30,6 +30,7 @@ actor FakeServer: SyncTransport {
     let meta = schema[model]!
     let row = meta.fieldNames.map { data[$0] ?? .null }
     write(model, row)
+    broadcast()
   }
 
   private func write(_ model: String, _ row: [JSONValue]) {
@@ -138,5 +139,66 @@ actor FakeServer: SyncTransport {
       .map { .upsert(model: model, id: $0.row[0].stringValue!, rev: $0.rev, row: $0.row, groups: groups) }
   }
 
-  nonisolated func connect(_ hello: Hello) async throws -> any LiveConnection { throw SyncError.notConnected }
+  // MARK: Live (WebSocket) connections
+
+  var lives: [(connection: FakeLive, since: Int)] = []
+  var liveEnabled = true
+
+  func setLiveEnabled(_ enabled: Bool) { liveEnabled = enabled }
+
+  nonisolated func connect(_ hello: Hello) async throws -> any LiveConnection { try await open(hello) }
+
+  private func open(_ hello: Hello) throws -> FakeLive {
+    guard liveEnabled else { throw NSError(domain: NSURLErrorDomain, code: NSURLErrorUnsupportedURL) }
+    let live = FakeLive(server: self)
+    lives.append((live, Int(hello.since ?? "0") ?? 0))
+    broadcast()
+    return live
+  }
+
+  func received(_ txs: [WireTx], from live: FakeLive) {
+    var confirmed: [String] = []
+    var rejected: [TxRejection] = []
+    for tx in txs {
+      if applied.insert(tx.clientTxId).inserted, let r = apply(tx) { rejected.append(r) } else { confirmed.append(tx.clientTxId) }
+    }
+    broadcast(to: live, confirmed: confirmed, rejected: rejected)
+  }
+
+  /// Sends every live connection the actions it hasn't seen (and `live` its settlements).
+  private func broadcast(to target: FakeLive? = nil, confirmed: [String] = [], rejected: [TxRejection] = []) {
+    for i in lives.indices {
+      let (live, since) = lives[i]
+      let actions = log.filter { $0.syncId > since }.map(\.action)
+      let mine = live === target
+      if actions.isEmpty && !mine { continue }
+      lives[i].since = syncId
+      live.continuation.yield(.packet(SyncPacket(syncId: String(syncId), actions: actions, confirmed: mine ? confirmed : [], rejected: mine ? rejected : [])))
+    }
+  }
+
+  func push() { broadcast() }
+
+  func closeLive() {
+    for (live, _) in lives { live.continuation.finish() }
+    lives = []
+  }
+}
+
+final class FakeLive: LiveConnection, @unchecked Sendable {
+  let server: FakeServer
+  let messages: AsyncThrowingStream<ServerMessage, Error>
+  let continuation: AsyncThrowingStream<ServerMessage, Error>.Continuation
+  var sent: [ClientMessage] = []
+
+  init(server: FakeServer) {
+    self.server = server
+    (messages, continuation) = AsyncThrowingStream.makeStream()
+  }
+
+  func send(_ message: ClientMessage) async throws {
+    if case .txs(let txs) = message { await server.received(txs, from: self) }
+  }
+
+  func close() { continuation.finish() }
 }
