@@ -1,6 +1,6 @@
 ---
-title: "Queries and relations"
-navTitle: "Queries"
+title: "Reading data"
+navTitle: "Reading data"
 description: "Synchronous, typed, reactive reads: lookups, filtered and ordered collections, relations and partial loads."
 ---
 
@@ -98,7 +98,7 @@ See [Archive vs delete](/docs/server/archive-delete).
 |---|---|
 | `db.pendingCount` | transactions not yet confirmed |
 | `db.lastSyncId` | the last sync id applied |
-| `db.groups` | the viewer's current groups |
+| `db.groups` | the viewer's access groups ([under the hood](/docs/server/groups)) |
 | `db.clientId` | this client's id (used to deduplicate resent transactions) |
 | `db.viewerId` | the viewer, or `null` for anonymous read-only sessions |
 

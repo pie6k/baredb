@@ -5,24 +5,42 @@ import matter from "gray-matter";
 
 /** The docs, in reading order. A slug is the path under `/docs`; `""` is the introduction. */
 const NAV: readonly { title: string; slugs: readonly string[] }[] = [
-  { title: "Get started", slugs: ["", "quick-start", "installation"] },
+  { title: "Get started", slugs: ["", "how-it-works", "quick-start", "installation"] },
   {
     title: "Guides",
-    slugs: ["guides/permission-recipes", "guides/untracked-rows", "guides/deploy-vercel-neon", "guides/testing"],
+    slugs: [
+      "client/queries",
+      "client/mutations",
+      "client/transactions",
+      "client/reactivity",
+      "server/permissions",
+      "guides/permission-recipes",
+      "guides/untracked-rows",
+      "storage",
+      "guides/deploy-vercel-neon",
+      "guides/testing",
+      "swift",
+    ],
   },
   {
-    title: "How it works",
-    slugs: ["concepts", "server/groups", "server/access-changes", "server/conflicts", "server/outbox"],
+    title: "Reference",
+    slugs: [
+      "schema",
+      "schema/prisma",
+      "server/engine",
+      "transports/http",
+      "transports/websocket",
+      "server/migrations",
+      "server/archive-delete",
+      "reference/errors",
+      "reference/benchmarks",
+      "reference/faq",
+    ],
   },
-  { title: "Schema", slugs: ["schema", "schema/prisma"] },
-  { title: "Client", slugs: ["client/queries", "client/mutations", "client/transactions", "client/reactivity"] },
   {
-    title: "Server",
-    slugs: ["server/engine", "server/permissions", "server/archive-delete", "server/postgres", "server/migrations"],
+    title: "Under the hood",
+    slugs: ["concepts", "server/groups", "server/access-changes", "server/conflicts", "server/outbox", "server/postgres", "reference/protocol"],
   },
-  { title: "Transports", slugs: ["transports/http", "transports/websocket"] },
-  { title: "Platforms", slugs: ["storage", "swift"] },
-  { title: "Reference", slugs: ["reference/errors", "reference/protocol", "reference/benchmarks", "reference/faq"] },
 ];
 
 const CONTENT_DIR = path.join(process.cwd(), "content", "docs");

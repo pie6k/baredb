@@ -3,6 +3,10 @@ title: "Outbox and sequencer"
 description: "How writes get a gap-free, commit-ordered sync id without replication slots: a transactional outbox drained by one sequencer."
 ---
 
+<Callout type="note" title="Under the hood">
+You don't need this page to use clientdb. It explains how things work inside, for when you're curious or debugging. The short version is [How it works, in 5 pictures](/docs/how-it-works).
+</Callout>
+
 ## The problem
 
 If a client has applied sync id N, no action with an id below N may become visible later; otherwise a slow transaction that committed out of order would be skipped forever. A `bigserial` assigned inside the transaction follows *start* order, not commit order, so it can't be the sync id. A per-tenant counter row would serialize all commits. Logical replication slots are unsafe on Neon (idle slots are dropped, branch restores delete them).

@@ -15,9 +15,9 @@ import { Wordmark } from "./Wordmark";
 export const HEADER_HEIGHT = theme.size(14);
 
 const NAV_LINKS = [
-  { href: "/docs", label: "Docs", match: (path: string) => path.startsWith("/docs") && !path.startsWith("/docs/quick-start") },
+  { href: "/docs", label: "Docs", match: (path: string) => path.startsWith("/docs") && !path.startsWith("/docs/quick-start") && !path.startsWith("/docs/how-it-works") },
   { href: "/docs/quick-start", label: "Quick start", match: (path: string) => path.startsWith("/docs/quick-start") },
-  { href: "/#how-it-works", label: "How it works", match: () => false },
+  { href: "/docs/how-it-works", label: "How it works", match: (path: string) => path.startsWith("/docs/how-it-works") },
 ];
 
 export function SiteHeader({ wide = false }: { wide?: boolean }) {

@@ -1,0 +1,60 @@
+---
+title: "How it works, in 5 pictures"
+navTitle: "How it works"
+description: "The whole idea in two minutes. No sync theory needed."
+---
+
+## 1. Each user gets a copy of their data
+
+<Picture n={1} />
+
+Your data stays in your Postgres, as it is today. When someone opens your app, clientdb downloads the rows **they are allowed to see** into their browser (or iPhone) and keeps them there, saved to disk so the next visit starts instantly, even offline.
+
+Alice and Bob get different copies: each one only ever receives what your permissions say they may read.
+
+## 2. Reading is instant, because the data is already there
+
+<Picture n={2} />
+
+Your components read from that local copy, like reading a variable:
+
+```tsx
+const issues = useLive(() => db.issue.where({ teamId }).orderBy("updatedAt", "desc").all, [teamId]);
+```
+
+No request, no loading state, no cache to manage. Filtering and sorting happen in memory and stay fast with 100,000 rows. When the data changes, the component re-renders on its own.
+
+## 3. Writing is instant too, and your server still decides
+
+<Picture n={3} />
+
+```ts
+issue.update({ title: "Fix the login redirect" });
+```
+
+The change shows on screen immediately and is sent to your server in the background. The server checks it against your permissions file. If it's allowed, it's saved to Postgres. If not, the change is undone on the user's screen and you get an error you can show. Nobody can write around your rules from the browser.
+
+This is why you don't need API routes per feature: one route serves everything, and one permissions file says who may read and write what.
+
+## 4. Changes reach everyone who can see them
+
+<Picture n={4} />
+
+Once a change is saved, clientdb sends it to every other device that is allowed to see it. Open tabs pick it up within milliseconds with realtime, or on their next sync without it (on load, on focus and after each write). A device that was offline catches up when it reconnects, getting only what changed while it was away.
+
+Changes your own server code makes with Prisma sync the same way; you mark them with one call.
+
+## 5. When permissions change, data appears and disappears correctly
+
+<Picture n={5} />
+
+Permissions aren't fixed. People get promoted, removed from teams, issues get hidden. When that happens, clientdb works out who just gained access and who just lost it, sends the newly visible rows to the first group and tells the second to remove theirs. You write no code for this; it follows from the same permissions file.
+
+## That's the whole model
+
+- **Your Postgres** is the source of truth, unchanged.
+- **One permissions file** decides what each user can read and write.
+- **Each device** holds a copy of its user's data, reads it instantly and writes to it instantly.
+- **clientdb** keeps every copy in sync and correct.
+
+Ready to try it on your app? Go to the [quick start](/docs/quick-start). Curious how it works inside? See [Under the hood](/docs/concepts).

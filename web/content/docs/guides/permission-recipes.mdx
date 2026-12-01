@@ -3,7 +3,7 @@ title: "Permission recipes"
 description: "Copy-paste read and write rules for the common shapes: team membership, roles, owner-only, inherited access, public and signed-in data, staff, and deny lists."
 ---
 
-All recipes live inside `definePermissions(schema, { viewer: "user" }, (h) => ({ … }))`. Read rules must be routable (see [Groups and routing](/docs/server/groups)); write rules can use anything.
+All recipes live inside `definePermissions(schema, { viewer: "user" }, (h) => ({ … }))`. Read rules describe access through who the user is related to (see [why some read rules are rejected](/docs/server/permissions#why-some-read-rules-are-rejected)); write rules can check anything.
 
 The helpers used below:
 
@@ -23,7 +23,7 @@ project: {
 },
 ```
 
-Adding or removing a `teamMember` row moves the viewer in or out of `team.member|<teamId>`: they receive or evict the team's rows.
+Adding someone to a team (a new `teamMember` row) sends them the team's data; removing them takes it off their devices.
 
 ## Roles
 
@@ -35,7 +35,7 @@ issue: {
 },
 ```
 
-Because the role filter compiles to its own group kind, promotion and demotion are group deltas. Use `in([...])` for several roles under one `named` group, not `or` of two `is`.
+When someone is promoted or demoted, admin-only rows appear on or disappear from their devices automatically. Use `in([...])` for several roles under one `named` label, not `or` of two `is`.
 
 ## Owner only
 
@@ -88,7 +88,7 @@ Anonymous sessions (`viewerId: null`) are read-only and see only `public` rows. 
 ticket: { read: (t) => or(memberOf(t.team), viewer.row.role.in(["staff"])) },
 ```
 
-Viewer-row filters compare the viewer's own fields with literals and compile to groups computed from the viewer's row.
+Rules on the user's own row compare their fields with fixed values; changing the user's role updates what they see.
 
 ## Deny lists
 

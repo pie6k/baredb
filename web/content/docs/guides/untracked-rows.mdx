@@ -1,6 +1,6 @@
 ---
 title: "Server-side writes and untracked rows"
-navTitle: "Untracked rows"
+navTitle: "Writes from your server"
 description: "Rows your app writes outside clientdb (Prisma Client, seed scripts, SQL) reach clients only once tracked, resynced or adopted. How to find and fix them."
 ---
 
@@ -56,7 +56,7 @@ await prisma.$transaction(async (tx) => {
 });
 ```
 
-Tracked writes get the same treatment as client writes: routing, move-in and move-out, membership changes, and cascades Postgres performed (`ON DELETE CASCADE`, `SET NULL`).
+Tracked writes get the same treatment as writes from browsers: they reach every user who may see them, access changes they cause are applied, and rows Postgres deleted or updated by cascade (`ON DELETE CASCADE`, `SET NULL`) are synced too.
 
 ## Checking from code
 

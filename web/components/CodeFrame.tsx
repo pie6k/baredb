@@ -43,11 +43,13 @@ export function CodeFrameShell({
   language,
   children,
   className,
+  wrap,
 }: {
   title?: string;
   language?: string;
   children: ReactNode;
   className?: string;
+  wrap?: boolean;
 }) {
   const body = useRef<HTMLDivElement>(null);
   const label = title ?? (language ? (LANGUAGE_LABELS[language] ?? language) : undefined);
@@ -57,15 +59,28 @@ export function CodeFrameShell({
         <span>{label}</span>
         <CopyButton getText={() => body.current?.querySelector("pre")?.textContent ?? ""} />
       </Header>
-      <Body ref={body}>{children}</Body>
+      <Body ref={body} data-wrap={wrap || undefined}>{children}</Body>
     </Frame>
   );
 }
 
 /** A snippet highlighted on the server (`highlight()`), as HTML. */
-export function CodeFrame({ html, title, language, className }: { html: string; title?: string; language?: string; className?: string }) {
+export function CodeFrame({
+  html,
+  title,
+  language,
+  className,
+  wrap,
+}: {
+  html: string;
+  title?: string;
+  language?: string;
+  className?: string;
+  /** Soft-wrap long lines instead of scrolling, for narrow side-by-side columns. */
+  wrap?: boolean;
+}) {
   return (
-    <CodeFrameShell title={title} language={language} className={className}>
+    <CodeFrameShell title={title} language={language} className={className} wrap={wrap}>
       <div dangerouslySetInnerHTML={{ __html: html }} />
     </CodeFrameShell>
   );
@@ -104,6 +119,10 @@ const Body = styled.div`
   }
   & code {
     font-family: ${theme.font.mono};
+  }
+  &[data-wrap] pre {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
 `;
 

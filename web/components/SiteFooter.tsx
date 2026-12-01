@@ -12,7 +12,7 @@ const COLUMNS = [
     links: [
       { href: "/docs", label: "Introduction" },
       { href: "/docs/quick-start", label: "Quick start" },
-      { href: "/docs/concepts", label: "Core concepts" },
+      { href: "/docs/how-it-works", label: "How it works" },
       { href: "/docs/reference/faq", label: "FAQ" },
     ],
   },
@@ -41,7 +41,7 @@ export function SiteFooter() {
       <Inner>
         <Brand>
           <Wordmark />
-          <Tagline>Postgres, live in every client. Local-first sync with permissions you can read.</Tagline>
+          <Tagline>A data layer that makes your app feel instant. Your Postgres, in every browser tab, kept in sync.</Tagline>
         </Brand>
         {COLUMNS.map((column) => (
           <Column key={column.title} aria-label={column.title}>

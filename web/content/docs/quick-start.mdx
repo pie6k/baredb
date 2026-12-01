@@ -1,18 +1,32 @@
 ---
 title: "Quick start: Next.js + Prisma"
 navTitle: "Quick start"
-description: "Add clientdb to an existing Next.js App Router app that uses Prisma, in socket-free mode: everything runs in route handlers."
+description: "Add clientdb to the Next.js + Prisma app you already have. Everything runs inside your app; nothing else to host."
 ---
 
-This guide uses the socket-free mode: no long-running process, no WebSocket server. Everything runs in Next.js route handlers, which makes it a good fit for Vercel and Neon. The example names come from a real app with teams, members, upload links and uploads.
+By the end of this page, your existing app's data will be available in the browser, instantly readable and writable, and kept in sync with Postgres. Nothing new to host: it all runs in a Next.js route handler, so it works on Vercel and Neon as is.
 
-You will add four things: a schema derived from Prisma, a permissions file, an engine with a route handler, and a client.
+The examples come from a real file-sharing app with teams, members, upload links and uploads. Swap in your own models as you go.
+
+Here's what you'll add, and why:
+
+| Step | What | Why |
+|---|---|---|
+| 1 | A Prisma generator and a few bookkeeping tables | clientdb reads your models from `schema.prisma` and needs a place to track what it has synced |
+| 2 | `schema.ts` | picks which models and columns go to browsers |
+| 3 | `permissions.ts` | says who may read and write what (this replaces your API checks) |
+| 4 | a route handler | the one endpoint browsers talk to |
+| 5 | a deploy step | lets clientdb pick up rows that existed before it |
+| 6 | the client | reads and writes from React |
+| 7 | one call in your server code | so changes your server makes reach browsers too |
+
+New to the idea? Read [How it works, in 5 pictures](/docs/how-it-works) first; it takes two minutes.
 
 <Callout type="tip">
 Install the packages first; see [Installation](/docs/installation).
 </Callout>
 
-## 1. Generate the datamodel and add the engine tables
+## 1. Add the generator and clientdb's tables
 
 Add the generator to `prisma/schema.prisma`:
 
@@ -203,9 +217,17 @@ Clients see the new upload on their next sync, or immediately with [realtime](/d
 
 ## What you have now
 
-- Clients bootstrap the rows they may read, persist them, and resume from their last sync id.
-- Writes from the client are checked by your rules, applied in Postgres and sequenced into the log.
-- Writes from your own server code are tracked and synced the same way.
-- Promotions, demotions and removals produce move-in and move-out deltas with no extra code.
+- When someone opens your app, their browser downloads the data they may see and saves it. The next visit starts from that copy, even offline, and fetches only what changed.
+- Reads come from that copy, so your components render immediately.
+- Writes show up at once and are checked against `permissions.ts` on your server before they're saved.
+- Changes your server makes with Prisma reach browsers too, once you pass them to `engine.track`.
+- When someone's access changes (promoted, removed from a team), the right data appears on or disappears from their devices.
 
-Next: learn the [core concepts](/docs/concepts), or go deeper on [permissions](/docs/server/permissions).
+## Check it works: the two-browser test
+
+1. Sign in as one user in your normal browser and as a teammate in a private window.
+2. Open the same list in both.
+3. Rename something in one window. It changes there immediately, and in the other window on its next sync (switch to it: syncing on focus is on by default), or within milliseconds with [realtime](/docs/transports/websocket).
+4. Remove the teammate from the team in your database (or your admin UI, using `engine.track`). Their window loses the team's data on its next sync.
+
+Next: write the rules for the rest of your models with the [permission recipes](/docs/guides/permission-recipes), or learn [how React components stay up to date](/docs/client/reactivity).
