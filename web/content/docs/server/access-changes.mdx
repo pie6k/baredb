@@ -1,0 +1,68 @@
+---
+title: "Move-in and move-out"
+description: "When someone gains or loses access, the engine sends exactly the rows to add and the ids to evict. No payload ever reaches a viewer who may not read it."
+---
+
+Access changes in two ways. Both produce precise deltas, computed by the engine from your rules, with no extra code.
+
+## Membership changes
+
+A promotion, removal or new member changes which groups a viewer belongs to. The viewer receives a `groups` action:
+
+- **Added groups:** the viewer receives the rows of those groups. Over WebSocket they come as a partial bootstrap; when pulling, they come in the same response.
+- **Removed groups:** the client evicts every row that no longer intersects its groups. Pending local transactions on evicted rows are rejected locally with `AccessLost`.
+
+```text
+Alice promotes Bob to admin
+  everyone in team.member|core  ← upsert teamMember bob { role: "admin" }
+  Bob                           ← groups { add: ["team.admin|core"] }
+                                ← upsert issue I-2   (rows of the new group)
+
+Alice demotes Bob
+  Bob                           ← groups { remove: ["team.admin|core"] }
+                                  evicts I-2 locally (no longer in any of his groups)
+```
+
+## Row moves
+
+A write that changes a row's routing groups (hiding an issue, moving it to another team) re-tags the row. One action is logged with the old and new groups, then projected per recipient:
+
+| Recipient | Receives |
+|---|---|
+| in the new groups | the full row (an upsert; for a move-in the row is complete, never a patch) |
+| only in the old groups | an id-only `delete` marked `moved: true`, with no payload |
+| in neither | nothing |
+
+```text
+Alice hides I-1   (team.member|core → team.admin|core)
+  Alice  ← upsert issue I-1 { hidden: true }
+  Bob    ← delete issue I-1 { moved: true }
+```
+
+A `moved` delete evicts only that row. A real delete also removes the row's owned children, and leaves a tombstone so a stale upsert can't resurrect it; an eviction leaves none, so if access comes back the row is delivered and applied again.
+
+## Owned subtrees
+
+Children whose read rule is `parent.canRead()` (or owned relations that inherit access) follow their parent. When an issue with 2,000 comments is hidden, the comments are re-tagged set-based, one `UPDATE … RETURNING` per level, and viewers who lose the issue lose its comments with it. In the benchmark this takes 50 ms instead of 358 ms for per-row re-routing.
+
+## While offline
+
+A client that was removed from a group and re-added while offline receives, on reconnect, the group delta and a fresh snapshot of the re-granted group instead of a replay of history it had no access to.
+
+## Speed
+
+From the server benchmark (20,000 visible and 5,000 hidden issues):
+
+| Change | Time until the member's client reflects it |
+|---|---|
+| Promote: 5,000 hidden issues usable | 31.5 ms |
+| Demote: hidden issues evicted | 12 ms |
+| Hide one issue: move-out | 3.6 ms |
+
+## Verified by an oracle
+
+Property-based tests run random sequences of writes, promotions, moves and reconnects against a reference interpreter of the rules. After every step, each simulated client must hold exactly the rows the rules allow, and the wire must never carry a payload its recipient may not read.
+
+<Callout type="tip">
+The interactive demo on the [home page](/#playground) shows these deltas for the issues example.
+</Callout>

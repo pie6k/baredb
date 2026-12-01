@@ -1,0 +1,65 @@
+---
+title: "Optimistic writes, conflicts and rejections"
+navTitle: "Conflicts and rejections"
+description: "Pending writes are rebased onto newer server state; conflicts resolve per field in commit order; refused transactions roll back cleanly."
+---
+
+## The model: base plus pending
+
+For every row, the client keeps:
+
+- the **server base**: the last state the server confirmed;
+- the stack of **pending transactions** that touch it, in commit order;
+- an optional **draft** of unsaved field edits.
+
+The visible row is the base with the pending operations replayed on top (and the draft, if any).
+
+```text
+base (rev 7)   { title: "Login bug", assigneeId: null }
+pending tx A   set title = "Fix login redirect"
+visible        { title: "Fix login redirect", assigneeId: null }
+
+server sends rev 8 { title: "Login bug", assigneeId: "bob" }   ← someone assigned it
+visible        { title: "Fix login redirect", assigneeId: "bob" }   ← A rebased on top
+```
+
+## Rebase
+
+When a newer base arrives, pending writes are rebased onto it, so a local edit stays visible on top of other people's concurrent changes. When a transaction is confirmed it leaves the stack and its effect is now part of the base.
+
+A transaction is stored as protocol ops. One `expand` step turns each op into row effects (cascades, `setNull`, `restrict`) and undo steps. After a reload, the same `expand` runs again on the restored outbox, so pending deletes hide their subtrees again.
+
+## Conflict resolution
+
+Conflicts resolve **per field, in the server's commit order**: the last committed write wins. Two people editing different fields of the same row never conflict. Two people editing the same field converge to whichever transaction committed last, on every client.
+
+## Exactly-once delivery
+
+Unconfirmed transactions are kept and resent after reconnects, and across reloads with IndexedDB. The server deduplicates them by `(clientId, clientTxId)` in `clientdb_tx`, so each one applies exactly once. A resend of an already applied transaction is confirmed without effect.
+
+## Rejections
+
+If the server refuses a transaction, the whole transaction is dropped from the pending stack, so its optimistic changes disappear. Then `handle.confirmed` rejects with a `TxError`, `onTxError` is called, and its undo entry is removed.
+
+| Code | Meaning |
+|---|---|
+| `Forbidden` | a write rule, field rule or `preset` refused it |
+| `Validation` | unknown field or model, missing required field, a mutator or `validate()` error, or a changed primary-key field |
+| `Conflict` | create with an existing id, or a delete restricted by references |
+| `NotFound` | update or delete of a row that doesn't exist |
+| `AccessLost` | the client lost read access to a row it had pending writes on (issued locally on eviction) |
+| `SchemaOutdated` | the client's schema hash differs from the server's |
+
+## Write checks on the server
+
+Each transaction runs in one Postgres transaction:
+
+1. Every op is validated against the schema (field names are checked by name, so a client built for another schema can't write the wrong column).
+2. Write rules run against the before and after rows: `when` must hold for both, `fields` restricts what may change, `preset` forces values, `validate` runs custom checks.
+3. Rows are written, their routing groups and any membership changes computed, and one outbox entry appended.
+
+Serialization failures and deadlocks are retried automatically.
+
+## Collaborative text
+
+Character-level merging of text fields is out of scope. The design leaves room for it: last-writer-wins is a per-field default rather than a global assumption.

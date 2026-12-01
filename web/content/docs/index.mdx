@@ -1,0 +1,53 @@
+---
+title: "Introduction"
+description: "clientdb is a type-safe sync engine for Postgres apps. Clients hold a fast, reactive, offline-capable copy of exactly the rows they may read."
+---
+
+clientdb gives every client of your app (browser tabs, iOS and macOS apps) a local replica of the data its user is allowed to read. Reads are synchronous and come from memory. Writes apply instantly, are confirmed by the server, and can be undone. When anything changes on the server, every affected client receives a precise delta, including when someone **gains or loses access**.
+
+The server derives what each client receives from **one typed permissions definition**. There are no per-endpoint queries, no hand-written cache invalidation and no second source of truth for who may see what.
+
+```ts title="What using it looks like"
+// Read: synchronous, reactive, maintained incrementally
+const open = db.issue.where({ teamId, hidden: false }).orderBy("updatedAt", "desc").limit(50).all;
+
+// Write: optimistic now, confirmed (or rolled back) by the server
+await open[0]!.update({ title: "Renamed" }).confirmed;
+
+// Undo: sends the inverse transaction
+db.undo();
+```
+
+## What's in the box
+
+| Package | What it does |
+|---|---|
+| `@clientdb/schema` | Models, relation edges, schema hashes and the language-neutral schema IR |
+| `@clientdb/core` | Wire protocol v2 types and the client replica as a pure state machine (`Replica`) |
+| `@clientdb/client` | Typed entities, live queries, transactions, undo, the sync client, IndexedDB and multi-tab |
+| `@clientdb/react` / `@clientdb/mobx` | `useLive` for React, or MobX-native observability |
+| `@clientdb/server` | Permission compiler, engine, outbox and sequencer, HTTP, WebSocket and Next.js endpoints, migrations |
+| `@clientdb/prisma` | A Prisma generator, `fromPrisma`, storage on Prisma-managed tables, `engine.track` |
+| `swift/` | The Swift client: codegen plugin, `@Observable` models, SQLite storage, SwiftUI helpers |
+
+## Why it's different
+
+- **Local-first.** The client is an in-memory store with relations and indexes. It persists to IndexedDB, starts offline, and resends unconfirmed writes after reloads.
+- **Linear-style sync.** Every change lands in one append-only, gap-free log numbered by sync id. Clients resume from the last id they applied and receive a compacted catch-up.
+- **Permissions become routing.** Read rules compile into *groups*. Rows are tagged with groups, viewers belong to groups, and a row reaches a viewer exactly when the two intersect. Access changes turn into move-ins and move-outs automatically.
+- **Prisma is the source of truth.** With the Prisma integration, models come from `schema.prisma` and rows stay in Prisma's tables.
+- **No sockets required.** The Next.js handler serves everything over plain HTTP, sequencing inline, so serverless deployments need no background process. A realtime WebSocket server is available when you want instant push.
+- **Checked against a spec.** The replica semantics, wire protocol and schema IR are specified in the repo. The JS client, the Swift client and the server's write rules all pass the same conformance vectors, and property tests compare every simulated client with an oracle of the rules.
+
+## Where to go next
+
+<Cards>
+  <Card href="/docs/quick-start" title="Quick start">Add clientdb to an existing Next.js + Prisma app.</Card>
+  <Card href="/docs/concepts" title="Core concepts">Sync log, groups, move-in and move-out, revisions.</Card>
+  <Card href="/docs/server/permissions" title="Permissions">The rule language and how it compiles.</Card>
+  <Card href="/docs/client/queries" title="Client API">Queries, relations, mutations and undo.</Card>
+</Cards>
+
+<Callout type="note" title="Status">
+The packages are not on npm yet; they ship TypeScript sources and are consumed from the repository. See [Installation](/docs/installation). The license has not been decided.
+</Callout>

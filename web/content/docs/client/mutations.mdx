@@ -1,0 +1,112 @@
+---
+title: "Mutations"
+description: "Create, update, edit-then-save, archive and delete. Every write is optimistic and returns a handle you can await."
+---
+
+Every write applies to the local replica immediately and is sent in the background. Each returns a `TxHandle`, so you can await the server's verdict when it matters and ignore it when it doesn't.
+
+## Create
+
+```ts
+const issue = db.issue.create({ teamId, title: "New" }); // the entity, visible at once
+```
+
+Omitted fields take their defaults; `id` is generated as a UUIDv7. A missing required field throws a `Validation` error synchronously.
+
+## Update
+
+```ts
+const handle = issue.update({ title: "Renamed" });
+await handle.confirmed; // resolves when the server confirms, rejects with a TxError if it refuses
+```
+
+## Edit, then save or revert
+
+Assigning a field records a draft: the entity shows the new value, but nothing is sent until you save. This suits forms.
+
+```ts
+issue.title = "Draft";
+issue.isDirty;       // true
+issue.dirtyFields;   // ["title"]
+issue.save();        // one transaction with the changed fields (or null if nothing changed)
+issue.revert();      // or drop the draft
+```
+
+`issue.set({ ... })` assigns several fields at once. Saving is explicit by default; `createClient({ autoSave: "microtask" })` saves field assignments automatically.
+
+## Archive
+
+For models with `archivable`:
+
+```ts
+issue.archive();
+issue.unarchive();
+issue.isArchived;
+```
+
+Archived rows stay synced; default collections hide them.
+
+## Delete
+
+A hard delete removes the row, cascades to owned children and applies `onDelete` to other referencing rows:
+
+```ts
+await issue.loadSubtree();                 // make sure every owned descendant is loaded
+const { handle, undoable, unloadedDescendants } = issue.delete();
+issue.isDeleted;
+```
+
+Deletes can be undone, restoring the subtree with the original ids. Undo is only complete if the subtree was fully loaded, which `undoable` reports and `loadSubtree()` ensures. See [Archive vs delete](/docs/server/archive-delete).
+
+## The transaction handle
+
+```ts
+interface TxHandle {
+  readonly id: string;
+  readonly status: "pending" | "sent" | "confirmed" | "rejected";
+  readonly sent: Promise<void>;
+  readonly confirmed: Promise<void>;   // rejects with TxError
+  readonly rejection: TxRejection | null;
+}
+```
+
+Writes are batched per microtask; `db.flush()` sends them now.
+
+## Server mutators
+
+For logic that must run on the server (aggregates, side effects), call a mutator. It is not optimistic: its results arrive through sync.
+
+```ts
+await db.call("archiveProject", { projectId }).confirmed;
+```
+
+See [Engine › Mutators](/docs/server/engine#mutators).
+
+## Custom entity classes
+
+Entity classes are generated at runtime from the schema, with field accessors and relations on a shared prototype, and rows stored compactly as arrays. Extend them with ordinary classes:
+
+```ts
+import { Model, createClient } from "@clientdb/client";
+
+class Issue extends Model(issuesSchema, "issue") {
+  get isMine() {
+    return this.assigneeId === currentUserId;
+  }
+  rename(title: string) {
+    return this.update({ title });
+  }
+}
+
+const db = createClient({ schema: issuesSchema, models: { issue: Issue } });
+
+// Optional: make relations return your classes everywhere (team.issues → Issue[])
+declare module "@clientdb/client" {
+  interface Register {
+    schema: typeof issuesSchema;
+    models: { issue: Issue };
+  }
+}
+```
+
+Instances are created by the client (`db.issue.create(...)`), never with `new`. Getters on custom classes are reactive like everything else.

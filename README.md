@@ -658,4 +658,8 @@ pnpm test          # server and Prisma tests need Postgres: CLIENTDB_TEST_PG=pos
 pnpm bench         # client benchmarks; compare with bench/baseline/legacy-core.results.ndjson
 pnpm bench:server  # server benchmarks (Postgres)
 pnpm bench:prisma  # ShareKit schema: engine-owned tables vs Prisma-managed tables
+pnpm web dev       # the website and docs (Next.js, web/), on http://localhost:3000
+pnpm web build
 ```
+
+The website and documentation live in `web/`: a Next.js App Router app whose docs are MDX files in `web/content/docs/`. Its components and theme are ported from sharekit's design system (`web/ui/`).

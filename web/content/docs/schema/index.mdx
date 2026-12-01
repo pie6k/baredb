@@ -1,0 +1,114 @@
+---
+title: "Schema in TypeScript"
+navTitle: "Schema in TypeScript"
+description: "Define models, fields and relations once; the schema types every query, relation, mutation and permission rule."
+---
+
+The schema is shared by the server and every client. Without Prisma, you write it in TypeScript. With Prisma, [`fromPrisma`](/docs/schema/prisma) builds the same structure for you.
+
+```ts title="schema.ts"
+import { model, schema, t } from "@clientdb/schema";
+
+const user = model("user", { id: t.id(), name: t.string() }, { load: "eager:critical" });
+const team = model("team", { id: t.id(), name: t.string() });
+const teamMember = model("teamMember", {
+  id: t.id(),
+  userId: t.uuid(),
+  teamId: t.uuid(),
+  role: t.enum(["member", "admin"]).default("member"),
+});
+const issue = model(
+  "issue",
+  {
+    id: t.id(),
+    teamId: t.uuid(),
+    title: t.string(),
+    hidden: t.boolean().default(false),
+    assigneeId: t.uuid().nullable(),
+    updatedAt: t.timestamp().default(() => Date.now()),
+  },
+  { archivable: { retain: "forever" }, indexes: [["teamId", "updatedAt"]] },
+);
+const comment = model("comment", { id: t.id(), issueId: t.uuid(), body: t.string() }, { load: { partial: ["issueId"] } });
+
+export const issuesSchema = schema({ user, team, teamMember, issue, comment }, (r) => [
+  r.belongsTo(teamMember, "userId", user, { as: "user", inverse: "memberships" }),
+  r.belongsTo(teamMember, "teamId", team, { as: "team", inverse: "members" }),
+  r.belongsTo(issue, "teamId", team, { as: "team", inverse: "issues" }),
+  r.belongsTo(issue, "assigneeId", user, { as: "assignee", inverse: "assignedIssues" }), // nullable FK: setNull on delete
+  r.belongsTo(comment, "issueId", issue, { as: "issue", inverse: "comments", owned: true }),
+]);
+```
+
+## Fields
+
+| Field | Value |
+|---|---|
+| `t.id()` | string id; generated client-side as UUIDv7 when omitted |
+| `t.string()`, `t.uuid()` | strings |
+| `t.number()`, `t.boolean()` | numbers and booleans |
+| `t.timestamp()` | epoch milliseconds |
+| `t.enum([...])` | one of the listed strings |
+| `t.json<T>()` | any JSON value, typed as `T` |
+
+Modifiers: `.nullable()`, `.default(value)` or `.default(() => value)`, `.indexed()`. Every foreign key is indexed automatically.
+
+## Relations
+
+Relations are declared once, as edges between model objects:
+
+- `as` is the to-one property on the child (`issue.team`).
+- `inverse` is the collection on the parent (`team.issues`).
+- Names that collide with a field or another relation are compile-time errors.
+
+### Delete behaviour
+
+`onDelete: "restrict" | "setNull" | "cascade"`. The default is `setNull` for nullable foreign keys and `restrict` otherwise.
+
+### Owned relations
+
+`owned: true` (it needs a non-null foreign key) means the child lives and dies with its parent:
+
+- deletes cascade, and undo restores the whole subtree;
+- archive state is inherited;
+- the child inherits the parent's read access, unless `owned: { inheritAccess: false }`.
+
+Owned children whose read rule is exactly `parent.canRead()` are re-tagged in bulk when the parent's access changes.
+
+## Load strategies
+
+| `load` | When rows arrive |
+|---|---|
+| `"eager:critical"` | in the first bootstrap phase; `ready("critical")` waits for these |
+| `"eager"` (default) | streamed after the critical models |
+| `"lazy"` / `"onDemand"` | fetched by the collection's `.load()` |
+| `{ partial: ["issueId"] }` | fetched per key, e.g. `issue.comments.load()` |
+| `"local"` | never synced |
+
+## Other model options
+
+- `archivable: { retain }` adds `archivedAt` and `archivedBy` and enables [archiving](/docs/server/archive-delete).
+- `sync: false` makes a model server-only.
+- `indexes: [["teamId", "updatedAt"]]` declares extra indexes for queries.
+- `idFrom` and `updatedAt` are used by Prisma mappings (composite keys, `@updatedAt`).
+
+## Types you get
+
+```ts
+import type { Insert, Row, Update } from "@clientdb/schema";
+
+type IssueRow = Row<typeof issuesSchema, "issue">;        // every field
+type NewIssue = Insert<typeof issuesSchema, "issue">;     // defaults optional
+type IssuePatch = Update<typeof issuesSchema, "issue">;   // any subset
+```
+
+## Exporting the schema for other clients
+
+The Swift client and other implementations read the schema IR, `clientdb.schema.json`:
+
+```ts
+import { writeFileSync } from "node:fs";
+import { exportSchema } from "@clientdb/schema";
+
+writeFileSync("clientdb.schema.json", JSON.stringify(exportSchema(issuesSchema)));
+```
