@@ -8,6 +8,9 @@
     ".": "./src/index.ts",
     "./next": "./src/next.ts"
   },
+  "scripts": {
+    "test:next": "next build test/next-app"
+  },
   "dependencies": {
     "@clientdb/schema": "workspace:*",
     "pg": "^8.23.1",
@@ -20,6 +23,10 @@
     "@types/ws": "^8.18.2",
     "fake-indexeddb": "^6.2.8",
     "@clientdb/fixtures": "workspace:*",
-    "next": "^16"
+    "next": "^16",
+    "@clientdb/react": "workspace:*",
+    "@types/react": "^19",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   }
 }
