@@ -7,6 +7,8 @@ import { createEngine, definePermissions } from "@clientdb/server";
 const permissions = definePermissions(issuesSchema, { viewer: "user" }, ({ viewer, authenticated }) => ({
   user: { read: () => authenticated },
   team: { read: (t) => t.members.some((m) => m.userId.is(viewer.id)) },
+  teamMember: { read: (m) => m.team.canRead() },
+  issue: { read: (i) => i.team.canRead() },
 }));
 const engine = createEngine({ schema: issuesSchema, permissions, pool: new pg.Pool({ connectionString: process.env.DATABASE_URL }) });
 
