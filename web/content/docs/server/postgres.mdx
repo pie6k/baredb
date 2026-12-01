@@ -10,7 +10,7 @@ The engine needs no logical replication, no `LISTEN/NOTIFY` and no extensions: a
 
 ## Serverless (Vercel and similar)
 
-- Use the **Node.js runtime** (`pg` over TCP) and a small pool, `max` 3 to 5.
+- Use the **Node.js runtime** (the default for route handlers; `pg` needs TCP) and a small pool, `max` 3 to 5.
 - Request-time locks are transaction-scoped, so a **transaction-mode pooler** (Neon's pooled URL, PgBouncer) works for the route handlers.
 - Run `engine.migrate()` (session advisory lock) and long-running `engine.start()` / WebSocket servers over a **direct connection**.
 

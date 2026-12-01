@@ -77,6 +77,7 @@ Fully typed through your relations:
 | `row.collection.some((child) => …)` | membership through child rows |
 | `and`, `or`, `not` | combinators |
 | `h.public` | everyone, including anonymous read-only sessions |
+| `authenticated` | every signed-in viewer (one global group) |
 | `row.relation.canRead()` | reuse another model's read rule |
 | `canRead({ except: ["name"] })` | reuse it without some named branches |
 | `named("team.admin", expr)` | give a branch a stable group name |
@@ -88,6 +89,18 @@ Fully typed through your relations:
 **Read rules must be routable.** The engine decides which viewers see a row from the row's own data and the viewers' memberships, never by evaluating rules per viewer. That's what makes delivery fast and access changes exact, and it is why some shapes are rejected. See [what the compiler rejects](/docs/server/groups#what-the-compiler-rejects).
 
 **Write rules are interpreted.** They run inside the write transaction against the before and after rows, so they can use anything the language expresses.
+
+## Every signed-in user: `authenticated`
+
+Every read branch needs a viewer condition. A rule like `read: (i) => not(i.hidden)` would let every signed-in user read the row (on Prisma tables, every user of the app), so it is a compile error. Say so explicitly when that is what you mean:
+
+```ts
+definePermissions(schema, { viewer: "user" }, ({ and, not, authenticated }) => ({
+  announcement: { read: (a) => and(authenticated, not(a.draft)) }, // any signed-in user, never anonymous
+}));
+```
+
+`authenticated` compiles to one global group for signed-in viewers. `not(authenticated)` is rejected. Use `public` instead to include anonymous sessions.
 
 ## Public data and anonymous sessions
 

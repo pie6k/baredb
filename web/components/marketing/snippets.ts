@@ -64,11 +64,15 @@ export const permissions = definePermissions(schema, { viewer: "user" }, (h) => 
     code: `
 function Issues({ teamId }: { teamId: string }) {
   const issues = useLive(() => db.issue.where({ teamId }).orderBy("updatedAt", "desc").limit(50).all, [teamId]);
-  return issues.map((issue) => (
-    <IssueRow key={issue.id} title={issue.title} assignee={issue.assignee?.name}
-      onRename={(title) => issue.update({ title })} />  // optimistic, undoable, confirmed by the server
-  ));
-}`,
+  return issues.map((issue) => <IssueRow key={issue.id} issue={issue} />);
+}
+
+// live() re-renders a row when anything it reads changes: title, assignee, comment count.
+const IssueRow = live(({ issue }: { issue: Issue }) => (
+  <li onDoubleClick={() => issue.update({ title: prompt("Title") ?? issue.title })}>  {/* optimistic */}
+    {issue.title} · {issue.assignee?.name} · {issue.comments.count}
+  </li>
+));`,
   },
   prismaSchema: {
     title: "prisma/schema.prisma",
@@ -110,9 +114,8 @@ export const schema = fromPrisma(datamodel, {
 import { clientdbHandler } from "@clientdb/server/next";
 import { engine } from "@/sync/engine";
 
-export const runtime = "nodejs";
-
-// Bootstrap, pull, push and partial loads. No WebSocket server, no background worker.
+// Bootstrap, pull, push and partial loads. No WebSocket server, no background worker,
+// no route segment config.
 export const { GET, POST } = clientdbHandler(engine, {
   auth: async (request) => {
     const session = await getSession(request);
@@ -128,8 +131,7 @@ import { createSyncClient, indexedDbStorage } from "@clientdb/client";
 
 export const sync = createSyncClient({
   schema,
-  url: "/api/sync",
-  viewerId: user.id,
+  viewerId: user.id,                                // url defaults to "/api/sync"
   realtime: false,                                  // socket-free: pull on load, focus and after writes
   storage: indexedDbStorage({ name: \`clientdb:\${user.id}\`, schema }),
   multiTab: { name: \`clientdb:\${user.id}\` },        // one leader tab owns the connection
@@ -157,7 +159,7 @@ struct IssuesView: View {
     title: "Issues.tsx",
     lang: "tsx",
     code: `
-const Issues = observer(function Issues() {     // or useLive() with the built-in signals
+const Issues = observer(function Issues() {     // or live() with the built-in signals
   const issues = db.issue.where({ hidden: false }).orderBy("updatedAt", "desc").all;
 
   return issues.map((issue) => (

@@ -1,0 +1,76 @@
+---
+title: "Server-side writes and untracked rows"
+navTitle: "Untracked rows"
+description: "Rows your app writes outside clientdb (Prisma Client, seed scripts, SQL) reach clients only once tracked, resynced or adopted. How to find and fix them."
+---
+
+On Prisma-managed tables, clientdb keeps sync metadata for each row in a side table (`clientdb_row`). A row that was written without clientdb knowing has no metadata, so it has no routing groups and no client ever receives it. These are **untracked rows**.
+
+## Where they come from
+
+- seed scripts and fixtures that use Prisma Client directly;
+- admin tools, background jobs, tRPC routers and server actions that write with Prisma without calling `engine.track`;
+- bulk SQL, backfills and manual fixes in a SQL console.
+
+## The warning
+
+In development, `clientdbHandler` and `createFetchHandler` check on their first request and warn once:
+
+```text
+clientdb: 3 uploadLink rows are not tracked (written outside clientdb, e.g. by a seed script), so clients never receive them. Run engine.migrate() to adopt them, and pass app writes to engine.track() in the same transaction.
+```
+
+The check is on by default unless `NODE_ENV` is `production`. Turn it off with `warnUntracked: false`:
+
+```ts
+export const { GET, POST } = clientdbHandler(engine, { auth, warnUntracked: false });
+```
+
+## Fixing them
+
+**Inserted rows: adopt them.** `engine.migrate()` adopts untracked rows on every run, not just the first, and reports how many:
+
+```ts
+const { adopted } = await engine.migrate(); // { uploadLink: 3 }
+```
+
+Run it after seeding a database, and in every deploy.
+
+**Updated rows or bulk changes: resync.** Rows that clientdb already tracks but that you changed behind its back stay stale until resynced:
+
+```ts
+await engine.resync("upload"); // one model
+await engine.resync();         // every synced model
+```
+
+Above `resyncInvalidateThreshold`, clients receive one `invalidate` per model instead of per-row actions.
+
+**Going forward: track app writes.** Pass the changed rows to `engine.track` inside the same transaction, so the sync log commits or rolls back with your write:
+
+```ts
+import { prismaExecutor } from "@clientdb/prisma";
+
+await prisma.$transaction(async (tx) => {
+  const link = await tx.uploadLink.create({ data: { teamId, title: "Inbox" } });
+  await engine.track(prismaExecutor(tx), [{ model: "uploadLink", id: link.id }]);
+});
+```
+
+Tracked writes get the same treatment as client writes: routing, move-in and move-out, membership changes, and cascades Postgres performed (`ON DELETE CASCADE`, `SET NULL`).
+
+## Checking from code
+
+```ts
+const untracked = await engine.untracked(); // [{ model: "uploadLink", rows: 3 }]
+```
+
+It returns an empty list on engine-owned tables, where every write goes through the engine.
+
+## Summary
+
+| Situation | Fix |
+|---|---|
+| Rows inserted by a seed or admin tool | `engine.migrate()` (adopts on every run) |
+| Rows changed in bulk with SQL | `engine.resync(model)` or `engine.resync()` |
+| App code writing with Prisma Client | `engine.track(prismaExecutor(tx), changes)` in the same transaction |
+| Not sure | `engine.untracked()`, or read the dev warning |

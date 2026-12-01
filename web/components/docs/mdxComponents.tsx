@@ -135,6 +135,9 @@ const TableScroll = styled.div`
   & tr:last-child td {
     border-bottom: 0;
   }
+  & td code {
+    white-space: nowrap;
+  }
 `;
 
 const CalloutBox = styled.div`

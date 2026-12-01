@@ -8,7 +8,14 @@ Every entity field, relation, collection, load status and dirty flag is reactive
 
 ## Built-in signals (default)
 
-With no options, the client uses its own fine-grained signals. In React, read through `useLive`:
+With no options, the client uses its own fine-grained signals. `@clientdb/react` gives you two ways to subscribe a component:
+
+| | Tracks | Use it for |
+|---|---|---|
+| `useLive(fn, deps)` | only what `fn` reads | picking data: lists, counts, lookups |
+| `live(Component)` | everything the component reads while rendering | components that render entity fields and relations, such as list rows |
+
+### `useLive`
 
 ```tsx
 import { useLive } from "@clientdb/react";
@@ -27,6 +34,40 @@ function TeamIssues({ team }: { team: Team }) {
 
 `useLive(fn, deps)` subscribes the component to whatever `fn` reads and re-renders only when the result changes. Pass the values `fn` closes over as `deps`, as with `useMemo`.
 
+### `live()`
+
+`useLive` tracks what its function reads, not what the component reads afterwards from the returned entities. Rendering `issue.title` or `issue.comments.count` from a `useLive` result in the same component is a read nobody observes: the component keeps showing the first value. Wrap such components in `live()`:
+
+```tsx
+import { live, useLive } from "@clientdb/react";
+import type { EntityOf } from "@clientdb/client";
+
+type Issue = EntityOf<Schema, "issue">;
+
+const IssueRow = live(({ issue }: { issue: Issue }) => (
+  <li>
+    {issue.title} · {issue.assignee?.name ?? "Unassigned"} · {issue.comments.count} comments
+  </li>
+));
+
+function IssueList({ teamId }: { teamId: string }) {
+  const issues = useLive(() => db.issue.where({ teamId }).orderBy("updatedAt", "desc").all, [teamId]);
+  return <ul>{issues.map((issue) => <IssueRow key={issue.id} issue={issue} />)}</ul>;
+}
+```
+
+`live(Component)` tracks every entity field, relation and collection read while rendering (like MobX `observer`) and memoizes the component on its props (shallow comparison, as `memo`). Only the row whose data changed re-renders. It is safe under StrictMode, supports hooks inside, and works with the MobX adapter too (through `ClientProvider`).
+
+### The untracked-read warning
+
+In development, reading an entity field or relation during render outside `useLive` and `live()` logs a one-time warning per `model.property`:
+
+```text
+clientdb: upload.files read during render outside useLive()/live(); this component won't update when it changes. Read it inside useLive(() => …), or wrap the component in live() (observer() with MobX).
+```
+
+Fix it by moving the read into `useLive`, or wrapping the component in `live()`.
+
 ## MobX
 
 Pass the MobX adapter, and everything becomes MobX-observable. Wrap components in `observer()` and read data directly:
@@ -35,7 +76,7 @@ Pass the MobX adapter, and everything becomes MobX-observable. Wrap components i
 import * as mobx from "mobx";
 import { mobxReactivity } from "@clientdb/mobx";
 
-const sync = createSyncClient({ schema, url: "/api/sync", reactivity: mobxReactivity(mobx) });
+const sync = createSyncClient({ schema, reactivity: mobxReactivity(mobx) });
 ```
 
 ```tsx
@@ -52,7 +93,7 @@ Don't use `useLive` inside `observer` components: with MobX reactivity it throws
 
 ## `ClientProvider`
 
-`useLive` reads the default signals unless told otherwise. If you pass a custom reactivity that isn't MobX, provide it:
+`useLive` and `live()` read the default signals unless told otherwise. If you use another reactivity, provide the client so they use it:
 
 ```tsx
 import { ClientProvider } from "@clientdb/react";

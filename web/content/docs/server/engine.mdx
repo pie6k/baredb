@@ -41,7 +41,7 @@ Permissions are compiled when the engine is created; a rule the engine can't rou
 | Call | What it does |
 |---|---|
 | `engine.install()` | creates engine-owned tables (not needed with Prisma) |
-| `engine.migrate()` | applies migrations, adopts existing rows, re-routes changed models |
+| `engine.migrate()` | applies migrations, adopts rows written outside clientdb (every run), re-routes changed models |
 | `engine.start()` / `engine.stop()` | runs the background sequencer (for WebSocket servers) |
 | `engine.idle()` | waits until the outbox is drained (useful in tests) |
 
@@ -56,8 +56,12 @@ await engine.systemWrite(tenantId, [
   { op: "update", model: "issue", id: issueId, data: { hidden: true } },
 ]);
 
-// Announce bulk SQL changes you made yourself.
+// Announce bulk SQL changes you made yourself: one model, or every synced model.
 await engine.resync("issue");
+await engine.resync();
+
+// Prisma tables: rows written outside clientdb that clients never receive, per model.
+const untracked = await engine.untracked(); // [{ model: "uploadLink", rows: 3 }]
 
 // Prisma apps: sync rows you wrote with Prisma Client, in the same transaction.
 await engine.track(prismaExecutor(tx), [{ model: "upload", id }]);

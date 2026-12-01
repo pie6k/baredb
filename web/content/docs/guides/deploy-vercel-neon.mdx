@@ -1,0 +1,70 @@
+---
+title: "Deploying on Vercel and Neon"
+navTitle: "Vercel and Neon"
+description: "A serverless deployment with no background process: connection strings, the release step, and what to watch."
+---
+
+The socket-free mode runs entirely in Next.js route handlers, so a standard Vercel deployment with a Neon database is enough. No replication slots, no worker, no WebSocket server.
+
+## Connection strings
+
+| Variable | Neon URL | Used by |
+|---|---|---|
+| `DATABASE_URL` | pooled (`-pooler` host) | the engine in route handlers |
+| `DIRECT_DATABASE_URL` | direct | `engine.migrate()` and `prisma migrate deploy` |
+
+Request-time locks are transaction-scoped, so the pooled URL (PgBouncer in transaction mode) works for every request. `engine.migrate()` takes a session advisory lock and needs the direct URL.
+
+```ts title="src/sync/engine.ts"
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
+export const engine = createEngine({ schema, permissions, pool, tables: prismaTables(datamodel, schema) });
+```
+
+Keep `max` small (3 to 5): each serverless instance has its own pool.
+
+## The route handler
+
+```ts title="src/app/api/sync/[...path]/route.ts"
+import { clientdbHandler } from "@clientdb/server/next";
+import { engine } from "@/sync/engine";
+
+export const { GET, POST } = clientdbHandler(engine, { auth });
+```
+
+No `runtime` or `dynamic` exports: route handlers run on Node.js by default (`pg` needs TCP), and Next 16 rejects both when `cacheComponents` is on. Don't put an edge runtime on a parent layout.
+
+## The release step
+
+Run migrations before the new build starts serving:
+
+```json title="package.json"
+{
+  "scripts": {
+    "vercel-build": "prisma migrate deploy && tsx scripts/clientdb-migrate.ts && next build"
+  }
+}
+```
+
+```ts title="scripts/clientdb-migrate.ts"
+import pg from "pg";
+import { createEngine } from "@clientdb/server";
+import { prismaTables } from "@clientdb/prisma";
+
+const pool = new pg.Pool({ connectionString: process.env.DIRECT_DATABASE_URL, max: 1 });
+const engine = createEngine({ schema, permissions, pool, tables: prismaTables(datamodel, schema) });
+const { adopted, rerouted } = await engine.migrate();
+console.log("clientdb:", { adopted, rerouted });
+await pool.end();
+```
+
+`migrate()` adopts rows written outside clientdb, re-routes models whose shape or rules changed, and is safe to run on every deploy.
+
+## Preview branches
+
+Each Neon branch has its own outbox and log, so preview deployments are isolated. Clients built for another schema get `SchemaOutdated` and reload, so a preview and production never mix state.
+
+## What to watch
+
+- **Throughput**: inline sequencing reached 1,399 tx/s across 8 instances in the benchmark. If you outgrow it, run a WebSocket server with `engine.start()` elsewhere; route handlers keep working against the same log.
+- **Log growth**: truncation isn't built yet; prune old `clientdb_log` entries yourself if needed.
+- **Scale-to-zero**: fine. Nothing holds a slot or a long-lived session.

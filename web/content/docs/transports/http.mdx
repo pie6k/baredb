@@ -12,9 +12,6 @@ In socket-free mode there is no long-running process and no WebSocket. Clients p
 import { clientdbHandler } from "@clientdb/server/next";
 import { engine } from "@/sync/engine";
 
-export const runtime = "nodejs"; // Postgres needs TCP
-export const dynamic = "force-dynamic";
-
 export const { GET, POST } = clientdbHandler(engine, {
   auth: async (request) => {
     const session = await getSession(request);
@@ -23,10 +20,15 @@ export const { GET, POST } = clientdbHandler(engine, {
 });
 ```
 
+No route segment config is needed: route handlers run on Node.js by default (Postgres needs TCP), and a handler that reads the request is always dynamic. Don't add `export const runtime` or `export const dynamic`: Next 16 rejects both when `cacheComponents` is on, which `create-next-app` enables by default.
+
 Options:
 
 - `auth(request)` verifies the request (session cookie, bearer token) and returns `{ tenantId, viewerId }`, or `null` to refuse. `viewerId: null` gives an anonymous read-only session that sees only `public` rows.
 - `inlineSequencing` (default `true`): sequence after pushes and before pulls. Set `false` only if a background `engine.start()` runs elsewhere.
+- `warnUntracked` (default on unless `NODE_ENV` is `production`): on the first request, warn about rows written outside clientdb that clients never receive. See [Untracked rows](/docs/guides/untracked-rows).
+
+`createFetchHandler` takes the same options, with `authenticate` instead of `auth`.
 
 ## Any fetch-standard runtime
 
@@ -59,8 +61,7 @@ The pull body is `{ protocol: 2, clientId, since, knownGroups, txs? }`. Message 
 ```ts
 const sync = createSyncClient({
   schema,
-  url: "/api/sync",
-  viewerId: userId,
+  viewerId: userId,             // url defaults to "/api/sync", resolved against the page
   realtime: false,
   syncIntervalMs: 30_000, // optional polling
 });
@@ -70,6 +71,7 @@ await sync.sync(); // push pending writes and pull, on demand
 
 | Option | Default | Meaning |
 |---|---|---|
+| `url` | `"/api/sync"` | the sync endpoint; relative URLs resolve against the page, absolute ones are used as is |
 | `syncOnLoad` | `true` | pull right after start |
 | `syncOnFocus` | `!realtime` | pull when the window regains focus, becomes visible or comes back online |
 | `syncIntervalMs` | off | pull every N ms |

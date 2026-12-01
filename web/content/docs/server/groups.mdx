@@ -23,7 +23,7 @@ Bob    (teamMember: member)                ──member──▶ { user|bob,   t
 - A membership filter such as `m.role.in([...])` compiles to a separate group kind, so promotion and demotion are group deltas.
 - `row.id.is(viewer.id)` and `row.userId.is(viewer.id)` compile to per-user groups.
 - Viewer-row filters (`viewer.row.role.in(["staff"])`) compile to groups computed from the viewer's own row.
-- `public` compiles to one global group.
+- `public` compiles to one global group, and so does `authenticated` (for signed-in viewers only).
 - `named("team.admin", expr)` gives the group kind a stable name, which keeps the compiled plan readable and lets `canRead({ except })` exclude it.
 
 Print the compiled plan with:
@@ -74,6 +74,7 @@ Every read rule must be routable. Rules are rejected with `AccessCompileError` a
 - **A viewer comparison is anything other than equality with `viewer.id`**: no `isNot(viewer.id)`, no ordering. Viewer-row filters must compare the viewer's own fields with literals.
 - **A membership row is filtered by something other than its own fields**, or by viewer-dependent values.
 - **A negation is anything other than a whole-rule deny** of a single-condition membership, that is `and(not(…), or(…))`. `not(public)` and negated explicit groups are rejected too.
+- **A read branch has no viewer condition**, for example `read: (i) => not(i.hidden)`, `read: (u) => u.deletedAt.isNull()` or `() => true`. That would let every signed-in user read the row (on Prisma tables, every user of the app). Write `and(authenticated, not(i.hidden))` if that is intended, or `public` to include anonymous sessions. Whole-rule denies count as a condition; `not(authenticated)` is rejected.
 - **One `named` group name is used for two different access paths.** For example, `or(role.is("OWNER"), role.is("ADMIN"))` under one name; write `role.in(["OWNER", "ADMIN"])` instead.
 - **`canRead()` references are cyclic**, or a relation is unknown.
 

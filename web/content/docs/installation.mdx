@@ -53,7 +53,7 @@ const nextConfig: NextConfig = {
 export default nextConfig;
 ```
 
-The server package uses `pg` over TCP, so route handlers that touch the engine need the Node.js runtime (`export const runtime = "nodejs"`).
+The server package uses `pg` over TCP. Next.js route handlers run on Node.js by default, so no route segment config is needed; don't add `runtime` or `dynamic` exports (Next 16 rejects them with `cacheComponents`).
 
 ## Working on clientdb itself
 
