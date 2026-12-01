@@ -84,6 +84,8 @@ export class RuleInterpreter {
         return false;
       case "public":
         return true;
+      case "authenticated":
+        return viewer.id !== null;
       case "and":
         for (const item of expr.items) if (!(await this.eval(item, viewer, ctx))) return false;
         return true;

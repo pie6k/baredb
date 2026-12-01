@@ -31,10 +31,10 @@ const permissions = definePermissions(
       },
     },
   },
-  ({ viewer, and, or, not, group }) => {
+  ({ viewer, and, or, not, group, authenticated }) => {
     const memberOf = (team: RowRef<DocsSchema, "team">) => team.members.some((m) => m.userId.is(viewer.id));
     return {
-      user: { read: () => true },
+      user: { read: () => authenticated },
       team: { read: (t) => memberOf(t) },
       teamMember: { read: (m) => memberOf(m.team) },
       doc: {
