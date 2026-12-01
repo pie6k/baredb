@@ -54,6 +54,36 @@ describe("access compiler", () => {
     ).toThrow(/two different access paths/);
   });
 
+  it("requires an explicit `authenticated` for read branches without a viewer condition", async () => {
+    const build = (read: Parameters<typeof definePermissions<typeof issuesSchema, "user">>[2]) => definePermissions(issuesSchema, { viewer: "user" }, read);
+    const implicit = /read rule of "issue" has no viewer condition .*every signed-in user could read it.*and\(authenticated, …\)/;
+    expect(() => compileAccess(build(({ not }) => ({ issue: { read: (i) => not(i.hidden) } })))).toThrow(implicit);
+    expect(() => compileAccess(build(() => ({ issue: { read: (i) => i.title.is("x") } })))).toThrow(implicit);
+    expect(() => compileAccess(build(() => ({ issue: { read: () => true } })))).toThrow(implicit);
+    // One open branch is enough to leak.
+    expect(() => compileAccess(build(({ viewer, or, not }) => ({ issue: { read: (i) => or(i.assigneeId.is(viewer.id), not(i.hidden)) } })))).toThrow(implicit);
+    expect(() => compileAccess(build(({ not, authenticated }) => ({ issue: { read: () => not(authenticated) } })))).toThrow(/not\(authenticated\) is not supported/);
+
+    const permissions = build(({ and, not, authenticated }) => ({ issue: { read: (i) => and(authenticated, not(i.hidden)) }, user: { read: () => authenticated } }));
+    const plan = compileAccess(permissions);
+    expect(plan.kinds.get("authenticated")?.anchor).toEqual({ t: "authenticated" });
+    expect(plan.explain()).toContain("issue  →  authenticated(*)  if hidden≠true");
+
+    const db = new MemoryData();
+    const alice = { id: "alice", name: "Alice" };
+    const visible = { id: "i1", teamId: "t", title: "a", hidden: false, assigneeId: null, updatedAt: 0, archivedAt: null, archivedBy: null };
+    db.put("user", alice);
+    const router = new Router(permissions, plan, db);
+    const oracle = new RuleInterpreter(permissions, db);
+    const rowGroups = await router.rowGroups("issue", visible);
+    expect(rowGroups).toHaveLength(1);
+    expect((await router.viewerGroups("alice")).some((g) => rowGroups.includes(g))).toBe(true);
+    expect((await router.viewerGroups(null)).some((g) => rowGroups.includes(g))).toBe(false);
+    expect(await oracle.canRead("issue", visible, { id: "alice" })).toBe(true);
+    expect(await oracle.canRead("issue", visible, { id: null })).toBe(false);
+    expect(await router.rowGroups("issue", { ...visible, hidden: true })).toEqual([]);
+  });
+
   it("routing ∩ membership agrees with the rule interpreter on random worlds (oracle)", async () => {
     await fc.assert(
       fc.asyncProperty(worldShape, async (shape) => {

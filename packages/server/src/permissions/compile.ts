@@ -97,6 +97,7 @@ export function describe(expr: Expr | null): string {
     case "true":
     case "false":
     case "public":
+    case "authenticated":
       return expr.t;
     case "and":
       return expr.items.map(describe).join(" ∧ ");
@@ -134,6 +135,7 @@ function hasViewer(expr: Expr): boolean {
     case "some":
       return hasViewer(expr.where);
     case "explicit":
+    case "authenticated":
       return true;
     default:
       return false;
@@ -210,7 +212,8 @@ class Compiler {
       case "false":
         return negated ? [[]] : [];
       case "public":
-        if (negated) throw new AccessCompileError("not(public) is not supported");
+      case "authenticated":
+        if (negated) throw new AccessCompileError(`not(${expr.t}) is not supported`);
         return [[{ expr, names }]];
       case "named":
         return this.dnf(expr.item, negated, [...names, expr.name]);
@@ -286,6 +289,8 @@ class Compiler {
         setAnchor({ steps: [], terminal: { t: "public" }, names: atom.names });
         continue;
       }
+      // Any signed-in viewer: the anchor-less "authenticated" terminal below, made explicit.
+      if (expr.t === "authenticated") continue;
       if (!hasViewer(expr)) {
         guard.push(expr);
         continue;
@@ -367,6 +372,12 @@ class Compiler {
     let denySignature: string | null = null;
     for (const atoms of conjuncts) {
       const c = this.classify(model, atoms, `read rule of "${model}"`);
+      if (c.terminal.t === "authenticated" && !c.denies.length && !atoms.some((a) => a.expr.t === "authenticated")) {
+        const branch = atoms.length ? describe(atomsToExpr(atoms)) : "true";
+        throw new AccessCompileError(
+          `read rule of "${model}" has no viewer condition (${branch}), so every signed-in user could read it. Wrap it in and(authenticated, …) if that's intended, or use public to include anonymous sessions`,
+        );
+      }
       const signature = JSON.stringify(c.denies.map((d) => d.expr).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
       if (denySignature !== null && signature !== denySignature) {
         throw new AccessCompileError(`read rule of "${model}": a negated membership must apply to the whole rule (every branch), e.g. and(not(…), or(…))`);

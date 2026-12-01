@@ -17,6 +17,8 @@ export type Expr =
   | { readonly t: "true" }
   | { readonly t: "false" }
   | { readonly t: "public" }
+  /** Any signed-in viewer (not anonymous sessions). */
+  | { readonly t: "authenticated" }
   | { readonly t: "and"; readonly items: readonly Expr[] }
   | { readonly t: "or"; readonly items: readonly Expr[] }
   | { readonly t: "not"; readonly item: Expr }
@@ -187,6 +189,11 @@ export interface PermissionHelpers<S extends AnySchema, V extends string> {
   not(item: ExprNode | boolean): ExprNode;
   /** Visible to everyone, including anonymous sessions. */
   readonly public: ExprNode;
+  /**
+   * Any signed-in viewer. A read branch without a viewer condition must say so explicitly:
+   * `and(authenticated, not(i.hidden))`; `not(i.hidden)` alone is a compile error.
+   */
+  readonly authenticated: ExprNode;
   /** Names a branch: stable group-kind name, excludable with `canRead({ except })`. */
   named(name: string, item: ExprNode | boolean): ExprNode;
   /** Membership in an explicit group (see `groups` option), anchored at a field of the row or global. */
@@ -217,6 +224,7 @@ export function definePermissions<S extends AnySchema, const V extends ModelName
     or: (...items) => node({ t: "or", items: items.map(toExpr) }),
     not: (item) => node({ t: "not", item: toExpr(item) }),
     public: node({ t: "public" }),
+    authenticated: node({ t: "authenticated" }),
     named: (name, item) => node({ t: "named", name, item: toExpr(item) }),
     group: (name, anchor) => {
       if (!options.groups?.[name]) throw new Error(`Unknown explicit group "${name}"`);
