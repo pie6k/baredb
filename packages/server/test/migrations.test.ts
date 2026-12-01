@@ -84,6 +84,18 @@ describePg("migrations", () => {
     while (bob.db.issue.count !== 6 && Date.now() - start < 3000) await new Promise((r) => setTimeout(r, 10));
     expect(bob.db.issue.count).toBe(6);
     expect(bob.db.issue.get(ids.issues[0]!)).toBeUndefined();
+
+    // Without a model: every synced model.
+    await env.pool.query(`UPDATE m_team SET name = 'RENAMED' WHERE tenant_id = $1`, [tenant]);
+    expect(await env.engine.resync(undefined, { tenantId: tenant })).toMatchObject({ mode: "invalidate" });
+    await env.engine.idle();
+    const renamed = Date.now();
+    while (bob.db.team.get(ids.team)?.name !== "RENAMED" && Date.now() - renamed < 3000) await new Promise((r) => setTimeout(r, 10));
+    expect(bob.db.team.get(ids.team)?.name).toBe("RENAMED");
+    await expect(env.engine.resync("nope")).rejects.toThrow(/Unknown model "nope"/);
+    // Engine-owned tables never hold untracked rows.
+    expect(await env.engine.untracked()).toEqual([]);
+    expect((await env.engine.migrate()).adopted).toEqual({});
   });
 
   it("agency 15: a permission-rule change re-routes rows online; reconnecting clients converge to the new rules", async () => {

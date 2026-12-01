@@ -51,9 +51,14 @@ export interface Tables {
   selectByGroups(q: Queryable, tenantId: string, model: string, groups: readonly string[], filter?: { field: string; value: unknown }): Promise<StoredRecord[]>;
   /** Streams rows visible through `groups` in batches (needs an open transaction). */
   scanByGroups(q: Queryable, tenantId: string, model: string, groups: readonly string[], batchSize: number): AsyncGenerator<StoredRecord[]>;
-  /** Keyset pagination over all rows (optionally one tenant), for re-routing and resync. */
-  page(q: Queryable, model: string, after: { tenantId: string; id: string } | null, limit: number, options: { tenantId?: string; forUpdate?: boolean }): Promise<PagedRecord[]>;
+  /**
+   * Keyset pagination over all rows (optionally one tenant), for re-routing and resync. `untracked`: only
+   * rows without sync metadata (written outside the engine, external tables only).
+   */
+  page(q: Queryable, model: string, after: { tenantId: string; id: string } | null, limit: number, options: { tenantId?: string; forUpdate?: boolean; untracked?: boolean }): Promise<PagedRecord[]>;
   countByTenant(q: Queryable, model: string, tenantId?: string): Promise<{ tenantId: string; n: number }[]>;
+  /** Rows without sync metadata: inserted outside the engine and never tracked (always 0 for native tables). */
+  countUntracked(q: Queryable, model: string): Promise<number>;
   ids(q: Queryable, tenantId: string, model: string): Promise<string[]>;
   /** Sets `groups` on children of `parentIds` (pure-inherit re-tag), returning changed rows with old groups. */
   cascadeGroups(q: Queryable, tenantId: string, model: string, fk: string, parentIds: readonly string[], groups: readonly string[]): Promise<(StoredRecord & { oldGroups: string[] })[]>;
@@ -165,7 +170,8 @@ export class NativeTables implements Tables {
     }
   }
 
-  async page(q: Queryable, model: string, after: { tenantId: string; id: string } | null, limit: number, options: { tenantId?: string; forUpdate?: boolean }) {
+  async page(q: Queryable, model: string, after: { tenantId: string; id: string } | null, limit: number, options: { tenantId?: string; forUpdate?: boolean; untracked?: boolean }) {
+    if (options.untracked) return [];
     const params: unknown[] = [after?.tenantId ?? "", after?.id ?? "", limit];
     const tenantFilter = options.tenantId ? ` AND tenant_id = $${params.push(options.tenantId)}` : "";
     const result = await q.query(`SELECT * FROM ${tableName(model)} WHERE (tenant_id, id) > ($1, $2)${tenantFilter} ORDER BY tenant_id, id LIMIT $3${options.forUpdate ? " FOR UPDATE" : ""}`, params);
@@ -175,6 +181,10 @@ export class NativeTables implements Tables {
   async countByTenant(q: Queryable, model: string, tenantId?: string) {
     const result = await q.query(`SELECT tenant_id, count(*)::int AS n FROM ${tableName(model)}${tenantId ? " WHERE tenant_id = $1" : ""} GROUP BY tenant_id`, tenantId ? [tenantId] : []);
     return result.rows.map((r) => ({ tenantId: r.tenant_id as string, n: Number(r.n) }));
+  }
+
+  async countUntracked() {
+    return 0;
   }
 
   async ids(q: Queryable, tenantId: string, model: string) {
@@ -438,7 +448,7 @@ export class ExternalTables implements Tables {
   /** External tables hold one tenant's data; the engine's tenant id only scopes its own tables. */
   readonly tenantId = "default";
 
-  async page(q: Queryable, model: string, after: { tenantId: string; id: string } | null, limit: number, options: { tenantId?: string; forUpdate?: boolean }) {
+  async page(q: Queryable, model: string, after: { tenantId: string; id: string } | null, limit: number, options: { tenantId?: string; forUpdate?: boolean; untracked?: boolean }) {
     const m = this.model(model);
     const tenantId = options.tenantId ?? this.tenantId;
     const params: unknown[] = [tenantId, model, limit];
@@ -450,7 +460,7 @@ export class ExternalTables implements Tables {
     const result = await q.query(
       `SELECT ${this.selectList(model)}, r.rev::text AS _rev, r.groups AS _groups FROM ${quote(m.table)} t
        LEFT JOIN ${META} r ON r.tenant_id = $1 AND r.model = $2 AND ${this.metaJoin(model)}
-       WHERE ${where} ORDER BY ${m.key.map((k) => this.col(model, k)).join(", ")} LIMIT $3${options.forUpdate ? " FOR UPDATE OF t" : ""}`,
+       WHERE ${where}${options.untracked ? " AND r.id IS NULL" : ""} ORDER BY ${m.key.map((k) => this.col(model, k)).join(", ")} LIMIT $3${options.forUpdate ? " FOR UPDATE OF t" : ""}`,
       params,
     );
     return result.rows.map((r) => ({ ...this.record(model, r), tenantId, id: String(r.id) }));
@@ -459,6 +469,15 @@ export class ExternalTables implements Tables {
   async countByTenant(q: Queryable, model: string) {
     const result = await q.query(`SELECT count(*)::int AS n FROM ${quote(this.model(model).table)}`);
     return [{ tenantId: this.tenantId, n: Number(result.rows[0].n) }];
+  }
+
+  async countUntracked(q: Queryable, model: string) {
+    const result = await q.query(
+      `SELECT count(*)::int AS n FROM ${quote(this.model(model).table)} t
+       WHERE NOT EXISTS (SELECT 1 FROM ${META} r WHERE r.tenant_id = $1 AND r.model = $2 AND ${this.metaJoin(model)})`,
+      [this.tenantId, model],
+    );
+    return Number(result.rows[0].n);
   }
 
   async ids(q: Queryable, _tenantId: string, model: string) {
