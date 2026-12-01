@@ -1,0 +1,166 @@
+import Foundation
+
+/// Conformance vectors (`spec/vectors/*.json`): a schema, steps, and after each step the observable
+/// state every implementation must reproduce exactly (`spec/replica.md` §8).
+public enum Conformance {
+  public struct Mismatch: CustomStringConvertible {
+    public let step: Int
+    public let kind: String
+    public let expected: JSONValue
+    public let actual: JSONValue
+
+    public var description: String {
+      var diff: [String] = []
+      if case .object(let e) = expected, case .object(let a) = actual {
+        for key in Set(e.keys).union(a.keys).sorted() where e[key] != a[key] {
+          diff.append("  \(key):\n    expected \((e[key] ?? .null).serialized(sortedKeys: true))\n    actual   \((a[key] ?? .null).serialized(sortedKeys: true))")
+        }
+      }
+      return "step \(step) (\(kind)):\n" + diff.joined(separator: "\n")
+    }
+  }
+
+  /// Replays a vector; returns the first mismatch, or nil when the implementation conforms.
+  public static func check(vector: JSONValue, schema: Schema) throws -> Mismatch? {
+    let replica = Replica(schema: schema, clientId: vector["clientId"]?.stringValue ?? "client", undoLimit: vector["undoLimit"]?.intValue ?? 100)
+    for (i, step) in (vector["steps"]?.arrayValue ?? []).enumerated() {
+      let actual = try runStep(replica, step)
+      if let expected = step["expect"], expected != actual {
+        return Mismatch(step: i, kind: step["do"]?.stringValue ?? "?", expected: expected, actual: actual)
+      }
+    }
+    return nil
+  }
+
+  /// Runs one step and returns what an implementation must observe afterwards.
+  public static func runStep(_ replica: Replica, _ step: JSONValue) throws -> JSONValue {
+    var error: JSONValue = .null
+    var extra = Extra()
+    do {
+      try perform(replica, step, &extra)
+    } catch let e as CoreError {
+      error = .string(e.code.rawValue)
+    }
+    let changes = replica.take()
+    return observe(replica, error: error, changes: changes, extra: extra)
+  }
+
+  struct Extra {
+    var skipped: [SkippedField]?
+    var unloaded: Int?
+  }
+
+  static func perform(_ replica: Replica, _ step: JSONValue, _ extra: inout Extra) throws {
+    let model = step["model"]?.stringValue ?? ""
+    let id = step["id"]?.stringValue ?? ""
+    switch step["do"]?.stringValue {
+    case "ingest":
+      replica.ingest(model, (step["rows"]?.arrayValue ?? []).map { $0.arrayValue ?? [] })
+    case "commit":
+      let mode = step["mode"]?.stringValue.flatMap(TxMode.init(rawValue:)) ?? .normal
+      let ops = try (step["ops"]?.arrayValue ?? []).map(Op.init(json:))
+      try replica.begin(step["txId"]?.stringValue ?? "", mode: mode)
+      var unloaded = 0
+      do {
+        for op in ops { unloaded += try replica.apply(op) }
+      } catch {
+        replica.abort()
+        throw error
+      }
+      try replica.seal()
+      if ops.contains(where: \.isDelete) { extra.unloaded = unloaded }
+    case "draft":
+      try replica.setDraft(model, id, step["data"]?.objectValue ?? [:])
+    case "revertDraft":
+      replica.revertDraft(model, id)
+    case "save":
+      try replica.begin(step["txId"]?.stringValue ?? "")
+      for pair in step["rows"]?.arrayValue ?? [] {
+        try replica.includeDraft(pair.arrayValue?[0].stringValue ?? "", pair.arrayValue?[1].stringValue ?? "")
+      }
+      try replica.seal()
+    case "receive":
+      replica.receive(try SyncPacket(json: step["packet"] ?? [:]))
+    case "undo", "redo":
+      let txId = step["txId"]?.stringValue ?? ""
+      let result = step["do"]?.stringValue == "undo" ? try replica.undo(txId) : try replica.redo(txId)
+      if let result { extra.skipped = result.skipped }
+    case "undoGroup":
+      let opened = replica.beginUndoGroup()
+      defer { if opened { replica.endUndoGroup() } }
+      var ignored = Extra()
+      for inner in step["steps"]?.arrayValue ?? [] { try perform(replica, inner, &ignored) }
+    case "markCovered":
+      let field = step["field"]?.stringValue
+      replica.markCovered(model, field, step["key"] ?? .null)
+    case "reload":
+      let generation = try replica.startReload(model)
+      replica.receive(try SyncPacket(json: step["packet"] ?? [:]))
+      try replica.finishReload(model, generation)
+    case "load":
+      var rows: [String: [WireRow]] = [:]
+      for (m, list) in step["rows"]?.objectValue ?? [:] { rows[m] = (list.arrayValue ?? []).map { $0.arrayValue ?? [] } }
+      replica.load(
+        ReplicaSnapshot(
+          rows: rows, groups: step["groups"]?.arrayValue?.compactMap(\.stringValue) ?? [], syncId: step["syncId"]?.stringValue,
+          outbox: try (step["outbox"]?.arrayValue ?? []).map(WireTx.init(json:))))
+    default:
+      throw ProtocolError("Unknown step \(step["do"]?.serialized() ?? "")")
+    }
+  }
+
+  static func observe(_ replica: Replica, error: JSONValue, changes: ChangeSet, extra: Extra) -> JSONValue {
+    var visible = JSONObject()
+    var archived: [String] = []
+    var drafts = JSONObject()
+    for table in replica.tables {
+      let rows = table.rows.values.sorted { $0.id.jsLess($1.id) }
+      var out: [JSONValue] = []
+      for row in rows {
+        if row.visible {
+          out.append(.array(row.data))
+          if row.archived { archived.append("\(table.name):\(row.id)") }
+        }
+        if let draft = row.draft {
+          var fields = JSONObject()
+          for (f, v) in draft.sorted(by: { $0.key < $1.key }) { fields[table.meta.fieldNames[f]] = v }
+          drafts["\(table.name):\(row.id)"] = .object(fields)
+        }
+      }
+      if !out.isEmpty { visible[table.name] = .array(out) }
+    }
+    let persist = (changes.persist?.rows ?? []).enumerated().sorted { a, b in
+      let ka = a.element.model + a.element.id
+      let kb = b.element.model + b.element.id
+      return ka == kb ? a.offset < b.offset : ka.jsLess(kb)
+    }.map { $0.element }
+    var o: JSONObject = [
+      "error": error,
+      "visible": .object(visible),
+      "archived": .array(archived.sorted { $0.jsLess($1) }.map(JSONValue.string)),
+      "drafts": .object(drafts),
+      "outbox": .array(replica.outbox().map(\.json)),
+      "settled": .array(changes.settled.map { ["txId": .string($0.txId), "rejection": $0.rejection?.json ?? .null] }),
+      "persist": .array(persist.map(\.json)),
+      "syncId": replica.syncId.map(JSONValue.string) ?? .null,
+      "groups": .array(replica.groups.elements.sorted { $0.jsLess($1) }.map(JSONValue.string)),
+      "canUndo": .bool(replica.canUndo),
+      "canRedo": .bool(replica.canRedo),
+      "reload": .array(changes.reload.map(JSONValue.string)),
+    ]
+    if let skipped = extra.skipped {
+      o["skipped"] = .array(skipped.map { ["model": .string($0.model), "id": .string($0.id), "field": .string($0.field)] })
+    }
+    if let unloaded = extra.unloaded { o["unloaded"] = .number(Double(unloaded)) }
+    return .object(o)
+  }
+}
+
+extension PersistRow {
+  public var json: JSONValue {
+    [
+      "model": .string(model), "id": .string(id), "row": row.map(JSONValue.array) ?? .null, "rev": .number(Double(rev)),
+      "groups": groups.map { .array($0.map(JSONValue.string)) } ?? .null,
+    ]
+  }
+}
