@@ -28,6 +28,21 @@ jobs:
       - name: Build for iOS
         working-directory: swift
         run: xcodebuild build -scheme ClientDB-Package -destination 'generic/platform=iOS Simulator' -skipPackagePluginValidation -quiet
+      - name: Postgres
+        run: |
+          brew install postgresql@17
+          brew services start postgresql@17
+          for i in $(seq 1 30); do $(brew --prefix postgresql@17)/bin/pg_isready -h localhost && break; sleep 1; done
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: End-to-end against the real server (native URLSession streaming and WebSocket)
+        run: swift/E2E/run.sh
+        env:
+          CLIENTDB_TEST_PG: postgres://runner@localhost:5432/postgres
 
   e2e:
     runs-on: ubuntu-latest
