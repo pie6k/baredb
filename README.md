@@ -4,6 +4,7 @@ A type-safe sync engine for Postgres apps. Clients hold a fast, reactive, offlin
 
 - **Client** (`@clientdb/client`): an in-memory store with typed entities, relations, live collections, optimistic transactions, undo/redo, archive and hard delete, IndexedDB persistence and multi-tab support. It is reactive with built-in signals, or MobX through `@clientdb/mobx`, and React through `@clientdb/react`.
 - **Server** (`@clientdb/server`): a permission compiler, routing, a transactional outbox with a sequencer, and the sync endpoints. Clients connect over realtime WebSocket or socket-free HTTP; a Next.js App Router plug-in is included.
+- **Spec and core** (`spec/`, `@clientdb/core`): a language-neutral spec, and the client replica as a pure state machine (`Replica`). It covers local transactions, rebase, cascades, undo, and how server input is applied. The JS client and the Swift client (`swift/`) both implement it and pass the same conformance vectors; the server's write rules are checked against the same vectors.
 - **Prisma** (`@clientdb/prisma`): derives the schema from schema.prisma, runs on Prisma-managed tables, and syncs writes the app makes with Prisma Client.
 
 Contents: [Architecture](#architecture) · [Core concepts](#core-concepts) · [Install](#install) · [Quickstart: Next.js + Prisma](#quickstart-add-clientdb-to-an-existing-nextjs--prisma-app) · [Schema](#schema-and-relations) · [Prisma](#prisma) · [Permissions](#server-engine-and-permissions) · [Client API](#client-api) · [Sync modes](#sync-modes) · [Persistence](#indexeddb-and-multi-tab) · [Postgres and Neon](#postgres-and-neon) · [Migrations](#migrations) · [Limits](#limits) · [Development](#development)
@@ -31,6 +32,14 @@ A write travels like this:
 4. Each connected or pulling client receives the log entries projected for its viewer. Its own transaction comes back as confirmed, or as rejected with a reason.
 
 Correctness is checked by property tests. A reference interpreter of the rules acts as an oracle, and every simulated client must hold exactly what the rules allow, with no leaked payloads.
+
+**Client layers:**
+
+- **`@clientdb/core`'s `Replica`:** pure and deterministic. It takes local transactions and server packets, and returns change sets. It does no IO and has no reactivity.
+- **`ClientView`** (in `@clientdb/client`): entities, live queries and reactive atoms, updated from the change sets.
+- **Drivers:** the sync client (HTTP and WebSocket transports, lifecycle, triggers), storage (IndexedDB) and multi-tab coordination.
+
+The Swift client follows the same split, with SwiftPM codegen from `clientdb.schema.json`, `@Observable` models and SQLite storage. `spec/replica.md` defines the semantics both clients share.
 
 ---
 
@@ -78,7 +87,7 @@ Access can change in two ways, and both produce precise deltas:
 Every row has a **revision** drawn from one database sequence, bumped on each write and on each routing change. The client applies a server row only if its revision is newer than the one it holds, so a row that arrives through two groups, or a re-delivered one, is never applied twice or out of order. Hard deletes leave a client-side **tombstone** (the delete's revision), so a stale upsert delivered later can't resurrect the row. Evictions caused by access changes are not tombstones: if access comes back, the row is delivered and applied again.
 
 ### Optimistic writes and rebase
-The client keeps, for each row, the **server base** (the last confirmed server state) and the stack of **pending transactions** that touch it. The visible row is the base with the pending operations replayed on top. When the server sends a newer base, pending writes are rebased onto it, so a local edit stays visible on top of other people's concurrent changes. When a transaction is confirmed it leaves the stack, and its effect is now part of the base.
+The client keeps, for each row, the **server base** (the last confirmed server state) and the stack of **pending transactions** that touch it. The visible row is the base with the pending operations replayed on top. When the server sends a newer base, pending writes are rebased onto it, so a local edit stays visible on top of other people's concurrent changes. When a transaction is confirmed it leaves the stack, and its effect is now part of the base. A transaction is stored as protocol ops. One `expand` step turns each op into row effects (cascades, setNull, restrict) and undo steps. Reloads run the same `expand` again on the restored outbox, so pending deletes hide their subtrees again.
 
 Conflicts resolve per field, in the server's commit order: the last committed write wins. Unconfirmed transactions are kept and resent after reconnects, or across reloads with IndexedDB. The server deduplicates them by `(clientId, clientTxId)` in `clientdb_tx`, so each one applies exactly once.
 
@@ -119,7 +128,7 @@ The packages are not published to npm yet; they ship TypeScript sources (`export
 
 1. Add this repository to your monorepo, e.g. as a git submodule at `vendor/clientdb`, and add `vendor/clientdb/packages/*` to your `pnpm-workspace.yaml`.
 2. Depend on the packages with `workspace:*`: `@clientdb/schema`, `@clientdb/client`, `@clientdb/server`, `@clientdb/prisma`, and optionally `@clientdb/react` or `@clientdb/mobx`.
-3. Let your bundler compile them. For Next.js, use `transpilePackages: ["@clientdb/schema", "@clientdb/client", "@clientdb/server", "@clientdb/prisma", "@clientdb/react"]` in `next.config.ts`.
+3. Let your bundler compile them. For Next.js, use `transpilePackages: ["@clientdb/schema", "@clientdb/core", "@clientdb/client", "@clientdb/server", "@clientdb/prisma", "@clientdb/react"]` in `next.config.ts`.
 
 Requirements: Node 22+, Postgres 14+ (CI runs 16 and 17), TypeScript 5.5+ (the repo uses 7), and Prisma 7 for the Prisma integration.
 
@@ -500,9 +509,10 @@ const db = sync.db; // or createClient({ schema, transport, … }) for custom tr
 // Reads (synchronous and reactive)
 db.issue.get(id);                                    // entity | undefined
 db.issue.all; db.issue.count; db.issue.first; db.issue.isEmpty;
-db.issue.where({ teamId, hidden: false })            // equality, or arrays for "in"
-  .where((i) => i.title.includes("bug"))             // predicate filters
-  .orderBy("updatedAt", "desc").limit(20).all;       // live, maintained incrementally from row events
+db.issue.where({ teamId, hidden: false, priority: { gte: 2 } })  // equality, arrays ("in"), ranges (gt/gte/lt/lte)
+  .orderBy("priority", "desc").orderBy("updatedAt")  // later orderBy calls are tie-breakers
+  .limit(20).all;                                     // live, maintained incrementally while observed
+db.issue.where((i) => i.title.includes("bug"));       // predicates: re-run on change (not incremental)
 issue.team.name; team.issues.count; issue.assignee?.name;   // typed relations (indexed)
 issue.comments.status; await issue.comments.load();  // partial/lazy models
 db.issue.archived; db.issue.includeArchived();
@@ -523,6 +533,7 @@ db.undoGroup(() => { … });                           // several transactions a
 - **Undo** sends inverse transactions; undoing a hard delete restores the subtree with the original ids. A field someone else changed in the meantime is left alone and reported in `UndoResult.skipped`. Rejected transactions leave the undo stack.
 - **Saving** is explicit by default; `autoSave: "microtask"` saves field assignments automatically. Writes are batched per microtask; `db.flush()` sends them now.
 - **Other client state:** `db.pendingCount`, `db.lastSyncId`, `db.groups`, `db.clientId`.
+- **Queries** are interned by spec while observed and released when nothing observes them. Without `orderBy`, the order is unspecified.
 - **Anonymous sessions:** `viewerId: null` gives a read-only client that sees only `public` rows.
 
 **Reactivity:**
@@ -544,18 +555,20 @@ Both modes share the same log, so mixed deployments work (e.g. a WebSocket serve
 
 **Endpoints:**
 
-- `GET /bootstrap` (NDJSON)
-- `POST /pull`, with `{ clientId, since, knownGroups, txs? }`, answered with NDJSON messages: `meta`, `actions`, `end` (with confirmations and rejections), or `reset` if the client is ahead of the server
+- `GET /bootstrap[?models=a,b]` (NDJSON)
+- `POST /pull`, with `{ protocol: 2, clientId, since, knownGroups, txs? }`, answered with NDJSON messages: `meta`, `actions`, `end` (with confirmations and rejections), or `reset` if the client is ahead of the server
 - `POST /push`
 - `GET /partial?model=&field=&key=`
 - `WS /live` (realtime only)
 
+Rows travel as arrays in schema field order; the full message catalogue is `spec/protocol.md` and `spec/protocol.schema.json`. A client speaking another protocol version gets `ProtocolMismatch`; one built against another schema gets `SchemaOutdatedError`. Either way it should reload.
+
 `createSyncClient` options:
 
-- `url`, `auth` (a token sent as the `token` query parameter; same-origin cookies also work);
+- `url`, `auth` (a token, sent as `Authorization: Bearer …` over HTTP and as `?token=` on the WebSocket; same-origin cookies also work; servers read it with `requestToken(request)`);
 - `storage`, `multiTab`;
 - `realtime`, `syncOnLoad` (default true), `syncOnFocus` (default `!realtime`), `syncIntervalMs`, `pushOnWrite` (default true);
-- `reconnect: { minDelayMs, maxDelayMs }`;
+- `reconnect: { minDelayMs, maxDelayMs }`, `onError` (network or storage errors; the client keeps retrying and `status` shows `offline` or `outdated`);
 - plus every client option (`viewerId`, `models`, `reactivity`, `autoSave`, `undoLimit`, `onTxError`).
 
 `sync.ready("critical" | "all")`, `sync.status`, `sync.role` (`"leader" | "follower"`), `sync.reconnectNow()`, `sync.close()`.
@@ -566,8 +579,12 @@ Both modes share the same log, so mixed deployments work (e.g. a WebSocket serve
 
 ## IndexedDB and multi-tab
 
-- **`storage: indexedDbStorage({ name, schema })`.** Use one database per user (and tenant). Server-confirmed rows (with revisions and groups), the sync position and unconfirmed transactions persist. Reloads start offline-first, `ready()` resolves from disk, the client resumes from its sync id, and unsent writes are resent; the server deduplicates them.
-- **`multiTab: { name }`.** One tab is elected leader with Web Locks and owns the connection and storage. Other tabs relay through it with `BroadcastChannel`, including their writes and `sync()` calls. The leader persists follower transactions, so they survive the follower closing, and leadership moves when the leader closes.
+- **`storage: indexedDbStorage({ name, schema })`.** Use one database per user (and tenant).
+  - **What's stored:** server-confirmed rows with revisions and groups, the sync position, and an outbox journal with one durable record per transaction.
+  - **On reload:** the client starts offline-first, `ready()` resolves from disk, and the client resumes from its sync id. Unsent writes are re-applied and resent; the server deduplicates them.
+  - **Schema changes:** if a model's shape changed, only that model's rows are dropped and refetched (`GET …/bootstrap?models=…`).
+  - **Layout:** fixed (it doesn't depend on the schema). Swift uses the same logical layout in SQLite.
+- **`multiTab: { name }`** (needs `storage`). Every tab writes its transactions to the shared outbox journal, so they are durable as soon as they are made. One tab is elected leader with Web Locks; it owns the connection and the stored rows. It sends what the journal holds and broadcasts server packets to the other tabs over `BroadcastChannel`. Followers' `sync()` calls go through the leader, and leadership moves when the leader closes.
 
 ---
 
@@ -624,8 +641,9 @@ Single-node performance is in `bench/RESULTS.md`, e.g. mutation p50 1.3 ms, comm
 
 | Package | Purpose |
 |---|---|
-| `@clientdb/schema` | Models, relation edges, schema metadata, hashes, snapshots and diffs |
-| `@clientdb/client` | Store, entities, collections, mutations, undo, sync client, IndexedDB, multi-tab |
+| `@clientdb/schema` | Models, relation edges, schema metadata, hashes, snapshots and diffs, schema IR (`exportSchema`, `schemaFromIR`) |
+| `@clientdb/core` | Protocol v2 types, the pure `Replica` state machine, `completeRow`, the conformance runner |
+| `@clientdb/client` | `ClientView` (entities, live queries, transactions, undo), sync client, IndexedDB, multi-tab |
 | `@clientdb/mobx` / `@clientdb/react` | Reactivity adapters |
 | `@clientdb/server` | Permissions, compiler, engine, sequencer, Node/fetch/Next.js endpoints, migrations |
 | `@clientdb/prisma` | Generator, `fromPrisma`, Prisma table mapping, `prismaExecutor` |
@@ -633,6 +651,7 @@ Single-node performance is in `bench/RESULTS.md`, e.g. mutation p50 1.3 ms, comm
 
 ```bash
 pnpm install
+pnpm spec:generate # regenerate spec/schemas and spec/vectors from the reference core (CI checks they are current)
 pnpm --filter @clientdb/prisma generate  # Prisma fixture client + datamodel (needed by typecheck, prisma tests, bench:prisma)
 pnpm typecheck
 pnpm test          # server and Prisma tests need Postgres: CLIENTDB_TEST_PG=postgres://… (skipped when unset)
