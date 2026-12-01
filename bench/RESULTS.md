@@ -3,16 +3,24 @@
 `pnpm bench` (Node 22, `--expose-gc`). The workload mirrors the legacy baseline: 100 owners, N dogs
 with 4 fields, dogs indexed by `ownerId`. Legacy numbers (MobX `@clientdb/core`) are in parentheses.
 
-Latest run (incremental collections, 2026-11-30):
+Latest run (client rebuilt on the `@clientdb/core` Replica, 2026-12-01):
 
 | Backend | Rows | Ingest µs/row | Create µs/row (legacy) | Heap B/row (legacy) | Hydrate µs/entity | First indexed query ms (legacy) | 100 indexed queries ms (legacy) | 100 `update()` ms (legacy) | Observed field write µs |
 |---|---|---|---|---|---|---|---|---|---|
-| signals | 10,000 | 0.643 | 8.17 (30.98) | 194 (8531) | 0.546 | 0.06 (18.8) | 2.63 (22.9) | 4.65 (0.79) | 10.87 |
-| signals | 50,000 | 0.537 | 8.52 (30.47) | 177 (8517) | 0.878 | 0.13 (116.8) | 18.15 (372.8) | 1.66 (0.39) | 13.11 |
-| signals | 100,000 | 0.913 | 9.77 (26.61) | 177 (4321) | 0.55 | 0.13 (236.5) | 13.84 (1499.5) | 1.56 (0.47) | 14.15 |
-| mobx | 10,000 | 0.446 | 10.46 (30.98) | 192 (8531) | 0.095 | 0.11 (18.8) | 2.8 (22.9) | 0.96 (0.79) | 18.08 |
-| mobx | 50,000 | 0.801 | 10.47 (30.47) | 177 (8517) | 0.114 | 0.12 (116.8) | 8.93 (372.8) | 1.19 (0.39) | 15.05 |
-| mobx | 100,000 | 0.759 | 11.45 (26.61) | 177 (4321) | 0.186 | 0.16 (236.5) | 15.5 (1499.5) | 0.93 (0.47) | 6.4 |
+| signals | 10,000 | 0.765 | 9.34 (30.98) | 195 (8531) | 0.218 | 0.17 (18.8) | 7.32 (22.9) | 1.55 (0.79) | 11.6 |
+| signals | 50,000 | 0.626 | 10.14 (30.47) | 177 (8517) | 0.143 | 0.15 (116.8) | 6.41 (372.8) | 1.15 (0.39) | 11.79 |
+| signals | 100,000 | 1.105 | 10.19 (26.61) | 177 (4321) | 0.168 | 0.21 (236.5) | 12 (1499.5) | 1.19 (0.47) | 18.94 |
+| mobx | 10,000 | 0.423 | 11.09 (30.98) | 192 (8531) | 0.374 | 0.1 (18.8) | 2.05 (22.9) | 1.31 (0.79) | 10.64 |
+| mobx | 50,000 | 0.796 | 10.22 (30.47) | 177 (8517) | 0.158 | 0.18 (116.8) | 6.4 (372.8) | 1.3 (0.39) | 14.09 |
+| mobx | 100,000 | 0.889 | 12.53 (26.61) | 177 (4321) | 0.191 | 0.21 (236.5) | 12.1 (1499.5) | 1.48 (0.47) | 25.4 |
+
+Compared with the previous client (`ClientCore`, 2026-11-30):
+
+- **Memory per row and bootstrap ingest:** unchanged. The core takes ownership of incoming row arrays instead of copying them, and records rows for persistence only while storage is attached.
+- **Hydration:** faster (0.14–0.37 µs per entity, was 0.1–0.9).
+- **`update()`:** faster (1.2–1.5 ms per 100, was 0.9–4.7). There is one local-change representation instead of four.
+- **Indexed queries:** roughly equal. Unobserved queries are computed on demand and skip sorting when no `orderBy` is given.
+- **Observed field write:** about the same, 11–25 µs, noisy at 100k rows. Each write now builds a change set that the view dispatches to atoms and live queries.
 
 With incremental collections, the observed field write no longer grows with the size of the index bucket. In phase 2 it was 25–41 µs (signals, 10k–100k rows). What remains is the cost of the write path itself (draft, recompute, notifications). Timings for small operations vary by a few µs between runs.
 
@@ -21,7 +29,7 @@ Column notes:
 - **Create** is an optimistic local create: a transaction, an outbox entry and an undo record per call.
 - **Hydrate** is the cost of materializing entity wrappers on first access (`db.dog.all`).
 - **`update()`** is slower than the legacy in-memory update (~10 µs vs ~5 µs) because every call is a full synced transaction with undo bookkeeping; the legacy update did no sync work.
-- **Observed field write** is one assignment while an effect observes the field and a collection that filters on that column. Observed collections are maintained incrementally from row change events (O(log n) per affected collection); unobserved collections fall back to a cached recompute.
+- **Observed field write** is one assignment while an effect observes the field and a collection that filters on that column. Observed queries are maintained incrementally from the replica's change sets (O(log n) per affected query); unobserved queries are computed on demand.
 
 
 # Server benchmark results
@@ -49,11 +57,11 @@ Measured through the fetch-standard handler (the same code the Next.js route han
 
 | Metric | Result |
 |---|---|
-| Push of one transaction incl. inline sequencing, p50 / p99 | 2.23 / 4.5 ms |
-| Pull with nothing new, p50 / p99 | 0.77 / 3.8 ms |
-| Push + pull in one request (`POST …/pull` with `txs`), p50 / p99 | 2.75 / 4.86 ms |
-| Pull after 1,000 changes (compacted, streamed) | 10.2 ms, 369 KB |
-| Throughput, 8 concurrent serverless instances (each push sequences inline) | 1,357 tx/s |
+| Push of one transaction incl. inline sequencing, p50 / p99 | 2.21 / 4.23 ms |
+| Pull with nothing new, p50 / p99 | 0.76 / 2.47 ms |
+| Push + pull in one request (`POST …/pull` with `txs`), p50 / p99 | 2.78 / 6.45 ms |
+| Pull after 1,000 changes (compacted, streamed) | 12.6 ms, 274 KB (protocol v2 rows as arrays; was 369 KB with v1 objects) |
+| Throughput, 8 concurrent serverless instances (each push sequences inline) | 1,399 tx/s |
 
 Inline sequencing passes are serialized by a transaction-scoped advisory lock (that is what keeps ids in commit order). Under heavy concurrent writes this caps throughput below the background sequencer, which batches more per pass. Pulls also sequence before reading, so a quiet deployment needs no background process at all.
 
