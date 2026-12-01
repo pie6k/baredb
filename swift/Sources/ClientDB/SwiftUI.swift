@@ -19,8 +19,6 @@
     public var wrappedValue: [T] { resolved.rows }
     public var projectedValue: LiveQuery<T> { resolved }
 
-    public func update() { _ = resolved }
-
     private var resolved: LiveQuery<T> {
       if let live = holder.query as? LiveQuery<T>, live.spec == query.spec { return live }
       let live = db.query(T.self, query)
