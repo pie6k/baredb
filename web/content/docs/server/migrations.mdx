@@ -1,0 +1,64 @@
+---
+title: "Migrations"
+description: "Schema and permission changes roll out with engine.migrate(): versioned migrations, online re-routing, recomputed memberships. Old clients reload."
+---
+
+## No old clients, by design
+
+The schema has a stable hash, also computed per model and per field. Bootstrap and pull send it, and a client whose hash differs gets `SchemaOutdatedError` and must reload. There are no compatibility shims or support windows: every client always runs the current schema.
+
+On the client, the sync status becomes `outdated`. Typically you show a "new version available" prompt and reload.
+
+## `engine.migrate()`
+
+Run it at deploy time, against a direct connection (it takes a session advisory lock). It compares the stored schema snapshot and access plan with the current ones, then:
+
+- applies versioned migrations, once each, under the lock, each in its own transaction;
+- re-routes models whose rules or shape changed, online, in batches;
+- recomputes viewer memberships when group kinds change.
+
+```ts
+const { applied, rerouted, viewersRecomputed } = await engine.migrate();
+```
+
+## Engine-owned tables
+
+```ts
+import { createEngine, migration } from "@clientdb/server";
+
+const engine = createEngine({
+  schema,
+  permissions,
+  pool,
+  migrations: [
+    migration(1, {
+      name: "issue priority",
+      sql: "ALTER TABLE m_issue ADD COLUMN priority integer NOT NULL DEFAULT 0",
+      resync: ["issue"],
+    }),
+  ],
+});
+
+await engine.migrate();
+```
+
+- Changing the schema without a migration is refused.
+- `resync` announces bulk SQL changes: clients get per-row actions, or a model invalidation above `resyncInvalidateThreshold`.
+- A migration can also take a `run` function for data changes in code.
+
+## Prisma tables
+
+Use `prisma migrate` for all DDL, then `engine.migrate()`, which adopts rows, re-routes changed models and applies any data-only clientdb migrations.
+
+```bash
+npx prisma migrate deploy
+node scripts/clientdb-migrate.js   # await engine.migrate()
+```
+
+## Changing permissions
+
+Changing a read rule changes where rows are routed. `engine.migrate()` detects the new access plan and re-routes the affected models online; clients receive the resulting move-ins and move-outs like any other access change.
+
+## Client storage after a schema change
+
+With IndexedDB storage, if one model's shape changed, only that model's rows are dropped and refetched (`GET …/bootstrap?models=…`). Everything else stays on disk.

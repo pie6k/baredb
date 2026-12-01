@@ -1,0 +1,62 @@
+---
+title: "WebSocket: realtime"
+navTitle: "WebSocket"
+description: "Instant push over a WebSocket, with catch-up on reconnect. Runs on Node next to a background sequencer."
+---
+
+Realtime is the client's default (`realtime: true`). Changes are pushed the moment they are sequenced; in the benchmark, a commit becomes visible on another client in about 2 ms (p50).
+
+## Server
+
+```ts title="server.ts"
+import { createServer } from "node:http";
+import { createEngine, createSyncServer, requestToken } from "@clientdb/server";
+
+const engine = createEngine({ schema, permissions, pool });
+await engine.start(); // background sequencer
+
+const sync = createSyncServer(engine, {
+  authenticate: async (request) => {
+    const userId = await verifyToken(requestToken(request)); // header, or ?token= on the WebSocket
+    return userId ? { tenantId: "acme", viewerId: userId } : null;
+  },
+  basePath: "/sync", // default
+});
+
+const server = createServer();
+sync.attach(server);
+server.listen(4000);
+```
+
+`createSyncServer` serves the same HTTP endpoints as the fetch handler (`/bootstrap`, `/pull`, `/push`, `/partial`) plus `WS /live`. You can also wire `sync.handleRequest` and `sync.handleUpgrade` into an existing server yourself.
+
+## Client
+
+```ts
+const sync = createSyncClient({
+  schema,
+  url: "https://api.example.com/sync",
+  viewerId: userId,
+  auth: () => session.token(), // Authorization header over HTTP, ?token= on the socket
+  storage: indexedDbStorage({ name: `clientdb:${userId}`, schema }),
+  multiTab: { name: `clientdb:${userId}` },
+});
+```
+
+Browsers can't set headers on WebSockets, so the token travels as a query parameter there; `requestToken(request)` reads either form on the server.
+
+## The session
+
+1. The client sends `hello` with its protocol version, client id, last sync id and known groups.
+2. The server answers with a catch-up: the group delta, a snapshot of newly granted groups, then the log range since the client's sync id, compacted to the latest action per row, plus confirmations for transactions it already applied.
+3. From then on the server sends a `packet` per sequenced batch; the client sends `txs` as the user writes.
+
+Writes made while disconnected are resent after reconnect and deduplicated by the server.
+
+## Reconnects
+
+The client reconnects with exponential backoff (`reconnect: { minDelayMs, maxDelayMs }`). `sync.reconnectNow()` skips the wait. Catch-up after 1,000 changes made while offline took 7 ms in the benchmark.
+
+## Swift on Linux
+
+`URLSession` WebSockets on Linux need a libcurl built with WebSocket support (Ubuntu's isn't). Without one, the Swift client falls back to polling. See [Swift](/docs/swift).

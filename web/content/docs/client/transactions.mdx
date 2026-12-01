@@ -1,0 +1,76 @@
+---
+title: "Transactions and undo"
+description: "Group writes into one atomic server transaction, undo and redo them, and handle rejections."
+---
+
+## Transactions
+
+Wrap several writes in `db.tx` to send them as one atomic server transaction. Either all apply or none do.
+
+```ts
+const handle = db.tx(() => {
+  const issue = db.issue.create({ teamId, title: "Bug report" });
+  db.comment.create({ issueId: issue.id, body: "Steps to reproduce…" });
+  other.update({ assigneeId: me.id });
+});
+await handle.confirmed;
+```
+
+Writes outside `db.tx` are still transactions, one per call.
+
+## Undo and redo
+
+The client keeps a local history of this client's transactions.
+
+```ts
+db.undo();      // UndoResult | null
+db.redo();
+db.canUndo;     // reactive
+db.canRedo;
+
+db.undoGroup(() => {
+  // several transactions as one undo step
+  a.update({ title: "A" });
+  b.update({ title: "B" });
+});
+```
+
+- **Undo sends inverse transactions.** Undoing a hard delete restores the subtree with its original ids.
+- **It respects other people's work.** A field someone else changed in the meantime is left alone and reported in `UndoResult.skipped`.
+- **Rejected transactions leave the stack.** If the server refuses a transaction, its undo entry is removed.
+- The stack holds 100 entries by default; set `undoLimit` on the client to change it.
+
+```ts
+const result = db.undo();
+for (const { model, id, field } of result?.skipped ?? []) {
+  console.log(`${model} ${id}: ${field} was changed by someone else; left as is`);
+}
+```
+
+## Rejections
+
+If the server refuses a transaction, the whole transaction is dropped from the pending stack, so its optimistic changes disappear. Then:
+
+- `handle.confirmed` rejects with a `TxError`;
+- the client's `onTxError` callback is called;
+- its undo entry is removed.
+
+```ts
+const sync = createSyncClient({
+  // …
+  onTxError: (rejection) => toast.error(`${rejection.code}: ${rejection.message}`),
+});
+```
+
+| Code | Meaning |
+|---|---|
+| `Forbidden` | a write rule, field rule or `preset` refused it |
+| `Validation` | unknown field or model, missing required field, a mutator or `validate()` error, or a changed primary-key field |
+| `Conflict` | create with an existing id, or a delete restricted by references |
+| `NotFound` | update or delete of a row that doesn't exist |
+| `AccessLost` | the client lost read access to a row it had pending writes on (issued locally on eviction) |
+| `SchemaOutdated` | the client's schema hash differs from the server's |
+
+## Exactly once
+
+Unconfirmed transactions are kept and resent after reconnects, and across reloads when [storage](/docs/storage) is enabled. The server deduplicates them by `(clientId, clientTxId)`, so each applies exactly once.

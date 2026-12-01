@@ -1,0 +1,76 @@
+---
+title: "Live queries, React and MobX"
+navTitle: "Reactivity and React"
+description: "Built-in fine-grained signals with useLive, or MobX-native observability with one option. Same types either way."
+---
+
+Every entity field, relation, collection, load status and dirty flag is reactive. Reactivity is allocated lazily, per field and per query, so a 100,000-row replica costs nothing until you observe it.
+
+## Built-in signals (default)
+
+With no options, the client uses its own fine-grained signals. In React, read through `useLive`:
+
+```tsx
+import { useLive } from "@clientdb/react";
+
+function TeamIssues({ team }: { team: Team }) {
+  const issues = useLive(() => team.issues.where({ hidden: false }).orderBy("updatedAt", "desc").all, [team]);
+  const count = useLive(() => team.issues.count, [team]);
+  return (
+    <section>
+      <h2>{team.name} · {count}</h2>
+      {issues.map((issue) => <IssueRow key={issue.id} issue={issue} />)}
+    </section>
+  );
+}
+```
+
+`useLive(fn, deps)` subscribes the component to whatever `fn` reads and re-renders only when the result changes. Pass the values `fn` closes over as `deps`, as with `useMemo`.
+
+## MobX
+
+Pass the MobX adapter, and everything becomes MobX-observable. Wrap components in `observer()` and read data directly:
+
+```ts
+import * as mobx from "mobx";
+import { mobxReactivity } from "@clientdb/mobx";
+
+const sync = createSyncClient({ schema, url: "/api/sync", reactivity: mobxReactivity(mobx) });
+```
+
+```tsx
+import { observer } from "mobx-react-lite";
+
+const TeamIssues = observer(function TeamIssues({ team }: { team: Team }) {
+  return team.issues.where({ hidden: false }).all.map((issue) => <IssueRow key={issue.id} issue={issue} />);
+});
+```
+
+<Callout type="warning">
+Don't use `useLive` inside `observer` components: with MobX reactivity it throws. The public types are identical with either reactivity.
+</Callout>
+
+## `ClientProvider`
+
+`useLive` reads the default signals unless told otherwise. If you pass a custom reactivity that isn't MobX, provide it:
+
+```tsx
+import { ClientProvider } from "@clientdb/react";
+
+<ClientProvider client={sync.db}>{children}</ClientProvider>;
+```
+
+## Outside React
+
+The reactivity object on the client exposes `computed` and `effect`, which work anywhere:
+
+```ts
+const titles = db.reactivity.computed(() => db.issue.all.map((i) => i.title));
+const stop = db.reactivity.effect(() => console.log(titles.get()));
+```
+
+## Performance notes
+
+- Observed queries are maintained incrementally from the replica's change sets (O(log n) per affected query). Unobserved queries are computed on demand.
+- One observed field write, with a filtered collection watching that column, costs about 11–25 µs on 10k–100k rows.
+- Client memory is about 177 bytes per row. See [Benchmarks](/docs/reference/benchmarks).

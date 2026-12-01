@@ -1,0 +1,62 @@
+---
+title: "Postgres, Neon and serverless"
+navTitle: "Postgres and Neon"
+description: "Runs on any Postgres 14+, including Neon with scale-to-zero and branch restores. Tenancy, row-level security, pooling and the snapshot cache."
+---
+
+## Any Postgres, Neon included
+
+The engine needs no logical replication, no `LISTEN/NOTIFY` and no extensions: an outbox table, sequences and advisory locks are enough. It works on Neon, including scale-to-zero and branch restores, and on any managed Postgres.
+
+## Serverless (Vercel and similar)
+
+- Use the **Node.js runtime** (`pg` over TCP) and a small pool, `max` 3 to 5.
+- Request-time locks are transaction-scoped, so a **transaction-mode pooler** (Neon's pooled URL, PgBouncer) works for the route handlers.
+- Run `engine.migrate()` (session advisory lock) and long-running `engine.start()` / WebSocket servers over a **direct connection**.
+
+```ts title="sync/engine.ts"
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 5 }); // pooled URL is fine here
+```
+
+```ts title="scripts/clientdb-migrate.ts"
+const pool = new pg.Pool({ connectionString: process.env.DIRECT_DATABASE_URL, max: 1 }); // direct for migrate()
+```
+
+## Tenancy
+
+Engine-owned tables are multi-tenant: every row, log entry and membership carries a `tenant_id`, which comes from your auth function's `{ tenantId, viewerId }`. Bootstrap, pull, groups and the log are all scoped by tenant.
+
+Prisma-managed tables use a single engine tenant, `"default"`. Teams or workspaces inside your app are separated by your permission rules.
+
+## Row-level security
+
+With `rowLevelSecurity: true`, every engine transaction sets `clientdb.tenant`, and Postgres policies keep queries inside that tenant, as defense in depth.
+
+```ts
+const engine = createEngine({ schema, permissions, pool, rowLevelSecurity: true });
+
+// Your own queries with the same guard:
+await engine.withTenant(tenantId, async (client) => {
+  await client.query("SELECT …");
+});
+```
+
+<Callout type="warning">
+Run the engine as a non-superuser role: superusers bypass RLS. RLS applies to engine-owned tables only.
+</Callout>
+
+## Snapshot cache
+
+Bootstrap can be served from an optional `snapshotStore`: `MemorySnapshotStore`, `FsSnapshotStore`, or your own (for example object storage). It holds per-(tenant, model, group) chunks shared by every member of a group, valid exactly until any action touches the group.
+
+```ts
+import { FsSnapshotStore } from "@clientdb/server";
+
+const engine = createEngine({ schema, permissions, pool, snapshotStore: new FsSnapshotStore("/var/cache/clientdb") });
+```
+
+In the benchmark, an admin's 25,000-row HTTP bootstrap took 196 ms cold and 92 ms from a warm cache.
+
+## What each write costs
+
+The app's rows, plus one outbox row, moved to the log by the sequencer. On Prisma tables there is also one `clientdb_row` upsert per synced row, about 0.5 to 1 ms per write.

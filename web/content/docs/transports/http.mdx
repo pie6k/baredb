@@ -1,0 +1,108 @@
+---
+title: "HTTP: pull and push (no sockets)"
+navTitle: "HTTP and Next.js"
+description: "Socket-free sync over plain HTTP: the Next.js App Router handler, a fetch-standard handler for any runtime, and how the client decides when to sync."
+---
+
+In socket-free mode there is no long-running process and no WebSocket. Clients pull on load, on focus, after writes and on an interval; a pull also carries pending writes, so one round trip pushes and pulls. Sequencing runs inline in requests, so serverless instances are safe to run concurrently.
+
+## Next.js App Router
+
+```ts title="app/api/sync/[...path]/route.ts"
+import { clientdbHandler } from "@clientdb/server/next";
+import { engine } from "@/sync/engine";
+
+export const runtime = "nodejs"; // Postgres needs TCP
+export const dynamic = "force-dynamic";
+
+export const { GET, POST } = clientdbHandler(engine, {
+  auth: async (request) => {
+    const session = await getSession(request);
+    return session ? { tenantId: "default", viewerId: session.userId } : null;
+  },
+});
+```
+
+Options:
+
+- `auth(request)` verifies the request (session cookie, bearer token) and returns `{ tenantId, viewerId }`, or `null` to refuse. `viewerId: null` gives an anonymous read-only session that sees only `public` rows.
+- `inlineSequencing` (default `true`): sequence after pushes and before pulls. Set `false` only if a background `engine.start()` runs elsewhere.
+
+## Any fetch-standard runtime
+
+```ts
+import { createFetchHandler, requestToken } from "@clientdb/server";
+
+const handler = createFetchHandler(engine, {
+  authenticate: async (request) => {
+    const userId = await verifyToken(requestToken(request)); // Authorization: Bearer … or ?token=
+    return userId ? { tenantId: "acme", viewerId: userId } : null;
+  },
+});
+
+export default { fetch: (request: Request) => handler(request) };
+```
+
+## Endpoints
+
+| Request | Response |
+|---|---|
+| `GET /bootstrap[?models=a,b]` | NDJSON: `meta`, then rows per model in priority order, then `end` |
+| `POST /pull` | NDJSON: `meta`, `actions`, `end` with `syncId`, `confirmed`, `rejected`; or `reset` if the client is ahead |
+| `POST /push` | `{ results: [{ clientTxId, ok, duplicate?, rejection? }] }` |
+| `GET /partial?model=&field=&key=` | JSON array of upserts for a partial model |
+
+The pull body is `{ protocol: 2, clientId, since, knownGroups, txs? }`. Message shapes are in [the protocol](/docs/reference/protocol).
+
+## The client in socket-free mode
+
+```ts
+const sync = createSyncClient({
+  schema,
+  url: "/api/sync",
+  viewerId: userId,
+  realtime: false,
+  syncIntervalMs: 30_000, // optional polling
+});
+
+await sync.sync(); // push pending writes and pull, on demand
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `syncOnLoad` | `true` | pull right after start |
+| `syncOnFocus` | `!realtime` | pull when the window regains focus, becomes visible or comes back online |
+| `syncIntervalMs` | off | pull every N ms |
+| `pushOnWrite` | `true` | sync right after local writes |
+| `auth` | none | `() => token`, sent as `Authorization: Bearer …` (same-origin cookies also work) |
+| `reconnect` | | `{ minDelayMs, maxDelayMs }` for retries with backoff |
+| `onError` | | network and storage errors; the client keeps retrying |
+
+Concurrent `sync()` calls coalesce. Follower tabs ask the leader.
+
+## Status and lifecycle
+
+```ts
+sync.status;          // "idle" | "loading" | "bootstrapping" | "connecting" | "online" | "offline" | "outdated" | "closed"
+await sync.ready();   // "critical" (default) or "all"
+sync.role;            // "leader" | "follower"
+await sync.close();
+```
+
+`outdated` means the server runs another protocol or schema version: reload the app.
+
+## Performance
+
+Through the fetch handler (the same code the Next.js route uses), without network latency:
+
+| Metric | Result |
+|---|---|
+| Push of one transaction incl. inline sequencing, p50 / p99 | 2.21 / 4.23 ms |
+| Pull with nothing new, p50 / p99 | 0.76 / 2.47 ms |
+| Push + pull in one request, p50 / p99 | 2.78 / 6.45 ms |
+| Pull after 1,000 changes (compacted, streamed) | 12.6 ms, 274 KB |
+| Throughput, 8 concurrent serverless instances | 1,399 tx/s |
+
+## Mixing modes
+
+Both modes share the same log. A WebSocket server for live clients and serverless route handlers for writes can run side by side; `sync.sync()` works in realtime mode too.

@@ -20,7 +20,8 @@
     "bench": "node --expose-gc --max-old-space-size=8192 --import tsx bench/run.ts",
     "bench:server": "node --max-old-space-size=8192 --import tsx bench/server.ts",
     "bench:prisma": "node --max-old-space-size=8192 --import tsx bench/prisma.ts",
-    "spec:generate": "node --import tsx spec/tools/generate.ts"
+    "spec:generate": "node --import tsx spec/tools/generate.ts",
+    "web": "pnpm --filter @clientdb/web"
   },
   "devDependencies": {
     "@clientdb/client": "workspace:*",

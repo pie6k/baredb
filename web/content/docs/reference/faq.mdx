@@ -1,0 +1,53 @@
+---
+title: "FAQ and limits"
+navTitle: "FAQ"
+description: "Common questions, and what clientdb deliberately doesn't do (yet)."
+---
+
+## Do I need WebSockets?
+
+No. The [Next.js handler](/docs/transports/http) syncs over plain HTTP: on load, on focus, after writes and on an interval. Add the [WebSocket server](/docs/transports/websocket) when you want instant push; both share the same log.
+
+## Does it work on Vercel and Neon?
+
+Yes. Use the Node.js runtime and a small pool; the request path works through Neon's pooled URL. Run `engine.migrate()` over a direct connection. There are no replication slots, so Neon branch restores and scale-to-zero are fine. See [Postgres and Neon](/docs/server/postgres).
+
+## Do I have to move my data?
+
+No. With Prisma, rows stay in Prisma's tables; the engine keeps its metadata in a side table and runs no DDL. `engine.migrate()` adopts existing rows (about 2 s per 20,000).
+
+## What if my server code writes with Prisma directly?
+
+Call `engine.track(prismaExecutor(tx), changes)` in the same transaction. Untracked writes stay invisible to clients until a later tracked write touches the row or you run `engine.resync(model)`.
+
+## How is this different from caching API responses?
+
+There are no per-endpoint queries to keep fresh. Each client holds a replica of exactly the rows it may read, and the server pushes precise deltas, including when access changes. Reads never wait on the network.
+
+## Can a client see data it shouldn't, even briefly?
+
+The engine never sends a payload to a viewer whose groups don't include the row. Move-outs are id-only deletes. This is checked by property tests against an oracle of the rules after every simulated step.
+
+## What happens when two people edit the same field?
+
+The last write committed on the server wins, per field, on every client. Edits to different fields of the same row never conflict. See [Conflicts](/docs/server/conflicts).
+
+## What about old app versions?
+
+They reload. A schema hash mismatch puts the client in `outdated` state. There are no compatibility windows by design.
+
+## Can I use it without React?
+
+Yes. Reads and writes are plain synchronous calls, and `db.reactivity.effect` works anywhere. With MobX, every surface is observable.
+
+## Limits
+
+- **Not on npm yet.** Consume from source; see [Installation](/docs/installation). The license is not decided yet.
+- **One engine tenant on Prisma tables** (`"default"`). Tenancy inside the app comes from your rules. Row-level security applies to engine-owned tables only.
+- **`fromPrisma` rejects** non-String ids, composite foreign keys, `@map` on enum values, `Bytes` and other unsupported types, and database-computed defaults (`autoincrement()`, `dbgenerated()`) on fields clients create.
+- **No `archivable` option with Prisma.** Model soft deletes as normal fields.
+- **BigInt** values beyond 2^53 lose precision on clients.
+- **No field-level read permissions.** Read rules are per row; split sensitive fields into their own model, or `omit` them with Prisma.
+- **Mutators are server-side only**, with no optimistic client preview.
+- **Not built yet:** the purge job for `archivable.retain`; truncation of the sync log; scale-out infrastructure (cells, tenant directory, posting-list delta index); a TC39 Signals adapter.
+- **Collaborative text editing** is out of scope; the design leaves room for it.

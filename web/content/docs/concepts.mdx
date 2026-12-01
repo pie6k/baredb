@@ -1,0 +1,74 @@
+---
+title: "Core concepts"
+description: "The mental model: one ordered log, groups derived from permissions, revisions, and a client that rebases its own pending writes."
+---
+
+## The architecture in one picture
+
+```text
+ browser tab(s)                          server (Node / Next.js route handlers)       Postgres
+┌───────────────────────────┐  pull/push  ┌─────────────────────────────────────┐  ┌──────────────────────────┐
+│ db.issue.where(…)  (live) │ ──────────▶ │ permissions → compiled access plan  │  │ app tables (yours/Prisma)│
+│ optimistic tx, undo       │  or WS live │ write: check rules, route rows to   │─▶│ routing metadata         │
+│ IndexedDB, multi-tab      │ ◀────────── │   groups, append to outbox          │  │ clientdb_outbox → _log   │
+└───────────────────────────┘  per-viewer │ sequencer: outbox → ordered log     │  │ clientdb_viewer_groups … │
+                                 deltas    │ fanout: project log onto viewers    │  └──────────────────────────┘
+                                           └─────────────────────────────────────┘
+```
+
+A write travels like this:
+
+1. A client applies a transaction optimistically and sends it.
+2. The server checks the write rules, writes the rows, computes their routing groups and any viewer membership changes, and appends the resulting actions to the outbox, all in one Postgres transaction.
+3. The sequencer moves committed outbox entries into the ordered sync log.
+4. Each connected or pulling client receives the log entries projected for its viewer. Its own transaction comes back as confirmed, or as rejected with a reason.
+
+## Sync log and sync ids
+
+Every change becomes part of one append-only, gap-free log (`clientdb_log`). Entries are numbered by a monotonically increasing **sync id**, one entry per write transaction. Sync ids follow commit order, so "everything after sync id N" is always well defined. A client stores the last sync id it applied (`db.lastSyncId`), and resuming means asking for everything after it.
+
+## Groups and routing
+
+Read rules compile into **group kinds**, such as `team.member(teamId)` or `team.admin(teamId)`. A **group** is a kind applied to one id, written as a key like `team.member|<teamId>`.
+
+- Every synced row is tagged with the groups whose members may read it: its routing groups.
+- Every viewer has a set of groups they belong to.
+- A row reaches a viewer exactly when the two intersect.
+
+Membership comes from rows: a `teamMember` row with `userId = viewer` puts the viewer in `team.member|<teamId>`. So the server knows which viewers a write affects without evaluating rules per viewer. Details in [Groups and routing](/docs/server/groups).
+
+## Move-in and move-out
+
+Access changes in two ways, and both produce precise deltas:
+
+- **A membership change** (promotion, removal, new member) sends the viewer a `groups` action. For added groups the viewer receives their rows; for removed groups the client evicts every row that no longer intersects its groups.
+- **A row move** (a hidden issue, a changed team) re-tags the row. Viewers who gain it receive the full row; viewers who lose it receive an id-only delete marked `moved`.
+
+See [Move-in and move-out](/docs/server/access-changes).
+
+## Bootstrap, catch-up and partial loads
+
+- **Bootstrap** is a streamed NDJSON response: `meta` (sync id, groups, schema hash), then rows per model with `eager:critical` models first, then the end marker. `ready("critical")` resolves after the critical models, `ready("all")` after everything.
+- **Catch-up** happens on reconnect or pull. It sends the group delta, a snapshot of newly granted groups, then the log range **compacted** to the latest action per row, so clients never see superseded intermediate states.
+- **Partial loads** fetch rows of a `partial` model by key (`issue.comments.load()`), or a whole `lazy` / `onDemand` model (`db.x.load()`).
+- **Invalidation**: after a bulk server-side change above a threshold, the server sends `invalidate` and the client re-fetches that model.
+
+## Revisions and tombstones
+
+Every row has a **revision** drawn from one database sequence, bumped on each write and each routing change. The client applies a server row only if its revision is newer than the one it holds, so a row that arrives through two groups, or twice, is never applied twice or out of order. Hard deletes leave a client-side **tombstone**, so a stale upsert can't resurrect the row. Evictions caused by access changes are not tombstones: if access comes back, the row is delivered again.
+
+## Optimistic writes and rebase
+
+The client keeps, per row, the **server base** and the stack of **pending transactions** that touch it. The visible row is the base with pending operations replayed on top. When a newer base arrives, pending writes are rebased onto it, so your local edit stays visible on top of other people's concurrent changes. See [Conflicts and rejections](/docs/server/conflicts).
+
+## Schema hashes
+
+The schema has a stable hash (also per model and per field). A client whose hash differs from the server's gets `SchemaOutdatedError` and must reload: by design there is no support for old clients. See [Migrations](/docs/server/migrations).
+
+## The layers of the client
+
+- **`Replica`** (`@clientdb/core`): pure and deterministic. It takes local transactions and server packets and returns change sets. No IO, no reactivity. Specified in [the protocol and spec](/docs/reference/protocol).
+- **`ClientView`** (`@clientdb/client`): entities, live queries and reactive atoms, updated from change sets.
+- **Drivers**: the sync client (HTTP and WebSocket), IndexedDB storage and multi-tab coordination.
+
+The Swift client follows the same split.

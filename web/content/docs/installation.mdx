@@ -1,0 +1,67 @@
+---
+title: "Installation"
+description: "Consume clientdb from source in your monorepo, and let your bundler compile it."
+---
+
+The packages are not published to npm yet. Their `exports` point at `src/*.ts`, so your bundler compiles them like app code.
+
+## Requirements
+
+- Node 22 or newer
+- Postgres 14 or newer (CI runs 16 and 17)
+- TypeScript 5.5 or newer (the repo itself uses TypeScript 7)
+- Prisma 7, if you use the Prisma integration
+
+## Add the packages
+
+1. Add the clientdb repository to your monorepo, for example as a git submodule at `vendor/clientdb`.
+2. Add `vendor/clientdb/packages/*` to your workspace globs, so the packages resolve by name.
+3. Depend on the packages with `workspace:*`: `@clientdb/schema`, `@clientdb/client`, `@clientdb/server`, `@clientdb/prisma`, and optionally `@clientdb/react` or `@clientdb/mobx`.
+
+```bash
+git submodule add https://github.com/pie6k/clientdb vendor/clientdb
+```
+
+```json title="package.json"
+{
+  "dependencies": {
+    "@clientdb/client": "workspace:*",
+    "@clientdb/prisma": "workspace:*",
+    "@clientdb/react": "workspace:*",
+    "@clientdb/schema": "workspace:*",
+    "@clientdb/server": "workspace:*"
+  }
+}
+```
+
+## Compile them with Next.js
+
+```ts title="next.config.ts"
+import type { NextConfig } from "next";
+
+const nextConfig: NextConfig = {
+  transpilePackages: [
+    "@clientdb/schema",
+    "@clientdb/core",
+    "@clientdb/client",
+    "@clientdb/server",
+    "@clientdb/prisma",
+    "@clientdb/react",
+  ],
+};
+
+export default nextConfig;
+```
+
+The server package uses `pg` over TCP, so route handlers that touch the engine need the Node.js runtime (`export const runtime = "nodejs"`).
+
+## Working on clientdb itself
+
+```bash
+pnpm install
+pnpm --filter @clientdb/prisma generate   # Prisma fixture client (needed by typecheck and Prisma tests)
+pnpm typecheck
+pnpm test                                  # server and Prisma tests need CLIENTDB_TEST_PG=postgres://…
+pnpm spec:generate                         # regenerate spec vectors (CI checks they are current)
+pnpm web dev                               # this website
+```

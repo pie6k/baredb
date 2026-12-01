@@ -1,0 +1,82 @@
+---
+title: "Groups and routing"
+description: "How read rules compile into groups, how rows and viewers are tagged, and which rules the compiler rejects (and why)."
+---
+
+The engine never evaluates read rules per viewer. Instead, when the engine is created, the permission compiler turns every read rule into three things:
+
+1. **Group kinds**, such as `team.member(teamId)` and `team.admin(teamId)`.
+2. **A routing function per model**: which groups a row belongs to, from the row's own data. For the issues example: `issue → hidden ? team.admin(teamId) : team.member(teamId)`.
+3. **Membership sources**: which rows decide who is in which group. A `teamMember` row with `userId = X` and `role = "admin"` puts viewer X in `team.member|<teamId>` and `team.admin|<teamId>`.
+
+A row reaches a viewer exactly when the row's groups and the viewer's groups intersect.
+
+```text
+issue I-2 { hidden: true, teamId: core }   ──route──▶  { team.admin|core }
+Alice  (teamMember: admin)                 ──member──▶ { user|alice, team.member|core, team.admin|core }   ✓ receives I-2
+Bob    (teamMember: member)                ──member──▶ { user|bob,   team.member|core }                    ✗ never sees it
+```
+
+## How rules become groups
+
+- `team.members.some((m) => m.userId.is(viewer.id))` compiles to a group per team.
+- A membership filter such as `m.role.in([...])` compiles to a separate group kind, so promotion and demotion are group deltas.
+- `row.id.is(viewer.id)` and `row.userId.is(viewer.id)` compile to per-user groups.
+- Viewer-row filters (`viewer.row.role.in(["staff"])`) compile to groups computed from the viewer's own row.
+- `public` compiles to one global group.
+- `named("team.admin", expr)` gives the group kind a stable name, which keeps the compiled plan readable and lets `canRead({ except })` exclude it.
+
+Print the compiled plan with:
+
+```ts
+console.log(compileAccess(permissions).explain());
+```
+
+## What this buys you
+
+- **Writes don't fan out per user.** Each write appends one group-tagged action to the log, whatever the number of readers.
+- **Delivery is a set intersection**, cheap enough to run for every connected client on every write.
+- **Access changes are exact.** A membership row changing means a group delta for that viewer; a row's groups changing means move-in or move-out for exactly the viewers on each side. See [Move-in and move-out](/docs/server/access-changes).
+- **Bootstrap can be cached.** A group's contents are the same for every member, so an optional `snapshotStore` holds per-(tenant, model, group) chunks shared by all members, valid until any action touches the group.
+
+## Deny groups
+
+```ts
+read: (d) => and(not(d.blocks.some((b) => b.userId.is(viewer.id))), memberOf(d.team)),
+```
+
+This compiles to a per-user deny tag: the row is withheld from blocked users even when another branch allows it. Blocking and unblocking cause move-out and move-in for that user. Denies must apply to the whole rule; the compiler checks this.
+
+## Explicit groups
+
+For logic outside the routable language, declare a group with your own membership function:
+
+```ts
+definePermissions(schema, {
+  viewer: "user",
+  groups: {
+    auditors: {
+      members: async (viewerId, db) => ((await db.get("user", viewerId))?.auditor ? ["*"] : []),
+      affects: { user: (row) => row.id as string }, // which writes change whose membership ("*" = all viewers)
+    },
+  },
+}, ({ and, group }) => ({
+  doc: { read: (doc) => and(doc.audited, group("auditors")) },
+  project: { read: (p) => group("projectGuests", p.id) }, // anchored at a field of the row
+}));
+```
+
+## What the compiler rejects
+
+Every read rule must be routable. Rules are rejected with `AccessCompileError` at engine creation when:
+
+- **A branch combines two viewer access paths**, for example member of the team *and* of the project in one `and`. That would need an intersection of groups. Split it into separate branches, or use an explicit group.
+- **A viewer comparison is anything other than equality with `viewer.id`**: no `isNot(viewer.id)`, no ordering. Viewer-row filters must compare the viewer's own fields with literals.
+- **A membership row is filtered by something other than its own fields**, or by viewer-dependent values.
+- **A negation is anything other than a whole-rule deny** of a single-condition membership, that is `and(not(…), or(…))`. `not(public)` and negated explicit groups are rejected too.
+- **One `named` group name is used for two different access paths.** For example, `or(role.is("OWNER"), role.is("ADMIN"))` under one name; write `role.in(["OWNER", "ADMIN"])` instead.
+- **`canRead()` references are cyclic**, or a relation is unknown.
+
+<Callout type="tip">
+Write rules have none of these limits: they are interpreted in the write transaction, not routed.
+</Callout>

@@ -1,0 +1,116 @@
+---
+title: "Protocol and spec"
+description: "The language-neutral contract between the server and every client: wire protocol v2, replica semantics, the schema IR and conformance vectors."
+---
+
+Everything a client implementation needs lives in the repo's `spec/` folder. The TypeScript client (`@clientdb/core`), the Swift client and the server's write rules are all checked against it.
+
+| File | What |
+|---|---|
+| `spec/replica.md` | Replica semantics: rows, overlay replay, `expand` (cascades, setNull, restrict), drafts, undo, server input, change sets |
+| `spec/protocol.md`, `spec/protocol.schema.json` | Wire protocol v2: endpoints, NDJSON messages, encodings |
+| `spec/schema-ir.schema.json`, `spec/schemas/*.json` | The schema IR (`clientdb.schema.json`) |
+| `spec/vector.schema.json`, `spec/vectors/*.json` | Conformance vectors: steps plus the exact observation after each |
+
+## Wire protocol v2
+
+JSON everywhere; streams are NDJSON (one JSON value per line). `PROTOCOL_VERSION = 2` is sent in `meta`, `hello` and pull requests. A server answers a mismatched version with an `error` (`code: "ProtocolMismatch"`). A schema hash mismatch makes the client stop with `SchemaOutdated` and reload.
+
+### Encoding
+
+- **Rows down** (server → client) are arrays in schema field order, `id` first. Bootstrap rows are wire rows: `[...fields, rev, groups]`.
+- **Ops up** (client → server) are keyed by field name. The server validates every name, so a client built against another schema can't silently write the wrong column.
+- Timestamps are epoch milliseconds; JSON fields carry any JSON value.
+
+### Endpoints
+
+| Request | Response |
+|---|---|
+| `GET /bootstrap[?models=a,b]` | NDJSON: `meta`; per model in priority order, `rows`* and `done`; then `end` |
+| `POST /pull` | NDJSON: `meta`; `actions`*; `end` with `syncId`, `confirmed`, `rejected`. Or `reset` when the client is ahead of the server. Pushed `txs` apply first. |
+| `POST /push`, `{ clientId, txs }` | `{ results: [{ clientTxId, ok, duplicate?, rejection? }] }` |
+| `GET /partial?model=&field=&key=` | JSON array of `upsert` actions |
+| `WS /live` | client sends `hello`, then `txs`; server sends `packet` and `error` |
+
+### Messages
+
+```ts
+// Ops a client sends, inside { clientId, clientTxId, ops }
+type Op =
+  | { op: "create"; model: string; id: string; data: RowData }
+  | { op: "update"; model: string; id: string; data: RowData }
+  | { op: "delete"; model: string; id: string }
+  | { op: "archive"; model: string; id: string; archivedAt: number; archivedBy: string | null }
+  | { op: "unarchive"; model: string; id: string }
+  | { op: "restore"; rows: { model: string; data: RowData }[] }   // undo of a delete
+  | { op: "call"; name: string; args: unknown };                   // server mutator
+
+// Actions the server sends
+type SyncAction =
+  | { type: "upsert"; model: string; id: string; rev: number; row: unknown[]; groups?: string[] }
+  | { type: "delete"; model: string; id: string; rev: number; moved?: boolean }
+  | { type: "invalidate"; model: string }
+  | { type: "groups"; add: string[]; remove: string[] };
+
+interface SyncPacket {
+  syncId: string | null;
+  actions: SyncAction[];
+  confirmed?: string[];
+  rejected?: { clientTxId: string; code: RejectionCode; message: string }[];
+}
+
+// Resume point: the WebSocket hello, and the base of a pull request
+interface Hello {
+  protocol: number;
+  clientId: string;
+  since: string | null;     // last applied sync id; null needs a bootstrap
+  knownGroups: string[];
+  clientIds?: string[];     // other tabs' client ids this connection carries
+}
+```
+
+### Semantics clients rely on
+
+- `syncId` values increase in commit order, and log entries are gap-free.
+- **Exactly once:** each transaction applies once per `(clientId, clientTxId)`; resends are confirmed without effect.
+- A client's own transactions come back in `confirmed` or `rejected`, in the packet that contains (or follows) their effects.
+- **Upserts always carry the full row.** `groups` lists the viewer-visible routing groups of the row.
+- **Deletes:** `moved: true` means the row left the viewer's groups. Without it, the row was deleted and its owned children are deleted with it.
+- `groups` actions change memberships; rows of newly granted groups follow in the same response or packet.
+- `invalidate` asks the client to re-fetch a model through `/partial` without `field`.
+
+## Replica semantics
+
+The replica is the client-side state machine every client implements. It is pure: no IO, clocks, randomness or reactivity. Shells feed it local transactions and server packets and apply the change sets it returns.
+
+Each known row has a `base` (last server-confirmed row), a `rev`, its `groups`, the pending `txs` that touch it, and an optional `draft`. The visible state is the base with pending effects replayed, then the draft:
+
+```text
+replay(row, withDraft):
+  exists = base != null;  data = copy(base ?? data)
+  for tx in row.txs, for effect of tx on row (in order):
+    create(d) → exists = true; data = copy(d)
+    delete    → exists = false
+    set(f→v)  → if exists: data[f] = v
+  if withDraft and draft and exists: apply draft
+  return (exists, data)
+```
+
+Key rules from `spec/replica.md`:
+
+- **`expand`** turns each op into row effects and undo steps. A delete visits owned and cascading children recursively, nulls `setNull` references, and fails with `Restrict` on `restrict` references.
+- **Server input:** an upsert applies only if its `rev` is newer; a real delete records a tombstone and cascades to owned children; a `moved` delete just drops the base; removed groups evict rows whose groups no longer intersect, rejecting their pending transactions with `AccessLost`.
+- **Undo** builds inverse ops from the recorded steps, skipping fields whose current value isn't what the transaction wrote, and reports them.
+- **Reload** re-ingests persisted rows, then re-commits each outbox transaction and re-expands it against the loaded rows.
+
+## Conformance
+
+- An implementation conforms when it reproduces every vector's observations. The TypeScript runner is `checkVector` in `@clientdb/core`; Swift runs the same files.
+- The server is held to the same `expand` rules: its test suite replays the vectors' local commits as system transactions against Postgres and compares the resulting rows.
+- CI regenerates the vectors (`pnpm spec:generate`) and fails if they differ from the committed files, so a semantic change shows up as a vector diff in review.
+
+## Writing another client
+
+1. Export the schema IR with `exportSchema(schema)`.
+2. Implement the replica from `spec/replica.md` and run every vector in `spec/vectors/`.
+3. Implement the shells: completing inserts (`completeRow` rules), the sync driver for the endpoints above, storage, and your platform's reactivity.

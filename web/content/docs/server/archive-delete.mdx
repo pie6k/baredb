@@ -1,0 +1,65 @@
+---
+title: "Archive vs hard delete"
+description: "Both are first-class: archive is a reversible soft state that keeps syncing; hard delete removes the row and its owned subtree, and can still be undone."
+---
+
+## Archive
+
+Models with `archivable` get `archivedAt` and `archivedBy` fields and an `archive` permission rule.
+
+```ts
+const issue = model("issue", { /* … */ }, { archivable: { retain: "forever" } });
+
+// permissions
+issue: { archive: { when: (i) => memberOf(i.team) } },
+
+// client
+issue.archive();
+issue.unarchive();
+issue.isArchived;
+db.issue.archived;              // only archived rows
+db.issue.includeArchived().all; // everything
+```
+
+- Archived rows stay synced; default collections hide them.
+- An owned child counts as archived when an ancestor is.
+- Archiving is governed by the `archive` rule (for both archive and unarchive) and can be undone.
+- `archivedBy` is the client's `viewerId`.
+
+<Callout type="note">
+`retain` describes how long archived rows should be kept. The purge job that enforces it is not built yet, so archived rows are kept.
+</Callout>
+
+## Hard delete
+
+```ts
+await issue.loadSubtree();
+const { undoable, unloadedDescendants } = issue.delete();
+```
+
+A hard delete:
+
+- removes the row;
+- cascades to owned children and to relations with `onDelete: "cascade"`;
+- sets nullable references with `onDelete: "setNull"` to null;
+- fails with `Conflict` when a `restrict` reference exists.
+
+On every client that held the row, a server delete removes it and its owned children and records a tombstone, so a late upsert can't bring it back.
+
+### Undoing a delete
+
+Undo restores the subtree with the original ids and re-points the references that were nulled. It is only complete if the whole subtree was loaded on this client when you deleted it: partial children that were never fetched can't be restored. `delete()` reports this as `undoable` and `unloadedDescendants`; call `loadSubtree()` first to make it complete.
+
+## With Prisma
+
+`fromPrisma` has no `archivable` option. Model soft deletes as normal fields, for example a `deletedAt` column with an `update` rule restricted to `fields: ["deletedAt"]`.
+
+## Which one to use
+
+| | Archive | Hard delete |
+|---|---|---|
+| Row stays in the database | yes | no |
+| Still syncs | yes (hidden by default) | no |
+| Children | inherit archived state | owned children deleted |
+| Undo | always | complete when the subtree was loaded |
+| Permission rule | `archive` | `delete` |

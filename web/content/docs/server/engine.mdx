@@ -1,0 +1,105 @@
+---
+title: "The engine"
+description: "createEngine wires your schema, permissions and Postgres pool together. Options, lifecycle, server-side writes and mutators."
+---
+
+The engine is the server: it compiles your permissions, checks and applies writes, sequences the log, serves bootstrap and catch-up, and computes per-viewer deltas.
+
+```ts title="sync/engine.ts"
+import pg from "pg";
+import { createEngine } from "@clientdb/server";
+import { permissions } from "./permissions";
+import { schema } from "./schema";
+
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
+
+export const engine = createEngine({ schema, permissions, pool });
+```
+
+Permissions are compiled when the engine is created; a rule the engine can't route throws `AccessCompileError` right there. See [Groups and routing](/docs/server/groups#what-the-compiler-rejects).
+
+## Where rows live
+
+- **Engine-owned tables** (default): one `m_<model>` table per model with inline routing columns. Create them with `await engine.install()`, then manage changes with [migrations](/docs/server/migrations).
+- **Prisma-managed tables**: `tables: prismaTables(datamodel, schema)`. Routing metadata lives in the `clientdb_row` side table and your tables are never altered. See [Prisma](/docs/schema/prisma).
+
+## Options
+
+| Option | Meaning |
+|---|---|
+| `schema`, `permissions`, `pool` | required; `pool` is a `pg.Pool` |
+| `tables` | engine-owned tables (default) or `prismaTables(...)` |
+| `snapshotStore` | optional bootstrap cache: `MemorySnapshotStore`, `FsSnapshotStore` or your own |
+| `rowLevelSecurity` | Postgres RLS on engine-owned tables, per tenant |
+| `migrations` | versioned migrations applied by `engine.migrate()` |
+| `mutators` | server-side mutators callable with `db.call()` |
+| `resyncInvalidateThreshold` | above it, bulk changes send `invalidate` instead of per-row actions |
+| `bulkInherit` | set-based re-tagging of owned children (default `true`) |
+
+## Lifecycle
+
+| Call | What it does |
+|---|---|
+| `engine.install()` | creates engine-owned tables (not needed with Prisma) |
+| `engine.migrate()` | applies migrations, adopts existing rows, re-routes changed models |
+| `engine.start()` / `engine.stop()` | runs the background sequencer (for WebSocket servers) |
+| `engine.idle()` | waits until the outbox is drained (useful in tests) |
+
+With the HTTP or Next.js handlers you don't call `start()`: sequencing runs inline in requests. See [Outbox and sequencer](/docs/server/outbox).
+
+## Writing from the server
+
+```ts
+// Without permission checks: seeding, jobs, admin tools.
+await engine.systemWrite(tenantId, [
+  { op: "create", model: "team", id: teamId, data: { id: teamId, name: "Core" } },
+  { op: "update", model: "issue", id: issueId, data: { hidden: true } },
+]);
+
+// Announce bulk SQL changes you made yourself.
+await engine.resync("issue");
+
+// Prisma apps: sync rows you wrote with Prisma Client, in the same transaction.
+await engine.track(prismaExecutor(tx), [{ model: "upload", id }]);
+```
+
+## Mutators
+
+Mutators are optional, server-side, non-optimistic operations. They run in one transaction with permission checks, and their effects arrive through sync like any other write.
+
+```ts
+const engine = createEngine({
+  schema,
+  permissions,
+  pool,
+  mutators: {
+    archiveProject: {
+      validate: (args) => (typeof (args as { projectId?: unknown }).projectId === "string" ? null : "projectId required"),
+      run: async (api, args) => {
+        const { projectId } = args as { projectId: string };
+        for (const task of await api.find("task", "projectId", projectId)) {
+          await api.apply({ op: "archive", model: "task", id: task.id as string, archivedAt: Date.now(), archivedBy: api.viewerId });
+        }
+        await api.asSystem().apply({ op: "create", model: "auditEntry", id: crypto.randomUUID(), data: { projectId, action: "archive" } });
+      },
+    },
+  },
+});
+```
+
+The mutator API has `get(model, id)`, `find(model, field, value)`, `apply(op)` (checked), `asSystem().apply(op)` (unchecked) and `viewerId`. Clients call it with `db.call("archiveProject", { projectId })`.
+
+## Inspecting the compiled plan
+
+```ts
+import { compileAccess } from "@clientdb/server";
+
+console.log(compileAccess(permissions).explain());
+```
+
+This prints every group kind, how each model is routed, and which rows decide membership.
+
+## Serving it
+
+- [HTTP and Next.js](/docs/transports/http): `clientdbHandler` or `createFetchHandler`.
+- [WebSocket](/docs/transports/websocket): `createSyncServer` on Node.

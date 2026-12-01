@@ -1,0 +1,45 @@
+---
+title: "Outbox and sequencer"
+description: "How writes get a gap-free, commit-ordered sync id without replication slots: a transactional outbox drained by one sequencer."
+---
+
+## The problem
+
+If a client has applied sync id N, no action with an id below N may become visible later; otherwise a slow transaction that committed out of order would be skipped forever. A `bigserial` assigned inside the transaction follows *start* order, not commit order, so it can't be the sync id. A per-tenant counter row would serialize all commits. Logical replication slots are unsafe on Neon (idle slots are dropped, branch restores delete them).
+
+## The design
+
+1. **Write side.** Each write transaction appends its actions to `clientdb_outbox`, tagged with its transaction id. The outbox row takes effect only if the transaction commits.
+2. **Per-row revisions.** Every synced row gets a revision from one database sequence on each write. Concurrent writers of a row are serialized by the row lock, so a row's revisions strictly increase.
+3. **Sequencer.** It drains only *committed* outbox entries, assigns sync ids in commit order, and writes them to `clientdb_log`, one log row per transaction, in one database transaction. A transaction that commits later is sequenced later, so a hole can never appear behind a reader.
+4. **Clients apply a row only if its revision is newer**, so the order of actions inside a pass doesn't matter for correctness, and re-deliveries are no-ops.
+
+## Two ways to run it
+
+**Inline, inside requests** (the default for the HTTP and Next.js handlers). Each push sequences right after it commits, and each pull sequences before it reads. Passes from any number of serverless instances are serialized by a transaction-scoped advisory lock, so they are safe to run concurrently and work through a transaction-mode pooler. A quiet deployment needs no background process at all.
+
+**In the background** with `engine.start()`, woken in-process after each write and polling every 250 ms. Use this with the [WebSocket server](/docs/transports/websocket). Other engine instances tail the log. You may then set `inlineSequencing: false` on HTTP handlers, though leaving it on is safe.
+
+| | Background sequencer | Inline (serverless) |
+|---|---|---|
+| Throughput (benchmark) | 2,855 tx/s, 16 writers | 1,399 tx/s, 8 instances |
+| Push p50 | 1.17 ms (mutation) | 2.21 ms incl. sequencing |
+| Process needed | yes | no |
+
+Inline passes are serialized by the advisory lock, which caps throughput below the background sequencer's batching.
+
+## Cost
+
+Per write transaction: your rows, plus one small outbox row (sharing the commit, so no extra fsync), moved to the log by the sequencer. On Prisma tables there is also one `clientdb_row` upsert per synced row. No logical replication, no `LISTEN/NOTIFY`, no extensions.
+
+## Bootstrap splicing
+
+A bootstrap first reads the current head sync id, then opens a `REPEATABLE READ` snapshot. Everything sequenced at or before the head committed before the snapshot began, so it is in the snapshot; everything after gets a larger id and arrives as a delta. Actions seen twice are no-ops because of revisions.
+
+## Snapshot cache validity
+
+With a `snapshotStore`, the sequencer records in `clientdb_group_touch`, in the same transaction as the log, which groups each batch touched. A cached per-group chunk is valid exactly until any action touches its group, so a cached snapshot is never stale.
+
+## Log retention
+
+Truncating the log is not built yet: it grows until you prune old entries yourself. Clients behind a pruned range need a fresh bootstrap.

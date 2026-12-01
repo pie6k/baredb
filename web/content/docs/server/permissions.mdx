@@ -1,0 +1,111 @@
+---
+title: "Permissions"
+description: "One typed definition of who may read and write each model. Read rules decide what syncs; write rules check every transaction."
+---
+
+Permissions are nearly the only server code you write. Read rules decide which viewers receive each row; the engine compiles them into [groups](/docs/server/groups) so access changes become deltas automatically. Write rules check every transaction.
+
+```ts title="sync/permissions.ts"
+import { definePermissions, type RowRef } from "@clientdb/server";
+import { schema, type Schema } from "./schema";
+
+export const permissions = definePermissions(schema, { viewer: "user" }, ({ viewer, and, or, not, named }) => {
+  const memberOf = (t: RowRef<Schema, "team">) => named("team.member", t.members.some((m) => m.userId.is(viewer.id)));
+  const adminOf = (t: RowRef<Schema, "team">) =>
+    named("team.admin", t.members.some((m) => and(m.userId.is(viewer.id), m.role.is("admin"))));
+
+  return {
+    user: { read: (u) => or(u.id.is(viewer.id), u.memberships.some((m) => memberOf(m.team))) },
+    team: { read: (t) => memberOf(t) },
+    teamMember: {
+      read: (m) => memberOf(m.team),
+      create: { when: (m) => adminOf(m.team) },
+      update: { when: (m) => adminOf(m.team), fields: ["role"] },
+      delete: { when: (m) => or(adminOf(m.team), m.userId.is(viewer.id)) },
+    },
+    issue: {
+      read: (i) => or(and(not(i.hidden), memberOf(i.team)), and(i.hidden, adminOf(i.team))),
+      create: { when: (i) => memberOf(i.team) },
+      update: {
+        when: (i) => memberOf(i.team),
+        fields: { title: true, assigneeId: true, updatedAt: true, teamId: true, hidden: (i) => adminOf(i.team) },
+      },
+      archive: { when: (i) => memberOf(i.team) },
+      delete: { when: (i) => memberOf(i.team) },
+    },
+    comment: {
+      read: (c) => c.issue.canRead(),
+      create: { when: (c) => c.issue.canRead() },
+      delete: { when: (c) => c.issue.canRead() },
+    },
+  };
+});
+```
+
+`{ viewer: "user" }` names the model viewers are rows of; `viewer.id` is the id your auth function returns.
+
+## Rule shapes
+
+```ts
+model: {
+  read: (row) => expr,                                       // which viewers receive the row
+  create: { when: (row) => expr, preset: { authorId: viewer.id } },
+  update: { when: (row) => expr, fields: ["title"] },        // or { title: true, hidden: (row) => expr }
+  delete: { when: (row) => expr },
+  archive: { when: (row) => expr },                          // archive and unarchive
+  validate: async ({ op, before, after, viewerId, db }) => null, // or an error message
+}
+```
+
+- **Models without a `read` rule never sync**, and a missing write rule means that operation is refused.
+- **`update.when` must hold before and after the change**, so nobody can move a row out of their own reach or into someone else's.
+- **`fields`** restricts which fields may change; a function value adds a rule for that field.
+- **`preset`** forces values on create, for example the author.
+- **`validate`** runs arbitrary async checks (aggregates, uniqueness) inside the write transaction.
+
+## The rule language
+
+Fully typed through your relations:
+
+| Expression | Meaning |
+|---|---|
+| `row.field.is(value)` / `.is(viewer.id)` | equality |
+| `.isNot`, `.in([...])`, `.notIn([...])` | comparisons with literals |
+| `.isNull()`, `.notNull()` | null checks |
+| `row.flag` | a boolean field used directly, e.g. `and(i.hidden, …)` |
+| `row.relation.field…` | follow to-one relations |
+| `row.collection.some((child) => …)` | membership through child rows |
+| `and`, `or`, `not` | combinators |
+| `h.public` | everyone, including anonymous read-only sessions |
+| `row.relation.canRead()` | reuse another model's read rule |
+| `canRead({ except: ["name"] })` | reuse it without some named branches |
+| `named("team.admin", expr)` | give a branch a stable group name |
+| `viewer.row.field` | compare the viewer's own fields with literals, e.g. `viewer.row.role.in(["staff"])` |
+| `group("auditors")`, `group("guests", p.id)` | an [explicit group](/docs/server/groups#explicit-groups) |
+
+## Read rules vs write rules
+
+**Read rules must be routable.** The engine decides which viewers see a row from the row's own data and the viewers' memberships, never by evaluating rules per viewer. That's what makes delivery fast and access changes exact, and it is why some shapes are rejected. See [what the compiler rejects](/docs/server/groups#what-the-compiler-rejects).
+
+**Write rules are interpreted.** They run inside the write transaction against the before and after rows, so they can use anything the language expresses.
+
+## Public data and anonymous sessions
+
+```ts
+definePermissions(schema, { viewer: "user" }, (h) => ({
+  // Published posts are readable by everyone, signed in or not; drafts only by the team.
+  post: { read: (p) => h.or(h.and(p.published, h.public), memberOf(p.team)) },
+}));
+```
+
+`public` is a reserved word in JavaScript, so read it from the helpers object (`h.public`) rather than destructuring it.
+
+A client created with `viewerId: null` (and auth returning `viewerId: null`) is read-only and sees only `public` rows.
+
+## Field-level read access
+
+There isn't any: read rules are per row. Put sensitive fields in their own model with a stricter rule, or, with Prisma, `omit` them so they never leave the server. Write rules can be per field.
+
+## Testing your rules
+
+`compileAccess(permissions).explain()` prints the compiled plan. The engine's own test suite checks every rule against a reference interpreter (`RuleInterpreter`): after any sequence of operations, each simulated client must hold exactly what the rules allow.

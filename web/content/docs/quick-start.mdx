@@ -1,0 +1,197 @@
+---
+title: "Quick start: Next.js + Prisma"
+navTitle: "Quick start"
+description: "Add clientdb to an existing Next.js App Router app that uses Prisma, in socket-free mode: everything runs in route handlers."
+---
+
+This guide uses the socket-free mode: no long-running process, no WebSocket server. Everything runs in Next.js route handlers, which makes it a good fit for Vercel and Neon. The example names come from a real app with teams, members, upload links and uploads.
+
+You will add four things: a schema derived from Prisma, a permissions file, an engine with a route handler, and a client.
+
+<Callout type="tip">
+Install the packages first; see [Installation](/docs/installation).
+</Callout>
+
+## 1. Generate the datamodel and add the engine tables
+
+Add the generator to `prisma/schema.prisma`:
+
+```prisma title="prisma/schema.prisma"
+generator clientdb {
+  provider = "clientdb-prisma"
+  output   = "../src/generated/clientdb"
+}
+```
+
+Append the engine's own tables as Prisma models. Prisma then owns every table, and clientdb never runs DDL:
+
+```bash
+npx clientdb-prisma models >> prisma/schema.prisma   # or a separate file in a multi-file schema
+npx prisma migrate dev --name clientdb
+npx prisma generate                                    # writes src/generated/clientdb/index.ts
+```
+
+The generator fails with a clear message when the engine models are missing.
+
+## 2. The schema, shared by server and browser
+
+```ts title="src/sync/schema.ts"
+import { fromPrisma } from "@clientdb/prisma";
+import { datamodel } from "../generated/clientdb";
+
+export const schema = fromPrisma(datamodel, {
+  exclude: ["Session", "Account", "Verification", "OutboundEmail"], // never synced
+  omit: { TeamInvite: ["tokenHash"], Upload: ["uploadTokenHash", "ipHash"] }, // secret columns never leave the server
+  owned: ["UploadFile.upload"], // children that belong to their parent
+  load: { User: "eager:critical", Team: "eager:critical", TeamMember: "eager:critical" },
+});
+export type Schema = typeof schema;
+```
+
+Everything is typed against your datamodel: a misspelled model or field is a compile error. See [Prisma](/docs/schema/prisma) for the mapping.
+
+## 3. Permissions, server only
+
+```ts title="src/sync/permissions.ts"
+import { definePermissions, type RowRef } from "@clientdb/server";
+import { schema, type Schema } from "./schema";
+
+export const permissions = definePermissions(schema, { viewer: "user" }, ({ viewer, and, or, named }) => {
+  const memberOf = (t: RowRef<Schema, "team">) => named("team.member", t.members.some((m) => m.userId.is(viewer.id)));
+  const adminOf = (t: RowRef<Schema, "team">) =>
+    named("team.admin", t.members.some((m) => and(m.userId.is(viewer.id), m.role.in(["OWNER", "ADMIN"]))));
+  return {
+    user: { read: (u) => or(u.id.is(viewer.id), u.teamMemberships.some((m) => memberOf(m.team))) },
+    team: { read: (t) => memberOf(t), update: { when: (t) => adminOf(t), fields: ["name", "brandColor"] } },
+    teamMember: {
+      read: (m) => memberOf(m.team),
+      update: { when: (m) => adminOf(m.team), fields: ["role"] },
+      delete: { when: (m) => or(adminOf(m.team), m.userId.is(viewer.id)) },
+    },
+    teamInvite: { read: (i) => adminOf(i.team) }, // admins only; promotion and demotion sync automatically
+    uploadLink: {
+      read: (l) => memberOf(l.team),
+      create: { when: (l) => memberOf(l.team) },
+      update: { when: (l) => memberOf(l.team) },
+    },
+    upload: { read: (u) => memberOf(u.team), update: { when: (u) => memberOf(u.team), fields: ["deletedAt"] } },
+    uploadFile: { read: (f) => f.upload.canRead() },
+    notification: { read: (n) => n.userId.is(viewer.id), delete: { when: (n) => n.userId.is(viewer.id) } },
+  };
+});
+```
+
+Models without a `read` rule never sync, and a missing write rule refuses that operation. See [Permissions](/docs/server/permissions).
+
+## 4. The engine and the route handler
+
+```ts title="src/sync/engine.ts"
+import pg from "pg";
+import { createEngine } from "@clientdb/server";
+import { prismaTables } from "@clientdb/prisma";
+import { datamodel } from "../generated/clientdb";
+import { permissions } from "./permissions";
+import { schema } from "./schema";
+
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
+export const engine = createEngine({ schema, permissions, pool, tables: prismaTables(datamodel, schema) });
+```
+
+```ts title="src/app/api/sync/[...path]/route.ts"
+import { clientdbHandler } from "@clientdb/server/next";
+import { engine } from "@/sync/engine";
+import { auth } from "@/lib/auth"; // e.g. Better Auth
+
+export const runtime = "nodejs"; // Postgres needs TCP
+export const dynamic = "force-dynamic";
+
+export const { GET, POST } = clientdbHandler(engine, {
+  auth: async (request) => {
+    const session = await auth.api.getSession({ headers: request.headers });
+    // Prisma-managed tables use the single engine tenant "default".
+    return session ? { tenantId: "default", viewerId: session.user.id } : null;
+  },
+});
+```
+
+The handler serves `GET …/bootstrap`, `POST …/pull`, `POST …/push` and `GET …/partial`. Same-origin requests carry the session cookie.
+
+## 5. Adopt existing rows, once per deploy
+
+```ts title="scripts/clientdb-migrate.ts"
+// Run after `prisma migrate deploy`, e.g. in your release step.
+import { engine } from "../src/sync/engine";
+
+await engine.migrate(); // routing metadata for existing rows; re-routes models whose shape or rules changed
+process.exit(0);
+```
+
+<Callout type="warning">
+Run `engine.migrate()` against a direct (non-pooled) connection: it takes a session-level advisory lock.
+</Callout>
+
+## 6. The client
+
+```ts title="src/sync/client.ts"
+"use client";
+import { createSyncClient, indexedDbStorage } from "@clientdb/client";
+import { schema } from "./schema";
+
+export function startSync(userId: string) {
+  return createSyncClient({
+    schema,
+    url: "/api/sync",
+    viewerId: userId,
+    realtime: false, // socket-free: syncs on load, on focus/online, and after writes
+    storage: indexedDbStorage({ name: `clientdb:${userId}`, schema }),
+    multiTab: { name: `clientdb:${userId}` },
+  });
+}
+```
+
+```tsx title="Using it"
+// once, e.g. in a provider component
+const sync = startSync(session.user.id);
+await sync.ready("critical"); // critical models usable (from IndexedDB or the network)
+
+// any component
+import { useLive } from "@clientdb/react";
+
+function Uploads({ teamId }: { teamId: string }) {
+  const uploads = useLive(() => sync.db.upload.where({ teamId }).orderBy("createdAt", "desc").limit(50).all, [teamId]);
+  return uploads.map((u) => <UploadRow key={u.id} upload={u} fileCount={u.files.count} />);
+}
+
+// writes: optimistic, then confirmed by the server
+await sync.db.uploadLink.get(linkId)!.update({ title: "Inbox" }).confirmed;
+```
+
+## 7. Keep server-side Prisma writes in sync
+
+Wherever the app writes with Prisma (tRPC routers, server actions, webhooks), pass the changed rows to `engine.track` inside the same transaction:
+
+```ts
+import { prismaExecutor } from "@clientdb/prisma";
+
+await prisma.$transaction(async (tx) => {
+  const upload = await tx.upload.create({
+    data: { teamId, linkId, uploadTokenHash, files: { create: files } },
+    include: { files: true },
+  });
+  await engine.track(prismaExecutor(tx), [
+    { model: "upload", id: upload.id },
+    ...upload.files.map((f) => ({ model: "uploadFile", id: f.id })),
+  ]);
+});
+```
+
+Clients see the new upload on their next sync, or immediately with [realtime](/docs/transports/websocket).
+
+## What you have now
+
+- Clients bootstrap the rows they may read, persist them, and resume from their last sync id.
+- Writes from the client are checked by your rules, applied in Postgres and sequenced into the log.
+- Writes from your own server code are tracked and synced the same way.
+- Promotions, demotions and removals produce move-in and move-out deltas with no extra code.
+
+Next: learn the [core concepts](/docs/concepts), or go deeper on [permissions](/docs/server/permissions).
