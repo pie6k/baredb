@@ -15,7 +15,7 @@ export const issue = model("issue", {
   title: t.string(),
   hidden: t.boolean().default(false),
   assigneeId: t.uuid().nullable(),
-  updatedAt: t.timestamp().default(() => Date.now()),
+  updatedAt: t.timestamp().defaultNow(),
 }, { archivable: { retain: "forever" }, indexes: [["teamId", "updatedAt"]] });
 export const comment = model("comment", { id: t.id(), issueId: t.uuid(), body: t.string() }, { load: { partial: ["issueId"] } });
 

@@ -11,6 +11,9 @@ importers:
       '@clientdb/client':
         specifier: workspace:*
         version: link:packages/client
+      '@clientdb/core':
+        specifier: workspace:*
+        version: link:packages/core
       '@clientdb/fixtures':
         specifier: workspace:*
         version: link:packages/fixtures
@@ -35,6 +38,9 @@ importers:
       '@types/pg':
         specifier: ^8.23.1
         version: 8.23.1
+      ajv:
+        specifier: ^8.20.0
+        version: 8.20.0
       expect-type:
         specifier: ^1.4.0
         version: 1.4.0
@@ -78,6 +84,12 @@ importers:
       mobx:
         specifier: ^7.1.8
         version: 7.1.8
+
+  packages/core:
+    dependencies:
+      '@clientdb/schema':
+        specifier: workspace:*
+        version: link:../schema
 
   packages/fixtures:
     dependencies:

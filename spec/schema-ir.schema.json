@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://clientdb.dev/spec/schema-ir.schema.json",
+  "title": "clientdb.schema.json (schema IR v1)",
+  "description": "Language-neutral schema. Field order is the wire order of row arrays; hashes must match the server's.",
+  "type": "object",
+  "required": ["format", "version", "hash", "models", "relations"],
+  "properties": {
+    "format": { "const": "clientdb.schema" },
+    "version": { "const": 1 },
+    "hash": { "type": "string" },
+    "models": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "hash", "load", "sync", "archivable", "idFrom", "updatedAt", "indexes", "fields"],
+        "properties": {
+          "name": { "type": "string" },
+          "hash": { "type": "string" },
+          "load": {
+            "oneOf": [
+              { "enum": ["eager:critical", "eager", "lazy", "onDemand", "local"] },
+              { "type": "object", "required": ["partial"], "properties": { "partial": { "type": "array", "items": { "type": "string" } } }, "additionalProperties": false }
+            ]
+          },
+          "sync": { "type": "boolean" },
+          "archivable": { "oneOf": [{ "type": "null" }, { "type": "object", "required": ["retain"], "properties": { "retain": { "type": "string" } } }] },
+          "idFrom": { "oneOf": [{ "type": "null" }, { "type": "array", "items": { "type": "string" } }] },
+          "updatedAt": { "type": "array", "items": { "type": "string" } },
+          "indexes": { "type": "array", "items": { "type": "array", "items": { "type": "string" } } },
+          "fields": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["name", "kind", "nullable", "default", "indexed", "hash"],
+              "properties": {
+                "name": { "type": "string" },
+                "kind": { "enum": ["id", "string", "uuid", "number", "boolean", "timestamp", "enum", "json"] },
+                "nullable": { "type": "boolean" },
+                "default": {
+                  "oneOf": [
+                    { "type": "null" },
+                    { "type": "object", "required": ["kind"], "properties": { "kind": { "enum": ["now", "uuid", "computed"] } }, "additionalProperties": false },
+                    { "type": "object", "required": ["kind", "value"], "properties": { "kind": { "const": "value" }, "value": {} }, "additionalProperties": false }
+                  ]
+                },
+                "values": { "type": "array", "items": { "type": "string" } },
+                "indexed": { "type": "boolean" },
+                "hash": { "type": "string" }
+              },
+              "additionalProperties": false
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "relations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["child", "fk", "parent", "as", "inverse", "nullable", "owned", "inheritAccess", "onDelete"],
+        "properties": {
+          "child": { "type": "string" },
+          "fk": { "type": "string" },
+          "parent": { "type": "string" },
+          "as": { "type": "string" },
+          "inverse": { "type": "string" },
+          "nullable": { "type": "boolean" },
+          "owned": { "type": "boolean" },
+          "inheritAccess": { "type": "boolean" },
+          "onDelete": { "enum": ["restrict", "setNull", "cascade"] }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

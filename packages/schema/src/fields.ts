@@ -1,3 +1,4 @@
+import { generateId } from "./id";
 export type FieldKind = "id" | "string" | "uuid" | "number" | "boolean" | "timestamp" | "enum" | "json";
 
 export interface FieldConfig {
@@ -5,6 +6,8 @@ export interface FieldConfig {
   readonly nullable: boolean;
   readonly hasDefault: boolean;
   readonly defaultValue?: unknown;
+  /** Portable default computed at insert time (exported to the schema IR; any client can compute it). */
+  readonly defaultKind?: "now" | "uuid";
   readonly values?: readonly string[];
   readonly indexed: boolean;
 }
@@ -28,6 +31,16 @@ export class Field<T, Nullable extends boolean = false, HasDefault extends boole
     return new Field({ ...this.config, hasDefault: true, defaultValue: value });
   }
 
+  /** Defaults to the current time (epoch ms) on insert. Portable: every client language computes it. */
+  defaultNow(this: Field<number, Nullable, HasDefault>): Field<number, Nullable, true> {
+    return new Field({ ...this.config, hasDefault: true, defaultValue: undefined, defaultKind: "now" });
+  }
+
+  /** Defaults to a new UUIDv7 on insert. */
+  defaultUuid(this: Field<string, Nullable, HasDefault>): Field<string, Nullable, true> {
+    return new Field({ ...this.config, hasDefault: true, defaultValue: undefined, defaultKind: "uuid" });
+  }
+
   indexed(): Field<T, Nullable, HasDefault> {
     return new Field({ ...this.config, indexed: true });
   }
@@ -43,6 +56,8 @@ export type FieldIsOptionalOnInsert<F> = F extends Field<any, infer N, infer D>
       ? true
       : false
   : false;
+
+const defaultEnv = { now: () => Date.now(), newId: () => generateId() };
 
 function field<T>(kind: FieldKind, extra: Partial<FieldConfig> = {}): Field<T> {
   return new Field<T>({ kind, nullable: false, hasDefault: false, indexed: false, ...extra });
@@ -62,7 +77,9 @@ export const t = {
   json: <T>() => field<T>("json"),
 };
 
-export function resolveDefault(config: FieldConfig): unknown {
+export function resolveDefault(config: FieldConfig, env: { now(): number; newId(): string } = defaultEnv): unknown {
+  if (config.defaultKind === "now") return env.now();
+  if (config.defaultKind === "uuid") return env.newId();
   const value = config.defaultValue;
   return typeof value === "function" ? (value as () => unknown)() : value;
 }

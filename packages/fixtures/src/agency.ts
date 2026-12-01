@@ -49,7 +49,7 @@ export const task = model("task", {
   sensitivity: t.enum(["normal", "restricted", "confidential"]).default("normal"),
   clientVisible: t.boolean().default(false),
   assigneeId: t.uuid().nullable(),
-  updatedAt: t.timestamp().default(() => Date.now()),
+  updatedAt: t.timestamp().defaultNow(),
 }, { archivable: { retain: "forever" }, indexes: [["projectId", "updatedAt"]] });
 
 export const taskWatcher = model("taskWatcher", { id: t.id(), taskId: t.uuid(), memberId: t.uuid() });
