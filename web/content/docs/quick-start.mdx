@@ -102,9 +102,6 @@ import { clientdbHandler } from "@clientdb/server/next";
 import { engine } from "@/sync/engine";
 import { auth } from "@/lib/auth"; // e.g. Better Auth
 
-export const runtime = "nodejs"; // Postgres needs TCP
-export const dynamic = "force-dynamic";
-
 export const { GET, POST } = clientdbHandler(engine, {
   auth: async (request) => {
     const session = await auth.api.getSession({ headers: request.headers });
@@ -116,18 +113,22 @@ export const { GET, POST } = clientdbHandler(engine, {
 
 The handler serves `GET …/bootstrap`, `POST …/pull`, `POST …/push` and `GET …/partial`. Same-origin requests carry the session cookie.
 
+No route segment config is needed: route handlers run on Node.js by default (Postgres needs TCP), and a handler that reads the request is always dynamic. Don't add `export const runtime` or `export const dynamic`: Next 16 rejects both when `cacheComponents` is on, which `create-next-app` enables by default.
+
 ## 5. Adopt existing rows, once per deploy
 
 ```ts title="scripts/clientdb-migrate.ts"
 // Run after `prisma migrate deploy`, e.g. in your release step.
 import { engine } from "../src/sync/engine";
 
-await engine.migrate(); // routing metadata for existing rows; re-routes models whose shape or rules changed
+await engine.migrate(); // adopts rows written outside clientdb; re-routes models whose shape or rules changed
 process.exit(0);
 ```
 
 <Callout type="warning">
 Run `engine.migrate()` against a direct (non-pooled) connection: it takes a session-level advisory lock.
+
+Every run adopts rows clientdb hasn't seen yet (inserted by seed scripts, admin tools or anything else that skipped `engine.track`), so run it again after seeding. In development, the handler warns on its first request when such rows exist. See [Untracked rows](/docs/guides/untracked-rows).
 </Callout>
 
 ## 6. The client
@@ -140,7 +141,7 @@ import { schema } from "./schema";
 export function startSync(userId: string) {
   return createSyncClient({
     schema,
-    url: "/api/sync",
+    url: "/api/sync", // the default; relative URLs resolve against the page
     viewerId: userId,
     realtime: false, // socket-free: syncs on load, on focus/online, and after writes
     storage: indexedDbStorage({ name: `clientdb:${userId}`, schema }),
@@ -155,13 +156,26 @@ const sync = startSync(session.user.id);
 await sync.ready("critical"); // critical models usable (from IndexedDB or the network)
 
 // any component
-import { useLive } from "@clientdb/react";
+import { live, useLive } from "@clientdb/react";
+import type { EntityOf } from "@clientdb/client";
+import type { Schema } from "@/sync/schema";
+
+type Upload = EntityOf<Schema, "upload">;
+
+// live() tracks every field and relation read while rendering: status and file count stay current.
+const UploadRow = live(({ upload }: { upload: Upload }) => (
+  <li>{upload.status} · {upload.files.count} files</li>
+));
 
 function Uploads({ teamId }: { teamId: string }) {
   const uploads = useLive(() => sync.db.upload.where({ teamId }).orderBy("createdAt", "desc").limit(50).all, [teamId]);
-  return uploads.map((u) => <UploadRow key={u.id} upload={u} fileCount={u.files.count} />);
+  return uploads.map((u) => <UploadRow key={u.id} upload={u} />);
 }
+```
 
+`useLive` tracks only what its function reads: here, which uploads are in the list. Reading `u.files.count` or `u.status` in `Uploads` itself would not be tracked, and the row would keep showing its first value (for example "0 files" when files arrive after their upload). Read per-row data inside a `live()` component, or inside `useLive`. In development, such untracked reads during render log a warning. See [Reactivity](/docs/client/reactivity).
+
+```ts
 // writes: optimistic, then confirmed by the server
 await sync.db.uploadLink.get(linkId)!.update({ title: "Inbox" }).confirmed;
 ```

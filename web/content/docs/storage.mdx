@@ -10,7 +10,6 @@ import { createSyncClient, indexedDbStorage } from "@clientdb/client";
 
 const sync = createSyncClient({
   schema,
-  url: "/api/sync",
   viewerId: userId,
   storage: indexedDbStorage({ name: `clientdb:${tenantId}:${userId}`, schema }),
 });

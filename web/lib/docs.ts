@@ -5,26 +5,24 @@ import matter from "gray-matter";
 
 /** The docs, in reading order. A slug is the path under `/docs`; `""` is the introduction. */
 const NAV: readonly { title: string; slugs: readonly string[] }[] = [
-  { title: "Getting started", slugs: ["", "quick-start", "installation", "concepts"] },
+  { title: "Get started", slugs: ["", "quick-start", "installation"] },
+  {
+    title: "Guides",
+    slugs: ["guides/permission-recipes", "guides/untracked-rows", "guides/deploy-vercel-neon", "guides/testing"],
+  },
+  {
+    title: "How it works",
+    slugs: ["concepts", "server/groups", "server/access-changes", "server/conflicts", "server/outbox"],
+  },
   { title: "Schema", slugs: ["schema", "schema/prisma"] },
   { title: "Client", slugs: ["client/queries", "client/mutations", "client/transactions", "client/reactivity"] },
   {
     title: "Server",
-    slugs: [
-      "server/engine",
-      "server/permissions",
-      "server/groups",
-      "server/access-changes",
-      "server/conflicts",
-      "server/archive-delete",
-      "server/outbox",
-      "server/postgres",
-      "server/migrations",
-    ],
+    slugs: ["server/engine", "server/permissions", "server/archive-delete", "server/postgres", "server/migrations"],
   },
   { title: "Transports", slugs: ["transports/http", "transports/websocket"] },
   { title: "Platforms", slugs: ["storage", "swift"] },
-  { title: "Reference", slugs: ["reference/protocol", "reference/benchmarks", "reference/faq"] },
+  { title: "Reference", slugs: ["reference/errors", "reference/protocol", "reference/benchmarks", "reference/faq"] },
 ];
 
 const CONTENT_DIR = path.join(process.cwd(), "content", "docs");
@@ -184,4 +182,31 @@ export function getSearchIndex(): SearchEntry[] {
     }
   }
   return entries;
+}
+
+/** Absolute links in llms.txt once the site has a domain (`SITE_URL`); relative until then. */
+const SITE_ORIGIN = process.env.SITE_URL ?? "";
+
+/** A page as standalone Markdown: title, description, then its MDX source. */
+export function pageMarkdown(doc: Doc) {
+  return `# ${doc.title}\n\n${doc.description ? `> ${doc.description}\n\n` : ""}${doc.source.trim()}\n`;
+}
+
+/** `llms.txt`: what clientdb is, then every docs page with its one-line description. */
+export function getLlmsIndex() {
+  const sections = getNav().map((section) => {
+    const lines = section.pages.map((page) => {
+      const doc = allSlugs().map((slug) => getDoc(slug)!).find((d) => d.href === page.href)!;
+      return `- [${doc.title}](${SITE_ORIGIN}${doc.href}): ${doc.description}`;
+    });
+    return `## ${section.title}\n\n${lines.join("\n")}`;
+  });
+  return `# clientdb\n\n> A type-safe, local-first sync engine for Postgres apps. Clients hold a live, offline-capable replica of exactly the rows they may read, derived from one typed permissions definition. Prisma integration, a Next.js route handler with no sockets, React/MobX and Swift clients.\n\nThe full docs as one file: ${SITE_ORIGIN}/llms-full.txt\n\n${sections.join("\n\n")}\n`;
+}
+
+/** `llms-full.txt`: every docs page in reading order, as Markdown. */
+export function getLlmsFull() {
+  return allSlugs()
+    .map((slug) => pageMarkdown(getDoc(slug)!))
+    .join("\n---\n\n");
 }

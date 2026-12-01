@@ -1,10 +1,11 @@
 "use client";
 
-import { ArrowLeftIcon, ArrowRightIcon, PencilIcon } from "lucide-react";
+import { ArrowLeftIcon, ArrowRightIcon, CheckIcon, CopyIcon, PencilIcon } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useState, type ReactNode } from "react";
 import styled from "styled-components";
 import type { DocMeta, Heading } from "../../lib/docs";
+import { Button } from "../../ui/components/Button";
 import { theme } from "../../ui/theme";
 import { HEADER_HEIGHT } from "../SiteHeader";
 import { GITHUB_URL } from "../site";
@@ -15,17 +16,22 @@ interface DocArticleProps {
   section: string;
   headings: Heading[];
   editPath: string;
+  /** The page as Markdown, for "Copy page". */
+  markdown: string;
   prev: DocMeta | null;
   next: DocMeta | null;
   children: ReactNode;
 }
 
-export function DocArticle({ title, description, section, headings, editPath, prev, next, children }: DocArticleProps) {
+export function DocArticle({ title, description, section, headings, editPath, markdown, prev, next, children }: DocArticleProps) {
   return (
     <Layout>
       <Article>
         <Header>
-          <Eyebrow>{section}</Eyebrow>
+          <HeaderRow>
+            <Eyebrow>{section}</Eyebrow>
+            <CopyPage markdown={markdown} />
+          </HeaderRow>
           <Title>{title}</Title>
           {description && <Description>{description}</Description>}
         </Header>
@@ -59,6 +65,24 @@ export function DocArticle({ title, description, section, headings, editPath, pr
       </Article>
       {headings.length > 1 && <TableOfContents headings={headings} />}
     </Layout>
+  );
+}
+
+function CopyPage({ markdown }: { markdown: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <Button
+      variant="outline"
+      size="xs"
+      onClick={async () => {
+        await navigator.clipboard.writeText(markdown);
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1500);
+      }}
+    >
+      {copied ? <CheckIcon /> : <CopyIcon />}
+      {copied ? "Copied" : "Copy page as Markdown"}
+    </Button>
   );
 }
 
@@ -111,6 +135,10 @@ const Header = styled.header`
   padding-bottom: ${theme.size(6)};
   margin-bottom: ${theme.size(2)};
   border-bottom: 1px solid ${theme.color.border};
+`;
+
+const HeaderRow = styled.div`
+  ${theme.flex.alignCenter.justifyBetween.gap("inline")}
 `;
 
 const Eyebrow = styled.p`

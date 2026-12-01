@@ -1,0 +1,70 @@
+---
+title: "Testing"
+description: "Test client code against an in-memory loopback server, and permissions end to end against a real engine and Postgres."
+---
+
+## Client code: `LoopbackServer`
+
+`@clientdb/client/testing` ships an in-memory authoritative server with no permissions: it applies transactions in arrival order, assigns revisions, cascades owned deletes and broadcasts full rows to every connection. It is what clientdb's own client tests use.
+
+```ts
+import { createClient, type SyncPacket } from "@clientdb/client";
+import { LoopbackServer } from "@clientdb/client/testing";
+
+const server = new LoopbackServer(schema);
+server.seed("team", [{ id: "t1", name: "Core" }]);
+
+let receive: (packet: SyncPacket) => void = () => {};
+const db = createClient({ schema, transport: server.connect((packet) => receive(packet)), viewerId: "alice" });
+receive = (packet) => db.receive(packet);
+db.ingest("team", server.snapshot("team"));
+
+const issue = db.issue.create({ teamId: "t1", title: "New" });
+await issue.update({ title: "Renamed" }).confirmed;
+```
+
+Options: `mode: "manual"` holds packets until `server.deliver()` (to test optimistic state and rebase), and `validate(tx, server)` returns a rejection to test rollbacks and `onTxError`. `server.serverWrite(op)` simulates someone else's write.
+
+## Permissions and sync: `connectClient`
+
+`connectClient` from `@clientdb/server` connects a real client to an in-process engine, with no HTTP in between. Use it with a real Postgres database to test what each viewer receives.
+
+```ts
+import pg from "pg";
+import { connectClient, createEngine } from "@clientdb/server";
+
+const pool = new pg.Pool({ connectionString: process.env.TEST_DATABASE_URL });
+const engine = createEngine({ schema, permissions, pool });
+await engine.install();
+await engine.start();
+
+await engine.systemWrite("test", [
+  { op: "create", model: "team", id: "t1", data: { id: "t1", name: "Core" } },
+  // users, members, issues…
+]);
+await engine.idle();
+
+const bob = await connectClient(engine, { schema, tenantId: "test", viewerId: "bob" });
+expect(bob.db.issue.all.map((i) => i.title)).toEqual(["Visible issue"]);
+
+await engine.systemWrite("test", [{ op: "update", model: "teamMember", id: "m-bob", data: { role: "admin" } }]);
+await engine.idle();
+expect(bob.db.issue.count).toBe(2); // the hidden issue moved in
+
+bob.disconnect();      // go offline, keep local state
+await bob.reconnect(); // catch up from the last sync id
+```
+
+`engine.idle()` waits until the outbox is drained, which keeps these tests deterministic.
+
+## Checking rules without a database
+
+`compileAccess(permissions).explain()` prints the compiled plan; a rule that can't be routed throws `AccessCompileError` when the engine or plan is created, so a unit test that just builds the plan catches it in CI.
+
+```ts
+import { compileAccess } from "@clientdb/server";
+
+test("permissions compile", () => {
+  expect(() => compileAccess(permissions)).not.toThrow();
+});
+```

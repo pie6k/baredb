@@ -15,11 +15,15 @@ Run it at deploy time, against a direct connection (it takes a session advisory 
 
 - applies versioned migrations, once each, under the lock, each in its own transaction;
 - re-routes models whose rules or shape changed, online, in batches;
-- recomputes viewer memberships when group kinds change.
+- recomputes viewer memberships when group kinds change;
+- on Prisma tables, adopts rows written outside clientdb since the last run (seed scripts, admin tools), so clients start receiving them.
 
 ```ts
-const { applied, rerouted, viewersRecomputed } = await engine.migrate();
+const { applied, rerouted, adopted, viewersRecomputed } = await engine.migrate();
+// adopted: { uploadLink: 3 } — rows per model this run adopted (always {} on engine-owned tables)
 ```
+
+Because every run adopts, run it again after seeding a database. See [Untracked rows](/docs/guides/untracked-rows).
 
 ## Engine-owned tables
 
@@ -43,12 +47,12 @@ await engine.migrate();
 ```
 
 - Changing the schema without a migration is refused.
-- `resync` announces bulk SQL changes: clients get per-row actions, or a model invalidation above `resyncInvalidateThreshold`.
+- `resync` announces bulk SQL changes: clients get per-row actions, or a model invalidation above `resyncInvalidateThreshold`. Outside migrations, `engine.resync(model)` does the same, and `engine.resync()` with no model covers every synced model.
 - A migration can also take a `run` function for data changes in code.
 
 ## Prisma tables
 
-Use `prisma migrate` for all DDL, then `engine.migrate()`, which adopts rows, re-routes changed models and applies any data-only clientdb migrations.
+Use `prisma migrate` for all DDL, then `engine.migrate()`, which adopts rows written outside clientdb (all of them on the first run), re-routes changed models and applies any data-only clientdb migrations.
 
 ```bash
 npx prisma migrate deploy

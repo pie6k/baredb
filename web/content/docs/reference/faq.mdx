@@ -10,15 +10,15 @@ No. The [Next.js handler](/docs/transports/http) syncs over plain HTTP: on load,
 
 ## Does it work on Vercel and Neon?
 
-Yes. Use the Node.js runtime and a small pool; the request path works through Neon's pooled URL. Run `engine.migrate()` over a direct connection. There are no replication slots, so Neon branch restores and scale-to-zero are fine. See [Postgres and Neon](/docs/server/postgres).
+Yes. Route handlers run on Node.js by default (no `runtime` export needed); use a small pool; the request path works through Neon's pooled URL. Run `engine.migrate()` over a direct connection. There are no replication slots, so Neon branch restores and scale-to-zero are fine. See [Postgres and Neon](/docs/server/postgres).
 
 ## Do I have to move my data?
 
-No. With Prisma, rows stay in Prisma's tables; the engine keeps its metadata in a side table and runs no DDL. `engine.migrate()` adopts existing rows (about 2 s per 20,000).
+No. With Prisma, rows stay in Prisma's tables; the engine keeps its metadata in a side table and runs no DDL. `engine.migrate()` adopts existing rows (about 2 s per 20,000), and on every later run adopts rows written outside clientdb since.
 
 ## What if my server code writes with Prisma directly?
 
-Call `engine.track(prismaExecutor(tx), changes)` in the same transaction. Untracked writes stay invisible to clients until a later tracked write touches the row or you run `engine.resync(model)`.
+Call `engine.track(prismaExecutor(tx), changes)` in the same transaction. Untracked writes stay invisible to clients until a later tracked write touches the row, you run `engine.resync(model)` (or `engine.resync()` for all models), or, for inserts, the next `engine.migrate()` adopts them. In development the handler warns about untracked rows on its first request. See [Untracked rows](/docs/guides/untracked-rows).
 
 ## How is this different from caching API responses?
 
@@ -36,6 +36,14 @@ The last write committed on the server wins, per field, on every client. Edits t
 
 They reload. A schema hash mismatch puts the client in `outdated` state. There are no compatibility windows by design.
 
+## My component doesn't update when data changes
+
+`useLive` tracks only what its function reads. Fields and relations you read from its result while rendering aren't tracked; wrap that component in `live()`. In development, clientdb logs a warning naming the read. See [Reactivity](/docs/client/reactivity#live).
+
+## My read rule fails with AccessCompileError
+
+Every read branch needs a viewer condition. For data every signed-in user may read, write `and(authenticated, …)`; for anonymous access, `public`. See [Permissions](/docs/server/permissions#every-signed-in-user-authenticated).
+
 ## Can I use it without React?
 
 Yes. Reads and writes are plain synchronous calls, and `db.reactivity.effect` works anywhere. With MobX, every surface is observable.
@@ -43,6 +51,7 @@ Yes. Reads and writes are plain synchronous calls, and `db.reactivity.effect` wo
 ## Limits
 
 - **Not on npm yet.** Consume from source; see [Installation](/docs/installation). The license is not decided yet.
+- **Untracked app writes don't sync** until tracked, resynced, or adopted by the next `engine.migrate()` (inserts only; the handlers warn about them in development).
 - **One engine tenant on Prisma tables** (`"default"`). Tenancy inside the app comes from your rules. Row-level security applies to engine-owned tables only.
 - **`fromPrisma` rejects** non-String ids, composite foreign keys, `@map` on enum values, `Bytes` and other unsupported types, and database-computed defaults (`autoincrement()`, `dbgenerated()`) on fields clients create.
 - **No `archivable` option with Prisma.** Model soft deletes as normal fields.

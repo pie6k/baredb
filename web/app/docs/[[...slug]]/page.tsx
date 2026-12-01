@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { DocArticle } from "../../../components/docs/DocArticle";
-import { allSlugs, getDoc, getNeighbours } from "../../../lib/docs";
+import { allSlugs, getDoc, getNeighbours, pageMarkdown } from "../../../lib/docs";
 import { renderMdx } from "../../../lib/mdx";
 
 interface PageProps {
@@ -33,6 +33,7 @@ export default async function DocPage({ params }: PageProps) {
       section={doc.section}
       headings={doc.headings}
       editPath={doc.file}
+      markdown={pageMarkdown(doc)}
       prev={prev}
       next={next}
     >

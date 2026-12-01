@@ -1,0 +1,110 @@
+---
+title: "Permission recipes"
+description: "Copy-paste read and write rules for the common shapes: team membership, roles, owner-only, inherited access, public and signed-in data, staff, and deny lists."
+---
+
+All recipes live inside `definePermissions(schema, { viewer: "user" }, (h) => ({ … }))`. Read rules must be routable (see [Groups and routing](/docs/server/groups)); write rules can use anything.
+
+The helpers used below:
+
+```ts
+const memberOf = (t: RowRef<Schema, "team">) => named("team.member", t.members.some((m) => m.userId.is(viewer.id)));
+const adminOf = (t: RowRef<Schema, "team">) =>
+  named("team.admin", t.members.some((m) => and(m.userId.is(viewer.id), m.role.in(["OWNER", "ADMIN"]))));
+```
+
+## Team membership
+
+```ts
+project: {
+  read: (p) => memberOf(p.team),
+  create: { when: (p) => memberOf(p.team) },
+  update: { when: (p) => memberOf(p.team) },
+},
+```
+
+Adding or removing a `teamMember` row moves the viewer in or out of `team.member|<teamId>`: they receive or evict the team's rows.
+
+## Roles
+
+```ts
+teamInvite: { read: (i) => adminOf(i.team) },
+issue: {
+  read: (i) => or(and(not(i.hidden), memberOf(i.team)), and(i.hidden, adminOf(i.team))),
+  update: { when: (i) => memberOf(i.team), fields: { title: true, hidden: (i) => adminOf(i.team) } },
+},
+```
+
+Because the role filter compiles to its own group kind, promotion and demotion are group deltas. Use `in([...])` for several roles under one `named` group, not `or` of two `is`.
+
+## Owner only
+
+```ts
+draft: {
+  read: (d) => d.authorId.is(viewer.id),
+  create: { when: (d) => d.authorId.is(viewer.id), preset: { authorId: viewer.id } },
+  update: { when: (d) => d.authorId.is(viewer.id) },
+  delete: { when: (d) => d.authorId.is(viewer.id) },
+},
+notification: { read: (n) => n.userId.is(viewer.id) },
+```
+
+`preset` forces the author on create, whatever the client sent.
+
+## Children inherit their parent's access
+
+```ts
+comment: { read: (c) => c.issue.canRead(), create: { when: (c) => c.issue.canRead() } },
+uploadFile: { read: (f) => f.upload.canRead() },
+```
+
+When the parent is hidden or moved, its children follow it, re-tagged in bulk. Use `canRead({ except: ["team.admin"] })` to reuse a rule without some named branches.
+
+## Users who share a team
+
+```ts
+user: { read: (u) => or(u.id.is(viewer.id), u.memberships.some((m) => memberOf(m.team))) },
+```
+
+## Every signed-in user
+
+```ts
+announcement: { read: (a) => and(authenticated, not(a.draft)) },
+```
+
+A branch with no viewer condition, like `not(a.draft)` alone, is a compile error; `authenticated` makes the intent explicit.
+
+## Public, including anonymous visitors
+
+```ts
+post: { read: (p) => or(and(p.published, h.public), memberOf(p.team)) },
+```
+
+Anonymous sessions (`viewerId: null`) are read-only and see only `public` rows. `public` is a reserved word, so use it from the helpers object.
+
+## Staff and other viewer attributes
+
+```ts
+ticket: { read: (t) => or(memberOf(t.team), viewer.row.role.in(["staff"])) },
+```
+
+Viewer-row filters compare the viewer's own fields with literals and compile to groups computed from the viewer's row.
+
+## Deny lists
+
+```ts
+document: { read: (d) => and(not(d.blocks.some((b) => b.userId.is(viewer.id))), memberOf(d.team)) },
+```
+
+A whole-rule deny withholds the row from blocked users even when another branch allows it. Blocking and unblocking move the row out and back in for that user.
+
+## Rules that need data the router can't see
+
+Use an [explicit group](/docs/server/groups#explicit-groups) with your own membership function, or a `validate` function for write-side checks such as uniqueness or quotas:
+
+```ts
+uploadLink: {
+  create: { when: (l) => memberOf(l.team) },
+  validate: async ({ op, after, db }) => (op === "create" && (await db.find("uploadLink", "teamId", after!.teamId)).length >= 50 ? "Link limit reached" : null),
+},
+```

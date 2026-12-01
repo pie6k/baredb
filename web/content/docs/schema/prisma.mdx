@@ -99,12 +99,12 @@ await prisma.$transaction(async (tx) => {
 - When you track a deleted parent, rows Postgres removed by `ON DELETE CASCADE` or nulled by `SET NULL` are found and synced too.
 
 <Callout type="warning">
-Writes that are never tracked stay stale for clients until a later tracked write touches the row, or `engine.resync(model)` runs (for example after a bulk SQL backfill).
+Writes that are never tracked stay stale for clients until a later tracked write touches the row, or `engine.resync(model)` runs (for example after a bulk SQL backfill); `engine.resync()` without a model covers every synced model. Rows *inserted* without tracking are invisible to clients until adopted: `engine.migrate()` adopts them on every run, and `engine.untracked()` lists them per model. The handlers warn about them on their first request in development (`warnUntracked`). See [Untracked rows](/docs/guides/untracked-rows).
 </Callout>
 
 ## `engine.migrate()` with Prisma
 
-- The first run adopts every existing row, about 2 s for 20,000 rows.
+- The first run adopts every existing row, about 2 s for 20,000 rows. Later runs adopt rows written outside clientdb since (seeds, admin tools); `MigrateResult.adopted` counts them per model.
 - Later runs re-route models whose fields (from a `prisma migrate`) or permission rules changed.
 - It runs no DDL on your tables. Clients built with the old schema get `SchemaOutdatedError`.
 
