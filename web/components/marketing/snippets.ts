@@ -4,7 +4,8 @@ export const SNIPPETS = {
     title: "sync/permissions.ts",
     lang: "ts",
     code: `
-definePermissions(schema, { viewer: "user" }, ({ viewer, and, or, not, named }) => {
+definePermissions(schema, { viewer: "user" }, (h) => {
+  const { viewer, and, or, not, named } = h;
   const memberOf = (t) => named("team.member",
     t.members.some((m) => m.userId.is(viewer.id)));
   const adminOf = (t) => named("team.admin",
@@ -27,8 +28,10 @@ definePermissions(schema, { viewer: "user" }, ({ viewer, and, or, not, named }) 
     title: "app/issues.tsx",
     lang: "tsx",
     code: `
-const issues = useLive(() =>
-  db.issue.where({ teamId }).orderBy("updatedAt", "desc").all, [teamId]);
+const issues = useLive(
+  () => db.issue.where({ teamId }).orderBy("updatedAt", "desc").all,
+  [teamId],
+);
 
 // Optimistic, undoable, confirmed by the server.
 issue.update({ title: "Ship v2 sync" });`,
@@ -37,7 +40,8 @@ issue.update({ title: "Ship v2 sync" });`,
     title: "sync/permissions.ts",
     lang: "ts",
     code: `
-export const permissions = definePermissions(schema, { viewer: "user" }, ({ viewer, and, or, not, named }) => {
+export const permissions = definePermissions(schema, { viewer: "user" }, (h) => {
+  const { viewer, and, or, not, named } = h;
   const memberOf = (t: RowRef<Schema, "team">) =>
     named("team.member", t.members.some((m) => m.userId.is(viewer.id)));
   const adminOf = (t: RowRef<Schema, "team">) =>
