@@ -1066,10 +1066,38 @@ export class SyncEngine {
   }
 
   /**
-   * Announces a bulk change to `model` (backfills, repairs done in SQL): rows get fresh revisions and
-   * groups; below the threshold clients receive per-row actions, above it one invalidation per tenant.
+   * Rows of synced models that clients never receive because they were written outside clientdb and never
+   * tracked (external tables only). `migrate()` adopts them; `clientdbHandler` warns about them in development.
    */
-  async resync(model: string, options: { tenantId?: string } = {}): Promise<{ rows: number; mode: "rows" | "invalidate" }> {
+  async untracked(): Promise<{ model: string; rows: number }[]> {
+    if (this.tables.kind !== "external") return [];
+    const out: { model: string; rows: number }[] = [];
+    await this.withTenant("*", async (client) => {
+      for (const model of Object.keys(this.plan.routes)) {
+        const rows = await this.tables.countUntracked(client, model);
+        if (rows > 0) out.push({ model, rows });
+      }
+    }, "BEGIN READ ONLY");
+    return out;
+  }
+
+  /**
+   * Announces a bulk change to `model` (backfills, repairs done in SQL), or to every synced model when
+   * called without one: rows get fresh revisions and groups; below the threshold clients receive per-row
+   * actions, above it one invalidation per tenant.
+   */
+  async resync(model?: string | null, options: { tenantId?: string } = {}): Promise<{ rows: number; mode: "rows" | "invalidate" }> {
+    if (model == null) {
+      let rows = 0;
+      let mode: "rows" | "invalidate" = "rows";
+      for (const name of Object.keys(this.plan.routes)) {
+        const result = await this.resync(name, options);
+        rows += result.rows;
+        if (result.mode === "invalidate") mode = "invalidate";
+      }
+      return { rows, mode };
+    }
+    if (!this.schema.meta[model]) throw new Error(`Unknown model "${model}"`);
     const threshold = this.options.resyncInvalidateThreshold ?? 10_000;
     const counts = await this.withTenant(options.tenantId ?? "*", (client) => this.tables.countByTenant(client, model, options.tenantId));
     let total = 0;

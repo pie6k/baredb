@@ -15,6 +15,23 @@ export interface FetchHandlerOptions {
    * set false when a background sequencer (`engine.start()`) runs elsewhere.
    */
   readonly inlineSequencing?: boolean;
+  /**
+   * On the first request, warn (`console.warn`) about rows written outside clientdb that clients never
+   * receive (see `engine.untracked()`). Default: on unless `NODE_ENV` is `production`.
+   */
+  readonly warnUntracked?: boolean;
+}
+
+const isProduction = () => (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NODE_ENV === "production";
+
+/** One-line warning per model with untracked rows, or null when everything is tracked. */
+function untrackedWarning(untracked: readonly { model: string; rows: number }[]): string | null {
+  if (untracked.length === 0) return null;
+  const list = untracked.map(({ model, rows }) => `${rows} ${model} row${rows === 1 ? "" : "s"}`).join(", ");
+  return (
+    `clientdb: ${list} ${untracked.length === 1 && untracked[0]!.rows === 1 ? "is" : "are"} not tracked (written outside clientdb, e.g. by a seed script), so clients never receive them. ` +
+    `Run engine.migrate() to adopt them, and pass app writes to engine.track() in the same transaction.`
+  );
 }
 
 /** Body of `POST …/pull`. `txs` lets a client push and pull in one round trip. */
@@ -64,7 +81,16 @@ function ndjson(iterator: AsyncIterator<unknown>): Response {
  */
 export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOptions): (request: Request) => Promise<Response> {
   const inline = options.inlineSequencing !== false;
+  let untrackedCheck: Promise<void> | null = (options.warnUntracked ?? !isProduction()) ? null : Promise.resolve();
   return async (request) => {
+    untrackedCheck ??= engine.untracked().then(
+      (untracked) => {
+        const warning = untrackedWarning(untracked);
+        if (warning) console.warn(warning);
+      },
+      () => {},
+    );
+    await untrackedCheck;
     const url = new URL(request.url);
     const route = url.pathname.split("/").filter(Boolean).pop() ?? "";
     const ctx = await options.authenticate(request);

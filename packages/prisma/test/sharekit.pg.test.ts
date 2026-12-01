@@ -5,7 +5,7 @@ import pg from "pg";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { prismaExecutor, prismaTables } from "@clientdb/prisma";
-import { connectClient, createEngine, type ConnectedClient, type SyncEngine } from "@clientdb/server";
+import { clientdbHandler, connectClient, createEngine, type ConnectedClient, type SyncEngine } from "@clientdb/server";
 import { datamodel } from "./sharekit/generated/clientdb";
 import { PrismaClient } from "./sharekit/generated/prisma/client";
 import { sharekitPermissions, sharekitSchema, type SharekitSchema } from "./sharekit/sharekit";
@@ -216,12 +216,56 @@ describePg("ShareKit on Prisma-managed tables", () => {
     expect(alice.db.user.all.map((u) => u.id)).toEqual([ids.alice]);
   });
 
+  it("adopts rows written outside clientdb after migrate (seeds, admin tools) and warns about them in development", async () => {
+    const seededLink = async (slug: string) =>
+      (await prisma.uploadLink.create({ data: { teamId: team1, slug, title: slug, allowedMimeTypes: [], maxFileSizeBytes: BigInt(1), createdByUserId: ids.alice } })).id;
+    // A seed script writes with Prisma and never calls engine.track: nothing syncs, nothing says so.
+    const first = await seededLink("seeded-1");
+    const second = await seededLink("seeded-2");
+    expect(await engine.untracked()).toEqual([{ model: "uploadLink", rows: 2 }]);
+    const fresh = await connect(ids.alice);
+    expect(fresh.db.uploadLink.get(first)).toBeUndefined();
+
+    // The Next.js handler warns once, on its first request.
+    const route = clientdbHandler(engine, { auth: () => ({ tenantId: "default", viewerId: ids.alice }), warnUntracked: true });
+    const warnings: string[] = [];
+    const warn = console.warn;
+    console.warn = (message: unknown) => void warnings.push(String(message));
+    try {
+      for (let i = 0; i < 2; i++) await (await route.GET(new Request("http://app.test/api/sync/bootstrap"))).text();
+    } finally {
+      console.warn = warn;
+    }
+    expect(warnings).toEqual([expect.stringContaining("clientdb: 2 uploadLink rows are not tracked (written outside clientdb")]);
+    expect(warnings[0]).toContain("engine.migrate()");
+
+    // engine.resync() without a model resyncs every synced model, adopting untracked rows on the way.
+    const resynced = await engine.resync();
+    expect(resynced.mode).toBe("rows");
+    expect(resynced.rows).toBeGreaterThan(2);
+    await engine.idle();
+    await vi_waitFor(() => !!alice.db.uploadLink.get(first) && !!alice.db.uploadLink.get(second));
+    expect(await engine.untracked()).toEqual([]);
+
+    // Re-running migrate() adopts whatever was written since, not only on the first run.
+    const third = await seededLink("seeded-3");
+    const upload3 = (await prisma.upload.create({ data: { teamId: team1, linkId: third, uploadTokenHash: "seed", status: "PENDING" } })).id;
+    const migrated = await engine.migrate();
+    expect(migrated.adopted).toEqual({ uploadLink: 1, upload: 1 });
+    expect(migrated.rerouted).toEqual([]);
+    await engine.idle();
+    await vi_waitFor(() => alice.db.uploadLink.get(third)?.title === "seeded-3" && alice.db.upload.get(upload3)?.linkId === third);
+    expect(carol.db.uploadLink.get(third)).toBeUndefined();
+    expect(await engine.untracked()).toEqual([]);
+  });
+
   it("leaves the database exactly as schema.prisma describes it (no drift) and re-runs migrate as a no-op", async () => {
     const drift = await prismaCli(["migrate", "diff", "--from-config-datasource", "--to-schema", "schema.prisma", "--exit-code", "--config", "prisma.config.ts"], url);
     expect(drift.stdout).toContain("No difference detected");
     expect(drift.code).toBe(0);
     const again = await engine.migrate();
     expect(again.rerouted).toEqual([]);
+    expect(again.adopted).toEqual({});
   });
 });
 
