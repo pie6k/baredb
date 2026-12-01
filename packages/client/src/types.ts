@@ -69,7 +69,10 @@ export type BaseEntity<S extends AnySchema, N extends ModelNames<S>> = Row<S, N>
   EntityMethods<S, N>;
 
 export type SortKey<E> = { [K in keyof E]: E[K] extends string | number | boolean | null ? K : never }[keyof E];
-export type Filter<E> = { [K in SortKey<E>]?: E[K] | readonly E[K][] } | ((entity: E) => boolean);
+/** Field filters: a value (equality), an array (any of), or a range (`{ gte: 2, lt: 5 }`); or a predicate (not incremental). */
+export type Filter<E> =
+  | { [K in SortKey<E>]?: E[K] | readonly E[K][] | { readonly gt?: E[K]; readonly gte?: E[K]; readonly lt?: E[K]; readonly lte?: E[K] } }
+  | ((entity: E) => boolean);
 
 export type CollectionStatus = "complete" | "loading" | "partial";
 

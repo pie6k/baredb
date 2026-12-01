@@ -28,12 +28,12 @@ describe("entities and relations", () => {
 
   it("returns the same instance per row and lazily hydrates", () => {
     const { db, seeded } = setup();
-    const store = db.core.stores.issue!;
-    const rec = store.recs.get(seeded.issueRows[1]!.id)!;
-    expect(rec.entity).toBeUndefined();
-    const a = db.issue.get(rec.id);
-    expect(db.issue.get(rec.id)).toBe(a);
-    expect(rec.entity).toBe(a);
+    const row = db.view.replica.tables.issue!.rows.get(seeded.issueRows[1]!.id)!;
+    const entity = () => (row.slot as { entity?: object } | undefined)?.entity;
+    expect(entity()).toBeUndefined();
+    const a = db.issue.get(row.id);
+    expect(db.issue.get(row.id)).toBe(a);
+    expect(entity()).toBe(a);
   });
 
   it("uses custom classes that extend the generated base", () => {

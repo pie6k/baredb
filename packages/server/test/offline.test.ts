@@ -47,8 +47,9 @@ describePg("IndexedDB persistence and multi-tab", () => {
     const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/sync`;
     const idb = new IDBFactory();
     let fetchCount = 0;
+    const bootstrapUrls: string[] = [];
     const countingFetch: typeof fetch = (input, init) => {
-      if (String(input).includes("/bootstrap")) fetchCount++;
+      if (String(input).includes("/bootstrap")) fetchCount++, bootstrapUrls.push(String(input));
       return fetch(input, init);
     };
     const client = (viewerId: string, extra: { multiTab?: { name: string; locks: TabLocks }; schema?: typeof issuesSchema; realtime?: boolean } = {}) => {
@@ -66,7 +67,7 @@ describePg("IndexedDB persistence and multi-tab", () => {
       cleanups.push(() => c.close());
       return c;
     };
-    return { engine: env.engine, client, bootstraps: () => fetchCount };
+    return { engine: env.engine, client, idb, bootstrapUrls, bootstraps: () => fetchCount };
   }
 
   it("persists data and the outbox, loads offline-first and resumes with catch-up", async () => {
@@ -104,6 +105,27 @@ describePg("IndexedDB persistence and multi-tab", () => {
     const second = client(ids.bob, { schema: changed });
     await second.ready().catch(() => {});
     expect(bootstraps()).toBe(2);
+  });
+
+  it("refetches only models whose stored shape changed", async () => {
+    const { client, idb, bootstrapUrls } = await boot();
+    const first = client(ids.bob);
+    await first.ready();
+    await first.close();
+    // Pretend the stored `user` rows were written by an app version with another shape of `user`.
+    const database = await indexedDbStorage({ name: `clientdb:offline:${ids.bob}`, schema: issuesSchema, indexedDB: idb }).database();
+    const tx = database.transaction("meta", "readwrite");
+    const store = tx.objectStore("meta");
+    const meta = await new Promise<{ modelHashes: Record<string, string> }>((resolve) => (store.get("meta").onsuccess = (e) => resolve((e.target as IDBRequest).result)));
+    store.put({ ...meta, modelHashes: { ...meta.modelHashes, user: "older" } }, "meta");
+    await new Promise((resolve) => (tx.oncomplete = resolve));
+    database.close();
+
+    const second = client(ids.bob);
+    await second.ready();
+    expect(bootstrapUrls.slice(1)).toEqual([expect.stringContaining("models=user")]);
+    expect(second.db.user.get(ids.bob)?.name).toBe("Bob");
+    expect(second.db.issue.get(ids.i1)?.title).toBe("First");
   });
 
   it("shares one connection between tabs and hands over leadership", async () => {

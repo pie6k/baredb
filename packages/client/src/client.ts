@@ -1,9 +1,24 @@
-import { generateId, resolveDefault, type AnySchema, type ModelMeta, type ModelNames } from "@clientdb/schema";
-import { LiveCollection, type CollectionHost } from "./collection";
+import {
+  completeRow,
+  Replica,
+  toRowObject,
+  type ChangeSet,
+  type Env,
+  type Op,
+  type PersistDelta,
+  type PersistRow,
+  type RowData,
+  type RowState,
+  type SyncPacket,
+  type TxRejection,
+  type WireRow,
+  type WireTx,
+} from "@clientdb/core";
+import { generateId, type AnySchema, type ModelNames } from "@clientdb/schema";
 import { EntityBase, instantiate, Model, type EntityHost } from "./entity";
-import type { Op, RowData, SyncPacket, Transport, TxRejection, WireTx } from "./protocol";
-import { signals, type Reactivity } from "./reactivity";
-import { ModelStore, type LocalOp, type PendingTx, Rec } from "./store";
+import { Query, specKey, type QueryHost, type QuerySpec } from "./query";
+import { signals, type ReactiveAtom, type Reactivity } from "./reactivity";
+import type { Transport } from "./protocol";
 import type { Collection, CollectionStatus, DeleteResult, ModelAccessors, ModelsOption, TxHandle, UndoResult } from "./types";
 
 export interface ClientOptions<S extends AnySchema, M extends ModelsOption<S>> {
@@ -20,44 +35,13 @@ export interface ClientOptions<S extends AnySchema, M extends ModelsOption<S>> {
   readonly onTxError?: (rejection: TxRejection) => void;
   /** Fetches rows for partial models (`model`, index field, key). Wired to `/partial` by the sync client. */
   readonly loader?: (model: string, field: string | null, key: unknown) => Promise<void>;
+  /** Clock and id source (tests). */
+  readonly env?: Env;
 }
 
-const RESERVED = new Set(["tx", "undo", "redo", "undoGroup", "canUndo", "canRedo", "receive", "ingest", "schema", "reactivity", "viewerId", "pending", "call", "markCovered", "clientId", "groups", "flush"]);
+const RESERVED = new Set(["tx", "undo", "redo", "undoGroup", "canUndo", "canRedo", "receive", "ingest", "schema", "reactivity", "viewerId", "pendingCount", "call", "markCovered", "clientId", "groups", "flush", "lastSyncId", "view", "replica"]);
 
-/** A server-confirmed row state, emitted for persistence. `row: null` means the row is gone locally. */
-export interface ServerChange {
-  readonly model: string;
-  readonly id: string;
-  readonly row: readonly unknown[] | null;
-  readonly rev: number;
-  readonly groups: readonly string[] | null;
-}
-
-/* ------------------------------------------------------------------------------------------------
- * Undo bookkeeping
- * ---------------------------------------------------------------------------------------------- */
-
-type UndoPart =
-  | { readonly kind: "update"; readonly model: string; readonly id: string; readonly before: RowData; readonly after: RowData }
-  | { readonly kind: "create"; readonly model: string; readonly id: string }
-  | {
-      readonly kind: "delete";
-      readonly rows: readonly { readonly model: string; readonly data: RowData }[];
-      readonly nulled: readonly { readonly model: string; readonly id: string; readonly field: string; readonly value: unknown }[];
-    }
-  | { readonly kind: "archive"; readonly model: string; readonly id: string }
-  | { readonly kind: "unarchive"; readonly model: string; readonly id: string; readonly archivedAt: number; readonly archivedBy: string | null };
-
-interface UndoEntry {
-  readonly txIds: Set<string>;
-  readonly parts: UndoPart[];
-}
-
-type UndoMode = "normal" | "undo" | "redo";
-
-/* ------------------------------------------------------------------------------------------------
- * Transaction handles
- * ---------------------------------------------------------------------------------------------- */
+const defaultEnv: Env = { now: () => Date.now(), newId: () => generateId() };
 
 class Handle implements TxHandle {
   status: TxHandle["status"] = "pending";
@@ -76,6 +60,18 @@ class Handle implements TxHandle {
     });
     this.confirmed.catch(() => {});
   }
+
+  settle(rejection: TxRejection | null) {
+    this.resolveSent();
+    if (rejection) {
+      this.status = "rejected";
+      this.rejection = rejection;
+      this.rejectConfirmed(new TxError(rejection));
+    } else {
+      this.status = "confirmed";
+      this.resolveConfirmed();
+    }
+  }
 }
 
 export class TxError extends Error {
@@ -84,761 +80,493 @@ export class TxError extends Error {
   }
 }
 
-interface MutablePendingTx extends PendingTx {
-  ops: Op[];
-  localOps: LocalOp[];
-  byRec: Map<Rec, LocalOp[]>;
-  ready: boolean;
-  handle: Handle;
-  undoParts: UndoPart[];
-  mode: UndoMode;
+/** Per-row view state, kept in `RowState.slot`. */
+interface Slot {
+  entity?: object;
+  /** Field atoms, then `archived`, then `dirty`. */
+  atoms?: (ReactiveAtom | undefined)[];
 }
 
-/* ------------------------------------------------------------------------------------------------
- * Engine
- * ---------------------------------------------------------------------------------------------- */
+interface ModelQueries {
+  readonly all: Set<Query<object>>;
+  /** field → key → queries sourced from that bucket. */
+  readonly buckets: Map<number, Map<unknown, Set<Query<object>>>>;
+}
 
-export class ClientCore implements EntityHost, CollectionHost {
+/**
+ * The reactive view over a `Replica`: entities, live queries, transaction handles and atoms, all
+ * driven by the change sets the replica returns.
+ */
+export class ClientView implements EntityHost, QueryHost {
+  readonly replica: Replica;
   readonly reactivity: Reactivity;
-  readonly stores: Record<string, ModelStore> = {};
-  readonly clientId: string;
   readonly viewerId: string | null;
-  readonly groups = new Set<string>();
-  /** Last applied sync id (from the server); used to resume after reconnecting. */
-  lastSyncId: string | null = null;
+  private readonly env: Env;
   private readonly classes: Record<string, new () => object> = {};
-  private readonly pending: MutablePendingTx[] = [];
-  private currentTx: MutablePendingTx | null = null;
-  private readonly undoStack: UndoEntry[] = [];
-  private readonly redoStack: UndoEntry[] = [];
-  private undoGroupEntry: UndoEntry | null = null;
-  private undoMode: UndoMode = "normal";
-  private readonly tombstones = new Map<string, number>();
-  private readonly coverage = new Set<string>();
+  private readonly membership = new Map<string, ReactiveAtom>();
+  private readonly queries = new Map<string, ModelQueries>();
+  private readonly interned = new Map<string, Query<object>>();
+  private sweepScheduled = false;
+  private readonly coverageAtoms = new Map<string, ReactiveAtom>();
   private readonly loading = new Map<string, Promise<void>>();
-  private readonly coverageAtoms = new Map<string, import("./reactivity").ReactiveAtom>();
-  private readonly allCollections = new Map<string, LiveCollection<object>>();
-  private readonly archivedCollections = new Map<string, LiveCollection<object>>();
-  private readonly inverseCollections = new Map<string, LiveCollection<object>>();
+  private readonly handles = new Map<string, Handle>();
+  private readonly sent = new Set<string>();
   private flushScheduled = false;
-  private autoSaveScheduled = new Set<Rec>();
-  private readonly dirtyRecs = new Set<Rec>();
-  private readonly serverChanged = new Set<Rec>();
-  private readonly serverListeners = new Set<(changes: ServerChange[], meta: { lastSyncId: string | null; groups: string[] }) => void>();
+  private readonly autoSaveRows = new Set<RowState>();
+  private openHandle: Handle | null = null;
+  private readonly persistListeners = new Set<(delta: PersistDelta) => void>();
   private readonly outboxListeners = new Set<() => void>();
+  private undoAtom: ReactiveAtom | undefined;
 
   constructor(
     readonly schema: AnySchema,
     private readonly options: ClientOptions<AnySchema, ModelsOption<AnySchema>>,
   ) {
     this.reactivity = options.reactivity ?? signals;
-    this.clientId = options.clientId ?? generateId();
     this.viewerId = options.viewerId ?? null;
+    this.env = options.env ?? defaultEnv;
+    this.replica = new Replica(schema, { clientId: options.clientId ?? generateId(), ...(options.undoLimit ? { undoLimit: options.undoLimit } : {}) });
     for (const meta of Object.values(schema.meta)) {
       if (RESERVED.has(meta.name)) throw new Error(`Model name "${meta.name}" is reserved by the client API`);
-      this.stores[meta.name] = new ModelStore(meta, this.reactivity);
       const base = Model(schema, meta.name);
       const custom = (options.models as Record<string, new () => object> | undefined)?.[meta.name];
-      if (custom && !(custom.prototype instanceof base)) {
-        throw new Error(`Custom class for "${meta.name}" must extend Model(schema, "${meta.name}")`);
-      }
+      if (custom && !(custom.prototype instanceof base)) throw new Error(`Custom class for "${meta.name}" must extend Model(schema, "${meta.name}")`);
       this.classes[meta.name] = custom ?? base;
     }
   }
 
-  private store(model: string): ModelStore {
-    const store = this.stores[model];
-    if (!store) throw new Error(`Unknown model "${model}"`);
-    return store;
-  }
-
-  private assertWritable() {
-    if (this.options.readOnly) throw new Error("This client is read-only (anonymous session)");
+  get clientId() {
+    return this.replica.clientId;
   }
 
   /* --------------------------------------------------------------------------------------------
-   * Row <-> object conversion
+   * Change sets → atoms, queries, handles, listeners
    * ------------------------------------------------------------------------------------------ */
 
-  toArray(meta: ModelMeta, data: RowData, fillDefaults: boolean): unknown[] {
-    const out = new Array<unknown>(meta.fieldNames.length);
-    if (fillDefaults) {
-      const now = Date.now();
-      for (const field of meta.updatedAtFields) if (data[field] === undefined) data = { ...data, [field]: now };
-    }
-    for (let i = 0; i < meta.fieldNames.length; i++) {
-      const name = meta.fieldNames[i]!;
-      if (name in data && data[name] !== undefined) {
-        out[i] = data[name];
-        continue;
-      }
-      const config = meta.fields[name]!;
-      if (!fillDefaults) throw new Error(`Missing field "${name}" for ${meta.name}`);
-      if (name === "id") out[i] = meta.idFrom ? meta.idFrom.map((f) => String(data[f])).join("|") : generateId();
-      else if (config.hasDefault) out[i] = resolveDefault(config);
-      else if (config.nullable) out[i] = null;
-      else throw new Error(`Missing required field "${name}" when creating ${meta.name}`);
-    }
-    return out;
+  /** Applies whatever the replica changed since the last call. */
+  flushChanges() {
+    const changes = this.replica.take();
+    if (
+      changes.rows.length === 0 &&
+      changes.resets.length === 0 &&
+      changes.settled.length === 0 &&
+      changes.drafts.length === 0 &&
+      changes.coverage.length === 0 &&
+      changes.reload.length === 0 &&
+      !changes.persist
+    )
+      return;
+    this.reactivity.batch(() => this.apply(changes));
   }
 
-  toObject(meta: ModelMeta, data: readonly unknown[]): RowData {
-    const out: RowData = {};
-    for (let i = 0; i < meta.fieldNames.length; i++) out[meta.fieldNames[i]!] = data[i];
-    return out;
+  private apply(changes: ChangeSet) {
+    const perQuery = new Map<Query<object>, { row: RowState; prevData: readonly unknown[] }[]>();
+    const membership = new Set<string>(changes.resets);
+    for (const change of changes.rows) {
+      const { row } = change;
+      const slot = row.slot as Slot | undefined;
+      const atoms = slot?.atoms;
+      const width = row.table.meta.fieldNames.length;
+      if (atoms) {
+        for (let i = 0; i < width; i++) if (!Object.is(change.prevData[i], row.data[i])) atoms[i]?.changed();
+        if (change.prevArchived !== row.archived) atoms[width]?.changed();
+      }
+      if (change.prevVisible !== row.visible) membership.add(row.model);
+      const queries = this.queries.get(row.model);
+      if (!queries) continue;
+      const add = (q: Query<object>) => {
+        let list = perQuery.get(q);
+        if (!list) perQuery.set(q, (list = []));
+        list.push({ row, prevData: change.prevData });
+      };
+      for (const q of queries.all) add(q);
+      for (const [field, byKey] of queries.buckets) {
+        const before = byKey.get(change.prevData[field]);
+        if (before) for (const q of before) add(q);
+        if (!Object.is(change.prevData[field], row.data[field])) {
+          const after = byKey.get(row.data[field]);
+          if (after) for (const q of after) add(q);
+        }
+      }
+    }
+    for (const model of changes.resets) {
+      const queries = this.queries.get(model);
+      if (!queries) continue;
+      for (const q of queries.all) perQuery.delete(q), q.reset();
+      for (const byKey of queries.buckets.values()) for (const set of byKey.values()) for (const q of set) perQuery.delete(q), q.reset();
+    }
+    for (const [q, list] of perQuery) {
+      // Coalesced change sets: with several changes to a sorted query, neighbours may already hold new
+      // sort keys, so positions found by binary search would be unreliable. Rebuild instead.
+      if (list.length > 1 && q.spec.sort.length) q.reset();
+      else for (const { row, prevData } of list) q.onRow(row, prevData);
+    }
+    for (const model of membership) this.membership.get(model)?.changed();
+    for (const row of changes.drafts) {
+      const atoms = (row.slot as Slot | undefined)?.atoms;
+      atoms?.[row.table.meta.fieldNames.length + 1]?.changed();
+    }
+    for (const key of changes.coverage) this.coverageAtoms.get(key)?.changed();
+    for (const { txId, rejection } of changes.settled) {
+      const handle = this.handles.get(txId);
+      this.handles.delete(txId);
+      this.sent.delete(txId);
+      handle?.settle(rejection);
+      if (rejection) this.options.onTxError?.(rejection);
+    }
+    if (changes.settled.length) this.undoAtom?.changed();
+    for (const model of changes.reload) void this.reloadModel(model);
+    if (changes.persist) for (const listener of this.persistListeners) listener(changes.persist);
+    if (changes.settled.length) this.emitOutbox();
+  }
+
+  private atomFor(row: RowState, index: number, label: string): ReactiveAtom {
+    const slot = (row.slot ??= {}) as Slot;
+    const atoms = (slot.atoms ??= []);
+    return (atoms[index] ??= this.reactivity.atom(`${row.model}#${row.id}.${label}`));
+  }
+
+  private reportMembership(model: string) {
+    if (!this.reactivity.isTracking()) return;
+    let atom = this.membership.get(model);
+    if (!atom) this.membership.set(model, (atom = this.reactivity.atom(`${model}.members`)));
+    atom.report();
   }
 
   /* --------------------------------------------------------------------------------------------
    * Entity host
    * ------------------------------------------------------------------------------------------ */
 
-  entityFor(rec: Rec): object {
-    return (rec.entity ??= instantiate(this.classes[rec.store.name]!, this, rec));
+  entityFor(row: RowState): object {
+    const slot = (row.slot ??= {}) as Slot;
+    return (slot.entity ??= instantiate(this.classes[row.model]!, this, row));
   }
 
-  readField(rec: Rec, field: number): unknown {
-    rec.store.reportField(rec, field);
-    return rec.data[field];
+  readField(row: RowState, field: number): unknown {
+    if (this.reactivity.isTracking()) this.atomFor(row, field, row.table.meta.fieldNames[field]!).report();
+    return row.data[field];
   }
 
   getEntity(model: string, id: string): object | undefined {
-    const store = this.store(model);
-    const rec = store.recs.get(id);
-    if (!rec) {
-      store.reportMembership();
+    const table = this.replica.tables[model];
+    if (!table) throw new Error(`Unknown model "${model}"`);
+    const row = table.rows.get(id);
+    if (!row?.visible) {
+      this.reportMembership(model);
       return undefined;
     }
-    if (!rec.visible) {
-      store.reportMembership();
-      return undefined;
-    }
-    return this.entityFor(rec);
+    return this.entityFor(row);
   }
 
-  writeField(rec: Rec, field: number, value: unknown) {
-    this.setFields(rec, { [rec.store.meta.fieldNames[field]!]: value });
+  isDeleted(row: RowState): boolean {
+    this.reportMembership(row.model);
+    return !row.visible || row.table.rows.get(row.id) !== row;
   }
 
-  setFields(rec: Rec, data: Record<string, unknown>) {
-    this.assertWritable();
-    if (!rec.visible) throw new Error(`Cannot modify deleted ${rec.store.name} ${rec.id}`);
-    const meta = rec.store.meta;
-    const draft = (rec.draft ??= new Map());
-    for (const [name, value] of Object.entries(data)) {
-      const field = meta.fieldIndex[name];
-      if (field === undefined) throw new Error(`Unknown field "${name}" on ${meta.name}`);
-      if (field === 0) throw new Error(`Cannot change the id of ${meta.name}`);
-      draft.set(field, value);
-    }
-    if (this.currentTx) this.currentTx.recs.add(rec);
-    this.reactivity.batch(() => this.recompute(rec));
-    if (!this.currentTx && this.options.autoSave === "microtask") this.scheduleAutoSave(rec);
+  isArchived(row: RowState): boolean {
+    if (this.reactivity.isTracking()) this.atomFor(row, row.table.meta.fieldNames.length, "archived").report();
+    return row.archived;
   }
 
-  private scheduleAutoSave(rec: Rec) {
-    if (this.autoSaveScheduled.size === 0) {
-      queueMicrotask(() => {
-        const recs = [...this.autoSaveScheduled];
-        this.autoSaveScheduled.clear();
-        for (const r of recs) this.save(r);
-      });
-    }
-    this.autoSaveScheduled.add(rec);
+  isDirty(row: RowState): boolean {
+    if (this.reactivity.isTracking()) this.atomFor(row, row.table.meta.fieldNames.length + 1, "dirty").report();
+    return row.draft !== undefined;
   }
 
-  isDirty(rec: Rec): boolean {
-    this.dirtyAtom(rec).report();
-    return rec.draft !== undefined;
+  dirtyFields(row: RowState): string[] {
+    this.isDirty(row);
+    return this.replica.draftFields(row);
   }
 
-  dirtyFields(rec: Rec): string[] {
-    this.dirtyAtom(rec).report();
-    return rec.draft ? [...rec.draft.keys()].map((i) => rec.store.meta.fieldNames[i]!) : [];
-  }
-
-  private readonly dirtyAtoms = new WeakMap<Rec, import("./reactivity").ReactiveAtom>();
-  private dirtyAtom(rec: Rec) {
-    let atom = this.dirtyAtoms.get(rec);
-    if (!atom) this.dirtyAtoms.set(rec, (atom = this.reactivity.atom(`${rec.store.name}#${rec.id}.isDirty`)));
-    return atom;
-  }
-
-  isArchived(rec: Rec): boolean {
-    return this.isEffectivelyArchived(rec, true);
-  }
-
-  isDeleted(rec: Rec): boolean {
-    rec.store.reportMembership();
-    return !rec.visible;
-  }
-
-  toJSON(rec: Rec): RowData {
-    return this.toObject(rec.store.meta, rec.data);
-  }
-
-  isEffectivelyArchived(rec: Rec, report: boolean): boolean {
-    let current: Rec | undefined = rec;
-    for (let depth = 0; current && depth < 32; depth++) {
-      const store: ModelStore = current.store;
-      if (store.archivedAtIndex >= 0) {
-        if (report) store.reportColumn(store.archivedAtIndex);
-        if (current.data[store.archivedAtIndex] != null) return true;
-      }
-      const owner = store.meta.owner;
-      if (!owner) return false;
-      const fk = store.meta.fieldIndex[owner.fk]!;
-      if (report) store.reportColumn(fk);
-      const parentStore = this.stores[owner.target]!;
-      if (report) parentStore.reportMembership();
-      current = parentStore.recs.get(current.data[fk] as string);
-    }
-    return false;
-  }
-
-  /* --------------------------------------------------------------------------------------------
-   * Collections and coverage
-   * ------------------------------------------------------------------------------------------ */
-
-  allCollection(model: string): LiveCollection<object> {
-    let collection = this.allCollections.get(model);
-    if (!collection) {
-      collection = new LiveCollection(this, this.store(model), { source: { kind: "all" }, filters: [], sort: null, limit: null, archived: "exclude" });
-      this.allCollections.set(model, collection);
-    }
-    return collection;
-  }
-
-  archivedCollection(model: string): LiveCollection<object> {
-    let collection = this.archivedCollections.get(model);
-    if (!collection) {
-      collection = new LiveCollection(this, this.store(model), { source: { kind: "all" }, filters: [], sort: null, limit: null, archived: "only" });
-      this.archivedCollections.set(model, collection);
-    }
-    return collection;
+  toJSON(row: RowState): RowData {
+    return toRowObject(row.table.meta, row.data);
   }
 
   inverseCollection(model: string, relation: string, id: string): Collection<object> {
-    const key = `${model}.${relation}.${id}`;
-    let collection = this.inverseCollections.get(key);
-    if (!collection) {
-      const inverse = this.store(model).meta.inverse[relation]!;
-      const source = this.store(inverse.source);
-      const field = source.meta.fieldIndex[inverse.fk]!;
-      collection = new LiveCollection(this, source, { source: { kind: "bucket", field, key: id }, filters: [], sort: null, limit: null, archived: "exclude" });
-      this.inverseCollections.set(key, collection);
+    const inverse = this.schema.meta[model]!.inverse[relation]!;
+    const source = this.replica.table(inverse.source);
+    return this.query({ model: inverse.source, bucket: { field: source.meta.fieldIndex[inverse.fk]!, key: id }, eq: [], in: [], range: [], sort: [], limit: null, archived: "exclude" });
+  }
+
+  /* --------------------------------------------------------------------------------------------
+   * Queries
+   * ------------------------------------------------------------------------------------------ */
+
+  allQuery(model: string, archived: QuerySpec["archived"] = "exclude"): Query<object> {
+    return this.query({ model, bucket: null, eq: [], in: [], range: [], sort: [], limit: null, archived });
+  }
+
+  /** Interned by spec while observed (or until the end of the current task), then released. */
+  query(spec: QuerySpec): Query<object> {
+    const key = specKey(spec);
+    let q = this.interned.get(key);
+    if (!q) {
+      q = new Query(this, this.replica.table(spec.model), spec, key);
+      this.interned.set(key, q);
+      this.scheduleSweep();
     }
-    return collection;
+    return q;
   }
 
-  private coverageKey(store: ModelStore, field: number | null, key: unknown) {
-    return field === null ? `${store.name}:*` : `${store.name}.${store.meta.fieldNames[field]}=${String(key)}`;
+  private scheduleSweep() {
+    if (this.sweepScheduled) return;
+    this.sweepScheduled = true;
+    setTimeout(() => {
+      this.sweepScheduled = false;
+      for (const [key, q] of this.interned) if (!q.isActive) this.interned.delete(key);
+    }, 0);
   }
 
-  private isPartialSource(store: ModelStore, field: number | null): boolean {
-    const load = store.meta.load;
-    if (typeof load === "object") return field !== null && load.partial.includes(store.meta.fieldNames[field]!);
-    return load === "lazy" || load === "onDemand";
-  }
-
-  coverageStatus(store: ModelStore, field: number | null, key: unknown): CollectionStatus {
-    if (!this.isPartialSource(store, field)) return "complete";
-    const coverageKey = this.coverageKey(store, field, key);
-    this.coverageAtom(coverageKey).report();
-    if (this.coverage.has(coverageKey)) return "complete";
-    return this.loading.has(coverageKey) ? "loading" : "partial";
-  }
-
-  private coverageAtom(key: string) {
-    let atom = this.coverageAtoms.get(key);
-    if (!atom) this.coverageAtoms.set(key, (atom = this.reactivity.atom(`coverage:${key}`)));
-    return atom;
-  }
-
-  /** Records that every row of `(model, field = key)` the viewer may see is present locally. */
-  markCovered(model: string, field: string | null, key: unknown) {
-    const store = this.store(model);
-    const coverageKey = this.coverageKey(store, field === null ? null : store.meta.fieldIndex[field]!, key);
-    this.coverage.add(coverageKey);
-    this.coverageAtoms.get(coverageKey)?.changed();
-  }
-
-  dropCoverage(predicate: (key: string) => boolean) {
-    for (const key of [...this.coverage]) {
-      if (!predicate(key)) continue;
-      this.coverage.delete(key);
-      this.coverageAtoms.get(key)?.changed();
+  activate(query: Query<object>) {
+    let queries = this.queries.get(query.spec.model);
+    if (!queries) this.queries.set(query.spec.model, (queries = { all: new Set(), buckets: new Map() }));
+    const bucket = query.spec.bucket;
+    if (!bucket) queries.all.add(query);
+    else {
+      let byKey = queries.buckets.get(bucket.field);
+      if (!byKey) queries.buckets.set(bucket.field, (byKey = new Map()));
+      let set = byKey.get(bucket.key);
+      if (!set) byKey.set(bucket.key, (set = new Set()));
+      set.add(query);
     }
+    this.interned.set(query.key, query);
   }
 
-  isCovered(model: string, field: string, key: unknown): boolean {
-    const store = this.store(model);
-    return this.coverage.has(this.coverageKey(store, store.meta.fieldIndex[field]!, key));
+  deactivate(query: Query<object>) {
+    const queries = this.queries.get(query.spec.model);
+    const bucket = query.spec.bucket;
+    if (queries && !bucket) queries.all.delete(query);
+    else if (queries && bucket) {
+      const byKey = queries.buckets.get(bucket.field);
+      const set = byKey?.get(bucket.key);
+      set?.delete(query);
+      if (set?.size === 0) byKey!.delete(bucket.key);
+    }
+    if (this.interned.get(query.key) === query) this.interned.delete(query.key);
   }
 
-  loadCoverage(store: ModelStore, field: number | null, key: unknown): Promise<void> {
-    if (!this.isPartialSource(store, field)) return Promise.resolve();
-    const coverageKey = this.coverageKey(store, field, key);
-    if (this.coverage.has(coverageKey)) return Promise.resolve();
-    const existing = this.loading.get(coverageKey);
+  coverageStatus(model: string, field: string | null, key: unknown): CollectionStatus {
+    const meta = this.schema.meta[model]!;
+    if (!this.replica.isPartialSource(meta, field)) return "complete";
+    const k = coverageKeyOf(model, field, key);
+    if (this.reactivity.isTracking()) {
+      let atom = this.coverageAtoms.get(k);
+      if (!atom) this.coverageAtoms.set(k, (atom = this.reactivity.atom(`coverage:${k}`)));
+      atom.report();
+    }
+    if (this.replica.isCovered(model, field, key)) return "complete";
+    return this.loading.has(k) ? "loading" : "partial";
+  }
+
+  loadCoverage(model: string, field: string | null, key: unknown): Promise<void> {
+    if (this.replica.isCovered(model, field, key)) return Promise.resolve();
+    const k = coverageKeyOf(model, field, key);
+    const existing = this.loading.get(k);
     if (existing) return existing;
     const loader = this.options.loader;
     if (!loader) return Promise.resolve();
-    const promise = loader(store.name, field === null ? null : store.meta.fieldNames[field]!, key)
-      .then(() => this.markCovered(store.name, field === null ? null : store.meta.fieldNames[field]!, key))
+    const promise = loader(model, field, key)
+      .then(() => {
+        this.replica.markCovered(model, field, key);
+        this.flushChanges();
+      })
       .finally(() => {
-        this.loading.delete(coverageKey);
-        this.coverageAtoms.get(coverageKey)?.changed();
+        this.loading.delete(k);
+        this.coverageAtoms.get(k)?.changed();
       });
-    this.loading.set(coverageKey, promise);
-    this.coverageAtoms.get(coverageKey)?.changed();
+    this.loading.set(k, promise);
+    this.coverageAtoms.get(k)?.changed();
     return promise;
   }
 
-  /* --------------------------------------------------------------------------------------------
-   * Visible state = server base + pending transactions (in order) + unsaved draft
-   * ------------------------------------------------------------------------------------------ */
-
-  private recompute(rec: Rec) {
-    const store = rec.store;
-    const hadDraft = rec.draft !== undefined;
-    if (!rec.hasOverlay) {
-      if (rec.base === null) {
-        store.dropRec(rec);
-      } else {
-        store.setVisible(rec, rec.base, true);
-      }
-      return;
-    }
-    let exists = rec.base !== null;
-    let data = (rec.base ?? rec.data).slice();
-    if (rec.pending) {
-      for (const tx of rec.pending) {
-        const ops = (tx as MutablePendingTx).byRec.get(rec);
-        if (!ops) continue;
-        for (const op of ops) {
-          if (op.kind === "create") {
-            exists = true;
-            data = op.data.slice();
-          } else if (op.kind === "delete") {
-            exists = false;
-          } else if (exists) {
-            for (const [field, value] of op.fields) data[field] = value;
-          }
-        }
-      }
-    }
-    if (rec.draft) {
-      if (exists) for (const [field, value] of rec.draft) data[field] = value;
-      else rec.draft = undefined;
-    }
-    store.setVisible(rec, data, exists);
-    if (hadDraft || rec.draft) this.dirtyAtoms.get(rec)?.changed();
+  markCovered(model: string, field: string | null, key: unknown) {
+    this.replica.markCovered(model, field, key);
+    this.flushChanges();
   }
 
   /* --------------------------------------------------------------------------------------------
-   * Transactions
+   * Writes
    * ------------------------------------------------------------------------------------------ */
 
-  private newTx(mode: UndoMode): MutablePendingTx {
-    const id = generateId();
-    return { clientTxId: id, ops: [], localOps: [], byRec: new Map(), recs: new Set(), sent: false, ready: false, handle: new Handle(id), undoParts: [], mode };
+  private assertWritable() {
+    if (this.options.readOnly) throw new Error("This client is read-only (anonymous session)");
   }
 
-  private addLocalOp(tx: MutablePendingTx, op: LocalOp) {
-    tx.localOps.push(op);
-    let list = tx.byRec.get(op.rec);
-    if (!list) {
-      tx.byRec.set(op.rec, (list = []));
-      tx.recs.add(op.rec);
-      if (!op.rec.pending?.includes(tx)) (op.rec.pending ??= []).push(tx);
-    }
-    list.push(op);
-  }
-
-  /** Runs `fn` collecting ops into one transaction that is applied immediately and sent atomically. */
+  /** Runs `fn` as one transaction: applied immediately, sent atomically, undone as one step. */
   tx<T>(fn: () => T): { result: T; handle: TxHandle } {
     this.assertWritable();
-    if (this.currentTx) return { result: fn(), handle: this.currentTx.handle };
-    const tx = this.newTx(this.undoMode);
-    this.pending.push(tx);
-    this.currentTx = tx;
+    if (this.openHandle) return { result: fn(), handle: this.openHandle };
+    const id = this.env.newId();
+    const handle = new Handle(id);
+    this.replica.begin(id);
+    this.openHandle = handle;
     let result: T;
     try {
       result = this.reactivity.batch(fn);
     } catch (error) {
-      this.currentTx = null;
-      this.reactivity.batch(() => this.discardTx(tx, true));
+      this.openHandle = null;
+      this.replica.abort();
+      this.flushChanges();
       throw error;
     }
-    this.currentTx = null;
-    this.reactivity.batch(() => this.finalizeTx(tx));
-    return { result: result!, handle: tx.handle };
+    this.openHandle = null;
+    let sealed;
+    try {
+      sealed = this.replica.seal();
+    } finally {
+      this.flushChanges();
+    }
+    this.afterSeal(handle, sealed !== null);
+    return { result: result!, handle };
   }
 
-  private discardTx(tx: MutablePendingTx, revertDrafts: boolean) {
-    const index = this.pending.indexOf(tx);
-    if (index >= 0) this.pending.splice(index, 1);
-    for (const rec of tx.recs) {
-      if (rec.pending) {
-        rec.pending = rec.pending.filter((p) => p !== tx);
-        if (rec.pending.length === 0) rec.pending = undefined;
-      }
-      if (revertDrafts) rec.draft = undefined;
-      this.recompute(rec);
-    }
-  }
-
-  private finalizeTx(tx: MutablePendingTx) {
-    for (const rec of [...tx.recs]) {
-      if (rec.draft && rec.visible) this.draftToOps(tx, rec);
-    }
-    if (tx.ops.length === 0) {
-      this.discardTx(tx, false);
-      tx.handle.status = "confirmed";
-      tx.handle.resolveSent();
-      tx.handle.resolveConfirmed();
+  private afterSeal(handle: Handle, sealed: boolean) {
+    this.undoAtom?.changed();
+    if (!sealed) {
+      handle.settle(null);
       return;
     }
-    tx.ready = true;
-    for (const rec of tx.recs) this.recompute(rec);
-    this.recordUndo(tx);
+    this.handles.set(handle.id, handle);
     this.scheduleFlush();
     this.emitOutbox();
   }
 
-  private draftToOps(tx: MutablePendingTx, rec: Rec) {
-    const draft = rec.draft!;
-    rec.draft = undefined;
-    const meta = rec.store.meta;
-    // Value before the draft = replay without the draft.
-    const beforeData = this.replayWithout(rec);
-    const data: RowData = {};
-    const before: RowData = {};
-    const after: RowData = {};
-    const fields = new Map<number, unknown>();
-    for (const [field, value] of draft) {
-      if (Object.is(beforeData[field], value)) continue;
-      const name = meta.fieldNames[field]!;
-      data[name] = value;
-      before[name] = beforeData[field];
-      after[name] = value;
-      fields.set(field, value);
-    }
-    this.dirtyAtoms.get(rec)?.changed();
-    if (fields.size === 0) return;
-    tx.ops.push({ op: "update", model: meta.name, id: rec.id, data });
-    this.addLocalOp(tx, { kind: "set", rec, fields });
-    tx.undoParts.push({ kind: "update", model: meta.name, id: rec.id, before, after });
-  }
-
-  private replayWithout(rec: Rec): unknown[] {
-    const draft = rec.draft;
-    rec.draft = undefined;
-    let data = (rec.base ?? rec.data).slice();
-    if (rec.pending) {
-      for (const tx of rec.pending) {
-        for (const op of (tx as MutablePendingTx).byRec.get(rec) ?? []) {
-          if (op.kind === "create") data = op.data.slice();
-          else if (op.kind === "set") for (const [f, v] of op.fields) data[f] = v;
-        }
-      }
-    }
-    rec.draft = draft;
-    return data;
-  }
-
-  /** Commits ops: inside `db.tx` they join the open transaction, otherwise they form their own. */
-  private commit(build: (tx: MutablePendingTx) => void): TxHandle {
-    this.assertWritable();
-    if (this.currentTx) {
-      build(this.currentTx);
-      for (const rec of this.currentTx.recs) this.recompute(rec);
-      return this.currentTx.handle;
-    }
-    return this.tx(() => build(this.currentTx!)).handle;
-  }
-
-  save(rec: Rec): TxHandle | null {
-    if (!rec.draft) return null;
-    if (this.currentTx) {
-      this.currentTx.recs.add(rec);
-      return this.currentTx.handle;
-    }
-    return this.tx(() => {
-      this.currentTx!.recs.add(rec);
-    }).handle;
-  }
-
-  revert(rec: Rec) {
-    if (!rec.draft) return;
-    rec.draft = undefined;
-    this.reactivity.batch(() => {
-      this.recompute(rec);
-      this.dirtyAtoms.get(rec)?.changed();
+  /** Applies an op to the open transaction (opening one when needed). */
+  private applyOp(op: Op): { handle: TxHandle; unloaded: number } {
+    let unloaded = 0;
+    const { handle } = this.tx(() => {
+      unloaded = this.replica.apply(op).unloaded;
+      this.flushChanges();
     });
+    return { handle, unloaded };
   }
 
-  update(rec: Rec, data: Record<string, unknown>): TxHandle {
-    return this.tx(() => {
-      this.setFields(rec, data);
-    }).handle;
+  writeField(row: RowState, field: number, value: unknown) {
+    this.setFields(row, { [row.table.meta.fieldNames[field]!]: value });
+  }
+
+  setFields(row: RowState, data: Record<string, unknown>) {
+    this.assertWritable();
+    if (!row.visible) throw new Error(`Cannot modify deleted ${row.model} ${row.id}`);
+    this.replica.setDraft(row.model, row.id, data);
+    this.flushChanges();
+    if (!this.openHandle && this.options.autoSave === "microtask") this.scheduleAutoSave(row);
+  }
+
+  private scheduleAutoSave(row: RowState) {
+    if (this.autoSaveRows.size === 0) {
+      queueMicrotask(() => {
+        const rows = [...this.autoSaveRows];
+        this.autoSaveRows.clear();
+        for (const r of rows) this.save(r);
+      });
+    }
+    this.autoSaveRows.add(row);
+  }
+
+  save(row: RowState): TxHandle | null {
+    if (!row.draft) return null;
+    return this.tx(() => this.replica.includeDraft(row.model, row.id)).handle;
+  }
+
+  revert(row: RowState) {
+    this.replica.revertDraft(row.model, row.id);
+    this.flushChanges();
+  }
+
+  update(row: RowState, data: Record<string, unknown>): TxHandle {
+    return this.tx(() => this.setFields(row, data)).handle;
   }
 
   create(model: string, input: RowData): object {
     this.assertWritable();
-    const store = this.store(model);
-    const data = this.toArray(store.meta, input, true);
-    const id = data[0] as string;
-    if (store.recs.get(id)?.visible) throw new Error(`${model} ${id} already exists`);
-    let rec = store.recs.get(id);
-    this.commit((tx) => {
-      rec ??= store.createRec(id, data, null, 0, false);
-      tx.ops.push({ op: "create", model, id, data: this.toObject(store.meta, data) });
-      this.addLocalOp(tx, { kind: "create", rec, data });
-      tx.undoParts.push({ kind: "create", model, id });
-    });
-    return this.entityFor(rec!);
+    const meta = this.schema.meta[model];
+    if (!meta) throw new Error(`Unknown model "${model}"`);
+    const data = completeRow(meta, input, this.env);
+    this.applyOp({ op: "create", model, id: data.id as string, data });
+    return this.entityFor(this.replica.table(model).rows.get(data.id as string)!);
   }
 
-  archive(rec: Rec): TxHandle {
-    const store = rec.store;
-    if (!store.meta.archivable) throw new Error(`${store.name} is not archivable`);
-    const at = Date.now();
-    return this.commit((tx) => {
-      tx.ops.push({ op: "archive", model: store.name, id: rec.id, archivedAt: at, archivedBy: this.viewerId });
-      this.addLocalOp(tx, { kind: "set", rec, fields: new Map<number, unknown>([[store.archivedAtIndex, at], [store.meta.fieldIndex.archivedBy!, this.viewerId]]) });
-      tx.undoParts.push({ kind: "archive", model: store.name, id: rec.id });
-    });
+  archive(row: RowState): TxHandle {
+    return this.applyOp({ op: "archive", model: row.model, id: row.id, archivedAt: this.env.now(), archivedBy: this.viewerId }).handle;
   }
 
-  unarchive(rec: Rec): TxHandle {
-    const store = rec.store;
-    if (!store.meta.archivable) throw new Error(`${store.name} is not archivable`);
-    const previousAt = rec.data[store.archivedAtIndex] as number;
-    const previousBy = rec.data[store.meta.fieldIndex.archivedBy!] as string | null;
-    return this.commit((tx) => {
-      tx.ops.push({ op: "unarchive", model: store.name, id: rec.id });
-      this.addLocalOp(tx, { kind: "set", rec, fields: new Map([[store.archivedAtIndex, null], [store.meta.fieldIndex.archivedBy!, null]]) });
-      tx.undoParts.push({ kind: "unarchive", model: store.name, id: rec.id, archivedAt: previousAt, archivedBy: previousBy });
-    });
+  unarchive(row: RowState): TxHandle {
+    return this.applyOp({ op: "unarchive", model: row.model, id: row.id }).handle;
   }
 
-  /** Visible rows referencing `rec` through relation edges into its model. */
-  private referencing(rec: Rec): { rel: { model: string; fk: string; owned: boolean; onDelete: string; nullable: boolean }; rec: Rec }[] {
-    const out: { rel: { model: string; fk: string; owned: boolean; onDelete: string; nullable: boolean }; rec: Rec }[] = [];
-    for (const store of Object.values(this.stores)) {
-      for (const relation of Object.values(store.meta.forward)) {
-        if (relation.target !== rec.store.name) continue;
-        const field = store.meta.fieldIndex[relation.fk]!;
-        const bucket = store.ensureIndex(field).buckets.get(rec.id);
-        if (!bucket) continue;
-        for (const child of bucket) {
-          if (child.visible) out.push({ rel: { model: store.name, fk: relation.fk, owned: relation.owned, onDelete: relation.onDelete, nullable: relation.nullable }, rec: child });
-        }
-      }
-    }
-    return out;
-  }
-
-  delete(rec: Rec): DeleteResult {
+  delete(row: RowState): DeleteResult {
     this.assertWritable();
-    if (!rec.visible) throw new Error(`${rec.store.name} ${rec.id} is already deleted`);
-    const deleted: Rec[] = [];
-    const nulled: { rec: Rec; field: number; value: unknown }[] = [];
-    let unloadedDescendants = 0;
-    const visit = (target: Rec) => {
-      deleted.push(target);
-      for (const child of target.store.meta.ownedChildren) {
-        const childStore = this.store(child.source);
-        if (this.isPartialSource(childStore, childStore.meta.fieldIndex[child.fk]!) && !this.isCovered(child.source, child.fk, target.id)) {
-          unloadedDescendants++;
-        }
-      }
-      for (const { rel, rec: ref } of this.referencing(target)) {
-        if (deleted.includes(ref)) continue;
-        if (rel.owned || rel.onDelete === "cascade") visit(ref);
-        else if (rel.onDelete === "setNull") nulled.push({ rec: ref, field: ref.store.meta.fieldIndex[rel.fk]!, value: target.id });
-        else throw new Error(`Cannot delete ${target.store.name} ${target.id}: referenced by ${rel.model}.${rel.fk} (onDelete: restrict)`);
-      }
-    };
-    visit(rec);
-
-    const handle = this.commit((tx) => {
-      tx.ops.push({ op: "delete", model: rec.store.name, id: rec.id });
-      for (const target of deleted) {
-        target.draft = undefined;
-        this.addLocalOp(tx, { kind: "delete", rec: target });
-      }
-      for (const entry of nulled) this.addLocalOp(tx, { kind: "set", rec: entry.rec, fields: new Map([[entry.field, null]]) });
-      if (unloadedDescendants === 0) {
-        tx.undoParts.push({
-          kind: "delete",
-          rows: deleted.map((target) => ({ model: target.store.name, data: this.toObject(target.store.meta, this.replayWithout(target)) })),
-          nulled: nulled.map((n) => ({ model: n.rec.store.name, id: n.rec.id, field: n.rec.store.meta.fieldNames[n.field]!, value: n.value })),
-        });
-      }
-    });
-    return { handle, undoable: unloadedDescendants === 0, unloadedDescendants };
+    if (!row.visible) throw new Error(`${row.model} ${row.id} is already deleted`);
+    const { handle, unloaded } = this.applyOp({ op: "delete", model: row.model, id: row.id });
+    return { handle, undoable: unloaded === 0, unloadedDescendants: unloaded };
   }
 
-  /** Loads every partially loaded owned descendant of `rec`, so a hard delete of it can be undone. */
-  async loadSubtree(rec: Rec): Promise<void> {
-    for (const child of rec.store.meta.ownedChildren) {
-      const store = this.store(child.source);
-      const field = store.meta.fieldIndex[child.fk]!;
-      await this.loadCoverage(store, field, rec.id);
-      const bucket = store.ensureIndex(field).buckets.get(rec.id);
-      for (const childRec of [...(bucket ?? [])]) if (childRec.visible) await this.loadSubtree(childRec);
+  async loadSubtree(row: RowState): Promise<void> {
+    for (const child of row.table.meta.ownedChildren) {
+      await this.loadCoverage(child.source, child.fk, row.id);
+      const table = this.replica.table(child.source);
+      for (const c of [...table.bucket(table.meta.fieldIndex[child.fk]!, row.id)]) if (c.visible) await this.loadSubtree(c);
     }
   }
 
   call(name: string, args: unknown): TxHandle {
-    return this.commit((tx) => {
-      tx.ops.push({ op: "call", name, args });
-    });
+    return this.applyOp({ op: "call", name, args }).handle;
   }
 
   /* --------------------------------------------------------------------------------------------
    * Undo / redo
    * ------------------------------------------------------------------------------------------ */
 
-  private recordUndo(tx: MutablePendingTx) {
-    if (tx.undoParts.length === 0) return;
-    if (tx.mode === "normal" && this.undoGroupEntry) {
-      this.undoGroupEntry.txIds.add(tx.clientTxId);
-      this.undoGroupEntry.parts.push(...tx.undoParts);
-      return;
-    }
-    const entry: UndoEntry = { txIds: new Set([tx.clientTxId]), parts: [...tx.undoParts] };
-    if (tx.mode === "undo") this.redoStack.push(entry);
-    else {
-      this.undoStack.push(entry);
-      if (this.undoStack.length > (this.options.undoLimit ?? 100)) this.undoStack.shift();
-      if (tx.mode === "normal") this.redoStack.length = 0;
-    }
-  }
-
-  undoGroup<T>(fn: () => T): T {
-    if (this.undoGroupEntry) return fn();
-    const entry: UndoEntry = { txIds: new Set(), parts: [] };
-    this.undoGroupEntry = entry;
-    try {
-      return fn();
-    } finally {
-      this.undoGroupEntry = null;
-      if (entry.parts.length) {
-        this.undoStack.push(entry);
-        this.redoStack.length = 0;
-      }
-    }
+  private trackUndo() {
+    if (this.reactivity.isTracking()) (this.undoAtom ??= this.reactivity.atom("undo")).report();
   }
 
   get canUndo() {
-    return this.undoStack.length > 0;
+    this.trackUndo();
+    return this.replica.canUndo;
   }
+
   get canRedo() {
-    return this.redoStack.length > 0;
+    this.trackUndo();
+    return this.replica.canRedo;
   }
 
   undo(): UndoResult | null {
-    const entry = this.undoStack.pop();
-    return entry ? this.applyInverse(entry, "undo") : null;
+    return this.invert("undo");
   }
 
   redo(): UndoResult | null {
-    const entry = this.redoStack.pop();
-    return entry ? this.applyInverse(entry, "redo") : null;
+    return this.invert("redo");
   }
 
-  private applyInverse(entry: UndoEntry, mode: UndoMode): UndoResult {
-    const skipped: { model: string; id: string; field: string }[] = [];
-    const previousMode = this.undoMode;
-    this.undoMode = mode;
+  private invert(kind: "undo" | "redo"): UndoResult | null {
+    this.assertWritable();
+    const id = this.env.newId();
+    let result;
     try {
-      const { handle } = this.tx(() => {
-        for (const part of [...entry.parts].reverse()) this.invertPart(part, skipped);
-      });
-      return { handle, skipped };
+      result = kind === "undo" ? this.replica.undo(id) : this.replica.redo(id);
     } finally {
-      this.undoMode = previousMode;
+      this.flushChanges();
     }
+    if (!result) return null;
+    const handle = new Handle(id);
+    this.afterSeal(handle, result.tx !== null);
+    return { handle, skipped: result.skipped };
   }
 
-  private invertPart(part: UndoPart, skipped: { model: string; id: string; field: string }[]) {
-    switch (part.kind) {
-      case "update": {
-        const rec = this.store(part.model).recs.get(part.id);
-        if (!rec?.visible) {
-          skipped.push({ model: part.model, id: part.id, field: "*" });
-          return;
-        }
-        const restore: RowData = {};
-        for (const [field, value] of Object.entries(part.after)) {
-          const current = rec.data[rec.store.meta.fieldIndex[field]!];
-          if (Object.is(current, value)) restore[field] = part.before[field];
-          else skipped.push({ model: part.model, id: part.id, field });
-        }
-        if (Object.keys(restore).length) this.setFields(rec, restore);
-        return;
-      }
-      case "create": {
-        const rec = this.store(part.model).recs.get(part.id);
-        if (rec?.visible) this.delete(rec);
-        return;
-      }
-      case "delete":
-        this.restore(part.rows, part.nulled);
-        return;
-      case "archive": {
-        const rec = this.store(part.model).recs.get(part.id);
-        if (rec?.visible) this.unarchive(rec);
-        else skipped.push({ model: part.model, id: part.id, field: "archivedAt" });
-        return;
-      }
-      case "unarchive": {
-        const rec = this.store(part.model).recs.get(part.id);
-        if (!rec?.visible) return;
-        const store = rec.store;
-        this.commit((tx) => {
-          tx.ops.push({ op: "archive", model: store.name, id: rec.id, archivedAt: part.archivedAt, archivedBy: part.archivedBy });
-          this.addLocalOp(tx, { kind: "set", rec, fields: new Map<number, unknown>([[store.archivedAtIndex, part.archivedAt], [store.meta.fieldIndex.archivedBy!, part.archivedBy]]) });
-          tx.undoParts.push({ kind: "archive", model: store.name, id: rec.id });
-        });
-        return;
-      }
-    }
-  }
-
-  private restore(rows: readonly { model: string; data: RowData }[], nulled: readonly { model: string; id: string; field: string; value: unknown }[]) {
-    this.commit((tx) => {
-      tx.ops.push({ op: "restore", rows });
-      for (const row of rows) {
-        const store = this.store(row.model);
-        const data = this.toArray(store.meta, row.data, false);
-        const id = data[0] as string;
-        const rec = store.recs.get(id) ?? store.createRec(id, data, null, 0, false);
-        this.addLocalOp(tx, { kind: "create", rec, data });
-        tx.undoParts.push({ kind: "create", model: row.model, id });
-      }
-      for (const entry of nulled) {
-        const rec = this.store(entry.model).recs.get(entry.id);
-        if (!rec?.visible) continue;
-        const field = rec.store.meta.fieldIndex[entry.field]!;
-        if (rec.data[field] !== null) continue;
-        tx.ops.push({ op: "update", model: entry.model, id: entry.id, data: { [entry.field]: entry.value } });
-        this.addLocalOp(tx, { kind: "set", rec, fields: new Map([[field, entry.value]]) });
-      }
-    });
-  }
-
-  private dropUndoFor(txId: string) {
-    for (const stack of [this.undoStack, this.redoStack]) {
-      for (let i = stack.length - 1; i >= 0; i--) if (stack[i]!.txIds.has(txId)) stack.splice(i, 1);
+  undoGroup<T>(fn: () => T): T {
+    const opened = this.replica.beginUndoGroup();
+    try {
+      return fn();
+    } finally {
+      if (opened) this.replica.endUndoGroup();
+      this.undoAtom?.changed();
     }
   }
 
   /* --------------------------------------------------------------------------------------------
-   * Outbox
+   * Outbox and server input
    * ------------------------------------------------------------------------------------------ */
 
   private scheduleFlush() {
@@ -847,85 +575,71 @@ export class ClientCore implements EntityHost, CollectionHost {
     queueMicrotask(() => this.flush());
   }
 
+  /** Sends sealed transactions that weren't sent yet. */
   flush() {
     this.flushScheduled = false;
-    const batch: WireTx[] = [];
-    for (const tx of this.pending) {
-      if (!tx.ready || tx.sent) continue;
-      tx.sent = true;
-      tx.handle.status = "sent";
-      batch.push({ clientId: this.clientId, clientTxId: tx.clientTxId, ops: tx.ops });
-    }
+    const batch = this.replica.outbox().filter((tx) => !this.sent.has(tx.clientTxId));
     if (batch.length === 0) return;
+    for (const tx of batch) this.markSent(tx.clientTxId);
     this.options.transport?.send(batch);
-    for (const tx of this.pending) if (tx.sent) tx.handle.resolveSent();
   }
 
-  get pendingCount() {
-    return this.pending.length;
-  }
-
-  /* --------------------------------------------------------------------------------------------
-   * Incoming sync
-   * ------------------------------------------------------------------------------------------ */
-
-  /** Bulk ingest for bootstrap: rows as arrays in schema field order. */
-  ingest(model: string, rows: readonly unknown[][], rev = 1) {
-    this.reactivity.batch(() => this.store(model).ingest(rows, rev));
-  }
-
-  /** Bulk ingest of wire rows (`[...fields, rev, groups]`) from a streamed bootstrap or local storage. */
-  ingestWire(model: string, rows: readonly unknown[][], persist = true) {
-    const store = this.stores[model];
-    if (!store) return;
-    this.reactivity.batch(() => {
-      const { touched, applied } = store.ingestWire(rows);
-      for (const rec of touched) this.recompute(rec);
-      if (persist) for (const rec of applied) this.serverChanged.add(rec);
-    });
-    this.emitServerChanges();
-  }
-
-  /**
-   * Re-fetches every visible row of a model (after a server-side bulk change) and drops rows the server
-   * no longer returns. Rows stay visible while the reload is in flight.
-   */
-  async reloadModel(model: string): Promise<void> {
-    const store = this.stores[model];
-    const loader = this.options.loader;
-    if (!store || !loader) return;
-    const generation = ++store.generation;
-    await loader(model, null, undefined);
-    if (store.generation !== generation) return;
-    this.reactivity.batch(() => {
-      for (const rec of [...store.recs.values()]) {
-        if (!rec.base || rec.seen === generation) continue;
-        rec.base = null;
-        rec.rev = 0;
-        this.serverChanged.add(rec);
-        this.recompute(rec);
-      }
-    });
-    this.emitServerChanges();
-  }
-
-  /** Subscribes to server-confirmed row changes (for persistent storage). */
-  onServerChanges(listener: (changes: ServerChange[], meta: { lastSyncId: string | null; groups: string[] }) => void) {
-    this.serverListeners.add(listener);
-    return () => this.serverListeners.delete(listener);
-  }
-
-  /** Every server-confirmed row currently held (for a full storage dump). */
-  serverSnapshot(): ServerChange[] {
-    const out: ServerChange[] = [];
-    for (const store of Object.values(this.stores)) {
-      for (const rec of store.recs.values()) if (rec.base) out.push({ model: store.name, id: rec.id, row: rec.base, rev: rec.rev, groups: rec.groups });
+  private markSent(txId: string) {
+    this.sent.add(txId);
+    const handle = this.handles.get(txId);
+    if (handle && handle.status === "pending") {
+      handle.status = "sent";
+      handle.resolveSent();
     }
-    return out;
   }
 
-  /** Subscribes to outbox changes (transactions added, confirmed or rejected). */
-  onOutboxChange(listener: () => void) {
+  /** Transactions not yet confirmed (resent after a reconnect; the server dedupes). */
+  unconfirmed(): WireTx[] {
+    return this.replica.outbox();
+  }
+
+  /** Marks every pending transaction as sent (transports that send the whole outbox themselves). */
+  markAllSent() {
+    for (const tx of this.replica.outbox()) this.markSent(tx.clientTxId);
+  }
+
+  receive(packet: SyncPacket) {
+    this.replica.receive(packet);
+    this.flushChanges();
+  }
+
+  /** Wire rows (`[...fields, rev, groups]`) from a bootstrap or storage; persisted only while someone persists (storage). */
+  ingest(model: string, rows: readonly WireRow[], persist = this.persistListeners.size > 0) {
+    this.replica.ingest(model, rows, { persist });
+    this.flushChanges();
+  }
+
+  async reloadModel(model: string): Promise<void> {
+    const loader = this.options.loader;
+    if (!loader || !this.schema.meta[model]) return;
+    const generation = this.replica.startReload(model);
+    await loader(model, null, undefined);
+    this.replica.finishReload(model, generation);
+    this.flushChanges();
+  }
+
+  /** Restores persisted state (rows, groups, sync id, outbox) and resends the outbox. */
+  restore(state: Parameters<Replica["load"]>[0]) {
+    this.replica.load(state);
+    this.flushChanges();
+    for (const tx of this.replica.outbox()) this.handles.set(tx.clientTxId, new Handle(tx.clientTxId));
+    if (state.outbox.length) {
+      this.scheduleFlush();
+      this.emitOutbox();
+    }
+  }
+
+  onPersist(listener: (delta: PersistDelta) => void): () => void {
+    this.persistListeners.add(listener);
+    return () => this.persistListeners.delete(listener);
+  }
+
+  onOutboxChange(listener: () => void): () => void {
     this.outboxListeners.add(listener);
     return () => this.outboxListeners.delete(listener);
   }
@@ -934,193 +648,14 @@ export class ClientCore implements EntityHost, CollectionHost {
     for (const listener of this.outboxListeners) listener();
   }
 
-  private emitServerChanges() {
-    if (this.serverChanged.size === 0 && this.serverListeners.size === 0) return;
-    const changes: ServerChange[] = [];
-    for (const rec of this.serverChanged) changes.push({ model: rec.store.name, id: rec.id, row: rec.base, rev: rec.rev, groups: rec.groups });
-    this.serverChanged.clear();
-    if (this.serverListeners.size === 0) return;
-    const meta = { lastSyncId: this.lastSyncId, groups: [...this.groups] };
-    for (const listener of this.serverListeners) listener(changes, meta);
+  /** Every server-confirmed row (a full storage dump). */
+  snapshot(): PersistRow[] {
+    return this.replica.snapshot();
   }
+}
 
-  /** Re-applies persisted outbox transactions as pending local changes (after a reload). */
-  restoreOutbox(txs: readonly WireTx[]) {
-    this.reactivity.batch(() => {
-      for (const wire of txs) {
-        const tx = this.newTx("normal");
-        (tx as { clientTxId: string }).clientTxId = wire.clientTxId;
-        (tx.handle as { id: string }).id = wire.clientTxId;
-        this.pending.push(tx);
-        for (const op of wire.ops) {
-          tx.ops.push(op);
-          if (op.op === "create" || op.op === "restore") {
-            const rows = op.op === "create" ? [{ model: op.model, data: { ...op.data, id: op.id } }] : op.rows;
-            for (const row of rows) {
-              const store = this.store(row.model);
-              const data = this.toArray(store.meta, row.data, true);
-              const rec = store.recs.get(data[0] as string) ?? store.createRec(data[0] as string, data, null, 0, false);
-              this.addLocalOp(tx, { kind: "create", rec, data });
-            }
-          } else if (op.op === "update" || op.op === "archive" || op.op === "unarchive") {
-            const store = this.store(op.model);
-            const rec = store.recs.get(op.id);
-            if (!rec) continue;
-            const patch: RowData = op.op === "update" ? op.data : op.op === "archive" ? { archivedAt: op.archivedAt, archivedBy: op.archivedBy } : { archivedAt: null, archivedBy: null };
-            const fields = new Map<number, unknown>();
-            for (const [name, value] of Object.entries(patch)) fields.set(store.meta.fieldIndex[name]!, value);
-            this.addLocalOp(tx, { kind: "set", rec, fields });
-          } else if (op.op === "delete") {
-            const rec = this.store(op.model).recs.get(op.id);
-            if (rec) this.addLocalOp(tx, { kind: "delete", rec });
-          }
-        }
-        tx.ready = true;
-        for (const rec of tx.recs) this.recompute(rec);
-      }
-    });
-    this.scheduleFlush();
-  }
-
-  /** Transactions sent (or queued) but not yet confirmed; resent after a reconnect (the server dedupes). */
-  unconfirmed(): WireTx[] {
-    return this.pending.filter((tx) => tx.ready).map((tx) => ({ clientId: this.clientId, clientTxId: tx.clientTxId, ops: tx.ops }));
-  }
-
-  /** Marks every ready transaction as sent (used by transports that queue while offline). */
-  markAllSent() {
-    for (const tx of this.pending) {
-      if (!tx.ready || tx.sent) continue;
-      tx.sent = true;
-      tx.handle.status = "sent";
-      tx.handle.resolveSent();
-    }
-  }
-
-  receive(packet: SyncPacket) {
-    this.reactivity.batch(() => {
-      const touched = this.dirtyRecs;
-      touched.clear();
-      for (const action of packet.actions) {
-        if (action.type === "groups") {
-          for (const g of action.add) this.groups.add(g);
-          for (const g of action.remove) this.groups.delete(g);
-          if (action.remove.length) this.evictUnreachable(touched);
-          // New groups can add rows to partially loaded collections; their coverage is no longer complete.
-          else if (action.add.length) this.dropCoverage(() => true);
-          continue;
-        }
-        if (action.type === "invalidate") {
-          void this.reloadModel(action.model);
-          continue;
-        }
-        const store = this.stores[action.model];
-        if (!store) continue;
-        const tombstoneKey = `${action.model}:${action.id}`;
-        const rec = store.recs.get(action.id);
-        if (action.type === "upsert") {
-          const tomb = this.tombstones.get(tombstoneKey);
-          if (tomb !== undefined && tomb >= action.rev) continue;
-          if (!rec) {
-            const data = action.row.slice();
-            const created = store.createRec(action.id, data, data, action.rev, true);
-            created.groups = action.groups ?? null;
-            created.seen = store.generation;
-            this.serverChanged.add(created);
-            continue;
-          }
-          rec.seen = store.generation;
-          const next = action.row.slice();
-          if (store.applyServer(rec, next, action.rev)) {
-            if (action.groups) rec.groups = action.groups;
-            touched.add(rec);
-            this.serverChanged.add(rec);
-          } else if (action.rev === rec.rev && action.groups) {
-            // Same revision re-delivered through another group (e.g. a newly granted one).
-            rec.groups = action.groups;
-            this.serverChanged.add(rec);
-          }
-        } else if (action.moved) {
-          if (rec && action.rev > rec.rev) {
-            rec.base = null;
-            rec.rev = action.rev;
-            touched.add(rec);
-            this.serverChanged.add(rec);
-          }
-        } else {
-          this.tombstones.set(tombstoneKey, Math.max(action.rev, this.tombstones.get(tombstoneKey) ?? 0));
-          if (rec) this.serverDelete(rec, action.rev, touched);
-        }
-      }
-      for (const id of packet.confirmed ?? []) this.settle(id, null, touched);
-      for (const rejection of packet.rejected ?? []) this.settle(rejection.clientTxId, rejection, touched);
-      for (const rec of touched) this.recompute(rec);
-      touched.clear();
-      if (packet.syncId !== null) this.lastSyncId = packet.syncId;
-    });
-    this.emitServerChanges();
-    if ((packet.confirmed?.length ?? 0) + (packet.rejected?.length ?? 0) > 0) this.emitOutbox();
-  }
-
-  private serverDelete(rec: Rec, rev: number, touched: Set<Rec>) {
-    this.serverChanged.add(rec);
-    rec.base = null;
-    rec.rev = Math.max(rec.rev, rev);
-    touched.add(rec);
-    for (const child of rec.store.meta.ownedChildren) {
-      const store = this.store(child.source);
-      const bucket = store.ensureIndex(store.meta.fieldIndex[child.fk]!).buckets.get(rec.id);
-      if (!bucket) continue;
-      for (const childRec of [...bucket]) {
-        this.tombstones.set(`${store.name}:${childRec.id}`, Math.max(rev, childRec.rev));
-        this.serverDelete(childRec, rev, touched);
-      }
-    }
-  }
-
-  /** Drops rows whose groups no longer intersect the viewer's groups (demotion, removal). */
-  private evictUnreachable(touched: Set<Rec>) {
-    for (const store of Object.values(this.stores)) {
-      for (const rec of store.recs.values()) {
-        if (!rec.groups || rec.base === null) continue;
-        if (rec.groups.some((g) => this.groups.has(g))) continue;
-        // Eviction is not a server delete: a later re-delivery with the same revision must apply.
-        this.serverChanged.add(rec);
-        rec.base = null;
-        rec.rev = 0;
-        touched.add(rec);
-        for (const tx of rec.pending ?? []) {
-          this.settle(tx.clientTxId, { clientTxId: tx.clientTxId, code: "AccessLost", message: `Lost access to ${store.name} ${rec.id}` }, touched);
-        }
-      }
-    }
-    this.dropCoverage(() => true);
-  }
-
-  private settle(clientTxId: string, rejection: TxRejection | null, touched: Set<Rec>) {
-    const index = this.pending.findIndex((tx) => tx.clientTxId === clientTxId);
-    if (index < 0) return;
-    const tx = this.pending[index]!;
-    this.pending.splice(index, 1);
-    for (const rec of tx.recs) {
-      if (rec.pending) {
-        rec.pending = rec.pending.filter((p) => p !== tx);
-        if (rec.pending.length === 0) rec.pending = undefined;
-      }
-      touched.add(rec);
-    }
-    const handle = tx.handle;
-    if (rejection) {
-      handle.status = "rejected";
-      handle.rejection = rejection;
-      handle.rejectConfirmed(new TxError(rejection));
-      this.dropUndoFor(clientTxId);
-      this.options.onTxError?.(rejection);
-    } else {
-      handle.status = "confirmed";
-      handle.resolveConfirmed();
-    }
-  }
+function coverageKeyOf(model: string, field: string | null, key: unknown) {
+  return field === null ? `${model}:*` : `${model}.${field}=${String(key)}`;
 }
 
 /* ------------------------------------------------------------------------------------------------
@@ -1143,46 +678,53 @@ export interface ClientApi<S extends AnySchema> {
   undoGroup<T>(fn: () => T): T;
   call(name: string, args: unknown): TxHandle;
   receive(packet: SyncPacket): void;
-  ingest<N extends ModelNames<S>>(model: N, rows: readonly unknown[][], rev?: number): void;
+  /** Bulk rows as arrays in schema field order, optionally followed by revision and groups. */
+  ingest<N extends ModelNames<S>>(model: N, rows: readonly WireRow[]): void;
   markCovered<N extends ModelNames<S>>(model: N, field: string | null, key: unknown): void;
   /** Sends queued transactions now instead of at the end of the current microtask. */
   flush(): void;
-  /** @internal */
-  readonly core: ClientCore;
+  /** @internal The reactive view (used by the sync client, storage and tests). */
+  readonly view: ClientView;
 }
 
 export type ClientDb<S extends AnySchema, M = {}> = ClientApi<S> & ModelAccessors<S, M>;
 
 export function createClient<S extends AnySchema, const M extends ModelsOption<S> = {}>(options: ClientOptions<S, M>): ClientDb<S, M> {
-  const core = new ClientCore(options.schema, options as never);
+  const view = new ClientView(options.schema, options as never);
   const api: Record<string, unknown> = {
     schema: options.schema,
-    reactivity: core.reactivity,
-    viewerId: core.viewerId,
-    clientId: core.clientId,
-    groups: core.groups,
-    core,
-    tx: (fn: () => void) => core.tx(fn).handle,
-    undo: () => core.undo(),
-    redo: () => core.redo(),
-    undoGroup: <T>(fn: () => T) => core.undoGroup(fn),
-    call: (name: string, args: unknown) => core.call(name, args),
-    receive: (packet: SyncPacket) => core.receive(packet),
-    ingest: (model: string, rows: readonly unknown[][], rev?: number) => core.ingest(model, rows, rev),
-    markCovered: (model: string, field: string | null, key: unknown) => core.markCovered(model, field, key),
-    flush: () => core.flush(),
+    reactivity: view.reactivity,
+    viewerId: view.viewerId,
+    clientId: view.clientId,
+    groups: view.replica.groups,
+    view,
+    tx: (fn: () => void) => view.tx(fn).handle,
+    undo: () => view.undo(),
+    redo: () => view.redo(),
+    undoGroup: <T>(fn: () => T) => view.undoGroup(fn),
+    call: (name: string, args: unknown) => view.call(name, args),
+    receive: (packet: SyncPacket) => view.receive(packet),
+    ingest: (model: string, rows: readonly WireRow[]) => view.ingest(model, rows),
+    markCovered: (model: string, field: string | null, key: unknown) => view.markCovered(model, field, key),
+    flush: () => view.flush(),
   };
-  Object.defineProperty(api, "canUndo", { get: () => core.canUndo });
-  Object.defineProperty(api, "canRedo", { get: () => core.canRedo });
-  Object.defineProperty(api, "pendingCount", { get: () => core.pendingCount });
-  Object.defineProperty(api, "lastSyncId", { get: () => core.lastSyncId });
+  Object.defineProperty(api, "canUndo", { get: () => view.canUndo });
+  Object.defineProperty(api, "canRedo", { get: () => view.canRedo });
+  Object.defineProperty(api, "pendingCount", { get: () => view.replica.pendingCount });
+  Object.defineProperty(api, "lastSyncId", { get: () => view.replica.syncId });
 
   for (const name of Object.keys(options.schema.meta)) {
-    const all = core.allCollection(name);
-    const accessor = Object.create(all) as Record<string, unknown>;
-    accessor.get = (id: string) => core.getEntity(name, id);
-    accessor.create = (data: RowData) => core.create(name, data);
-    Object.defineProperty(accessor, "archived", { get: () => core.archivedCollection(name) });
+    const accessor = {
+      get: (id: string) => view.getEntity(name, id),
+      create: (data: RowData) => view.create(name, data),
+    } as Record<string, unknown>;
+    // Collection members resolve to the (interned) live query of the whole model.
+    for (const key of ["all", "first", "last", "count", "isEmpty", "status"]) Object.defineProperty(accessor, key, { get: () => (view.allQuery(name) as unknown as Record<string, unknown>)[key] });
+    for (const key of ["findById", "where", "orderBy", "limit", "includeArchived", "load"]) {
+      accessor[key] = (...args: unknown[]) => (view.allQuery(name) as unknown as Record<string, (...a: unknown[]) => unknown>)[key]!(...args);
+    }
+    accessor[Symbol.iterator as unknown as string] = () => view.allQuery(name)[Symbol.iterator]();
+    Object.defineProperty(accessor, "archived", { get: () => view.allQuery(name, "only") });
     api[name] = accessor;
   }
   return api as unknown as ClientDb<S, M>;

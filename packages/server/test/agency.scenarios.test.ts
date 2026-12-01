@@ -4,6 +4,7 @@ import { generateId } from "@clientdb/schema";
 import { connectClient, type ConnectedClient, type SyncEngine } from "@clientdb/server";
 import { agencyPermissions } from "./agency";
 import { describePg, freshEngine } from "./pg";
+import type { SyncPacket } from "@clientdb/core";
 
 /**
  * The agency edge cases from design doc §3.13, driven through permission-checked user writes from real
@@ -115,7 +116,7 @@ describePg("agency scenarios (design doc §3.13)", () => {
   const idle = () => engine.idle();
   const tasks = (who: keyof typeof c) => c[who].db.task.includeArchived().all.map((t) => t.title).sort();
   const has = (who: keyof typeof c, model: "task" | "project" | "team" | "member" | "comment" | "timeRate" | "timeEntry", rowId: string) =>
-    c[who].db.core.stores[model]!.recs.get(rowId)?.visible === true;
+    c[who].db.view.replica.tables[model]!.rows.get(rowId)?.visible === true;
 
   it("bootstrap matches the rules for every role", () => {
     expect(tasks("olivia")).toHaveLength(7);
@@ -243,11 +244,11 @@ describePg("agency scenarios (design doc §3.13)", () => {
 
   it("13. converting a guest to staff swaps their groups in one packet", async () => {
     const packets: string[][] = [];
-    const original = c.gina.db.core.receive.bind(c.gina.db.core);
-    c.gina.db.core.receive = ((packet) => {
+    const original = c.gina.db.view.receive.bind(c.gina.db.view);
+    c.gina.db.view.receive = ((packet: SyncPacket) => {
       for (const action of packet.actions) if (action.type === "groups") packets.push([...action.add.map((g) => `+${g}`), ...action.remove.map((g) => `-${g}`)]);
       original(packet);
-    }) as typeof c.gina.db.core.receive;
+    }) as typeof c.gina.db.view.receive;
     await c.olivia.db.member.get(w.m.gina)!.update({ role: "staff", orgId: null }).confirmed;
     await idle();
     expect(packets.some((p) => p.some((g) => g.startsWith("+ws.staff")) && p.some((g) => g.startsWith("-org.guest")))).toBe(true);

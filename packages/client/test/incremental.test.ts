@@ -2,6 +2,7 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { generateId } from "@clientdb/schema";
 import { ids, setup } from "./helpers";
+import { toRowObject } from "@clientdb/core";
 
 type Op =
   | { t: "create"; team: number; hidden: boolean; updatedAt: number }
@@ -46,8 +47,8 @@ describe("incremental collections", () => {
         );
 
         const reference = () => {
-          const store = db.core.stores.issue!;
-          const rows = [...store.recs.values()].filter((r) => r.visible).map((r) => db.core.toObject(store.meta, r.data));
+          const store = db.view.replica.tables.issue!;
+          const rows = [...store.rows.values()].filter((r) => r.visible).map((r) => toRowObject(store.meta, r.data));
           const cmp = (field: string, desc: boolean) => (a: Record<string, unknown>, b: Record<string, unknown>) => {
             const x = a[field] as number;
             const y = b[field] as number;
@@ -111,10 +112,10 @@ describe("incremental collections", () => {
             expect(observed[key]!.all.map((e) => e.id)).toEqual(actual);
           }
           if (commentsCollection && commentsParent) {
-            const parent = db.core.stores.issue!.recs.get(commentsParent);
-            const parentArchived = parent?.visible && parent.data[db.core.stores.issue!.archivedAtIndex] != null;
-            const store = db.core.stores.comment!;
-            const exp = parentArchived ? [] : [...store.recs.values()].filter((r) => r.visible && r.data[store.meta.fieldIndex.issueId!] === commentsParent).map((r) => r.id);
+            const parent = db.view.replica.tables.issue!.rows.get(commentsParent);
+            const parentArchived = parent?.visible && parent.data[db.view.replica.tables.issue!.archivedAt] != null;
+            const store = db.view.replica.tables.comment!;
+            const exp = parentArchived ? [] : [...store.rows.values()].filter((r) => r.visible && r.data[store.meta.fieldIndex.issueId!] === commentsParent).map((r) => r.id);
             expect(byId(results.get("comments")!)).toEqual(byId(exp));
           }
         }

@@ -1,21 +1,30 @@
-import type { ClientCore } from "./client";
-import type { WireTx } from "./protocol";
+import type { PersistDelta, PersistRow, WireRow, WireTx } from "@clientdb/core";
 
-/** Persistent client storage (see `indexedDbStorage`). */
+/** What a client restores at startup. */
+export interface StoredState {
+  /** Wire rows (`[...fields, rev, groups]`) per model whose stored shape is still current. */
+  readonly rows: Readonly<Record<string, readonly WireRow[]>>;
+  readonly groups: readonly string[];
+  readonly syncId: string | null;
+  /** Unconfirmed transactions of every session and tab, in commit order. */
+  readonly outbox: readonly WireTx[];
+  /** Models whose stored rows were dropped because their shape changed: re-fetch them. */
+  readonly staleModels: readonly string[];
+}
+
+/**
+ * Persistent client storage (`indexedDbStorage`; SQLite in Swift). Server-confirmed state arrives as
+ * persist deltas from the replica; the outbox is a durable journal shared by all tabs.
+ */
 export interface ClientStorage {
-  /**
-   * Loads stored rows, groups, last sync id and outbox into the client. Returns false when there is
-   * nothing usable (first run or a schema change); the caller then bootstraps from the network.
-   */
-  load(core: ClientCore, options?: { restoreOutbox?: boolean }): Promise<boolean>;
-  /**
-   * Starts persisting the client's server-confirmed changes and outbox (only one tab, the leader, does
-   * this). `dump` first writes everything the client currently holds (a follower promoted to leader).
-   */
-  attach(core: ClientCore, options?: { dump?: boolean }): void;
-  saveOutbox(txs: readonly WireTx[]): Promise<void>;
-  /** Transactions relayed by follower tabs that the leader must deliver even if their tab closes. */
-  loadRelay(): Promise<WireTx[]>;
-  saveRelay(txs: readonly WireTx[]): Promise<void>;
+  /** Null when nothing usable is stored (first run, or a different schema altogether). */
+  load(): Promise<StoredState | null>;
+  /** Server-confirmed rows (null row = gone), the sync id and the viewer's groups. */
+  write(delta: PersistDelta): Promise<void>;
+  /** Replaces everything stored with a full snapshot (a tab taking over as leader). */
+  writeAll(rows: readonly PersistRow[], meta: { readonly syncId: string | null; readonly groups: readonly string[] }): Promise<void>;
+  outbox(): Promise<WireTx[]>;
+  outboxPut(txs: readonly WireTx[]): Promise<void>;
+  outboxDelete(txIds: readonly string[]): Promise<void>;
   close(): Promise<void>;
 }
