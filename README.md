@@ -224,9 +224,6 @@ import { clientdbHandler } from "@clientdb/server/next";
 import { engine } from "@/sync/engine";
 import { auth } from "@/lib/auth"; // e.g. Better Auth
 
-export const runtime = "nodejs"; // Postgres needs TCP
-export const dynamic = "force-dynamic";
-
 export const { GET, POST } = clientdbHandler(engine, {
   auth: async (request) => {
     const session = await auth.api.getSession({ headers: request.headers });
@@ -238,16 +235,18 @@ export const { GET, POST } = clientdbHandler(engine, {
 
 The handler serves `GET …/bootstrap`, `POST …/pull`, `POST …/push` and `GET …/partial`. Same-origin requests carry the session cookie.
 
+No route segment config is needed: route handlers run on Node.js by default (Postgres needs TCP), and a handler that reads the request is always dynamic. Don't add `export const dynamic` or `runtime`: Next 16 rejects both when `cacheComponents` is on, which `create-next-app` enables by default. Only if a parent layout sets `runtime = "edge"` (which `cacheComponents` doesn't allow either) does this file need `export const runtime = "nodejs"`.
+
 ### 5. Adopt existing rows (once per deploy)
 
 ```ts
 // scripts/clientdb-migrate.ts (run after `prisma migrate deploy`, e.g. in your release step)
 import { engine } from "../src/sync/engine";
-await engine.migrate(); // writes routing metadata for existing rows; re-routes models whose shape or rules changed
+await engine.migrate(); // adopts rows written outside clientdb; re-routes models whose shape or rules changed
 process.exit(0);
 ```
 
-Run this against a direct (non-pooled) connection: it takes a session-level advisory lock.
+Run this against a direct (non-pooled) connection: it takes a session-level advisory lock. Every run adopts rows that clientdb hasn't seen yet (inserted by seed scripts, admin tools or anything else that skipped `engine.track`), so run it again after seeding. In development, `clientdbHandler` warns on its first request when such rows exist: `clientdb: 3 uploadLink rows are not tracked (written outside clientdb, …)`.
 
 ### 6. The client
 
@@ -260,7 +259,7 @@ import { schema } from "./schema";
 export function startSync(userId: string) {
   return createSyncClient({
     schema,
-    url: "/api/sync",
+    url: "/api/sync", // the default; relative URLs resolve against the page
     viewerId: userId,
     realtime: false, // socket-free: syncs on load, on focus/online, and after writes
     storage: indexedDbStorage({ name: `clientdb:${userId}`, schema }),
@@ -275,12 +274,25 @@ const sync = startSync(session.user.id);
 await sync.ready("critical"); // critical models usable (from IndexedDB or the network)
 
 // any component
-import { useLive } from "@clientdb/react";
+import { live, useLive } from "@clientdb/react";
+import type { EntityOf } from "@clientdb/client";
+import type { Schema } from "@/sync/schema";
+type Upload = EntityOf<Schema, "upload">;
+
+// live() tracks every field and relation read while rendering: status and file count stay current.
+const UploadRow = live(({ upload }: { upload: Upload }) => (
+  <li>{upload.status} · {upload.files.count} files</li>
+));
+
 function Uploads({ teamId }: { teamId: string }) {
   const uploads = useLive(() => sync.db.upload.where({ teamId }).orderBy("createdAt", "desc").limit(50).all, [teamId]);
-  return uploads.map((u) => <UploadRow key={u.id} upload={u} fileCount={u.files.count} />);
+  return uploads.map((u) => <UploadRow key={u.id} upload={u} />);
 }
+```
 
+`useLive` tracks only what its function reads: here, which uploads are in the list. Reading `u.files.count` or `u.status` in `Uploads` itself would not be tracked, and the row would keep showing its first value (e.g. "0 files" when files arrive after their upload). Read per-row data inside a `live()` component, or inside `useLive`. In development, such untracked reads during render log a warning: `clientdb: upload.files read during render outside useLive()/live(); this component won't update when it changes`.
+
+```tsx
 // writes: optimistic, then confirmed by the server
 await sync.db.uploadLink.get(linkId)!.update({ title: "Inbox" }).confirmed;
 ```
@@ -409,11 +421,12 @@ The engine's own Prisma models (`clientdb_*` tables) are always skipped.
 - `changes` lists `{ model, id }` for every row created, updated or deleted. Use the clientdb model key; for composite keys, the derived id.
 - The "before" state comes from the last synced value in `clientdb_row`, so move-ins, move-outs and membership changes are computed exactly as for client writes.
 - When you track a deleted parent, rows Postgres removed by `ON DELETE CASCADE` or nulled by `SET NULL` are found and synced too.
-- Writes that are never tracked stay stale for clients until a later tracked write touches the row or `engine.resync(model)` runs (e.g. after a bulk SQL backfill).
+- Writes that are never tracked stay stale for clients until a later tracked write touches the row or `engine.resync(model)` runs (e.g. after a bulk SQL backfill). `engine.resync()` without a model resyncs every synced model.
+- Rows inserted without tracking are invisible to clients until adopted: `engine.migrate()` adopts them on every run, and `engine.untracked()` lists them per model. `clientdbHandler` warns about them on its first request in development (`warnUntracked`, default on unless `NODE_ENV` is `production`).
 
 **`engine.migrate()` with Prisma**:
 
-- The first run adopts every existing row, about 2 s for 20k rows.
+- The first run adopts every existing row, about 2 s for 20k rows. Later runs adopt rows written outside clientdb since (seeds, admin tools); `MigrateResult.adopted` counts them per model.
 - Later runs re-route models whose fields (from a `prisma migrate`) or permission rules changed.
 - It runs no DDL on your tables. Clients built with the old schema get `SchemaOutdatedError`.
 
@@ -446,7 +459,7 @@ const permissions = definePermissions(schema, { viewer: "user", groups: { /* exp
 
 - `row.field.is(value | viewer.id)`, `.isNot`, `.in([...])`, `.notIn`, `.isNull()`, `.notNull()`; boolean fields can be used directly (`and(i.hidden, …)`).
 - `row.relation.field…` follows to-one relations; `row.collection.some((child) => …)` expresses membership through child rows.
-- `and`, `or`, `not`, `public` (visible to everyone, including anonymous read-only sessions).
+- `and`, `or`, `not`, `public` (visible to everyone, including anonymous read-only sessions), `authenticated` (every signed-in viewer).
 - `row.relation.canRead()` reuses another model's read rule, and `canRead({ except: ["name"] })` reuses it without some named branches.
 - `named("team.admin", expr)` gives a branch a stable group name.
 - `viewer.row.field` compares the viewer's own fields with literals, e.g. `viewer.row.role.in(["staff"])`.
@@ -456,7 +469,7 @@ const permissions = definePermissions(schema, { viewer: "user", groups: { /* exp
 - `team.members.some(m => m.userId.is(viewer.id))` compiles to a group per team. A membership filter such as `m.role.in([...])` compiles to a separate group kind, so promotion and demotion are group deltas.
 - `row.id.is(viewer.id)` and `row.userId.is(viewer.id)` compile to per-user groups.
 - Viewer-row filters compile to groups computed from the viewer's own row.
-- `public` compiles to one global group.
+- `public` compiles to one global group, and so does `authenticated` (for signed-in viewers only).
 
 Write rules are checked by the rule interpreter in the write transaction. They are not routed, so they can use anything the language expresses.
 
@@ -480,6 +493,7 @@ groups: {
 - **A viewer comparison is anything other than equality with `viewer.id`** (no `isNot(viewer.id)`, no ordering). Viewer-row filters must compare the viewer's own fields with literals.
 - **A membership row is filtered by something other than its own fields**, or by viewer-dependent values.
 - **A negation is anything other than a whole-rule deny of a single-condition membership**, i.e. `and(not(…), or(…))`. `not(public)` and negated explicit groups are rejected too.
+- **A read branch has no viewer condition**, e.g. `read: (i) => not(i.hidden)` or `read: (u) => u.deletedAt.isNull()`. That would let every signed-in user read the row (on Prisma tables, every user of the app). Write `and(authenticated, not(i.hidden))` if that is intended, or `public` to include anonymous sessions.
 - **One `named` group name is used for two different access paths.** For example, `or(role.is("OWNER"), role.is("ADMIN"))` under one name; write `role.in(["OWNER", "ADMIN"])` instead.
 - **`canRead()` references are cyclic**, or a relation is unknown.
 
@@ -496,7 +510,8 @@ groups: {
 Server-side helpers:
 
 - `engine.systemWrite(tenantId, ops)` writes without permission checks (seeding, jobs).
-- `engine.resync(model)` announces bulk SQL changes.
+- `engine.resync(model)` announces bulk SQL changes; `engine.resync()` does it for every synced model.
+- `engine.untracked()` lists rows written outside clientdb that clients never receive (Prisma tables); `engine.migrate()` adopts them.
 - `engine.idle()` waits until the outbox is drained (useful in tests).
 
 ---
@@ -538,7 +553,10 @@ db.undoGroup(() => { … });                           // several transactions a
 
 **Reactivity:**
 
-- **Default, built-in signals:** fine-grained and lazily allocated per field, collection and relation. Use `useLive(() => …, deps)` from `@clientdb/react`; it re-renders only when the result changes.
+- **Default, built-in signals:** fine-grained and lazily allocated per field, collection and relation. From `@clientdb/react`:
+  - `useLive(() => …, deps)` re-renders only when the result changes. It tracks what the function reads, not what the component reads afterwards from the returned entities.
+  - `live(Component)` tracks every read during the component's render (like MobX `observer`) and memoizes it on its props. Use it for components that render entity fields and relations, e.g. list rows.
+  - In development, a field or relation read during render outside both logs a one-time warning, because that component won't update.
 - **MobX:** `createClient({ reactivity: mobxReactivity(mobx) })` (or the same option on `createSyncClient`) makes every entity field, relation, collection, status and dirty flag observable. Wrap components in `observer()` and read data directly. Don't use `useLive` inside `observer` components; it throws. Types are identical with either reactivity.
 
 ---
@@ -592,7 +610,7 @@ Rows travel as arrays in schema field order; the full message catalogue is `spec
 
 - No logical replication, no `LISTEN/NOTIFY` requirement, no extensions: the engine uses an outbox table, sequences and advisory locks. It works on Neon, including scale-to-zero and branch restores, and on any managed Postgres.
 - **Serverless (Vercel and similar):**
-  - Use the Node.js runtime (`pg` over TCP) and a small pool (`max` 3–5).
+  - Use the Node.js runtime (the default for route handlers; `pg` needs TCP) and a small pool (`max` 3–5).
   - Request-time locks are transaction-scoped, so a transaction-mode pooler (Neon's pooled URL, PgBouncer) works.
   - Run `engine.migrate()` (session advisory lock) and long-running `engine.start()` / WebSocket servers over a direct connection.
 - **Cost per write transaction:** the app's rows plus one outbox row, moved to the log by the sequencer. On Prisma tables, there is also one `clientdb_row` upsert per synced row.
@@ -622,7 +640,7 @@ Rows travel as arrays in schema field order; the full message catalogue is `spec
   - `Bytes` and unsupported types (omit them);
   - database-computed defaults (`autoincrement()`, `dbgenerated()`) on fields clients create. Omit the field, or exclude the model.
 - **`fromPrisma` has no `archivable` option.** With Prisma, model soft deletes as normal fields (e.g. `deletedAt`).
-- **Untracked app writes don't sync** until tracked or resynced.
+- **Untracked app writes don't sync** until tracked, resynced, or adopted by the next `engine.migrate()` (inserts only; `clientdbHandler` warns about them in development).
 - **BigInt** values beyond 2^53 lose precision on clients.
 - **Field-level read permissions don't exist.** Read rules are per row; put sensitive fields in their own model, or `omit` them with Prisma. Write rules can be per field.
 - **Mutators are server-side only,** with no optimistic client preview.
