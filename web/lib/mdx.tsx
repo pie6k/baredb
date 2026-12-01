@@ -4,6 +4,7 @@ import * as runtime from "react/jsx-runtime";
 import rehypeSlug from "rehype-slug";
 import remarkGfm from "remark-gfm";
 import { Callout, Card, Cards, CodeBlock, DocLink, Heading2, Heading3, Table } from "../components/docs/mdxComponents";
+import { Picture } from "../components/docs/Pictures";
 import { labelTransformer, SHIKI_THEMES } from "./highlight";
 
 const components = {
@@ -15,6 +16,7 @@ const components = {
   Callout,
   Card,
   Cards,
+  Picture,
 };
 
 /** Compiles a docs page and renders it with the site's components. Runs at build time (static params). */

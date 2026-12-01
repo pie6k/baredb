@@ -1,9 +1,10 @@
 ---
-title: "Mutations"
+title: "Writing data"
+navTitle: "Writing data"
 description: "Create, update, edit-then-save, archive and delete. Every write is optimistic and returns a handle you can await."
 ---
 
-Every write applies to the local replica immediately and is sent in the background. Each returns a `TxHandle`, so you can await the server's verdict when it matters and ignore it when it doesn't.
+Every write changes the data on the user's device immediately and is sent to your server in the background. Each returns a `TxHandle`, so you can await the server's verdict when it matters and ignore it when it doesn't.
 
 ## Create
 

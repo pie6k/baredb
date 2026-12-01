@@ -3,6 +3,10 @@ title: "Protocol and spec"
 description: "The language-neutral contract between the server and every client: wire protocol v2, replica semantics, the schema IR and conformance vectors."
 ---
 
+<Callout type="note" title="Under the hood">
+You don't need this page to use clientdb. It's the contract for anyone writing another client, or debugging what goes over the wire.
+</Callout>
+
 Everything a client implementation needs lives in the repo's `spec/` folder. The TypeScript client (`@clientdb/core`), the Swift client and the server's write rules are all checked against it.
 
 | File | What |

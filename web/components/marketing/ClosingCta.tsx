@@ -14,8 +14,8 @@ export function ClosingCta() {
     <Section aria-labelledby="cta-title">
       <Container>
         <Box>
-          <Headline id="cta-title">Make your app feel instant.</Headline>
-          <Lead>Start with the quick start: an existing Next.js and Prisma app, synced in an afternoon.</Lead>
+          <Headline id="cta-title">Give your users an app that feels instant.</Headline>
+          <Lead>Start from the app you already have. The quick start takes an existing Next.js and Prisma project step by step.</Lead>
           <Actions>
             <Button size="lg" asChild>
               <Link href="/docs/quick-start">

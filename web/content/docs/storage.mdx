@@ -1,6 +1,7 @@
 ---
-title: "Storage and multi-tab"
-description: "Persist the replica and pending writes to IndexedDB, start offline-first, and share one connection between tabs."
+title: "Offline and multiple tabs"
+navTitle: "Offline and tabs"
+description: "Keep the data and unsaved changes in the browser, so the app opens instantly and works offline, and let tabs share one connection."
 ---
 
 ## IndexedDB
@@ -17,7 +18,7 @@ const sync = createSyncClient({
 
 Use one database per user (and tenant).
 
-**What's stored:** server-confirmed rows with their revisions and groups, the sync position, and an outbox journal with one durable record per transaction.
+**What's stored:** the user's data as last confirmed by the server, how far it has synced, and every change not yet confirmed (so nothing is lost if the tab closes).
 
 **On reload:**
 
@@ -43,14 +44,14 @@ sync.role; // "leader" | "follower"
 
 `multiTab` needs `storage`. How it works:
 
-- Every tab writes its transactions to the shared outbox journal, so they are durable as soon as they are made.
+- Every tab saves its changes to the shared storage right away, so they survive the tab closing.
 - One tab is elected **leader** with Web Locks. It owns the connection and the stored rows, sends what the journal holds, and broadcasts server packets to the other tabs over `BroadcastChannel`.
 - Followers' `sync()` calls go through the leader.
-- Leadership moves when the leader closes. The leader also persists follower transactions in a relay set, and confirmations are routed by each transaction's client id, so a follower's writes survive the follower closing and a leader handover.
+- When the leader tab closes, another tab takes over. Changes made in any tab survive both the tab closing and the handover.
 
 ## Offline behaviour
 
 - Reads always work: they come from memory.
-- Writes always work: they apply locally and wait in the outbox.
+- Writes always work: they apply locally and wait until the network is back.
 - `sync.status` is `offline` while the network is down; the client retries with backoff and reports errors through `onError`.
 - When access is lost while offline, pending writes on rows that are evicted on reconnect are rejected with `AccessLost`.

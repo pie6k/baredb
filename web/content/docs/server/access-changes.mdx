@@ -1,7 +1,12 @@
 ---
-title: "Move-in and move-out"
+title: "When access changes (move-in and move-out)"
+navTitle: "When access changes"
 description: "When someone gains or loses access, the engine sends exactly the rows to add and the ids to evict. No payload ever reaches a viewer who may not read it."
 ---
+
+<Callout type="note" title="Under the hood">
+You don't need this page to use clientdb. It explains how things work inside, for when you're curious or debugging. The short version is [How it works, in 5 pictures](/docs/how-it-works).
+</Callout>
 
 Access changes in two ways. Both produce precise deltas, computed by the engine from your rules, with no extra code.
 
@@ -64,5 +69,5 @@ From the server benchmark (20,000 visible and 5,000 hidden issues):
 Property-based tests run random sequences of writes, promotions, moves and reconnects against a reference interpreter of the rules. After every step, each simulated client must hold exactly the rows the rules allow, and the wire must never carry a payload its recipient may not read.
 
 <Callout type="tip">
-The interactive demo on the [home page](/#playground) shows these deltas for the issues example.
+The interactive demo on the [home page](/#permissions) shows these deltas for the issues example.
 </Callout>

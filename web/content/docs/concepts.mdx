@@ -1,7 +1,12 @@
 ---
-title: "Core concepts"
-description: "The mental model: one ordered log, groups derived from permissions, revisions, and a client that rebases its own pending writes."
+title: "The sync model"
+navTitle: "The sync model"
+description: "How clientdb keeps every device's copy correct: one ordered log of changes, access groups, versions per row, and pending local changes."
 ---
+
+<Callout type="note" title="Under the hood">
+You don't need this page to use clientdb. It explains how things work inside, for when you're curious or debugging. The short version is [How it works, in 5 pictures](/docs/how-it-works).
+</Callout>
 
 ## The architecture in one picture
 

@@ -1,53 +1,53 @@
 ---
-title: "Introduction"
-description: "clientdb is a type-safe sync engine for Postgres apps. Clients hold a fast, reactive, offline-capable copy of exactly the rows they may read."
+title: "What is clientdb?"
+navTitle: "Introduction"
+description: "A data layer that makes your app feel instant, and lets you delete most of your API code."
 ---
 
-clientdb gives every client of your app (browser tabs, iOS and macOS apps) a local replica of the data its user is allowed to read. Reads are synchronous and come from memory. Writes apply instantly, are confirmed by the server, and can be undone. When anything changes on the server, every affected client receives a precise delta, including when someone **gains or loses access**.
+clientdb keeps each user's data **in their browser**, and keeps it **in sync with your Postgres**.
 
-The server derives what each client receives from **one typed permissions definition**. There are no per-endpoint queries, no hand-written cache invalidation and no second source of truth for who may see what.
+That one idea changes how you build an app:
 
-```ts title="What using it looks like"
-// Read: synchronous, reactive, maintained incrementally
-const open = db.issue.where({ teamId, hidden: false }).orderBy("updatedAt", "desc").limit(50).all;
+- **Your UI reads data like local variables.** There's nothing to fetch and nothing to wait for, so there are no loading spinners. Lists, filters and counts are instant, even with 100,000 items.
+- **Your UI writes data like local variables.** A change shows on screen immediately and is saved in the background. Undo comes for free.
+- **Your backend shrinks to one file.** Instead of an API route for every read and write, you describe who may see and change what, once. clientdb enforces it on the server for every request.
+- **Everyone stays up to date.** When someone changes something, everyone else who can see it gets the change, in every open tab and device. When someone loses access, the data disappears from their devices too.
 
-// Write: optimistic now, confirmed (or rolled back) by the server
-await open[0]!.update({ title: "Renamed" }).confirmed;
+```tsx title="A component, start to finish"
+function Issues({ teamId }: { teamId: string }) {
+  const issues = useLive(() => db.issue.where({ teamId }).orderBy("updatedAt", "desc").all, [teamId]);
+  return issues.map((issue) => <IssueRow key={issue.id} issue={issue} />);
+}
 
-// Undo: sends the inverse transaction
-db.undo();
+const IssueRow = live(({ issue }: { issue: Issue }) => (
+  <input value={issue.title} onChange={(e) => issue.update({ title: e.target.value })} />
+));
 ```
 
-## What's in the box
+No `fetch`, no API route, no cache keys. The rename is checked against your permissions on the server, and every teammate looking at the list sees it.
 
-| Package | What it does |
-|---|---|
-| `@clientdb/schema` | Models, relation edges, schema hashes and the language-neutral schema IR |
-| `@clientdb/core` | Wire protocol v2 types and the client replica as a pure state machine (`Replica`) |
-| `@clientdb/client` | Typed entities, live queries, transactions, undo, the sync client, IndexedDB and multi-tab |
-| `@clientdb/react` / `@clientdb/mobx` | `useLive` for React, or MobX-native observability |
-| `@clientdb/server` | Permission compiler, engine, outbox and sequencer, HTTP, WebSocket and Next.js endpoints, migrations |
-| `@clientdb/prisma` | A Prisma generator, `fromPrisma`, storage on Prisma-managed tables, `engine.track` |
-| `swift/` | The Swift client: codegen plugin, `@Observable` models, SQLite storage, SwiftUI helpers |
+## It works with what you have
 
-## Why it's different
+- **Postgres**, any provider (Neon, Supabase, RDS, local). Your data stays in your tables.
+- **Prisma**: your `schema.prisma` stays the source of truth. clientdb reads your models from it.
+- **Next.js**: one route handler serves everything. It runs on serverless hosts like Vercel with no background process.
+- **React** (with or without MobX), and a native **Swift** client for iPhone and Mac.
 
-- **Local-first.** The client is an in-memory store with relations and indexes. It persists to IndexedDB, starts offline, and resends unconfirmed writes after reloads.
-- **Linear-style sync.** Every change lands in one append-only, gap-free log numbered by sync id. Clients resume from the last id they applied and receive a compacted catch-up.
-- **Permissions become routing.** Read rules compile into *groups*. Rows are tagged with groups, viewers belong to groups, and a row reaches a viewer exactly when the two intersect. Access changes turn into move-ins and move-outs automatically.
-- **Prisma is the source of truth.** With the Prisma integration, models come from `schema.prisma` and rows stay in Prisma's tables.
-- **No sockets required.** The Next.js handler serves everything over plain HTTP, sequencing inline, so serverless deployments need no background process. A realtime WebSocket server is available when you want instant push.
-- **Checked against a spec.** The replica semantics, wire protocol and schema IR are specified in the repo. The JS client, the Swift client and the server's write rules all pass the same conformance vectors, and property tests compare every simulated client with an oracle of the rules.
+There's no hosted service and nothing to sign up for. clientdb is a library that runs in your app.
+
+## When it's a good fit
+
+clientdb shines in apps where people work with their own or their team's data and expect it to feel fast: project tools, CRMs, dashboards, editors, internal tools. The approach is inspired by apps like Linear, which feel instant because the data is already on your device.
+
+It's less of a fit for public, content-heavy sites (a blog, a store catalogue) where every visitor sees the same pages and there's nothing personal to keep locally.
 
 ## Where to go next
 
 <Cards>
-  <Card href="/docs/quick-start" title="Quick start">Add clientdb to an existing Next.js + Prisma app.</Card>
-  <Card href="/docs/concepts" title="Core concepts">Sync log, groups, move-in and move-out, revisions.</Card>
-  <Card href="/docs/server/permissions" title="Permissions">The rule language and how it compiles.</Card>
-  <Card href="/docs/client/queries" title="Client API">Queries, relations, mutations and undo.</Card>
-  <Card href="/docs/guides/permission-recipes" title="Permission recipes">Teams, roles, owners, public data, deny lists.</Card>
-  <Card href="/docs/guides/deploy-vercel-neon" title="Deploy on Vercel + Neon">A serverless setup with no background process.</Card>
+  <Card href="/docs/how-it-works" title="How it works, in 5 pictures">The whole model in two minutes.</Card>
+  <Card href="/docs/quick-start" title="Quick start">Add clientdb to your existing Next.js + Prisma app.</Card>
+  <Card href="/docs/server/permissions" title="Permissions">Who may see and change what.</Card>
+  <Card href="/docs/client/queries" title="Reading data">Queries, relations and live updates in React.</Card>
 </Cards>
 
 <Callout type="tip" title="Using an AI assistant?">
@@ -55,5 +55,5 @@ The docs are available as plain text for LLMs: [/llms.txt](/llms.txt) (an index)
 </Callout>
 
 <Callout type="note" title="Status">
-The packages are not on npm yet; they ship TypeScript sources and are consumed from the repository. See [Installation](/docs/installation). The license has not been decided.
+The packages aren't on npm yet; you add them from the repository. See [Installation](/docs/installation). The license hasn't been decided.
 </Callout>

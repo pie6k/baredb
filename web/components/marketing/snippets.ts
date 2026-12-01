@@ -1,121 +1,58 @@
-/** Code shown on the landing page. Each one compiles against the real API (see the docs pages they link to). */
+/** Code shown on the landing page. The clientdb snippets use the real API (see the docs pages they link to). */
 export const SNIPPETS = {
-  heroPermissions: {
-    title: "sync/permissions.ts",
+  beforeServer: {
+    title: "app/api/issues/route.ts  (+ [id]/route.ts, comments, members…)",
     lang: "ts",
     code: `
-definePermissions(schema, { viewer: "user" }, (h) => {
-  const { viewer, and, or, not, named } = h;
-  const memberOf = (t) => named("team.member",
-    t.members.some((m) => m.userId.is(viewer.id)));
-  const adminOf = (t) => named("team.admin",
-    t.members.some((m) => and(m.userId.is(viewer.id), m.role.is("admin"))));
+export async function GET(request: Request) {
+  const user = await requireUser(request);
+  const issues = await prisma.issue.findMany({
+    where: {
+      team: { members: { some: { userId: user.id } } },
+      OR: [{ hidden: false }, { team: { members: { some: { userId: user.id, role: "admin" } } } }],
+    },
+    orderBy: { updatedAt: "desc" },
+  });
+  return Response.json(issues);
+}
+
+export async function PATCH(request: Request, { params }: { params: Promise<{ id: string }> }) {
+  const user = await requireUser(request);
+  const { id } = await params;
+  const issue = await prisma.issue.findUnique({ where: { id }, include: { team: { include: { members: true } } } });
+  const member = issue?.team.members.find((m) => m.userId === user.id);
+  if (!member) return new Response("Forbidden", { status: 403 });
+  const data = await request.json();
+  if ("hidden" in data && member.role !== "admin") return new Response("Forbidden", { status: 403 });
+  return Response.json(await prisma.issue.update({ where: { id }, data }));
+}
+
+// …and POST, DELETE, the same again for comments and members,
+// plus polling or a WebSocket so other tabs see changes.`,
+  },
+  afterServer: {
+    title: "sync/permissions.ts  (the whole backend)",
+    lang: "ts",
+    code: `
+export const permissions = definePermissions(schema, { viewer: "user" }, ({ viewer, and, or, not }) => {
+  const isMember = (team: RowRef<Schema, "team">) => team.members.some((m) => m.userId.is(viewer.id));
+  const isAdmin = (team: RowRef<Schema, "team">) =>
+    team.members.some((m) => and(m.userId.is(viewer.id), m.role.is("admin")));
 
   return {
+    team: { read: (t) => isMember(t) },
     issue: {
-      // Hidden issues are for admins only.
-      read: (i) => or(
-        and(not(i.hidden), memberOf(i.team)),
-        and(i.hidden, adminOf(i.team)),
-      ),
-      update: { when: (i) => memberOf(i.team) },
+      read: (i) => or(and(not(i.hidden), isMember(i.team)), and(i.hidden, isAdmin(i.team))),
+      update: { when: (i) => isMember(i.team), fields: { title: true, hidden: (i) => isAdmin(i.team) } },
     },
     comment: { read: (c) => c.issue.canRead() },
   };
 });`,
   },
-  heroComponent: {
-    title: "app/issues.tsx",
-    lang: "tsx",
-    code: `
-const issues = useLive(
-  () => db.issue.where({ teamId }).orderBy("updatedAt", "desc").all,
-  [teamId],
-);
-
-// Optimistic, undoable, confirmed by the server.
-issue.update({ title: "Ship v2 sync" });`,
-  },
-  permissions: {
-    title: "sync/permissions.ts",
-    lang: "ts",
-    code: `
-export const permissions = definePermissions(schema, { viewer: "user" }, (h) => {
-  const { viewer, and, or, not, named } = h;
-  const memberOf = (t: RowRef<Schema, "team">) =>
-    named("team.member", t.members.some((m) => m.userId.is(viewer.id)));
-  const adminOf = (t: RowRef<Schema, "team">) =>
-    named("team.admin", t.members.some((m) => and(m.userId.is(viewer.id), m.role.is("admin"))));
-
-  return {
-    team: { read: (t) => memberOf(t) },
-    issue: {
-      // Hidden issues are for admins. Promote, demote or hide: clients get exact deltas.
-      read: (i) => or(and(not(i.hidden), memberOf(i.team)), and(i.hidden, adminOf(i.team))),
-      update: { when: (i) => memberOf(i.team), fields: { title: true, hidden: (i) => adminOf(i.team) } },
-    },
-    comment: { read: (c) => c.issue.canRead() },
-  };
-});`,
-  },
-  component: {
-    title: "app/issues.tsx",
-    lang: "tsx",
-    code: `
-function Issues({ teamId }: { teamId: string }) {
-  const issues = useLive(() => db.issue.where({ teamId }).orderBy("updatedAt", "desc").limit(50).all, [teamId]);
-  return issues.map((issue) => <IssueRow key={issue.id} issue={issue} />);
-}
-
-// live() re-renders a row when anything it reads changes: title, assignee, comment count.
-const IssueRow = live(({ issue }: { issue: Issue }) => (
-  <li onDoubleClick={() => issue.update({ title: prompt("Title") ?? issue.title })}>  {/* optimistic */}
-    {issue.title} · {issue.assignee?.name} · {issue.comments.count}
-  </li>
-));`,
-  },
-  prismaSchema: {
-    title: "prisma/schema.prisma",
-    lang: "prisma",
-    code: `
-generator clientdb {
-  provider = "clientdb-prisma"
-  output   = "../src/generated/clientdb"
-}
-
-model Issue {
-  id       String  @id @default(uuid(7)) @db.Uuid
-  teamId   String  @db.Uuid
-  team     Team    @relation(fields: [teamId], references: [id])
-  title    String
-  hidden   Boolean @default(false)
-  comments Comment[]
-}`,
-  },
-  schema: {
-    title: "sync/schema.ts",
-    lang: "ts",
-    code: `
-import { fromPrisma } from "@clientdb/prisma";
-import { datamodel } from "../generated/clientdb";
-
-// Fields, nullability, defaults and relations all come from schema.prisma.
-export const schema = fromPrisma(datamodel, {
-  exclude: ["Session", "Account"],    // never synced
-  omit: { User: ["passwordHash"] },    // never leaves the server
-  owned: ["Comment.issue"],            // deleted with its issue
-  load: { Team: "eager:critical", Comment: { partial: ["issueId"] } },
-});`,
-  },
-  route: {
+  afterRoute: {
     title: "app/api/sync/[...path]/route.ts",
     lang: "ts",
     code: `
-import { clientdbHandler } from "@clientdb/server/next";
-import { engine } from "@/sync/engine";
-
-// Bootstrap, pull, push and partial loads. No WebSocket server, no background worker,
-// no route segment config.
 export const { GET, POST } = clientdbHandler(engine, {
   auth: async (request) => {
     const session = await getSession(request);
@@ -123,22 +60,94 @@ export const { GET, POST } = clientdbHandler(engine, {
   },
 });`,
   },
-  client: {
-    title: "sync/client.ts",
+  beforeClient: {
+    title: "Issues.tsx",
+    lang: "tsx",
+    code: `
+function Issues({ teamId }: { teamId: string }) {
+  const queryClient = useQueryClient();
+  const { data, isLoading } = useQuery({
+    queryKey: ["issues", teamId],
+    queryFn: () => fetch(\`/api/issues?team=\${teamId}\`).then((r) => r.json()),
+    refetchInterval: 5000, // so teammates' changes show up eventually
+  });
+  const rename = useMutation({
+    mutationFn: ({ id, title }) => fetch(\`/api/issues/\${id}\`, { method: "PATCH", body: JSON.stringify({ title }) }),
+    onMutate: async ({ id, title }) => {
+      await queryClient.cancelQueries({ queryKey: ["issues", teamId] });
+      const previous = queryClient.getQueryData(["issues", teamId]);
+      queryClient.setQueryData(["issues", teamId], (old) => old.map((i) => (i.id === id ? { ...i, title } : i)));
+      return { previous };
+    },
+    onError: (_error, _vars, context) => queryClient.setQueryData(["issues", teamId], context.previous),
+    onSettled: () => queryClient.invalidateQueries({ queryKey: ["issues"] }),
+  });
+
+  if (isLoading) return <Spinner />;
+  return data.map((issue) => (
+    <IssueRow key={issue.id} issue={issue} onRename={(title) => rename.mutate({ id: issue.id, title })} />
+  ));
+}`,
+  },
+  afterClient: {
+    title: "Issues.tsx",
+    lang: "tsx",
+    code: `
+function Issues({ teamId }: { teamId: string }) {
+  const issues = useLive(() => db.issue.where({ teamId }).orderBy("updatedAt", "desc").all, [teamId]);
+  return issues.map((issue) => <IssueRow key={issue.id} issue={issue} />);
+}
+
+const IssueRow = live(({ issue }: { issue: Issue }) => (
+  <input value={issue.title} onChange={(e) => issue.update({ title: e.target.value })} />
+));`,
+  },
+  setupPrisma: {
+    title: "prisma/schema.prisma",
+    lang: "prisma",
+    code: `
+generator clientdb {
+  provider = "clientdb-prisma"
+  output   = "../src/generated/clientdb"
+}`,
+  },
+  setupSchema: {
+    title: "sync/schema.ts",
     lang: "ts",
     code: `
-import { createSyncClient, indexedDbStorage } from "@clientdb/client";
+// Your models, fields and relations come from schema.prisma.
+export const schema = fromPrisma(datamodel, {
+  exclude: ["Session", "Account"],   // never sent to browsers
+  omit: { User: ["passwordHash"] },   // columns that stay on the server
+});`,
+  },
+  setupPermissions: {
+    title: "sync/permissions.ts",
+    lang: "ts",
+    code: `
+export const permissions = definePermissions(schema, { viewer: "user" }, ({ viewer }) => ({
+  project: { read: (p) => p.ownerId.is(viewer.id), update: { when: (p) => p.ownerId.is(viewer.id) } },
+  task: { read: (t) => t.project.canRead(), create: { when: (t) => t.project.canRead() } },
+}));`,
+  },
+  setupRoute: {
+    title: "app/api/sync/[...path]/route.ts",
+    lang: "ts",
+    code: `
+const engine = createEngine({ schema, permissions, pool, tables: prismaTables(datamodel, schema) });
 
-export const sync = createSyncClient({
-  schema,
-  viewerId: user.id,                                // url defaults to "/api/sync"
-  realtime: false,                                  // socket-free: pull on load, focus and after writes
-  storage: indexedDbStorage({ name: \`clientdb:\${user.id}\`, schema }),
-  multiTab: { name: \`clientdb:\${user.id}\` },        // one leader tab owns the connection
-});
+export const { GET, POST } = clientdbHandler(engine, { auth });`,
+  },
+  setupClient: {
+    title: "app/projects.tsx",
+    lang: "tsx",
+    code: `
+const sync = createSyncClient({ schema, viewerId: user.id, realtime: false });
 
-await sync.ready("critical");                       // from IndexedDB, or the network on first load
-const db = sync.db;`,
+function Projects() {
+  const projects = useLive(() => sync.db.project.orderBy("name").all);
+  return projects.map((p) => <ProjectRow key={p.id} project={p} />);
+}`,
   },
   swift: {
     title: "IssuesView.swift",
@@ -146,27 +155,8 @@ const db = sync.db;`,
     code: `
 struct IssuesView: View {
   @Live(.where(\\.hidden == false).sorted(by: \\.updatedAt, .descending)) var issues: [Issue]
-
-  var body: some View {
-    List(issues) { issue in
-      TextField("Title", text: Binding(get: { issue.title },
-                                       set: { title in try? issue.update { $0.title = title } }))
-    }
-  }
+  var body: some View { List(issues) { Text($0.title) } }
 }`,
-  },
-  react: {
-    title: "Issues.tsx",
-    lang: "tsx",
-    code: `
-const Issues = observer(function Issues() {     // or live() with the built-in signals
-  const issues = db.issue.where({ hidden: false }).orderBy("updatedAt", "desc").all;
-
-  return issues.map((issue) => (
-    <input key={issue.id} value={issue.title}
-      onChange={(e) => issue.update({ title: e.target.value })} />
-  ));
-});`,
   },
 } as const;
 

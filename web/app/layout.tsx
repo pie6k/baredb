@@ -5,7 +5,7 @@ import { Providers } from "../components/Providers";
 import { SITE_DESCRIPTION } from "../components/site";
 
 export const metadata: Metadata = {
-  title: { default: "clientdb: Postgres, live in every client", template: "%s · clientdb" },
+  title: { default: "clientdb: make your app feel instant", template: "%s · clientdb" },
   description: SITE_DESCRIPTION,
   applicationName: "clientdb",
   openGraph: { type: "website", siteName: "clientdb", description: SITE_DESCRIPTION },
