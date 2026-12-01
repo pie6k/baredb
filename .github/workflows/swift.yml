@@ -2,9 +2,9 @@ name: Swift
 on:
   push:
     branches: ["**"]
-    paths: ["swift/**", "spec/**", ".github/workflows/swift.yml"]
+    paths: ["swift/**", "spec/**", "packages/server/**", "packages/core/**", "packages/schema/**", "packages/fixtures/**", ".github/workflows/swift.yml"]
   pull_request:
-    paths: ["swift/**", "spec/**", ".github/workflows/swift.yml"]
+    paths: ["swift/**", "spec/**", "packages/server/**", "packages/core/**", "packages/schema/**", "packages/fixtures/**", ".github/workflows/swift.yml"]
 
 jobs:
   linux:
@@ -13,6 +13,45 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: apt-get update && apt-get install -y libsqlite3-dev
-      - name: Build and test (core vectors, codegen, client, storage)
+      - name: Build and test (core vectors, codegen, client, storage, sync)
         working-directory: swift
         run: swift test
+
+  e2e:
+    runs-on: ubuntu-latest
+    container: swift:6.1-noble
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      CLIENTDB_TEST_PG: postgres://postgres:postgres@postgres:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - run: apt-get update && apt-get install -y libsqlite3-dev libssl-dev libnghttp2-dev zlib1g-dev build-essential curl
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # Ubuntu's libcurl has no WebSocket support, and URLSession on Linux uses libcurl. Without it the
+      # client falls back to polling; with it the e2e run also covers the live WebSocket path.
+      - uses: actions/cache@v4
+        with:
+          path: /opt/curl-ws
+          key: curl-ws-8.11.1-noble
+      - name: libcurl with WebSockets
+        run: |
+          test -f /opt/curl-ws/lib/libcurl.so.4 && exit 0
+          curl -sSL https://curl.se/download/curl-8.11.1.tar.gz | tar xz -C /tmp
+          cd /tmp/curl-8.11.1
+          ./configure --prefix=/opt/curl-ws --with-openssl --enable-websockets --without-libpsl --disable-ldap --with-nghttp2
+          make -j4 && make install
+      - name: End-to-end against the real server (protocol v2)
+        run: swift/E2E/run.sh
+        env:
+          LD_LIBRARY_PATH: /opt/curl-ws/lib

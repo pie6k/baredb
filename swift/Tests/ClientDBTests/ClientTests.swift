@@ -242,6 +242,42 @@ struct SyncTests {
     await db.close()
   }
 
+  @Test func realtimeConnection() async throws {
+    let server = FakeServer(schema: .generated)
+    await server.seed("team", ["id": "t1", "name": "Core"])
+    let db = try await ClientDB.open(schema: .generated, sync: SyncOptions(transport: server, realtime: true, pollInterval: nil), env: testEnv())
+    await eventually { db.isLive }
+    #expect(db.isLive)
+    #expect(db.syncStatus == .online)
+
+    // Server changes arrive without a pull.
+    await server.seed("issue", ["id": "i1", "teamId": "t1", "title": "Pushed", "hidden": false, "updatedAt": 1, "archivedAt": nil, "archivedBy": nil])
+    await eventually { db.issues["i1"] != nil }
+    #expect(db.issues["i1"]?.title == "Pushed")
+
+    // Local writes go up the socket and are confirmed in a packet.
+    try await db.issues["i1"]!.update { $0.title = "Over the socket" }.confirmed()
+    #expect(await server.field("issue", "i1", 2) == "Over the socket")
+    #expect(await server.pulls.count == 1, "only the initial catch-up pull; writes used the socket")
+
+    // A dropped connection reconnects (pull, then a new socket) and resends pending writes.
+    await server.closeLive()
+    await eventually { !db.isLive }
+    await eventually { db.isLive }
+    #expect(db.isLive)
+    await db.close()
+  }
+
+  @Test func realtimeFallsBackToPolling() async throws {
+    let server = FakeServer(schema: .generated)
+    await server.setLiveEnabled(false)
+    let db = try await ClientDB.open(schema: .generated, sync: SyncOptions(transport: server, realtime: true, pollInterval: nil), env: testEnv())
+    await eventually { db.syncStatus == .online }
+    #expect(db.syncStatus == .online)
+    #expect(!db.isLive)
+    await db.close()
+  }
+
   @Test func schemaMismatchStopsSync() async throws {
     let server = FakeServer(schema: .generated)
     await server.setSchemaHash("other")

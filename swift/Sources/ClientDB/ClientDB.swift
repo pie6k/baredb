@@ -12,6 +12,8 @@ public final class ClientDB {
   public let clientId: String
   /// Sync state (idle without a server).
   public internal(set) var syncStatus: SyncStatus = .idle
+  /// A realtime (WebSocket) connection is open.
+  public internal(set) var isLive = false
   public private(set) var canUndo = false
   public private(set) var canRedo = false
   /// Local transactions not yet confirmed by the server.
