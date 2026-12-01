@@ -6,7 +6,7 @@ import { generateId } from "@clientdb/schema";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createSyncClient } from "@clientdb/client";
-import { connectClient, createEngine, createFetchHandler, createSyncServer, definePermissions, MemorySnapshotStore, type RowRef } from "@clientdb/server";
+import { connectClient, createEngine, createFetchHandler, createSyncServer, definePermissions, MemorySnapshotStore, requestToken, type RowRef } from "@clientdb/server";
 
 /**
  * Server benchmark on the issues example (design doc §3.5): one team, VISIBLE + HIDDEN issues.
@@ -153,7 +153,7 @@ async function main() {
     results.hideToMoveOutMs = +(performance.now() - h0).toFixed(1);
 
     // HTTP: streamed NDJSON bootstrap into a real client, cold cache vs warm snapshot cache.
-    const sync = createSyncServer(engine, { authenticate: ({ url }) => ({ tenantId: tenant, viewerId: url.searchParams.get("token") }) });
+    const sync = createSyncServer(engine, { authenticate: (request) => ({ tenantId: tenant, viewerId: requestToken(request) }) });
     const server = createServer();
     sync.attach(server);
     await new Promise<void>((resolve) => server.listen(0, resolve));

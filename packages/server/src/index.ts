@@ -34,7 +34,7 @@ export {
   type StoredRecord,
   type Tables,
 } from "./pg/tables";
-export { createSyncServer, type AuthRequest, type ClientMessage, type ServerMessage, type SyncServerOptions } from "./http";
+export { createSyncServer, requestToken, type AuthRequest, type ClientMessage, type ServerMessage, type SyncServerOptions } from "./http";
 export { MemorySnapshotStore, FsSnapshotStore, type SnapshotChunk, type SnapshotStore } from "./snapshots";
 export type { BootstrapMessage } from "./engine";
 export { migration, reroute, recomputeViewers, runMigrations, type MigrateResult, type Migration, type MigrationContext } from "./migrations";

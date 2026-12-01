@@ -1,6 +1,10 @@
+import { toRowArray } from "@clientdb/core";
+import { issuesSchema } from "@clientdb/fixtures";
 import { describe, expect, it } from "vitest";
 import { generateId } from "@clientdb/schema";
 import { ids, setup, tick } from "./helpers";
+
+const issueRow = (data: Record<string, unknown>) => toRowArray(issuesSchema.meta.issue, data);
 
 function withComments(setupResult: ReturnType<typeof setup>, issueId: string, count: number) {
   const { db } = setupResult;
@@ -111,9 +115,9 @@ describe("hard delete", () => {
     const id = seeded.issueRows[0]!.id;
     db.receive({ syncId: "1", actions: [{ type: "delete", model: "issue", id, rev: 10 }] });
     expect(db.issue.get(id)).toBeUndefined();
-    db.receive({ syncId: "2", actions: [{ type: "upsert", model: "issue", id, rev: 5, data: { ...seeded.issueRows[0] }, full: true }] });
+    db.receive({ syncId: "2", actions: [{ type: "upsert", model: "issue", id, rev: 5, row: issueRow(seeded.issueRows[0]!) }] });
     expect(db.issue.get(id)).toBeUndefined();
-    db.receive({ syncId: "3", actions: [{ type: "upsert", model: "issue", id, rev: 11, data: { ...seeded.issueRows[0] }, full: true }] });
+    db.receive({ syncId: "3", actions: [{ type: "upsert", model: "issue", id, rev: 11, row: issueRow(seeded.issueRows[0]!) }] });
     expect(db.issue.get(id)?.title).toBe("Issue 0");
   });
 });
@@ -170,7 +174,7 @@ describe("permission groups", () => {
     const { db, seeded, server } = setup({ loopback: { mode: "manual" } });
     const hidden = seeded.issueRows[0]!;
     db.receive({ syncId: "1", actions: [{ type: "groups", add: ["team.member:A", "team.admin:A"], remove: [] }] });
-    db.receive({ syncId: "2", actions: [{ type: "upsert", model: "issue", id: hidden.id, rev: 100, data: { ...hidden, hidden: true }, full: true, groups: ["team.admin:A"] }] });
+    db.receive({ syncId: "2", actions: [{ type: "upsert", model: "issue", id: hidden.id, rev: 100, row: issueRow({ ...hidden, hidden: true }), groups: ["team.admin:A"] }] });
     const issue = db.issue.get(hidden.id)!;
     const handle = issue.update({ title: "editing" });
     await tick();

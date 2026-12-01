@@ -309,6 +309,33 @@ function randomTrace(seedValue: number, length: number): StepInput[] {
   return steps;
 }
 
+/** Local writes only (no server input, no drafts): the server replays these as system transactions. */
+function localTrace(seedValue: number, length: number): StepInput[] {
+  const rnd = prng(seedValue);
+  const pick = <T>(items: readonly T[]): T => items[Math.floor(rnd() * items.length)]!;
+  const steps: StepInput[] = [
+    ...seed,
+    { do: "ingest", model: "comment", rows: [row("comment", comment("c1", "i1")), row("comment", comment("c2", "i1")), row("comment", comment("c3", "i2"))] },
+    { do: "markCovered", model: "comment", field: "issueId", key: "i1" },
+    { do: "markCovered", model: "comment", field: "issueId", key: "i2" },
+  ];
+  let tx = 0;
+  for (let i = 0; i < length; i++) {
+    const r = rnd();
+    const id = pick(["i1", "i2", "i3", `n${Math.floor(rnd() * i)}`]);
+    if (r < 0.25) steps.push({ do: "commit", txId: `tx${++tx}`, ops: [update("issue", id, { title: `t${i}`, assigneeId: pick([null, "u1", "u2"]) })] });
+    else if (r < 0.37) steps.push({ do: "commit", txId: `tx${++tx}`, ops: [create("issue", issue(`n${i}`, { teamId: pick(["t1", "t2"]), assigneeId: pick([null, "u2"]) }))] });
+    else if (r < 0.47) steps.push({ do: "commit", txId: `tx${++tx}`, ops: [create("comment", comment(`k${i}`, id))] });
+    else if (r < 0.57) steps.push({ do: "commit", txId: `tx${++tx}`, ops: [del(pick(["issue", "issue", "comment", "user", "team"]), pick([id, "c1", "c3", "u1", "u2", "t2"]))] });
+    else if (r < 0.67) steps.push({ do: "commit", txId: `tx${++tx}`, ops: [rnd() < 0.6 ? { op: "archive", model: "issue", id, archivedAt: i + 1, archivedBy: "u1" } : { op: "unarchive", model: "issue", id }] });
+    else if (r < 0.82) steps.push({ do: "undo", txId: `tx${++tx}` });
+    else steps.push({ do: "redo", txId: `tx${++tx}` });
+  }
+  return steps;
+}
+
+for (let i = 1; i <= 12; i++) scenarios.push({ name: `local-${String(i).padStart(2, "0")}`, description: `Seeded local-writes trace ${i} (also replayed by the server conformance test).`, steps: localTrace(i * 104729, 40) });
+
 for (let i = 1; i <= 20; i++) scenarios.push({ name: `random-${String(i).padStart(2, "0")}`, description: `Seeded random trace ${i} (issues schema).`, steps: randomTrace(i * 7919, 60) });
 
 /* ------------------------------------------------------------------------------------------------

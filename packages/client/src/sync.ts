@@ -1,5 +1,6 @@
 import type { AnySchema } from "@clientdb/schema";
 import { createClient, type ClientDb, type ClientOptions } from "./client";
+import { PROTOCOL_VERSION } from "@clientdb/core";
 import type { SyncAction, SyncPacket, WireTx } from "./protocol";
 import type { ReactiveAtom } from "./reactivity";
 import type { ClientStorage } from "./storage";
@@ -148,8 +149,9 @@ export function createSyncClient<S extends AnySchema, const M extends ModelsOpti
     const token = (await options.auth?.()) ?? null;
     const url = new URL(`${options.url.replace(/\/$/, "")}${path}`);
     for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
-    if (token) url.searchParams.set("token", token);
-    return url;
+    // Browsers can't set WebSocket headers: the live channel carries the token in the query string.
+    if (token && path === "/live") url.searchParams.set("token", token);
+    return { url, headers: token ? { authorization: `Bearer ${token}` } : ({} as Record<string, string>) };
   };
 
   const setStatus = (next: SyncStatus) => {
@@ -172,8 +174,8 @@ export function createSyncClient<S extends AnySchema, const M extends ModelsOpti
       },
     },
     loader: async (model, field, key) => {
-      const url = await withToken("/partial", { model, ...(field ? { field } : {}), key: String(key ?? "") });
-      const res = await doFetch(url);
+      const { url, headers } = await withToken("/partial", { model, ...(field ? { field } : {}), key: String(key ?? "") });
+      const res = await doFetch(url, { headers });
       if (!res.ok) throw new Error(`partial load failed: ${res.status}`);
       const actions = (await res.json()) as SyncAction[];
       db.receive({ syncId: null, actions });
@@ -193,7 +195,8 @@ export function createSyncClient<S extends AnySchema, const M extends ModelsOpti
 
   async function bootstrap() {
     setStatus("bootstrapping");
-    const res = await doFetch(await withToken("/bootstrap"));
+    const boot = await withToken("/bootstrap");
+    const res = await doFetch(boot.url, { headers: boot.headers });
     if (!res.ok || !res.body) throw new Error(`bootstrap failed: ${res.status}`);
     let syncId: string | null = null;
     const criticalModels = new Set(Object.values(options.schema.meta).filter((m) => m.load === "eager:critical").map((m) => m.name));
@@ -239,10 +242,12 @@ export function createSyncClient<S extends AnySchema, const M extends ModelsOpti
     const relayed = [...relay.values()];
     const txs = [...db.core.unconfirmed(), ...relayed];
     db.core.markAllSent();
-    const res = await doFetch(await withToken("/pull"), {
+    const pull = await withToken("/pull");
+    const res = await doFetch(pull.url, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...pull.headers },
       body: JSON.stringify({
+        protocol: PROTOCOL_VERSION,
         clientId: db.clientId,
         since: db.lastSyncId,
         knownGroups: [...db.groups],
@@ -329,14 +334,14 @@ export function createSyncClient<S extends AnySchema, const M extends ModelsOpti
     if (!realtime) return;
     if (closed || offline || role !== "leader") return;
     setStatus("connecting");
-    const url = await withToken("/live");
+    const { url } = await withToken("/live");
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WS(url);
     socket = ws;
     ws.onopen = () => {
       attempt = 0;
       const relayed = [...relay.values()];
-      ws.send(JSON.stringify({ t: "hello", clientId: db.clientId, since: db.lastSyncId, knownGroups: [...db.groups], clientIds: [...new Set(relayed.map((tx) => tx.clientId))] }));
+      ws.send(JSON.stringify({ t: "hello", protocol: PROTOCOL_VERSION, clientId: db.clientId, since: db.lastSyncId, knownGroups: [...db.groups], clientIds: [...new Set(relayed.map((tx) => tx.clientId))] }));
       sendToServer([...db.core.unconfirmed(), ...relayed]);
       db.core.markAllSent();
       setStatus("online");

@@ -1,0 +1,89 @@
+import { readFileSync } from "node:fs";
+import Ajv2020 from "ajv/dist/2020.js";
+import { afterEach, expect, it } from "vitest";
+import { PROTOCOL_VERSION, type SyncPacket } from "@clientdb/core";
+import { issuesSchema } from "@clientdb/fixtures";
+import { generateId } from "@clientdb/schema";
+import { createFetchHandler } from "@clientdb/server";
+import { issuesPermissions } from "./issuesPermissions";
+import { describePg, freshEngine } from "./pg";
+
+const ajv = new Ajv2020({ strict: false, allErrors: true });
+ajv.addSchema(JSON.parse(readFileSync(new URL("../../../spec/protocol.schema.json", import.meta.url), "utf8")), "protocol");
+const check = (def: string, value: unknown) => {
+  const ok = ajv.validate(`protocol#/$defs/${def}`, value);
+  expect(ok, `${def}: ${ajv.errorsText()} in ${JSON.stringify(value).slice(0, 300)}`).toBe(true);
+};
+
+const cleanups: (() => Promise<void>)[] = [];
+afterEach(async () => {
+  for (const c of cleanups.splice(0)) await c();
+});
+
+describePg("wire protocol v2 (spec/protocol.schema.json)", () => {
+  it("everything the server emits matches the spec", async () => {
+    const env = await freshEngine(issuesSchema, issuesPermissions);
+    cleanups.push(env.close);
+    const { engine } = env;
+    const tenant = "proto";
+    const ids = { alice: generateId(), bob: generateId(), team: generateId(), i1: generateId(), i2: generateId() };
+    const issue = (id: string, extra: Record<string, unknown> = {}) => ({ id, teamId: ids.team, title: id, hidden: false, assigneeId: null, updatedAt: 1, archivedAt: null, archivedBy: null, ...extra });
+    await engine.systemWrite(tenant, [
+      { op: "create", model: "user", id: ids.alice, data: { id: ids.alice, name: "Alice" } },
+      { op: "create", model: "user", id: ids.bob, data: { id: ids.bob, name: "Bob" } },
+      { op: "create", model: "team", id: ids.team, data: { id: ids.team, name: "T" } },
+      { op: "create", model: "teamMember", id: "m1", data: { id: "m1", userId: ids.alice, teamId: ids.team, role: "admin" } },
+      { op: "create", model: "teamMember", id: "m2", data: { id: "m2", userId: ids.bob, teamId: ids.team, role: "member" } },
+      { op: "create", model: "issue", id: ids.i1, data: issue(ids.i1) },
+      { op: "create", model: "comment", id: "c1", data: { id: "c1", issueId: ids.i1, body: "hi" } },
+    ]);
+    await engine.idle();
+
+    const boot: unknown[] = [];
+    for await (const m of engine.bootstrap(tenant, ids.bob)) boot.push(m);
+    for (const m of boot) check("StreamMessage", m);
+    expect(boot[0]).toMatchObject({ t: "meta", protocol: PROTOCOL_VERSION, schemaHash: issuesSchema.hash });
+    const rows = boot.find((m) => (m as { t: string; model?: string }).t === "rows" && (m as { model: string }).model === "issue") as { rows: unknown[][] };
+    expect(rows.rows[0]!.length).toBe(issuesSchema.meta.issue.fieldNames.length + 2);
+
+    const partial = await engine.partial(tenant, ids.bob, "comment", "issueId", ids.i1);
+    for (const action of partial) check("SyncAction", action);
+    expect(partial[0]).toMatchObject({ type: "upsert", row: ["c1", ids.i1, "hi"] });
+
+    const packets: SyncPacket[] = [];
+    const bob = await engine.connect({ tenantId: tenant, viewerId: ids.bob, clientId: "bob", send: (p) => packets.push(p) });
+    const alice = await engine.connect({ tenantId: tenant, viewerId: ids.alice, clientId: "alice", send: () => {} });
+    await bob.mutate([{ clientId: "bob", clientTxId: "t1", ops: [{ op: "create", model: "issue", id: ids.i2, data: issue(ids.i2) }] }]);
+    await bob.mutate([{ clientId: "bob", clientTxId: "t2", ops: [{ op: "update", model: "issue", id: ids.i2, data: { hidden: true } }] }]);
+    await engine.idle();
+    await alice.mutate([{ clientId: "alice", clientTxId: "t2b", ops: [{ op: "update", model: "issue", id: ids.i2, data: { hidden: true } }] }]);
+    await alice.mutate([{ clientId: "alice", clientTxId: "t3", ops: [{ op: "update", model: "teamMember", id: "m2", data: { role: "admin" } }] }]);
+    await alice.mutate([{ clientId: "alice", clientTxId: "t4", ops: [{ op: "delete", model: "issue", id: ids.i1 }] }]);
+    await engine.idle();
+    await new Promise((r) => setTimeout(r, 50));
+    for (const packet of packets) check("ServerMessage", { t: "packet", packet });
+    const actions = packets.flatMap((p) => p.actions);
+    expect(packets.some((p) => p.rejected?.some((r) => r.clientTxId === "t2" && r.code === "Forbidden"))).toBe(true);
+    expect(actions.some((a) => a.type === "delete" && a.moved)).toBe(true);
+    expect(actions.some((a) => a.type === "groups" && a.add.length)).toBe(true);
+    expect(actions.some((a) => a.type === "delete" && !a.moved && a.id === ids.i1)).toBe(true);
+
+    const pulled: unknown[] = [];
+    for await (const m of engine.pull({ tenantId: tenant, viewerId: ids.bob, clientId: "bob2", since: 0, knownGroups: [] })) pulled.push(m);
+    for (const m of pulled) check("StreamMessage", m);
+    check("PullRequest", { protocol: PROTOCOL_VERSION, clientId: "x", since: "0", knownGroups: [], txs: [{ clientId: "x", clientTxId: "y", ops: [{ op: "delete", model: "issue", id: "z" }] }] });
+    const only: { t: string; model?: string }[] = [];
+    for await (const m of engine.bootstrap(tenant, ids.bob, undefined, ["comment"])) only.push(m as never);
+    expect(only.filter((m) => m.t === "rows" || m.t === "done").every((m) => m.model === "comment")).toBe(true);
+
+    const handler = createFetchHandler(engine, { authenticate: () => ({ tenantId: tenant, viewerId: ids.bob }) });
+    const old = await handler(new Request("http://x/sync/pull", { method: "POST", body: JSON.stringify({ protocol: 1, clientId: "c", since: "0", knownGroups: [] }) }));
+    expect(old.status).toBe(409);
+    expect(await old.json()).toMatchObject({ t: "error", code: "ProtocolMismatch" });
+    const models = await handler(new Request("http://x/sync/bootstrap?models=team"));
+    const lines = (await models.text()).trim().split("\n").map((l) => JSON.parse(l) as { t: string; model?: string });
+    expect(lines.filter((m) => m.model).every((m) => m.model === "team")).toBe(true);
+    bob.close();
+    alice.close();
+  });
+});
