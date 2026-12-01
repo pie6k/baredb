@@ -1,4 +1,4 @@
-import type { WireTx } from "@clientdb/client";
+import { PROTOCOL_VERSION, type WireTx } from "@clientdb/core";
 import type { SyncEngine } from "./engine";
 
 export interface AuthContext {
@@ -19,6 +19,7 @@ export interface FetchHandlerOptions {
 
 /** Body of `POST …/pull`. `txs` lets a client push and pull in one round trip. */
 export interface PullRequestBody {
+  readonly protocol: number;
   readonly clientId: string;
   readonly since: string | number;
   readonly knownGroups?: readonly string[];
@@ -70,11 +71,13 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
     if (!ctx) return json({ error: "unauthorized" }, 401);
     try {
       if (route === "bootstrap" && request.method === "GET") {
-        return ndjson(engine.bootstrap(ctx.tenantId, ctx.viewerId)[Symbol.asyncIterator]());
+        const models = url.searchParams.get("models");
+        return ndjson(engine.bootstrap(ctx.tenantId, ctx.viewerId, undefined, models ? models.split(",") : undefined)[Symbol.asyncIterator]());
       }
       if (route === "pull" && request.method === "POST") {
         const body = (await request.json()) as PullRequestBody;
         if (!body?.clientId || body.since === undefined) return json({ error: "clientId and since are required" }, 400);
+        if (body.protocol !== PROTOCOL_VERSION) return json({ t: "error", code: "ProtocolMismatch", message: `server speaks protocol ${PROTOCOL_VERSION}` }, 409);
         return ndjson(
           engine
             .pull({

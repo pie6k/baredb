@@ -1,12 +1,19 @@
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocketServer, type WebSocket } from "ws";
-import type { SyncPacket, WireTx } from "@clientdb/client";
+import { PROTOCOL_VERSION, type ClientMessage, type ServerMessage } from "@clientdb/core";
 import { Readable } from "node:stream";
 import type { Connection, SyncEngine } from "./engine";
 import { createFetchHandler, type AuthContext } from "./fetch";
 
 export type { AuthContext } from "./fetch";
+
+/** The client's token: `Authorization: Bearer …` (HTTP) or `?token=` (WebSocket, where browsers can't set headers). */
+export function requestToken(request: { readonly headers: IncomingMessage["headers"] | Headers; readonly url: URL | string }): string | null {
+  const header = request.headers instanceof Headers ? request.headers.get("authorization") : (request.headers.authorization ?? null);
+  if (header?.startsWith("Bearer ")) return header.slice(7);
+  return new URL(request.url).searchParams.get("token");
+}
 
 export interface AuthRequest {
   readonly headers: IncomingMessage["headers"];
@@ -21,13 +28,7 @@ export interface SyncServerOptions {
   readonly inlineSequencing?: boolean;
 }
 
-/** Client → server WebSocket messages. */
-export type ClientMessage =
-  | { readonly t: "hello"; readonly clientId: string; readonly since: string | null; readonly knownGroups: readonly string[]; readonly clientIds?: readonly string[] }
-  | { readonly t: "txs"; readonly txs: readonly WireTx[] };
-
-/** Server → client WebSocket messages. */
-export type ServerMessage = { readonly t: "packet"; readonly packet: SyncPacket } | { readonly t: "error"; readonly code: string; readonly message: string };
+export type { ClientMessage, ServerMessage };
 
 /**
  * HTTP + WebSocket front for a `SyncEngine`:
@@ -114,6 +115,11 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
       }
       if (message.t === "hello") {
         if (connection) return;
+        if (message.protocol !== PROTOCOL_VERSION) {
+          send({ t: "error", code: "ProtocolMismatch", message: `server speaks protocol ${PROTOCOL_VERSION}` });
+          ws.close();
+          return;
+        }
         connection = await engine.connect({
           tenantId: ctx.tenantId,
           viewerId: ctx.viewerId,

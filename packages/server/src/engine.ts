@@ -1,5 +1,5 @@
 import { resolveDefault, type AnySchema } from "@clientdb/schema";
-import type { Op, SyncAction, SyncPacket, TxRejection, WireTx } from "@clientdb/client";
+import { PROTOCOL_VERSION, type Op, type SyncAction, type SyncPacket, type TxRejection, type WireTx } from "@clientdb/core";
 import type { Pool, PoolClient } from "pg";
 import { compileAccess, type AccessPlan } from "./permissions/compile";
 import { RuleInterpreter, type RowObject } from "./permissions/interpret";
@@ -10,7 +10,7 @@ import { NativeTables, type Queryable, type StoredRecord, type Tables } from "./
 import type { SnapshotStore } from "./snapshots";
 
 export type PullMessage =
-  | { readonly t: "meta"; readonly syncId: string; readonly groups: readonly string[]; readonly schemaHash: string }
+  | { readonly t: "meta"; readonly protocol: number; readonly syncId: string; readonly groups: readonly string[]; readonly schemaHash: string }
   | { readonly t: "actions"; readonly actions: readonly SyncAction[] }
   | { readonly t: "end"; readonly syncId: string; readonly confirmed: readonly string[]; readonly rejected: readonly TxRejection[] }
   | { readonly t: "reset"; readonly reason: string };
@@ -22,10 +22,10 @@ export interface PushResult {
 }
 
 export type BootstrapMessage =
-  | { readonly t: "meta"; readonly syncId: string; readonly groups: readonly string[]; readonly schemaHash: string }
+  | { readonly t: "meta"; readonly protocol: number; readonly syncId: string; readonly groups: readonly string[]; readonly schemaHash: string }
   /** Rows as arrays in schema field order, followed by `_rev` and the viewer-visible groups. */
   | { readonly t: "rows"; readonly model: string; readonly rows: readonly unknown[][] }
-  | { readonly t: "done"; readonly model: string; readonly load: string }
+  | { readonly t: "done"; readonly model: string }
   | { readonly t: "end" };
 
 /* ------------------------------------------------------------------------------------------------
@@ -501,7 +501,7 @@ export class Connection {
   }
 
   project(action: LogAction): SyncAction | null {
-    return projectFor(action, this.groups);
+    return projectFor(this.engine.schema, action, this.groups);
   }
 
   close() {
@@ -744,7 +744,7 @@ export class SyncEngine {
    * critical models first. With a snapshot store, rows come from per-group chunks that are valid while
    * no action has touched the group since the chunk was built.
    */
-  async *bootstrap(tenantId: string, viewerId: string | null, batchSize = 2000): AsyncGenerator<BootstrapMessage> {
+  async *bootstrap(tenantId: string, viewerId: string | null, batchSize = 2000, models?: readonly string[]): AsyncGenerator<BootstrapMessage> {
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
@@ -752,9 +752,10 @@ export class SyncEngine {
       const head = Number((await client.query(`SELECT head FROM clientdb_head WHERE id = 1`)).rows[0].head);
       const groups = await this.viewerGroups(tenantId, viewerId, client);
       const visible = new Set(groups);
-      yield { t: "meta", syncId: String(head), groups, schemaHash: this.schema.hash };
+      yield { t: "meta", protocol: PROTOCOL_VERSION, syncId: String(head), groups, schemaHash: this.schema.hash };
       const store = this.options.snapshotStore;
       for (const model of this.eagerModels()) {
+        if (models && !models.includes(model)) continue;
         const meta = this.schema.meta[model]!;
         if (store) {
           const sent = new Set<string>();
@@ -789,7 +790,7 @@ export class SyncEngine {
             if (rows.length) yield { t: "rows", model, rows };
           }
         }
-        yield { t: "done", model, load: String(meta.load) };
+        yield { t: "done", model };
       }
       await client.query("COMMIT");
       yield { t: "end" };
@@ -808,7 +809,7 @@ export class SyncEngine {
     for (const model of this.eagerModels()) {
       for (const record of await this.tables.selectByGroups(runner, tenantId, model, groups)) {
         if (!isVisible(record.groups, visibleGroups)) continue;
-        out.push({ type: "upsert", model, id: String(record.row.id), rev: record.rev, data: record.row, full: true, groups: filterVisible(record.groups, visibleGroups) });
+        out.push({ type: "upsert", model, id: String(record.row.id), rev: record.rev, row: rowArray(this.schema, model, record.row), groups: filterVisible(record.groups, visibleGroups) });
       }
     }
     return out;
@@ -897,7 +898,7 @@ export class SyncEngine {
       }
     }
     for (const action of latest.values()) {
-      const projected = projectFor(action, current);
+      const projected = projectFor(this.schema, action, current);
       if (projected) actions.push(projected);
     }
     return { actions, confirmed: [...confirmed] };
@@ -943,7 +944,7 @@ export class SyncEngine {
         return;
       }
       const groups = await this.viewerGroups(input.tenantId, input.viewerId, client);
-      yield { t: "meta", syncId: String(head), groups, schemaHash: this.schema.hash };
+      yield { t: "meta", protocol: PROTOCOL_VERSION, syncId: String(head), groups, schemaHash: this.schema.hash };
       const pending = [...(input.pending ?? []), ...(input.txs ?? []).map((tx) => tx.clientTxId)];
       const { actions, confirmed } = await this.catchUp(client, { tenantId: input.tenantId, since: input.since, head, groups, knownGroups: input.knownGroups, clientIds, pending });
       await client.query("COMMIT");
@@ -993,7 +994,7 @@ export class SyncEngine {
     const visible = new Set(groups);
     return records
       .filter((record) => isVisible(record.groups, visible))
-      .map((record) => ({ type: "upsert", model, id: String(record.row.id), rev: record.rev, data: record.row, full: true, groups: visibleGroups(record.groups, visible) }));
+      .map((record) => ({ type: "upsert", model, id: String(record.row.id), rev: record.rev, row: rowArray(this.schema, model, record.row), groups: visibleGroups(record.groups, visible) }));
   }
 
   async mutate(ctx: { tenantId: string; viewerId: string | null; clientId: string | null }, tx: WireTx, system = false): Promise<{ ok: true; duplicate?: boolean } | { ok: false; rejection: TxRejection }> {
@@ -1144,11 +1145,16 @@ export class SyncEngine {
 }
 
 /** Per-recipient projection: full row, id-only delete (move-out or real delete), or nothing. */
-export function projectFor(action: LogAction, groups: ReadonlySet<string>): SyncAction | null {
+/** A row object as a wire row: values in schema field order. */
+export function rowArray(schema: AnySchema, model: string, row: RowObject): unknown[] {
+  return schema.meta[model]!.fieldNames.map((f) => row[f] ?? null);
+}
+
+export function projectFor(schema: AnySchema, action: LogAction, groups: ReadonlySet<string>): SyncAction | null {
   if (action.kind === "invalidate") return { type: "invalidate", model: action.model };
   if (action.kind !== "row") return null;
   if (action.op === "upsert" && isVisible(action.groups, groups)) {
-    return { type: "upsert", model: action.model, id: action.id, rev: action.rev, data: action.data!, full: true, groups: visibleGroups(action.groups, groups) };
+    return { type: "upsert", model: action.model, id: action.id, rev: action.rev, row: rowArray(schema, action.model, action.data!), groups: visibleGroups(action.groups, groups) };
   }
   if (isVisible(action.oldGroups, groups)) {
     return action.op === "upsert" ? { type: "delete", model: action.model, id: action.id, rev: action.rev, moved: true } : { type: "delete", model: action.model, id: action.id, rev: action.rev };

@@ -1,7 +1,10 @@
+import { toRowArray } from "@clientdb/core";
 import { describe, expect, it } from "vitest";
 import { createClient, TxError } from "@clientdb/client";
 import { issuesSchema } from "@clientdb/fixtures";
 import { ids, setup, tick } from "./helpers";
+
+const issueRow = (data: Record<string, unknown>) => toRowArray(issuesSchema.meta.issue, data);
 
 describe("mutation API", () => {
   it("assignment marks dirty without sending; save sends; revert discards", async () => {
@@ -144,8 +147,8 @@ describe("sync with a server", () => {
   it("ignores stale actions by revision", () => {
     const { db, seeded } = setup();
     const id = seeded.issueRows[0]!.id;
-    db.receive({ syncId: "1", actions: [{ type: "upsert", model: "issue", id, rev: 100, data: { title: "new" }, full: false }] });
-    db.receive({ syncId: "2", actions: [{ type: "upsert", model: "issue", id, rev: 50, data: { title: "old" }, full: false }] });
+    db.receive({ syncId: "1", actions: [{ type: "upsert", model: "issue", id, rev: 100, row: issueRow({ ...seeded.issueRows[0]!, title: "new" }) }] });
+    db.receive({ syncId: "2", actions: [{ type: "upsert", model: "issue", id, rev: 50, row: issueRow({ ...seeded.issueRows[0]!, title: "old" }) }] });
     expect(db.issue.get(id)!.title).toBe("new");
   });
 });

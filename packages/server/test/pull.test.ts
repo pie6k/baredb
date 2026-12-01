@@ -96,10 +96,10 @@ describePg("socket-free sync (HTTP pull/push, Next.js route handlers)", () => {
     const bobPush = await route.POST(req("push", { method: "POST", token: ids.bob, body: JSON.stringify({ clientId: "bob-client", txs: [forbidden] }) }));
     expect((await bobPush.json()).results[0]).toMatchObject({ status: "rejected", rejection: { code: "Forbidden" } });
 
-    const pull = await route.POST(req("pull", { method: "POST", body: JSON.stringify({ clientId: "next-client", since, knownGroups: lines[0].groups, pending: [update.clientTxId] }) }));
+    const pull = await route.POST(req("pull", { method: "POST", body: JSON.stringify({ protocol: 2, clientId: "next-client", since, knownGroups: lines[0].groups, pending: [update.clientTxId] }) }));
     const messages = (await pull.text()).trim().split("\n").map((l) => JSON.parse(l));
     expect(messages.map((m) => m.t)).toEqual(["meta", "actions", "end"]);
-    expect(messages[1].actions.some((a: { type: string; data?: { title?: string } }) => a.type === "upsert" && a.data?.title === "From a route handler")).toBe(true);
+    expect(messages[1].actions.some((a: { type: string; row?: unknown[] }) => a.type === "upsert" && a.row?.[issuesSchema.meta.issue.fieldIndex.title!] === "From a route handler")).toBe(true);
     expect(messages[2].confirmed).toEqual([update.clientTxId]);
     expect((await route.GET(req("nope"))).status).toBe(404);
   });
@@ -171,7 +171,7 @@ describePg("socket-free sync (HTTP pull/push, Next.js route handlers)", () => {
     const pulled = [];
     for await (const m of instances[0]!.pull({ tenantId: tenant, viewerId: ids.bob, clientId: "x", since: 0, knownGroups: [] })) pulled.push(m);
     const upsert = pulled.flatMap((m) => (m.t === "actions" ? m.actions : [])).find((a) => a.type === "upsert" && a.id === ids.i1);
-    expect(upsert && upsert.type === "upsert" && upsert.data.title).toBe(row.rows[0].title);
+    expect(upsert && upsert.type === "upsert" && upsert.row[issuesSchema.meta.issue.fieldIndex.title!]).toBe(row.rows[0].title);
   });
 
   it("WebSocket clients on a long-running engine see writes pushed through serverless instances", async () => {

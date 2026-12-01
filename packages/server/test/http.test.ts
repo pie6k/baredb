@@ -4,7 +4,7 @@ import { afterEach, expect, it } from "vitest";
 import { createSyncClient, SchemaOutdatedError } from "@clientdb/client";
 import { issuesSchema } from "@clientdb/fixtures";
 import { generateId, model, schema, t } from "@clientdb/schema";
-import { createSyncServer, MemorySnapshotStore, type SyncEngine } from "@clientdb/server";
+import { createSyncServer, MemorySnapshotStore, requestToken, type SyncEngine } from "@clientdb/server";
 import { issuesPermissions } from "./issuesPermissions";
 import { describePg, freshEngine } from "./pg";
 
@@ -44,8 +44,8 @@ describePg("HTTP + WebSocket transport", () => {
     await seed(env.engine, tenant);
     // Test auth: token = viewer id ("anon" for anonymous). Real deployments verify a signed token here.
     const sync = createSyncServer(env.engine, {
-      authenticate: ({ url }) => {
-        const token = url.searchParams.get("token");
+      authenticate: (request) => {
+        const token = requestToken(request);
         if (!token) return null;
         return { tenantId: tenant, viewerId: token === "anon" ? null : token };
       },

@@ -45,7 +45,7 @@ describePg("oracle property: every client sees exactly what the rules allow, and
                   const row = data.get(action.model, action.id);
                   if (!row) continue;
                   if (!(await oracle.canRead(action.model, row, { id: viewerId }))) {
-                    throw new Error(`[${label}] leak: ${action.model} ${action.id} delivered to ${viewerId} with groups ${JSON.stringify(action.groups)}; connection groups ${JSON.stringify([...connection.groups])}; delivered ${JSON.stringify(action.data)}; now ${JSON.stringify(row)}; packet ${packet.syncId}`);
+                    throw new Error(`[${label}] leak: ${action.model} ${action.id} delivered to ${viewerId} with groups ${JSON.stringify(action.groups)}; connection groups ${JSON.stringify([...connection.groups])}; delivered ${JSON.stringify(action.row)}; now ${JSON.stringify(row)}; packet ${packet.syncId}`);
                   }
                 }
               }

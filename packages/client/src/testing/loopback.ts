@@ -85,8 +85,8 @@ export class LoopbackServer {
   }
 
   private upsertAction(model: string, row: RowData): SyncAction {
-    const { _rev, ...data } = row;
-    return { type: "upsert", model, id: row.id as string, rev: _rev as number, data, full: true };
+    const meta = this.schema.meta[model]!;
+    return { type: "upsert", model, id: row.id as string, rev: row._rev as number, row: meta.fieldNames.map((f) => row[f] ?? null) };
   }
 
   private handle(tx: WireTx, origin: Connection) {

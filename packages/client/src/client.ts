@@ -1022,8 +1022,7 @@ export class ClientCore implements EntityHost, CollectionHost {
           const tomb = this.tombstones.get(tombstoneKey);
           if (tomb !== undefined && tomb >= action.rev) continue;
           if (!rec) {
-            if (!action.full) continue;
-            const data = this.toArray(store.meta, action.data, false);
+            const data = action.row.slice();
             const created = store.createRec(action.id, data, data, action.rev, true);
             created.groups = action.groups ?? null;
             created.seen = store.generation;
@@ -1031,16 +1030,7 @@ export class ClientCore implements EntityHost, CollectionHost {
             continue;
           }
           rec.seen = store.generation;
-          let next: unknown[];
-          if (action.full) next = this.toArray(store.meta, action.data, false);
-          else {
-            if (!rec.base) continue;
-            next = rec.base.slice();
-            for (const [name, value] of Object.entries(action.data)) {
-              const field = store.meta.fieldIndex[name];
-              if (field !== undefined) next[field] = value;
-            }
-          }
+          const next = action.row.slice();
           if (store.applyServer(rec, next, action.rev)) {
             if (action.groups) rec.groups = action.groups;
             touched.add(rec);

@@ -5,7 +5,7 @@ import { afterEach, expect, it } from "vitest";
 import { createMemoryLocks, createSyncClient, indexedDbStorage, type TabLocks } from "@clientdb/client";
 import { issuesSchema } from "@clientdb/fixtures";
 import { generateId, model, schema, t } from "@clientdb/schema";
-import { createSyncServer, type SyncEngine } from "@clientdb/server";
+import { createSyncServer, requestToken, type SyncEngine } from "@clientdb/server";
 import { issuesPermissions } from "./issuesPermissions";
 import { describePg, freshEngine } from "./pg";
 
@@ -38,7 +38,7 @@ describePg("IndexedDB persistence and multi-tab", () => {
       { op: "create", model: "issue", id: ids.i1, data: { id: ids.i1, teamId: ids.team, title: "First", hidden: false, assigneeId: null, updatedAt: 1, archivedAt: null, archivedBy: null } },
     ]);
     await env.engine.idle();
-    const sync = createSyncServer(env.engine, { authenticate: ({ url }) => ({ tenantId: tenant, viewerId: url.searchParams.get("token") }) });
+    const sync = createSyncServer(env.engine, { authenticate: (request) => ({ tenantId: tenant, viewerId: requestToken(request) }) });
     const server: Server = createServer();
     sync.attach(server);
     await new Promise<void>((resolve) => server.listen(0, resolve));
