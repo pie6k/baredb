@@ -27,6 +27,10 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @clientdb/prisma generate
       - run: pnpm typecheck
+      - name: Next.js quickstart builds with cacheComponents (README route handler, live() client)
+        run: pnpm --filter @clientdb/server test:next
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"
       - name: Spec vectors are up to date
         run: pnpm spec:generate && git diff --exit-code spec/
       - run: pnpm test
