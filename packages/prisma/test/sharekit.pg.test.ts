@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import pg from "pg";
@@ -14,11 +15,11 @@ const PG_URL = process.env.CLIENTDB_TEST_PG;
 const describePg = PG_URL ? describe : describe.skip;
 const run = promisify(execFile);
 const SHAREKIT = fileURLToPath(new URL("./sharekit/", import.meta.url));
-const PRISMA_BIN = fileURLToPath(new URL("../node_modules/.bin/prisma", import.meta.url));
+const PRISMA_CLI = createRequire(import.meta.url).resolve("prisma/build/index.js");
 
 async function prismaCli(args: string[], url: string): Promise<{ code: number; stdout: string }> {
   try {
-    const { stdout } = await run(PRISMA_BIN, args, { cwd: SHAREKIT, env: { ...process.env, PRISMA_HIDE_UPDATE_MESSAGE: "1", SHAREKIT_DATABASE_URL: url } });
+    const { stdout } = await run(process.execPath, [PRISMA_CLI, ...args], { cwd: SHAREKIT, env: { ...process.env, PRISMA_HIDE_UPDATE_MESSAGE: "1", SHAREKIT_DATABASE_URL: url } });
     return { code: 0, stdout };
   } catch (error) {
     const e = error as { code?: number; stdout?: string; stderr?: string };

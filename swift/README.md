@@ -79,7 +79,7 @@ struct IssuesView: View {
 
 ```sh
 swift test                         # vectors, codegen golden files, client, storage, sync (fake server)
-CLIENTDB_TEST_PG=postgres://… swift/E2E/run.sh   # against the real server (needs `pnpm install` at the repo root)
+CLIENTDB_TEST_PG=postgres://… swift/E2E/run.sh   # against the real server (needs `corepack enable && yarn install` at the repo root)
 CLIENTDB_UPDATE_GOLDEN=1 swift test --filter Golden   # after a generator change
 ```
 

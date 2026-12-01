@@ -58,10 +58,11 @@ The server package uses `pg` over TCP. Next.js route handlers run on Node.js by 
 ## Working on clientdb itself
 
 ```bash
-pnpm install
-pnpm --filter @clientdb/prisma generate   # Prisma fixture client (needed by typecheck and Prisma tests)
-pnpm typecheck
-pnpm test                                  # server and Prisma tests need CLIENTDB_TEST_PG=postgres://…
-pnpm spec:generate                         # regenerate spec vectors (CI checks they are current)
-pnpm web dev                               # this website
+corepack enable                            # once; uses the Yarn version pinned in package.json
+yarn install
+yarn workspace @clientdb/prisma generate   # Prisma fixture client (needed by typecheck and Prisma tests)
+yarn typecheck
+yarn test                                  # server and Prisma tests need CLIENTDB_TEST_PG=postgres://…
+yarn spec:generate                         # regenerate spec vectors (CI checks they are current)
+yarn web dev                               # this website
 ```

@@ -12,20 +12,20 @@
     "test:next": "next build test/next-app"
   },
   "dependencies": {
+    "@clientdb/client": "workspace:*",
+    "@clientdb/core": "workspace:*",
     "@clientdb/schema": "workspace:*",
     "pg": "^8.23.1",
-    "ws": "^8.23.1",
-    "@clientdb/client": "workspace:*",
-    "@clientdb/core": "workspace:*"
+    "ws": "^8.23.1"
   },
   "devDependencies": {
+    "@clientdb/fixtures": "workspace:*",
+    "@clientdb/react": "workspace:*",
     "@types/pg": "^8.23.1",
+    "@types/react": "^19",
     "@types/ws": "^8.18.2",
     "fake-indexeddb": "^6.2.8",
-    "@clientdb/fixtures": "workspace:*",
     "next": "^16",
-    "@clientdb/react": "workspace:*",
-    "@types/react": "^19",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   }

@@ -126,7 +126,7 @@ Engine-owned tables are multi-tenant: every row, log entry and membership carrie
 
 The packages are not published to npm yet; they ship TypeScript sources (`exports` point at `src/*.ts`). To use them in an app today:
 
-1. Add this repository to your monorepo, e.g. as a git submodule at `vendor/clientdb`, and add `vendor/clientdb/packages/*` to your `pnpm-workspace.yaml`.
+1. Add this repository to your monorepo, e.g. as a git submodule at `vendor/clientdb`, and add `vendor/clientdb/packages/*` to your workspace globs (`workspaces` in `package.json` for Yarn or npm, `pnpm-workspace.yaml` for pnpm).
 2. Depend on the packages with `workspace:*`: `@clientdb/schema`, `@clientdb/client`, `@clientdb/server`, `@clientdb/prisma`, and optionally `@clientdb/react` or `@clientdb/mobx`.
 3. Let your bundler compile them. For Next.js, use `transpilePackages: ["@clientdb/schema", "@clientdb/core", "@clientdb/client", "@clientdb/server", "@clientdb/prisma", "@clientdb/react"]` in `next.config.ts`.
 
@@ -668,16 +668,17 @@ Single-node performance is in `bench/RESULTS.md`, e.g. mutation p50 1.3 ms, comm
 | `@clientdb/fixtures` | Test schemas: the agency validation domain and the issues example |
 
 ```bash
-pnpm install
-pnpm spec:generate # regenerate spec/schemas and spec/vectors from the reference core (CI checks they are current)
-pnpm --filter @clientdb/prisma generate  # Prisma fixture client + datamodel (needed by typecheck, prisma tests, bench:prisma)
-pnpm typecheck
-pnpm test          # server and Prisma tests need Postgres: CLIENTDB_TEST_PG=postgres://… (skipped when unset)
-pnpm bench         # client benchmarks; compare with bench/baseline/legacy-core.results.ndjson
-pnpm bench:server  # server benchmarks (Postgres)
-pnpm bench:prisma  # ShareKit schema: engine-owned tables vs Prisma-managed tables
-pnpm web dev       # the website and docs (Next.js, web/), on http://localhost:3000
-pnpm web build
+corepack enable    # once; uses the Yarn version pinned in package.json
+yarn install
+yarn spec:generate # regenerate spec/schemas and spec/vectors from the reference core (CI checks they are current)
+yarn workspace @clientdb/prisma generate # Prisma fixture client + datamodel (needed by typecheck, prisma tests, bench:prisma)
+yarn typecheck
+yarn test          # server and Prisma tests need Postgres: CLIENTDB_TEST_PG=postgres://… (skipped when unset)
+yarn bench         # client benchmarks; compare with bench/baseline/legacy-core.results.ndjson
+yarn bench:server  # server benchmarks (Postgres)
+yarn bench:prisma  # ShareKit schema: engine-owned tables vs Prisma-managed tables
+yarn web dev       # the website and docs (Next.js, web/), on http://localhost:3000
+yarn web build
 ```
 
 The website and documentation live in `web/`: a Next.js App Router app whose docs are MDX files in `web/content/docs/`. Its components and theme are ported from sharekit's design system (`web/ui/`).

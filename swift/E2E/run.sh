@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Starts the real server (swift/E2E/server.ts) and runs the Swift end-to-end tests against it.
-# Needs Postgres (CLIENTDB_TEST_PG) and `pnpm install` at the repo root.
+# Needs Postgres (CLIENTDB_TEST_PG) and `corepack enable && yarn install` at the repo root.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 log=$(mktemp)

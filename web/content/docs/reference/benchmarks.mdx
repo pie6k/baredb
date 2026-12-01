@@ -7,7 +7,7 @@ Everything runs on one machine with no network latency, so the numbers measure e
 
 ## Server
 
-`CLIENTDB_TEST_PG=… pnpm bench:server`: the issues example with 20,000 visible and 5,000 hidden issues in one team. One admin and one member client are connected.
+`CLIENTDB_TEST_PG=… yarn bench:server`: the issues example with 20,000 visible and 5,000 hidden issues in one team. One admin and one member client are connected.
 
 | Metric | Result |
 |---|---|
@@ -40,7 +40,7 @@ Inline sequencing passes are serialized by a transaction-scoped advisory lock (t
 
 ## Prisma-managed tables
 
-`pnpm bench:prisma`: ShareKit's schema and permissions on engine-owned tables vs Prisma's tables; 10,000 uploads with one file each in one team.
+`yarn bench:prisma`: ShareKit's schema and permissions on engine-owned tables vs Prisma's tables; 10,000 uploads with one file each in one team.
 
 | Metric | Engine-owned tables | Prisma-managed tables |
 |---|---|---|
@@ -54,7 +54,7 @@ On Prisma tables each write also updates a side-table row and each read joins it
 
 ## Client
 
-`pnpm bench` (Node 22, `--expose-gc`). 100 owners and N dogs with 4 fields, indexed by `ownerId`. Numbers for the previous MobX-based core in parentheses.
+`yarn bench` (Node 22, `--expose-gc`). 100 owners and N dogs with 4 fields, indexed by `ownerId`. Numbers for the previous MobX-based core in parentheses.
 
 | Backend | Rows | Ingest µs/row | Create µs/row | Heap B/row | First indexed query ms | 100 indexed queries ms | Observed field write µs |
 |---|---|---|---|---|---|---|---|
@@ -72,7 +72,7 @@ On Prisma tables each write also updates a side-table row and each read joins it
 ## Running them
 
 ```bash
-pnpm bench                                  # client
-CLIENTDB_TEST_PG=postgres://… pnpm bench:server
-CLIENTDB_TEST_PG=postgres://… pnpm bench:prisma
+yarn bench                                  # client
+CLIENTDB_TEST_PG=postgres://… yarn bench:server
+CLIENTDB_TEST_PG=postgres://… yarn bench:prisma
 ```

@@ -1,6 +1,6 @@
 # Client benchmark results
 
-`pnpm bench` (Node 22, `--expose-gc`). The workload mirrors the legacy baseline: 100 owners, N dogs
+`yarn bench` (Node 22, `--expose-gc`). The workload mirrors the legacy baseline: 100 owners, N dogs
 with 4 fields, dogs indexed by `ownerId`. Legacy numbers (MobX `@clientdb/core`) are in parentheses.
 
 Latest run (client rebuilt on the `@clientdb/core` Replica, 2026-12-01):
@@ -34,7 +34,7 @@ Column notes:
 
 # Server benchmark results
 
-`CLIENTDB_TEST_PG=… pnpm bench:server`: the issues example (design doc §3.5) with 20,000 visible and 5,000 hidden issues in one team, on local Postgres 16 (same machine, Node 22). One admin and one member client are connected.
+`CLIENTDB_TEST_PG=… yarn bench:server`: the issues example (design doc §3.5) with 20,000 visible and 5,000 hidden issues in one team, on local Postgres 16 (same machine, Node 22). One admin and one member client are connected.
 
 | Metric | Result |
 |---|---|
@@ -65,7 +65,7 @@ Measured through the fetch-standard handler (the same code the Next.js route han
 
 Inline sequencing passes are serialized by a transaction-scoped advisory lock (that is what keeps ids in commit order). Under heavy concurrent writes this caps throughput below the background sequencer, which batches more per pass. Pulls also sequence before reading, so a quiet deployment needs no background process at all.
 
-## Prisma-managed tables (`pnpm bench:prisma`, ShareKit schema)
+## Prisma-managed tables (`yarn bench:prisma`, ShareKit schema)
 
 The same schema and permissions on engine-owned tables (`m_*` with inline routing columns) and on Prisma's tables (routing metadata in the `clientdb_row` side table). The data is 10,000 uploads with one file each in one team.
 

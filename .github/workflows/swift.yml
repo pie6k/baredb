@@ -2,9 +2,9 @@ name: Swift
 on:
   push:
     branches: ["**"]
-    paths: ["swift/**", "spec/**", "packages/server/**", "packages/core/**", "packages/schema/**", "packages/fixtures/**", ".github/workflows/swift.yml"]
+    paths: ["swift/**", "spec/**", "packages/server/**", "packages/core/**", "packages/schema/**", "packages/fixtures/**", "package.json", "yarn.lock", ".github/workflows/swift.yml"]
   pull_request:
-    paths: ["swift/**", "spec/**", "packages/server/**", "packages/core/**", "packages/schema/**", "packages/fixtures/**", ".github/workflows/swift.yml"]
+    paths: ["swift/**", "spec/**", "packages/server/**", "packages/core/**", "packages/schema/**", "packages/fixtures/**", "package.json", "yarn.lock", ".github/workflows/swift.yml"]
 
 jobs:
   linux:
@@ -33,12 +33,16 @@ jobs:
           brew install postgresql@17
           brew services start postgresql@17
           for i in $(seq 1 30); do $(brew --prefix postgresql@17)/bin/pg_isready -h localhost && break; sleep 1; done
-      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
+      - run: corepack enable
+      - uses: actions/cache@v4
+        with:
+          path: ~/.yarn/berry/cache
+          key: yarn-${{ runner.os }}-${{ hashFiles('yarn.lock') }}
+          restore-keys: yarn-${{ runner.os }}-
+      - run: yarn install --immutable
       - name: End-to-end against the real server (native URLSession streaming and WebSocket)
         run: swift/E2E/run.sh
         env:
@@ -59,12 +63,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: apt-get update && apt-get install -y libsqlite3-dev libssl-dev libnghttp2-dev zlib1g-dev build-essential curl
-      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
+      - run: corepack enable
+      - uses: actions/cache@v4
+        with:
+          path: ~/.yarn/berry/cache
+          key: yarn-${{ runner.os }}-${{ hashFiles('yarn.lock') }}
+          restore-keys: yarn-${{ runner.os }}-
+      - run: yarn install --immutable
       # Ubuntu's libcurl has no WebSocket support, and URLSession on Linux uses libcurl. Without it the
       # client falls back to polling; with it the e2e run also covers the live WebSocket path.
       - uses: actions/cache@v4
