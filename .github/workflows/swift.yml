@@ -17,6 +17,18 @@ jobs:
         working-directory: swift
         run: swift test
 
+  # Apple-only code paths (SwiftUI helpers, streaming URLSession, native WebSockets, Xcode plugin).
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test on macOS
+        working-directory: swift
+        run: swift test
+      - name: Build for iOS
+        working-directory: swift
+        run: xcodebuild build -scheme ClientDB-Package -destination 'generic/platform=iOS Simulator' -skipPackagePluginValidation -quiet
+
   e2e:
     runs-on: ubuntu-latest
     container: swift:6.1-noble
