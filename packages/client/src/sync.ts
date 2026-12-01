@@ -19,8 +19,11 @@ export interface MultiTabOptions {
 }
 
 export interface SyncClientOptions<S extends AnySchema, M extends ModelsOption<S>> extends Omit<ClientOptions<S, M>, "transport" | "loader"> {
-  /** HTTP base of the sync server, e.g. `https://api.example.com/sync`. */
-  readonly url: string;
+  /**
+   * HTTP base of the sync server: absolute (`https://api.example.com/sync`) or relative to the page
+   * (`/api/sync`, resolved against `location.href`). Default `"/api/sync"`.
+   */
+  readonly url?: string;
   /** Credentials: sent as `Authorization: Bearer …` over HTTP and as `?token=` on the WebSocket. */
   readonly auth?: () => Promise<string | null> | string | null;
   readonly WebSocket?: typeof globalThis.WebSocket;
@@ -121,19 +124,38 @@ type TabMessage =
  * HTTP transport
  * ---------------------------------------------------------------------------------------------- */
 
+const DEFAULT_SYNC_URL = "/api/sync";
+
+/** Absolute base URL (no trailing slash); relative URLs resolve against the page's `location`. */
+function resolveSyncUrl(url: string = DEFAULT_SYNC_URL, base: string | undefined = (globalThis as { location?: { href?: string } }).location?.href): string {
+  let resolved: URL;
+  try {
+    resolved = new URL(url, base);
+  } catch {
+    throw new Error(
+      base
+        ? `createSyncClient: invalid url "${url}"`
+        : `createSyncClient: url "${url}" is relative and there is no page location to resolve it against; pass an absolute URL (e.g. "https://app.example.com${url.startsWith("/") ? url : `/${url}`}")`,
+    );
+  }
+  return resolved.href.replace(/\/$/, "");
+}
+
 class HttpTransport {
   private readonly doFetch: typeof fetch;
+  private readonly base: string;
 
   constructor(
     private readonly options: Pick<SyncClientOptions<AnySchema, {}>, "url" | "auth" | "fetch">,
     private readonly schemaHash: string,
   ) {
     this.doFetch = options.fetch ?? globalThis.fetch.bind(globalThis);
+    this.base = resolveSyncUrl(options.url);
   }
 
   private async request(path: string, params: Record<string, string> = {}) {
     const token = (await this.options.auth?.()) ?? null;
-    const url = new URL(`${this.options.url.replace(/\/$/, "")}${path}`);
+    const url = new URL(`${this.base}${path}`);
     for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
     return { url, headers: token ? { authorization: `Bearer ${token}` } : ({} as Record<string, string>), token };
   }
