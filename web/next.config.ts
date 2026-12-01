@@ -14,7 +14,7 @@ const nextConfig: NextConfig = {
   compiler: {
     styledComponents: true,
   },
-  // `pnpm web typecheck` runs the repo's TypeScript (tsgo); the build doesn't repeat it.
+  // `yarn web typecheck` runs the repo's TypeScript (tsgo); the build doesn't repeat it.
   typescript: { ignoreBuildErrors: true },
 };
 

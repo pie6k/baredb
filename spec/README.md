@@ -8,7 +8,7 @@ The language-neutral contract between the server and every client implementation
 | `protocol.md`, `protocol.schema.json` | Wire protocol v2: endpoints, NDJSON messages, encodings |
 | `schema-ir.schema.json`, `schemas/*.json` | The schema IR (`clientdb.schema.json`) and the IR of the test schemas |
 | `vector.schema.json`, `vectors/*.json` | Conformance vectors: steps plus the exact observation after each |
-| `tools/generate.ts` | Regenerates `schemas/` and `vectors/` from the reference core (`pnpm spec:generate`) |
+| `tools/generate.ts` | Regenerates `schemas/` and `vectors/` from the reference core (`yarn spec:generate`) |
 
 ## Conformance
 

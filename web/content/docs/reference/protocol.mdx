@@ -107,7 +107,7 @@ Key rules from `spec/replica.md`:
 
 - An implementation conforms when it reproduces every vector's observations. The TypeScript runner is `checkVector` in `@clientdb/core`; Swift runs the same files.
 - The server is held to the same `expand` rules: its test suite replays the vectors' local commits as system transactions against Postgres and compares the resulting rows.
-- CI regenerates the vectors (`pnpm spec:generate`) and fails if they differ from the committed files, so a semantic change shows up as a vector diff in review.
+- CI regenerates the vectors (`yarn spec:generate`) and fails if they differ from the committed files, so a semantic change shows up as a vector diff in review.
 
 ## Writing another client
 

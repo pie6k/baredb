@@ -9,13 +9,13 @@
     "./testing": "./src/testing/index.ts"
   },
   "dependencies": {
-    "@clientdb/schema": "workspace:*",
-    "@clientdb/core": "workspace:*"
+    "@clientdb/core": "workspace:*",
+    "@clientdb/schema": "workspace:*"
   },
   "devDependencies": {
-    "fake-indexeddb": "^6.2.8",
-    "mobx": "^7.1.8",
+    "@clientdb/fixtures": "workspace:*",
     "@clientdb/mobx": "workspace:*",
-    "@clientdb/fixtures": "workspace:*"
+    "fake-indexeddb": "^6.2.8",
+    "mobx": "^7.1.8"
   }
 }

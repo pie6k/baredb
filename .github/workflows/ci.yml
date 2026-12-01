@@ -19,31 +19,39 @@ jobs:
       CLIENTDB_TEST_PG: postgres://postgres:postgres@localhost:5432/postgres
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm --filter @clientdb/prisma generate
-      - run: pnpm typecheck
+      - run: corepack enable
+      - uses: actions/cache@v4
+        with:
+          path: ~/.yarn/berry/cache
+          key: yarn-${{ runner.os }}-${{ hashFiles('yarn.lock') }}
+          restore-keys: yarn-${{ runner.os }}-
+      - run: yarn install --immutable
+      - run: yarn workspace @clientdb/prisma generate
+      - run: yarn typecheck
       - name: Next.js quickstart builds with cacheComponents (README route handler, live() client)
-        run: pnpm --filter @clientdb/server test:next
+        run: yarn workspace @clientdb/server test:next
         env:
           NEXT_TELEMETRY_DISABLED: "1"
       - name: Spec vectors are up to date
-        run: pnpm spec:generate && git diff --exit-code spec/
-      - run: pnpm test
+        run: yarn spec:generate && git diff --exit-code spec/
+      - run: yarn test
 
   web:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm web typecheck
-      - run: pnpm web build
+      - run: corepack enable
+      - uses: actions/cache@v4
+        with:
+          path: ~/.yarn/berry/cache
+          key: yarn-${{ runner.os }}-${{ hashFiles('yarn.lock') }}
+          restore-keys: yarn-${{ runner.os }}-
+      - run: yarn install --immutable
+      - run: yarn web typecheck
+      - run: yarn web build

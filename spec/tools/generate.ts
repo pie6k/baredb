@@ -1,6 +1,6 @@
 /**
  * Regenerates `spec/schemas/*.json` and `spec/vectors/*.json` from the reference implementation
- * (`@clientdb/core`). Run with `pnpm spec:generate`; CI checks the committed files are up to date.
+ * (`@clientdb/core`). Run with `yarn spec:generate`; CI checks the committed files are up to date.
  */
 import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";

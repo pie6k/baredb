@@ -9,7 +9,11 @@
     "url": "https://github.com/acapela/clientdb.git"
   },
   "type": "module",
-  "packageManager": "pnpm@10.23.0",
+  "packageManager": "yarn@4.19.0",
+  "workspaces": [
+    "packages/*",
+    "web"
+  ],
   "engines": {
     "node": ">=22"
   },
@@ -21,7 +25,7 @@
     "bench:server": "node --max-old-space-size=8192 --import tsx bench/server.ts",
     "bench:prisma": "node --max-old-space-size=8192 --import tsx bench/prisma.ts",
     "spec:generate": "node --import tsx spec/tools/generate.ts",
-    "web": "pnpm --filter @clientdb/web"
+    "web": "yarn workspace @clientdb/web"
   },
   "devDependencies": {
     "@clientdb/client": "workspace:*",
@@ -42,13 +46,18 @@
     "pg": "^8.23.1",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
+    "vite": "^8.4.0",
     "vitest": "^5.1.2"
   },
-  "pnpm": {
-    "onlyBuiltDependencies": [
-      "esbuild",
-      "@prisma/engines",
-      "prisma"
-    ]
+  "dependenciesMeta": {
+    "@prisma/engines": {
+      "built": true
+    },
+    "esbuild": {
+      "built": true
+    },
+    "prisma": {
+      "built": true
+    }
   }
 }

@@ -11,9 +11,9 @@
     "@clientdb/client": "workspace:*"
   },
   "devDependencies": {
-    "mobx": "^7.1.8",
+    "@clientdb/fixtures": "workspace:*",
     "@clientdb/schema": "workspace:*",
-    "@clientdb/fixtures": "workspace:*"
+    "mobx": "^7.1.8"
   },
   "peerDependencies": {
     "mobx": ">=6.10"

@@ -127,8 +127,7 @@ nohup.out
 buildinfo.tsbuild
 .vercel
 
-# pnpm / tooling
-.pnpm-store
+# tooling
 *.tsbuildinfo
 bench/results/*.json
 
