@@ -69,6 +69,7 @@ export class Table {
 }
 
 const EMPTY_SET: ReadonlySet<RowState> = new Set();
+const EMPTY_CHANGES: ChangeSet = Object.freeze({ rows: [], resets: [], settled: [], drafts: [], coverage: [], reload: [], persist: null });
 
 function addToBucket(index: Map<unknown, Set<RowState>>, row: RowState, key: unknown) {
   let bucket = index.get(key);
@@ -100,6 +101,8 @@ export type TxMode = "normal" | "undo" | "redo" | "replay";
 
 export interface Tx {
   readonly id: string;
+  /** The client that created it (another session's id for transactions restored from storage). */
+  readonly clientId: string;
   readonly ops: Op[];
   readonly effects: Map<RowState, Effect[]>;
   /** Inverse steps in application order (undo applies them from the last to the first). */
@@ -186,7 +189,8 @@ export class Replica {
   syncId: string | null = null;
   private readonly pending: Tx[] = [];
   private open: Tx | null = null;
-  private readonly tombstones = new Map<string, number>();
+  /** model → id → revision of the server delete. */
+  private readonly tombstones = new Map<string, Map<string, number>>();
   private readonly covered = new Set<string>();
   private readonly undoStack: UndoEntry[] = [];
   private readonly redoStack: UndoEntry[] = [];
@@ -236,8 +240,30 @@ export class Replica {
     this.persistRows.add(row);
   }
 
+  private tombstone(model: string, id: string): number | undefined {
+    return this.tombstones.size ? this.tombstones.get(model)?.get(id) : undefined;
+  }
+
+  private setTombstone(model: string, id: string, rev: number) {
+    let byId = this.tombstones.get(model);
+    if (!byId) this.tombstones.set(model, (byId = new Map()));
+    byId.set(id, Math.max(rev, byId.get(id) ?? 0));
+  }
+
   /** Returns everything that changed since the last call. */
   take(): ChangeSet {
+    if (
+      this.changed.size === 0 &&
+      this.resets.size === 0 &&
+      this.settled.length === 0 &&
+      this.drafts.size === 0 &&
+      this.coverageChanged.size === 0 &&
+      this.reloads.length === 0 &&
+      this.persistRows.size === 0 &&
+      this.persistDeleted.length === 0 &&
+      !this.persistMeta
+    )
+      return EMPTY_CHANGES;
     const rows: RowChange[] = [];
     for (const [row, prev] of this.changed) {
       if (prev.data === row.data && prev.visible === row.visible && prev.archived === row.archived) continue;
@@ -410,9 +436,9 @@ export class Replica {
     return this.open !== null;
   }
 
-  begin(id: string, mode: TxMode = "normal") {
+  begin(id: string, mode: TxMode = "normal", clientId = this.clientId) {
     if (this.open) throw new CoreError("Validation", "A transaction is already open");
-    const tx: Tx = { id, ops: [], effects: new Map(), undo: [], draftRows: new Set(), mode, undoable: true, sealed: false };
+    const tx: Tx = { id, clientId, ops: [], effects: new Map(), undo: [], draftRows: new Set(), mode, undoable: true, sealed: false };
     this.open = tx;
     this.pending.push(tx);
   }
@@ -618,8 +644,8 @@ export class Replica {
   }
 
   /** begin + apply each op + seal. */
-  commit(id: string, ops: readonly Op[], mode: TxMode = "normal"): Tx | null {
-    this.begin(id, mode);
+  commit(id: string, ops: readonly Op[], mode: TxMode = "normal", clientId = this.clientId): Tx | null {
+    this.begin(id, mode, clientId);
     try {
       for (const op of ops) this.apply(op);
     } catch (error) {
@@ -643,7 +669,7 @@ export class Replica {
 
   /** Sealed transactions not yet confirmed or rejected, in commit order. */
   outbox(): WireTx[] {
-    return this.pending.filter((tx) => tx.sealed).map((tx) => ({ clientId: this.clientId, clientTxId: tx.id, ops: tx.ops }));
+    return this.pending.filter((tx) => tx.sealed).map((tx) => ({ clientId: tx.clientId, clientTxId: tx.id, ops: tx.ops }));
   }
 
   get pendingCount(): number {
@@ -795,7 +821,10 @@ export class Replica {
    * Server input
    * ------------------------------------------------------------------------------------------ */
 
-  /** Bulk rows from a bootstrap or local storage: `[...fields, rev, groups]`. Existing rows update only when `rev` is newer. */
+  /**
+   * Bulk rows from a bootstrap or local storage: `[...fields, rev, groups]`. Existing rows update only
+   * when `rev` is newer. Takes ownership of the arrays (they become row data, truncated to the fields).
+   */
   ingest(model: string, rows: readonly WireRow[], options: { persist?: boolean } = {}) {
     const table = this.tables[model];
     if (!table) return;
@@ -803,9 +832,10 @@ export class Replica {
     const persist = options.persist !== false;
     let added = false;
     for (const wire of rows) {
-      const data = wire.slice(0, width);
-      const rev = (wire[width] as number | undefined) ?? 1;
-      const groups = (wire[width + 1] as string[] | null | undefined) ?? null;
+      const data = wire as unknown[];
+      const rev = (data[width] as number | undefined) ?? 1;
+      const groups = (data[width + 1] as string[] | null | undefined) ?? null;
+      if (data.length > width) data.length = width;
       const id = data[0] as string;
       const existing = table.rows.get(id);
       if (existing) {
@@ -820,7 +850,7 @@ export class Replica {
         }
         continue;
       }
-      const tomb = this.tombstones.get(`${model}:${id}`);
+      const tomb = this.tombstone(model, id);
       if (tomb !== undefined && tomb >= rev) continue;
       const row = this.newRow(table, id, data, data, rev);
       row.groups = groups;
@@ -883,12 +913,11 @@ export class Replica {
     }
     const table = this.tables[action.model];
     if (!table) return;
-    const key = `${action.model}:${action.id}`;
     const row = table.rows.get(action.id);
     if (action.type === "upsert") {
-      const tomb = this.tombstones.get(key);
+      const tomb = this.tombstone(action.model, action.id);
       if (tomb !== undefined && tomb >= action.rev) return;
-      const data = action.row.slice();
+      const data = action.row as unknown[];
       if (!row) {
         const created = this.newRow(table, action.id, data, data, action.rev);
         created.groups = action.groups ?? null;
@@ -919,7 +948,7 @@ export class Replica {
       }
       return;
     }
-    this.tombstones.set(key, Math.max(action.rev, this.tombstones.get(key) ?? 0));
+    this.setTombstone(action.model, action.id, action.rev);
     if (row) this.serverDelete(row, action.rev);
     else this.persistDeleted.push({ model: action.model, id: action.id, row: null, rev: action.rev, groups: null });
   }
@@ -931,8 +960,7 @@ export class Replica {
     for (const child of row.table.meta.ownedChildren) {
       const childTable = this.tables[child.source]!;
       for (const c of [...childTable.bucket(childTable.meta.fieldIndex[child.fk]!, row.id)]) {
-        const key = `${child.source}:${c.id}`;
-        this.tombstones.set(key, Math.max(rev, c.rev, this.tombstones.get(key) ?? 0));
+        this.setTombstone(child.source, c.id, Math.max(rev, c.rev));
         this.serverDelete(c, rev);
       }
     }
@@ -997,10 +1025,10 @@ export class Replica {
     this.syncId = state.syncId;
     for (const wire of state.outbox) {
       try {
-        this.commit(wire.clientTxId, wire.ops, "replay");
+        this.commit(wire.clientTxId, wire.ops, "replay", wire.clientId);
       } catch {
         // An op that no longer applies locally (e.g. its row is gone) is still sent; the server decides.
-        this.begin(wire.clientTxId, "replay");
+        this.begin(wire.clientTxId, "replay", wire.clientId);
         for (const op of wire.ops) {
           try {
             this.apply(op);

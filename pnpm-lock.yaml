@@ -68,6 +68,9 @@ importers:
 
   packages/client:
     dependencies:
+      '@clientdb/core':
+        specifier: workspace:*
+        version: link:../core
       '@clientdb/schema':
         specifier: workspace:*
         version: link:../schema
@@ -192,6 +195,9 @@ importers:
       '@clientdb/client':
         specifier: workspace:*
         version: link:../client
+      '@clientdb/core':
+        specifier: workspace:*
+        version: link:../core
       '@clientdb/schema':
         specifier: workspace:*
         version: link:../schema

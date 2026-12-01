@@ -12,7 +12,8 @@
     "@clientdb/schema": "workspace:*",
     "pg": "^8.23.1",
     "ws": "^8.23.1",
-    "@clientdb/client": "workspace:*"
+    "@clientdb/client": "workspace:*",
+    "@clientdb/core": "workspace:*"
   },
   "devDependencies": {
     "@types/pg": "^8.23.1",

@@ -52,7 +52,7 @@ Every change to `data` or `visible` goes through one transition, which updates t
 
 ## 4. Local transactions and `expand`
 
-A transaction is `{ id, ops }`. The ops are protocol ops (`spec/protocol.md`). `begin(id)` opens one, `apply(op)` adds an op, `seal()` closes it, and `abort()` discards it. `commit(id, ops)` is begin, apply each op, then seal; any error aborts. Exactly one transaction is open at a time.
+A transaction is `{ id, clientId, ops }` (the creating client; transactions restored from storage keep the id of the session that made them, because the server deduplicates by `(clientId, id)`). The ops are protocol ops (`spec/protocol.md`). `begin(id)` opens one, `apply(op)` adds an op, `seal()` closes it, and `abort()` discards it. `commit(id, ops)` is begin, apply each op, then seal; any error aborts. Exactly one transaction is open at a time.
 
 `apply(op)` **expands** the op into row effects, applies them to the open transaction, and records undo steps. Errors carry a code: `Validation`, `Conflict`, `NotFound` or `Restrict`.
 
@@ -139,7 +139,7 @@ The ops are then committed as transaction `txId` in mode `undo`, skipping any op
 - **delete(model, id, rev):** tombstone = max(existing, `rev`). The row gets `base = null` and `rev = max(rev, row.rev)`, and the same applies recursively to its owned children (each also tombstoned).
 - **confirmed / rejected:** settle the transaction: remove it and its effects, and recompute the touched rows. On rejection, also drop its undo entries. Settlements are reported in order.
 
-**load(state)** ingests the persisted rows (critical models first, without reporting persistence), sets `groups` and `syncId`, then commits each outbox transaction again in mode `replay`, **re-expanding its ops against the loaded rows**. An op that no longer applies locally is kept in the transaction without local effects; the server decides.
+**load(state)** ingests the persisted rows (critical models first, without reporting persistence), sets `groups` and `syncId`, then commits each outbox transaction again in mode `replay` with its original `clientId`, **re-expanding its ops against the loaded rows**. An op that no longer applies locally is kept in the transaction without local effects; the server decides.
 
 **Coverage:** `markCovered(model, field, key)` records that every visible row of `(model, field = key)` is present (`field` null means the whole model). A source that is not partial is always covered.
 

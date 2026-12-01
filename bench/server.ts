@@ -6,6 +6,7 @@ import { generateId } from "@clientdb/schema";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createSyncClient } from "@clientdb/client";
+import { PROTOCOL_VERSION } from "@clientdb/core";
 import { connectClient, createEngine, createFetchHandler, createSyncServer, definePermissions, MemorySnapshotStore, requestToken, type RowRef } from "@clientdb/server";
 
 /**
@@ -202,7 +203,8 @@ async function main() {
     const lambda = createEngine({ schema: issuesSchema, permissions, pool });
     const handler = createFetchHandler(lambda, { authenticate: (request) => ({ tenantId: tenant, viewerId: request.headers.get("x-viewer") }) });
     const call = async (path: string, body: unknown) => {
-      const response = await handler(new Request(`http://bench/sync/${path}`, { method: "POST", headers: { "content-type": "application/json", "x-viewer": alice }, body: JSON.stringify(body) }));
+      const response = await handler(new Request(`http://bench/sync/${path}`, { method: "POST", headers: { "content-type": "application/json", "x-viewer": alice }, body: JSON.stringify({ protocol: PROTOCOL_VERSION, ...(body as object) }) }));
+      if (!response.ok) throw new Error(`${path}: ${response.status} ${await response.text()}`);
       return response.text();
     };
     const headNow = async () => Number((await pool.query(`SELECT head FROM clientdb_head WHERE id = 1`)).rows[0].head);

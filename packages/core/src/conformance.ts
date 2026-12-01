@@ -63,7 +63,9 @@ export function createReplica(schema: AnySchema, vector: Pick<Vector, "clientId"
 }
 
 /** Runs one step and returns what an implementation must observe afterwards. */
-export function runStep(replica: Replica, step: StepInput): Observation {
+export function runStep(replica: Replica, input: StepInput): Observation {
+  // Implementations may take ownership of input arrays (ingest, receive); vectors stay untouched.
+  const step = JSON.parse(JSON.stringify(input)) as StepInput;
   let error: string | null = null;
   const extra: { skipped?: Observation["skipped"]; unloaded?: number } = {};
   try {

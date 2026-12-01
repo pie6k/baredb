@@ -9,7 +9,8 @@
     "./testing": "./src/testing/index.ts"
   },
   "dependencies": {
-    "@clientdb/schema": "workspace:*"
+    "@clientdb/schema": "workspace:*",
+    "@clientdb/core": "workspace:*"
   },
   "devDependencies": {
     "fake-indexeddb": "^6.2.8",

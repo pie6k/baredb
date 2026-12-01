@@ -3,6 +3,7 @@ import { agencySchema, type AgencySchema } from "@clientdb/fixtures";
 import { generateId } from "@clientdb/schema";
 import { MemoryData, type ConnectedClient, type RowObject, type SyncEngine } from "@clientdb/server";
 import type { World } from "./world";
+import { toRowObject } from "@clientdb/core";
 
 export const tenant = "prop";
 export const MODELS = Object.keys(agencySchema.meta);
@@ -155,9 +156,9 @@ export interface Viewer {
 }
 
 export function localRows(db: ClientDb<AgencySchema>, model: string): Map<string, RowObject> {
-  const store = db.core.stores[model]!;
+  const store = db.view.replica.tables[model]!;
   const out = new Map<string, RowObject>();
-  for (const rec of store.recs.values()) if (rec.visible) out.set(rec.id, db.core.toObject(store.meta, rec.data));
+  for (const row of store.rows.values()) if (row.visible) out.set(row.id, toRowObject(store.meta, row.data));
   return out;
 }
 
