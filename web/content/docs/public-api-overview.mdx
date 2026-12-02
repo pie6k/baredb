@@ -1,0 +1,1060 @@
+---
+title: "Public API overview"
+description: "Every part of clientdb's public API, shown once, in one example app. Work in progress: this is the API we are aiming for, not only what ships today."
+---
+
+<Callout type="warning" title="Draft: work in progress">
+This page isn't linked from the docs yet. It shows the **target** public API, and it changes as we settle it. Every section says where its API stands:
+
+<ApiStatus kind="existing">works in 0.4 as shown</ApiStatus>
+<ApiStatus kind="changed">exists today in another shape</ApiStatus>
+<ApiStatus kind="proposed">not built yet</ApiStatus>
+
+Inside code, a trailing `// changed` or `// proposed` comment marks single lines in an otherwise existing snippet.
+</Callout>
+
+## The example app
+
+Framecast is a screen recorder sold as a subscription. Its data:
+
+- **users** and **teams**, joined by **team members** with a role;
+- **subscriptions** (personal or for a team), each with **licenses** (seats), and the **devices** activated on each license;
+- **payments** and their **refunds**.
+
+It has two web apps on one schema and one Postgres database, already managed with Prisma:
+
+- **the customer dashboard**: a user's own devices, team, seats and billing history. Small, per user, kept on the device.
+- **the admin panel**: staff search every customer, open one, and issue refunds. Nothing is kept on disk, and only what staff opened is in memory.
+
+## Schema: models and relations
+
+<ApiStatus kind="changed">relations are declared on the model that holds the key, with `t.belongsTo`; models are named by their key in `createSchema`</ApiStatus>
+
+A model file imports nothing but `@clientdb/schema`, and other models are named as strings, so files can refer to each other in cycles.
+
+```ts title="src/sync/schema/accounts.ts"
+import { model, t } from "@clientdb/schema";
+
+export const user = model(
+  {
+    email: t.string().unique(), // proposed: `.unique()`
+    name: t.string(),
+    avatarUrl: t.string().nullable(),
+  },
+  { load: "eager:critical" },
+);
+
+export const team = model(
+  {
+    name: t.string(),
+    slug: t.string().unique(),
+    createdBy: t.belongsTo("user", { inverse: "createdTeams" }),
+    updatedAt: t.timestamp().updatedAt(),
+  },
+  { load: "eager:critical", archivable: true },
+);
+
+export const teamMember = model(
+  {
+    team: t.belongsTo("team", { inverse: "members", owned: true }),
+    user: t.belongsTo("user", { inverse: "memberships" }),
+    role: t.enum(["owner", "admin", "member"]).default("member"),
+  },
+  { load: "eager:critical", indexes: [["teamId", "role"]] },
+);
+```
+
+```ts title="src/sync/schema/billing.ts"
+import { model, t } from "@clientdb/schema";
+
+export const subscription = model(
+  {
+    id: t.id({ prefix: "sub" }), // proposed: ids such as sub_01932c…
+    customer: t.belongsTo("user", { inverse: "subscriptions" }),
+    team: t.belongsTo("team", { inverse: "subscriptions" }).nullable(),
+    plan: t.enum(["pro", "team", "education"]),
+    interval: t.enum(["month", "year"]),
+    status: t.enum(["trialing", "active", "canceling", "canceled", "pastDue"]),
+    seats: t.number().default(1),
+    renewsAt: t.timestamp().nullable(),
+  },
+  { load: "eager" },
+);
+
+export const license = model(
+  {
+    subscription: t.belongsTo("subscription", { inverse: "licenses", owned: true }),
+    assignee: t.belongsTo("user", { inverse: "licenses" }).nullable(),
+    /** The key people paste into the desktop app. */
+    key: t.string().unique(),
+    maxDevices: t.number().default(2),
+  },
+  { load: "eager" },
+);
+
+export const device = model(
+  {
+    license: t.belongsTo("license", { inverse: "devices", owned: true }),
+    user: t.belongsTo("user", { inverse: "devices" }),
+    name: t.string(),
+    platform: t.enum(["macos", "windows"]),
+    lastSeenAt: t.timestamp(),
+    details: t.json<{ appVersion: string; osVersion: string }>(),
+  },
+  { load: "eager" },
+);
+
+export const payment = model(
+  {
+    id: t.id({ prefix: "pay" }), // proposed
+    subscription: t.belongsTo("subscription", { inverse: "payments" }),
+    invoiceNumber: t.number().generated(), // proposed: assigned by Postgres, read-only on clients
+    amount: t.decimal(), // proposed: Prisma's Decimal, a string such as "49.00" on clients
+    currency: t.enum(["usd", "eur"]),
+    status: t.enum(["paid", "partiallyRefunded", "refunded"]),
+    paidAt: t.timestamp(),
+  },
+  { load: "partial" },
+);
+
+export const refund = model(
+  {
+    id: t.id({ prefix: "ref" }), // proposed
+    payment: t.belongsTo("payment", { inverse: "refunds", owned: true }),
+    issuedBy: t.belongsTo("user", { inverse: "issuedRefunds" }),
+    amount: t.decimal(), // proposed
+    reason: t.string(),
+    createdAt: t.timestamp().defaultNow(),
+  },
+  { load: "partial" },
+);
+
+export const auditEntry = model(
+  {
+    actor: t.belongsTo("user", { inverse: "auditEntries" }),
+    action: t.string(),
+    targetId: t.string(),
+    createdAt: t.timestamp().defaultNow(),
+  },
+  { serverOnly: true },
+);
+```
+
+```ts title="src/sync/schema/index.ts"
+import { createSchema, type InferSchema } from "@clientdb/schema";
+import { prismaModels } from "@/generated/clientdb";
+import { team, teamMember, user } from "./accounts";
+import { auditEntry, device, license, payment, refund, subscription } from "./billing";
+
+const builtSchema = createSchema(
+  { user, team, teamMember, subscription, license, device, payment, refund, auditEntry },
+  { prisma: prismaModels }, // proposed: every model and field is checked against schema.prisma
+);
+
+/** A named type, so editor hovers read `EntityOf<Schema, "license">`. */
+export interface Schema extends InferSchema<typeof builtSchema> {}
+export const schema: Schema = builtSchema;
+```
+
+- `assignee: t.belongsTo("user", …)` adds the `assigneeId` column, the `license.assignee` relation and the `user.licenses` collection.
+- `owned: true`: a license lives and dies with its subscription, and is readable exactly when its subscription is, unless it has a read rule of its own.
+- A nullable relation is set to null when its target is deleted; a required one blocks the delete. `onDelete` overrides either.
+- `serverOnly` models stay on the server: rules and actions can use them, clients get no API for them.
+- The viewer model is `user` unless `createSchema(models, { viewer: "member" })` names another.
+
+### Fields and their options
+
+<ApiStatus kind="existing">`t.string`, `t.number`, `t.boolean`, `t.timestamp`, `t.enum`, `t.json`, `.nullable()`, `.default()`, `.defaultNow()`, `.updatedAt()`, `.indexed()`</ApiStatus>
+<ApiStatus kind="proposed">`.unique()`, `t.id({ prefix })`, `t.decimal()`, `.generated()`</ApiStatus>
+
+| Field option | Meaning |
+|---|---|
+| `.unique()` | the field identifies one row; on a non-eager model it is also a way to load that row (`where({ email })`) |
+| `t.id({ prefix: "pay" })` | ids generated on any client as `pay_` plus a UUIDv7, so they match ids your server's Prisma code creates |
+| `t.decimal()` | exact decimals (Prisma `Decimal`), sent and typed as strings; never a float |
+| `.generated()` | Postgres fills it in (a sequence, a default, a trigger); clients read it but never send it |
+
+## Load modes
+
+<ApiStatus kind="existing">`load` per model in the schema</ApiStatus>
+
+| `load` | Rows arrive | Used here for |
+|---|---|---|
+| `"eager:critical"` | before the app renders | the user, teams, team members |
+| `"eager"` | streamed right after | subscriptions, licenses, devices |
+| `"lazy"` | the whole model, on first read | (not used) |
+| `"partial"` | per parent or per unique key, on first read | payments and refunds |
+
+### Load profiles
+
+<ApiStatus kind="proposed">one schema, different loading per client</ApiStatus>
+
+The customer dashboard loads a user's own rows eagerly. The admin panel may read every customer, so it loads nothing up front:
+
+```ts title="src/sync/profiles.ts"
+import { defineLoadProfile } from "@clientdb/schema";
+import { schema } from "./schema";
+
+export const adminProfile = defineLoadProfile(schema, {
+  default: "partial", // only rows staff open or search for
+});
+```
+
+A profile can only make loading lazier than the schema says. It isn't part of the schema hash, and the server refuses a client whose profile differs from its route's.
+
+### Graphs: a customer and everything around them
+
+<ApiStatus kind="proposed">`defineGraph`, `include`</ApiStatus>
+
+```ts title="src/sync/graphs.ts"
+import { defineGraph } from "@clientdb/schema";
+import { schema } from "./schema";
+
+/** Everything the admin panel's customer page shows, in one request. */
+export const customerGraph = defineGraph(schema, "user", {
+  memberships: { team: true },
+  subscriptions: {
+    licenses: { devices: true },
+    payments: { refunds: true },
+  },
+});
+
+/** What a search result row needs for its badges. */
+export const searchResultGraph = defineGraph(schema, "user", {
+  subscriptions: true,
+});
+```
+
+The server loads a graph in one snapshot and marks every collection in it as complete, so the customer page renders without a second request. Only graphs registered in the permissions can be requested.
+
+## Prisma: tables, triggers and your existing writes
+
+<ApiStatus kind="changed">the TypeScript schema above is the allowlist; `fromPrisma` with `omit` and `notSecret` is no longer needed</ApiStatus>
+
+Prisma owns the tables. A column that the clientdb schema doesn't declare never leaves the server, so a new secret column can't leak:
+
+```prisma title="prisma/schema.prisma"
+generator clientdb {
+  provider = "clientdb-prisma"
+  output   = "../src/generated/clientdb"
+}
+
+model Payment {
+  id                    String        @id @default(dbgenerated("'pay_' || uuidv7()"))
+  subscriptionId        String
+  subscription          Subscription  @relation(fields: [subscriptionId], references: [id])
+  invoiceNumber         Int           @default(autoincrement())
+  amount                Decimal       @db.Decimal(10, 2)
+  currency              Currency
+  status                PaymentStatus
+  paidAt                DateTime
+  stripePaymentIntentId String        @unique // not in the clientdb schema: stays on the server
+  refunds               Refund[]
+
+  @@index([subscriptionId])
+}
+```
+
+```bash
+npx clientdb-prisma models >> prisma/schema.prisma   # clientdb's bookkeeping tables, as Prisma models
+npx clientdb triggers src/sync/schema/index.ts > prisma/migrations/20261202_clientdb_triggers/migration.sql # changed: from the clientdb schema, only for synced tables
+npx prisma migrate dev
+```
+
+<ApiStatus kind="existing">triggers, `db.$action`</ApiStatus>
+
+Code that already writes with Prisma keeps working, and the triggers bring its writes to every device that may see them. `db.$action` runs such a server action and resolves once its writes are on this device:
+
+```ts title="src/app/dashboard/team/actions.ts"
+"use server";
+import { requireUser } from "@/lib/auth";
+import { prisma } from "@/lib/prisma";
+
+export async function acceptInvitation(code: string) {
+  const user = await requireUser();
+  const invitation = await prisma.teamInvitation.findUniqueOrThrow({ where: { code } });
+  await prisma.teamMember.create({ data: { teamId: invitation.teamId, userId: user.id } });
+  await prisma.teamInvitation.delete({ where: { id: invitation.id } });
+  return invitation.teamId;
+}
+```
+
+```tsx title="src/app/dashboard/team/AcceptInvitation.tsx"
+"use client";
+import { useRouter } from "next/navigation";
+import { dashboardDb } from "@/sync/dashboardDb";
+import { acceptInvitation } from "./actions";
+
+export function AcceptInvitation({ code }: { code: string }) {
+  const router = useRouter();
+  const accept = async () => {
+    const teamId = await dashboardDb.$action(() => {
+      return acceptInvitation(code);
+    });
+    router.push(`/dashboard/teams/${teamId}`); // the team is already on this device
+  };
+  return <button onClick={accept}>Join team</button>;
+}
+```
+
+## Permissions
+
+<ApiStatus kind="existing">`defineRule`, `defineModelRules`, `definePermissions`, `$`</ApiStatus>
+
+One file per area. A rule receives the row and `$`, the permission helpers.
+
+```ts title="src/sync/permissions/accounts.ts"
+import { defineModelRules, defineRule } from "@clientdb/server";
+import { schema } from "../schema";
+
+export const isTeamMember = defineRule(schema, "team", (team, $) => {
+  return team.members.some((member) => {
+    return member.userId.is($.viewer.id);
+  });
+});
+
+export const isTeamAdmin = defineRule(
+  schema,
+  "team",
+  (team, $) => {
+    return team.members.some((member) => {
+      return $.and(member.userId.is($.viewer.id), member.role.in(["owner", "admin"]));
+    });
+  },
+  { name: "team.admin" },
+);
+
+export const userRules = defineModelRules(schema, "user", {
+  read: (user, $) => {
+    return $.anyOf({
+      self: user.id.is($.viewer.id),
+      teammate: user.memberships.some((membership) => {
+        return isTeamMember(membership.team);
+      }),
+      staff: $.group("staff"),
+    });
+  },
+  update: {
+    when: (user, $) => {
+      return user.id.is($.viewer.id);
+    },
+    fields: ["name", "avatarUrl"],
+  },
+  query: {
+    fields: { email: ["is", "contains", "endsWith"], name: ["contains"] }, // proposed: what server queries may filter on
+    maxLimit: 100,
+  },
+});
+
+export const teamRules = defineModelRules(schema, "team", {
+  read: (team, $) => {
+    return $.anyOf({ member: isTeamMember(team), staff: $.group("staff") });
+  },
+  create: {
+    when: (team, $) => {
+      return $.authenticated;
+    },
+    enforce: ($) => ({ createdById: $.viewer.id }),
+  },
+  update: {
+    when: (team) => {
+      return isTeamAdmin(team);
+    },
+    fields: ["name", "slug"],
+  },
+  archive: {
+    when: (team, $) => {
+      return team.createdById.is($.viewer.id);
+    },
+  },
+});
+
+// teamMember is owned by team, so it reads exactly like its team; only writes need rules
+export const teamMemberRules = defineModelRules(schema, "teamMember", {
+  create: {
+    when: (member, $) => {
+      return $.anyOf({
+        admin: isTeamAdmin(member.team),
+        founder: [member.team.createdById.is($.viewer.id), member.userId.is($.viewer.id)],
+      });
+    },
+  },
+  update: {
+    when: (member) => {
+      return isTeamAdmin(member.team);
+    },
+    fields: ["role"],
+  },
+});
+```
+
+```ts title="src/sync/permissions/billing.ts"
+import { defineModelRules, defineRule } from "@clientdb/server";
+import { schema } from "../schema";
+import { isTeamAdmin } from "./accounts";
+
+export const canManageBilling = defineRule(schema, "subscription", (subscription, $) => {
+  return $.anyOf({
+    customer: subscription.customerId.is($.viewer.id),
+    teamAdmin: isTeamAdmin(subscription.team),
+  });
+});
+
+export const subscriptionRules = defineModelRules(schema, "subscription", {
+  read: (subscription, $) => {
+    return $.anyOf({ billing: canManageBilling(subscription), staff: $.group("staff") });
+  },
+});
+
+export const licenseRules = defineModelRules(schema, "license", {
+  read: {
+    when: (license, $) => {
+      return $.anyOf({ subscription: license.subscription.canRead(), assignee: license.assigneeId.is($.viewer.id) });
+    },
+    fields: {
+      // proposed: per-field read access; a team admin sees the seat, not its key
+      key: (license, $) => {
+        return $.anyOf({
+          customer: license.subscription.customerId.is($.viewer.id),
+          assignee: license.assigneeId.is($.viewer.id),
+          staff: $.group("staff"),
+        });
+      },
+    },
+  },
+  update: {
+    when: (license) => {
+      return canManageBilling(license.subscription);
+    },
+    fields: ["assigneeId"],
+  },
+});
+
+// device is owned by license: no read rule needed
+export const deviceRules = defineModelRules(schema, "device", {
+  update: {
+    when: (device, $) => {
+      return device.userId.is($.viewer.id);
+    },
+    fields: ["name"],
+  },
+  delete: {
+    when: (device, $) => {
+      return $.anyOf({ owner: device.userId.is($.viewer.id), billing: canManageBilling(device.license.subscription) });
+    },
+  },
+});
+
+// no write rules: payments and refunds only change through actions and your server code
+export const paymentRules = defineModelRules(schema, "payment", {
+  read: (payment) => {
+    return payment.subscription.canRead();
+  },
+});
+```
+
+```ts title="src/sync/permissions/index.ts"
+import { definePermissions } from "@clientdb/server";
+import { customerGraph, searchResultGraph } from "../graphs";
+import { schema } from "../schema";
+import * as accountRules from "./accounts";
+import * as billingRules from "./billing";
+
+export const permissions = definePermissions(schema, { ...accountRules, ...billingRules }, {
+  groups: {
+    staff: {
+      members: async (viewer, database, session) => {
+        return session.claims.staff ? ["*"] : []; // changed: groups receive the session
+      },
+      delivery: "interest", // proposed: send staff only changes to rows they loaded
+    },
+  },
+  graphs: [customerGraph, searchResultGraph], // proposed
+});
+```
+
+A read rule says which rows reach a device. With `delivery: "interest"`, a staff member who may read every customer still only receives changes to the customers they opened or found, instead of every change in the database.
+
+## The signed-in session
+
+<ApiStatus kind="changed">`session(request)` replaces `viewer(request)` and adds claims and an expiry</ApiStatus>
+
+Your server says who is signed in; the browser never does. Claims carry facts that aren't rows, such as a staff login that expires after two days:
+
+```ts title="src/sync/session.ts"
+import type { SyncSession } from "@clientdb/server";
+import { auth } from "@/lib/auth";
+import { getStaffLogin } from "@/lib/staff";
+
+export async function getSyncSession(request: Request): Promise<SyncSession | null> {
+  const session = await auth.api.getSession({ headers: request.headers });
+  if (!session) {
+    return null;
+  }
+  const staffLogin = await getStaffLogin(session.user.id);
+  return {
+    viewer: session.user.id,
+    claims: { staff: staffLogin !== null },
+    expiresAt: staffLogin?.expiresAt, // the staff group, and the rows it gave, go away at this moment
+  };
+}
+```
+
+On the client, `db.$viewer` is the signed-in user's row, and `db.$session` holds what the server verified:
+
+```ts title="src/app/admin/session.ts"
+import { adminDb } from "@/sync/adminDb";
+
+export function canIssueRefunds() {
+  return adminDb.$session?.claims.staff === true; // proposed: `$session`
+}
+
+export async function signOut() {
+  await adminDb.$clear(); // drops every row and unsent change from memory and disk
+}
+```
+
+## Server setup
+
+### Next.js
+
+<ApiStatus kind="existing">`createEngine`, `clientdbHandler`</ApiStatus>
+
+```ts title="src/sync/engine.ts"
+import { createEngine } from "@clientdb/server";
+import { actions } from "./actions";
+import { hooks } from "./hooks";
+import { permissions } from "./permissions";
+
+export const engine = createEngine({
+  permissions,
+  actions, // proposed: replaces `mutators`
+  hooks, // proposed
+  retention: { log: "30d", archived: "90d", actions: "90d" }, // proposed
+});
+```
+
+```ts title="src/app/api/sync/[...path]/route.ts"
+import { clientdbHandler } from "@clientdb/server/next";
+import { engine } from "@/sync/engine";
+import { getSyncSession } from "@/sync/session";
+
+export const { GET, POST } = clientdbHandler(engine, {
+  session: getSyncSession, // changed
+  tokens: { secret: process.env.CLIENTDB_SECRET }, // short-lived tokens for the live server below
+});
+```
+
+```ts title="src/app/api/admin/sync/[...path]/route.ts"
+import { clientdbHandler } from "@clientdb/server/next";
+import { engine } from "@/sync/engine";
+import { adminProfile } from "@/sync/profiles";
+import { getSyncSession } from "@/sync/session";
+
+export const { GET, POST } = clientdbHandler(engine, {
+  session: getSyncSession,
+  profile: adminProfile, // proposed
+  readOnly: true, // proposed: refuses every client write; actions still run, each checked by its own `allow`
+});
+```
+
+The admin panel gets its own route, so a customer's session can never ask for the admin profile.
+
+### Node.js and live updates
+
+<ApiStatus kind="existing">`createSyncServer`, `live`, `tokens`</ApiStatus>
+
+HTTP is the default transport: clients pull on load, on focus, after writes and every 30 seconds. The customer dashboard also wants devices to appear the moment the desktop app activates one, so a small Node server holds the WebSockets:
+
+```ts title="server/live.ts"
+import express from "express";
+import { createSyncServer } from "@clientdb/server";
+import { engine } from "../src/sync/engine";
+
+const syncServer = createSyncServer(engine, {
+  tokens: { secret: process.env.CLIENTDB_SECRET }, // changed: tokens alone are enough; they carry the session and its claims
+  cors: { origin: ["https://framecast.app"] },
+});
+
+const app = express();
+app.use(syncServer.middleware);
+
+const server = app.listen(4000);
+syncServer.attachWebSocket(server);
+
+process.on("SIGTERM", async () => {
+  await syncServer.close();
+  server.close();
+  await engine.close();
+});
+```
+
+## Clients
+
+<ApiStatus kind="existing">`createDatabaseClient`, `indexedDb`, `mobxReactivity`</ApiStatus>
+
+```ts title="src/sync/dashboardDb.ts"
+"use client";
+import { createDatabaseClient, indexedDb } from "@clientdb/client";
+import { schema } from "./schema";
+
+export const dashboardDb = createDatabaseClient({
+  schema,
+  storage: indexedDb(), // opens instantly next time, works offline
+  live: { url: "wss://live.framecast.app/api/sync" },
+});
+```
+
+```ts title="src/sync/adminDb.ts"
+"use client";
+import { createDatabaseClient } from "@clientdb/client";
+import { mobxReactivity } from "@clientdb/mobx";
+import { adminProfile } from "./profiles";
+import { schema } from "./schema";
+
+// no `storage`: nothing reaches the disk
+export const adminDb = createDatabaseClient({
+  schema,
+  url: "/api/admin/sync",
+  profile: adminProfile, // proposed
+  readOnly: true, // proposed: no create, update or delete in its types
+  eviction: { maxRows: 50_000 }, // proposed: forgets the customers opened longest ago
+  reactivity: mobxReactivity(),
+});
+```
+
+```ts title="src/sync/register.ts"
+import type { actions } from "./actions";
+import type { Schema } from "./schema";
+
+declare module "@clientdb/client" {
+  interface Register {
+    schema: Schema;
+    actions: typeof actions; // proposed: types only; no server code reaches the browser
+  }
+}
+```
+
+## Reading in React: the customer dashboard
+
+<ApiStatus kind="existing">`useLive`, `live`, `where`, `orderBy`, relations, partial loads with `status`</ApiStatus>
+
+Reads are synchronous: the rows are already on the device.
+
+```tsx title="src/app/dashboard/DevicesPage.tsx"
+"use client";
+import type { EntityOf } from "@clientdb/client";
+import { live, useLive } from "@clientdb/react";
+import { formatRelative } from "@/lib/format";
+import { dashboardDb } from "@/sync/dashboardDb";
+import type { Schema } from "@/sync/schema";
+
+type Device = EntityOf<Schema, "device">;
+
+const DeviceRow = live(({ device }: { device: Device }) => {
+  return (
+    <li>
+      {device.name} · {device.license.subscription.plan} · seen {formatRelative(device.lastSeenAt)}
+      <button
+        onClick={() => {
+          device.delete(); // gone at once; comes back if the server refuses
+        }}
+      >
+        Deactivate
+      </button>
+    </li>
+  );
+});
+
+export function DevicesPage() {
+  const devices = useLive(() => {
+    return dashboardDb.$viewer?.devices.orderBy("lastSeenAt", "desc").all ?? [];
+  });
+  return <ul>{devices.map((device) => <DeviceRow key={device.id} device={device} />)}</ul>;
+}
+```
+
+Payments are `partial`: reading one subscription's payments fetches just those, and the collection says how far it got:
+
+```tsx title="src/app/dashboard/BillingHistory.tsx"
+"use client";
+import type { EntityOf } from "@clientdb/client";
+import { live } from "@clientdb/react";
+import { Spinner } from "@/components/Spinner";
+import { startOfYear } from "@/lib/format";
+import type { Schema } from "@/sync/schema";
+
+type Subscription = EntityOf<Schema, "subscription">;
+
+export const BillingHistory = live(({ subscription }: { subscription: Subscription }) => {
+  const payments = subscription.payments.where({ paidAt: { gte: startOfYear() } }).orderBy("paidAt", "desc");
+  if (payments.status === "loading") {
+    return <Spinner />;
+  }
+  return payments.all.map((payment) => {
+    return (
+      <p key={payment.id}>
+        #{payment.invoiceNumber} · {payment.amount} {payment.currency} · {payment.status}
+      </p>
+    );
+  });
+});
+```
+
+## Reading with MobX: search and the customer page
+
+<ApiStatus kind="proposed">server queries (`query`), loads by a unique field, `include`</ApiStatus>
+
+`where` filters what's on the device, and loads only by a relation or a unique field. `query` asks the server, and merges its answer with what's already here:
+
+```tsx title="src/app/admin/CustomerSearch.tsx"
+"use client";
+import { observer } from "mobx-react-lite";
+import Link from "next/link";
+import { ProgressBar } from "@/components/ProgressBar";
+import { adminDb } from "@/sync/adminDb";
+import { customerGraph, searchResultGraph } from "@/sync/graphs";
+
+export const CustomerSearch = observer(function CustomerSearch({ text }: { text: string }) {
+  const results = adminDb.user.query({
+    where: { email: { contains: text, mode: "insensitive" } },
+    orderBy: ["email", "asc"],
+    limit: 50,
+    include: searchResultGraph,
+  });
+
+  return (
+    <section>
+      {results.status !== "complete" && <ProgressBar />}
+      {results.all.map((customer) => {
+        return (
+          <Link
+            key={customer.id}
+            href={`/admin/customers/${encodeURIComponent(customer.email)}`}
+            onMouseEnter={() => {
+              adminDb.user.where({ email: customer.email }).include(customerGraph).preload();
+            }}
+          >
+            {customer.email} · {customer.subscriptions.count} subscriptions
+          </Link>
+        );
+      })}
+      {results.hasMore && (
+        <button
+          onClick={() => {
+            results.loadMore();
+          }}
+        >
+          More
+        </button>
+      )}
+    </section>
+  );
+});
+```
+
+| `results.status` | Meaning |
+|---|---|
+| `"loading"` | the server hasn't answered, and nothing on the device matches yet |
+| `"partial"` | the server hasn't answered; customers already on the device that match are shown |
+| `"complete"` | the server answered; from then on the result stays live, and `results.refresh()` asks again |
+
+Opening a customer loads them and everything in `customerGraph` in one request, by their unique email:
+
+```tsx title="src/app/admin/customers/[email]/CustomerPage.tsx"
+"use client";
+import { observer } from "mobx-react-lite";
+import { Spinner } from "@/components/Spinner";
+import { adminDb } from "@/sync/adminDb";
+import { customerGraph } from "@/sync/graphs";
+import { PaymentRow } from "./PaymentRow";
+
+export const CustomerPage = observer(function CustomerPage({ email }: { email: string }) {
+  const customerQuery = adminDb.user.where({ email }).include(customerGraph);
+  const customer = customerQuery.first;
+
+  if (!customer) {
+    return customerQuery.status === "complete" ? <p>No customer with this email</p> : <Spinner />;
+  }
+  return (
+    <article>
+      <h1>{customer.name}</h1>
+      {customer.subscriptions.all.map((subscription) => {
+        return (
+          <section key={subscription.id}>
+            <h2>
+              {subscription.plan} · {subscription.status} · {subscription.licenses.count} seats
+            </h2>
+            {subscription.payments.all.map((payment) => {
+              return <PaymentRow key={payment.id} payment={payment} />;
+            })}
+          </section>
+        );
+      })}
+    </article>
+  );
+});
+```
+
+Every collection in the graph is `complete` once the customer arrives, so nothing on this page shows its own spinner.
+
+## Writes and transactions
+
+<ApiStatus kind="existing">`create`, `update`, drafts with `save`, `archive`, `$transaction`, `$undo`</ApiStatus>
+
+Every write shows on screen at once, then the server checks it against the rules. A refused write is undone on screen.
+
+```ts title="src/app/dashboard/team/teamActions.ts"
+import type { EntityOf } from "@clientdb/client";
+import { dashboardDb } from "@/sync/dashboardDb";
+import type { Schema } from "@/sync/schema";
+
+type Team = EntityOf<Schema, "team">;
+type License = EntityOf<Schema, "license">;
+
+// two creates, one atomic server transaction
+export async function createTeam(name: string, slug: string) {
+  const viewer = dashboardDb.$viewer;
+  if (!viewer) {
+    throw new Error("Not signed in");
+  }
+  const handle = dashboardDb.$transaction(() => {
+    const team = dashboardDb.team.create({ name, slug, createdById: viewer.id });
+    dashboardDb.teamMember.create({ teamId: team.id, userId: viewer.id, role: "owner" });
+  });
+  await handle.confirmed; // rejects with a TransactionError if the server refuses
+}
+
+export function assignSeat(license: License, memberId: string) {
+  license.update({ assigneeId: memberId });
+}
+
+// the team settings form edits a draft: shown at once, sent only on save
+export function editTeamName(team: Team, name: string) {
+  team.name = name;
+}
+
+export function saveTeamSettings(team: Team) {
+  team.save();
+}
+
+export function discardTeamSettings(team: Team) {
+  team.revert();
+}
+
+export function deleteTeam(team: Team) {
+  team.archive(); // hidden everywhere, kept in the database
+}
+
+export function undoLastChange() {
+  dashboardDb.$undo(); // leaves alone fields someone else changed since
+}
+```
+
+## Server actions with side effects
+
+<ApiStatus kind="proposed">`defineAction` and `db.$run`; they replace mutators and `db.$call`</ApiStatus>
+
+A refund calls Stripe, so it must never run twice. An action runs outside any database transaction, once per idempotency key, with typed input and result:
+
+```ts title="src/sync/actions/refundPayment.ts"
+import { defineAction } from "@clientdb/server";
+import { z } from "zod";
+import { toCents } from "@/lib/money";
+import { prisma } from "@/lib/prisma";
+import { stripe } from "@/lib/stripe";
+import { schema } from "../schema";
+
+export const refundPayment = defineAction(schema, {
+  input: z.object({ paymentId: z.string(), amount: z.string(), reason: z.string().min(3) }),
+  allow: ({ session }) => {
+    return session.claims.staff === true;
+  },
+  rateLimit: { count: 30, per: "1h" },
+  run: async ({ input, session, idempotencyKey }) => {
+    const payment = await prisma.payment.findUniqueOrThrow({ where: { id: input.paymentId } });
+    const stripeRefund = await stripe.refunds.create(
+      { payment_intent: payment.stripePaymentIntentId, amount: toCents(input.amount) },
+      { idempotencyKey },
+    );
+    const isFullRefund = payment.amount.equals(input.amount);
+    await prisma.$transaction([
+      prisma.refund.create({
+        data: { paymentId: payment.id, issuedById: session.viewer, amount: input.amount, reason: input.reason },
+      }),
+      prisma.payment.update({
+        where: { id: payment.id },
+        data: { status: isFullRefund ? "refunded" : "partiallyRefunded" },
+      }),
+      prisma.auditEntry.create({ data: { actorId: session.viewer, action: "refundPayment", targetId: payment.id } }),
+    ]);
+    return { stripeRefundId: stripeRefund.id };
+  },
+});
+```
+
+```ts title="src/sync/actions/index.ts"
+import { cancelSubscription } from "./cancelSubscription"; // calls Stripe like refundPayment; allowed for the customer
+import { refundPayment } from "./refundPayment";
+
+// an action's name is its key here, as a model's is in createSchema
+export const actions = { cancelSubscription, refundPayment };
+```
+
+`$run` returns a handle you can show in the UI and await:
+
+```ts title="src/app/admin/customers/[email]/issueRefund.ts"
+import type { EntityOf } from "@clientdb/client";
+import { toast } from "@/components/toast";
+import { adminDb } from "@/sync/adminDb";
+import type { Schema } from "@/sync/schema";
+
+type Payment = EntityOf<Schema, "payment">;
+
+export async function issueRefund(payment: Payment, amount: string, reason: string) {
+  const run = adminDb.$run("refundPayment", { paymentId: payment.id, amount, reason });
+  // run.status: "pending" | "running" | "succeeded" | "failed" | "unknown"
+  try {
+    const { stripeRefundId } = await run.result; // the server finished
+    await run.synced; // the refund row and the payment's new status are on this device
+    toast.success(`Refunded (${stripeRefundId})`);
+  } catch (error) {
+    if (run.status === "unknown") {
+      toast.error("The server stopped mid-refund. Check Stripe before trying again.");
+      return;
+    }
+    toast.error(String(error));
+  }
+}
+```
+
+- The client creates the action's id, and it doubles as `idempotencyKey`. A resent run returns the stored result instead of running again.
+- A run that stopped mid-way (a crashed server) becomes `unknown`, never silently re-run.
+- Whatever `run` wrote, with Prisma or SQL, reaches every device that may see it, like any other write.
+
+An action can show its outcome before the server confirms it. The preview is a local change, dropped when the real rows arrive or the action fails:
+
+```ts title="src/app/dashboard/billing/cancel.ts"
+import type { EntityOf } from "@clientdb/client";
+import { dashboardDb } from "@/sync/dashboardDb";
+import type { Schema } from "@/sync/schema";
+
+type Subscription = EntityOf<Schema, "subscription">;
+
+export function cancel(subscription: Subscription) {
+  return dashboardDb.$run(
+    "cancelSubscription",
+    { subscriptionId: subscription.id },
+    {
+      optimistic: () => {
+        subscription.update({ status: "canceling" });
+      },
+    },
+  );
+}
+```
+
+## Sync status
+
+<ApiStatus kind="existing">`$status`, `$pendingCount`, `useTransactionErrors`, `DatabaseProvider`</ApiStatus>
+
+```tsx title="src/app/dashboard/Providers.tsx"
+"use client";
+import type { ReactNode } from "react";
+import { DatabaseProvider, useLive, useTransactionErrors } from "@clientdb/react";
+import { Spinner } from "@/components/Spinner";
+import { toast } from "@/components/toast";
+import { dashboardDb } from "@/sync/dashboardDb";
+
+function SyncIndicator() {
+  const status = useLive(() => {
+    return dashboardDb.$status; // "bootstrapping" | "online" | "offline" | "outdated" | …
+  });
+  const pendingCount = useLive(() => {
+    return dashboardDb.$pendingCount;
+  });
+  useTransactionErrors((rejection) => {
+    toast.error(rejection.message);
+  });
+
+  if (status === "outdated") {
+    return (
+      <button
+        onClick={() => {
+          location.reload();
+        }}
+      >
+        New version available: reload
+      </button>
+    );
+  }
+  if (status === "offline") {
+    return <span>Offline</span>;
+  }
+  return <span>{pendingCount > 0 ? "Saving…" : "Saved"}</span>;
+}
+
+export function Providers({ children }: { children: ReactNode }) {
+  return (
+    <DatabaseProvider db={dashboardDb} ready="critical" fallback={<Spinner />}>
+      <SyncIndicator />
+      {children}
+    </DatabaseProvider>
+  );
+}
+```
+
+<ApiStatus kind="changed">a failed first load retries instead of rejecting `$ready()`; `$sync()` always waits for a pull that started after the call</ApiStatus>
+
+```ts title="src/app/dashboard/refresh.ts"
+import { dashboardDb } from "@/sync/dashboardDb";
+
+export async function refreshNow() {
+  await dashboardDb.$sync(); // includes everything the server committed before this call
+}
+```
+
+## Operations: hooks, retention and migrations
+
+<ApiStatus kind="proposed">`hooks`, `retention`</ApiStatus>
+
+Hooks get who did what and the outcome, never row data, so they are safe to log:
+
+```ts title="src/sync/hooks.ts"
+import type { EngineHooks } from "@clientdb/server";
+import { logger } from "@/lib/logger";
+
+export const hooks: EngineHooks = {
+  onActionFinished: ({ name, session, outcome, durationMs }) => {
+    logger.info("action", { name, viewer: session.viewer, outcome, durationMs });
+  },
+  onWriteRejected: ({ model, operation, session, failedBranches }) => {
+    logger.warn("write rejected", { model, operation, viewer: session.viewer, failedBranches });
+  },
+  onAccessRemoved: ({ session, model, rowCount, reason }) => {
+    logger.info("access removed", { viewer: session.viewer, model, rowCount, reason });
+  },
+};
+```
+
+`retention` on the engine (see [Server setup](#nextjs)) prunes the sync log after 30 days, purges archived rows after 90, and forgets finished actions' idempotency records after 90. A client last synced before the oldest kept log entry loads afresh, keeping its unsent changes.
+
+<ApiStatus kind="existing">`clientdb migrate`, `engine.reconcile()`</ApiStatus>
+
+```bash
+# deploy step, after Prisma's own migrations
+npx prisma migrate deploy
+npx clientdb migrate src/sync/engine.ts --dry-run   # proposed: print rows, columns and triggers added or removed
+npx clientdb migrate src/sync/engine.ts
+```
+
+Until `clientdb migrate` has run for the current schema and rules, the sync routes answer `503 NotMigrated`. Clients on an older schema see `$status === "outdated"` and reload.
+
+## Open questions
+
+- **Schema source with Prisma.** Is the TypeScript schema with `{ prisma: prismaModels }` the one way, or does `fromPrisma` stay as a "sync everything" shortcut?
+- **`readOnly` on the route and the client.** One option on both, or should the client read it from the route's `hello`?
+- **Hidden fields on the client.** Is `license.key` typed `string | undefined` for everyone, or narrowed per profile?
+- **Where an optimistic preview lives.** At the call site (as above), or registered once per action in client code?
+- **Session scope.** Should `session()` also return a `scope` (for example an active team) that resets the replica when it changes? Framecast didn't need one.
+- **Names.** `t.belongsTo`, `createSchema`, `session`, `eviction`, `$run`, `delivery: "interest"`.
