@@ -7,7 +7,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createDatabaseClient } from "@clientdb/client";
 import { PROTOCOL_VERSION } from "@clientdb/core";
-import { connectClient, createEngine, createFetchHandler, createSyncServer, createRules, definePermissions, MemorySnapshotStore, requestToken } from "@clientdb/server";
+import { connectClient, createEngine, createFetchHandler, createSyncServer, defineModelRules, definePermissions, defineRule, MemorySnapshotStore, requestToken } from "@clientdb/server";
 
 /**
  * Server benchmark on the issues example (design doc §3.5): one team, VISIBLE + HIDDEN issues.
@@ -18,19 +18,18 @@ if (!PG_URL) throw new Error("Set CLIENTDB_TEST_PG");
 const VISIBLE = Number(process.env.VISIBLE ?? 20_000);
 const HIDDEN = Number(process.env.HIDDEN ?? 5_000);
 
-const { $, rules } = createRules(issuesSchema, { viewer: "user" });
-const isMember = rules.fn("team", (team) => team.members.some((m) => m.userId.is($.viewer.id)), { name: "team.member" });
-const isAdmin = rules.fn("team", (team) => team.members.some((m) => $.and(m.userId.is($.viewer.id), m.role.is("admin"))), { name: "team.admin" });
+const isMember = defineRule(issuesSchema, "team", (team, $) => team.members.some((m) => m.userId.is($.viewer.id)), { name: "team.member" });
+const isAdmin = defineRule(issuesSchema, "team", (team, $) => team.members.some((m) => $.and(m.userId.is($.viewer.id), m.role.is("admin"))), { name: "team.admin" });
 
-const permissions = definePermissions([
-  rules("user", { read: (u) => $.or(u.id.is($.viewer.id), u.memberships.some((m) => isMember(m.team))) }),
-  rules("team", { read: (t) => isMember(t) }),
-  rules("teamMember", { read: (m) => isMember(m.team), update: { when: (m) => isAdmin(m.team), fields: ["role"] } }),
-  rules("issue", {
-    read: (i) => $.anyOf({ visible: [$.not(i.hidden), isMember(i.team)], hidden: [i.hidden, isAdmin(i.team)] }),
+const permissions = definePermissions(issuesSchema, [
+  defineModelRules(issuesSchema, "user", { read: (u, $) => $.or(u.id.is($.viewer.id), u.memberships.some((m) => isMember(m.team))) }),
+  defineModelRules(issuesSchema, "team", { read: (t) => isMember(t) }),
+  defineModelRules(issuesSchema, "teamMember", { read: (m) => isMember(m.team), update: { when: (m) => isAdmin(m.team), fields: ["role"] } }),
+  defineModelRules(issuesSchema, "issue", {
+    read: (i, $) => $.anyOf({ visible: [$.not(i.hidden), isMember(i.team)], hidden: [i.hidden, isAdmin(i.team)] }),
     update: { when: (i) => isMember(i.team), fields: { title: true, hidden: (i) => isAdmin(i.team) } },
   }),
-  rules("comment", { read: (c) => c.issue.canRead() }),
+  defineModelRules(issuesSchema, "comment", { read: (c) => c.issue.canRead() }),
 ]);
 
 const percentile = (values: number[], p: number) => {

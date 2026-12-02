@@ -3,6 +3,7 @@ import { afterEach, expect, it } from "vitest";
 import { issuesSchema } from "@clientdb/fixtures";
 import { testEngine, type TestEngine } from "@clientdb/server/testing";
 import { issuesPermissions } from "./issuesPermissions";
+import type { ModelPermissions } from "@clientdb/server";
 import { describePg, PG_URL } from "./pg";
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -54,25 +55,26 @@ describePg("testEngine", () => {
 });
 
 it("in development, reuses one engine per database across hot reloads and replaces it when the rules change", async () => {
-  const { createEngine, createRules, definePermissions } = await import("@clientdb/server");
+  const { createEngine, defineModelRules, definePermissions, defineRule } = await import("@clientdb/server");
   const previous = process.env.NODE_ENV;
   (process.env as Record<string, string | undefined>).NODE_ENV = "development";
   try {
     const database = "postgres://dev-cache.invalid/app";
     const first = createEngine({ schema: issuesSchema, permissions: issuesPermissions, database });
     expect(createEngine({ schema: issuesSchema, permissions: issuesPermissions, database })).toBe(first);
-    const { $, rules } = createRules(issuesSchema);
-    const changed = definePermissions([rules("user", { read: (user) => user.id.is($.viewer.id) })], { strict: false });
+    const changed = definePermissions(issuesSchema, [defineModelRules(issuesSchema, "user", { read: (user, $) => user.id.is($.viewer.id) })], { strict: false });
     const second = createEngine({ schema: issuesSchema, permissions: changed, database });
     expect(second).not.toBe(first);
 
     // Write rules, field lists, enforce and validate count too, not only read rules.
-    const read = rules.fn("user", (user) => user.id.is($.viewer.id));
+    const read = defineRule(issuesSchema, "user", (user, $) => user.id.is($.viewer.id));
+    const userPermissions = (rules: Omit<ModelPermissions<typeof issuesSchema, "user">, "read">) =>
+      definePermissions(issuesSchema, [defineModelRules(issuesSchema, "user", { read, ...rules })], { strict: false });
     const variants = [
-      definePermissions([rules("user", { read, update: { when: read } })], { strict: false }),
-      definePermissions([rules("user", { read, update: { when: read, fields: ["name"] } })], { strict: false }),
-      definePermissions([rules("user", { read, create: { when: () => $.authenticated, enforce: { id: $.viewer.id } } })], { strict: false }),
-      definePermissions([rules("user", { read, validate: () => null })], { strict: false }),
+      userPermissions({ update: { when: read } }),
+      userPermissions({ update: { when: read, fields: ["name"] } }),
+      userPermissions({ create: { when: (_user, $) => $.authenticated, enforce: ($) => ({ id: $.viewer.id }) } }),
+      userPermissions({ validate: () => null }),
     ];
     let previousEngine = second;
     for (const permissions of variants) {

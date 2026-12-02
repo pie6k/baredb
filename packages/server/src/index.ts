@@ -1,6 +1,8 @@
 export {
   createRules,
+  defineModelRules,
   definePermissions,
+  defineRule,
   toExpr,
   type Branch,
   type CollectionRef,
@@ -12,12 +14,12 @@ export {
   type PermissionHelpers,
   type Permissions,
   type RowRef,
-  type Rules,
   type RuleSet,
   type Rule,
   type ValidateInput,
   type Viewer,
   type ViewerIdRef,
+  type ViewerOf,
 } from "./permissions/ir";
 export { RuleInterpreter, type DataAccess, type RowObject } from "./permissions/interpret";
 export { compileAccess, describe, AccessCompileError, type AccessPlan, type GroupKind, type Route, type Watch } from "./permissions/compile";

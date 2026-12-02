@@ -1,6 +1,6 @@
 import pg from "pg";
 import { afterEach, expect, it } from "vitest";
-import { createRules, definePermissions } from "@clientdb/server";
+import { defineModelRules, definePermissions } from "@clientdb/server";
 import { testEngine } from "@clientdb/server/testing";
 import { model, schema, t } from "@clientdb/schema";
 import { describePg, PG_URL } from "./pg";
@@ -9,21 +9,20 @@ const user = model("user", { id: t.id(), name: t.string() });
 const note = model("note", { id: t.id(), authorId: t.uuid(), title: t.string(), updatedAt: t.timestamp().updatedAt() });
 const notesSchema = schema({ user, note }, (relations) => [relations.belongsTo(note, "authorId", user, { as: "author", inverse: "notes" })]);
 
-const { $, rules } = createRules(notesSchema);
-const notesPermissions = definePermissions([
-  rules("user", {
-    read: (row) => {
+const notesPermissions = definePermissions(notesSchema, [
+  defineModelRules(notesSchema, "user", {
+    read: (row, $) => {
       return row.id.is($.viewer.id);
     },
   }),
-  rules("note", {
-    read: (row) => {
+  defineModelRules(notesSchema, "note", {
+    read: (row, $) => {
       return row.authorId.is($.viewer.id);
     },
-    create: { when: () => $.authenticated, enforce: { authorId: $.viewer.id } },
+    create: { when: (_row, $) => $.authenticated, enforce: ($) => ({ authorId: $.viewer.id }) },
     // `updatedAt` isn't listed: stamping it is never a field-permission question.
     update: {
-      when: (row) => {
+      when: (row, $) => {
         return row.authorId.is($.viewer.id);
       },
       fields: ["title"],

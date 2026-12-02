@@ -70,7 +70,7 @@ export interface MutatorApi {
 export type Mutators = Record<string, { readonly validate?: (args: unknown) => string | null; run(api: MutatorApi, args: unknown): Promise<void> }>;
 
 export interface EngineOptions<S extends AnySchema = AnySchema> {
-  /** The rules, from `definePermissions`; the engine's schema is the one they were made from (`createRules(schema)`). */
+  /** The rules, from `definePermissions`; the engine's schema is the one passed to `definePermissions(schema, …)`. */
   readonly permissions: Permissions<S>;
   /** Optional: when given, it must be the permissions' schema. */
   readonly schema?: S;
@@ -1433,7 +1433,7 @@ const DEV_ENGINES = Symbol.for("clientdb.devEngines");
 
 function engineSchema<S extends AnySchema>(options: EngineOptions<S>): S {
   if (options.schema && options.schema !== options.permissions.schema) {
-    throw new Error("createEngine: `schema` isn't the schema the permissions were made from (createRules(schema)); pass only `permissions`");
+    throw new Error("createEngine: `schema` isn't the schema the permissions were made from (definePermissions(schema, …)); pass only `permissions`");
   }
   return options.permissions.schema;
 }

@@ -117,13 +117,22 @@ function fieldRef(ref: PathRef): FieldRef<unknown> & ExprNode {
   } as FieldRef<unknown> & ExprNode;
 }
 
+const ROW_ORIGIN = Symbol.for("clientdb.rowOrigin");
+
+interface RowOrigin {
+  readonly schema: AnySchema;
+  readonly model: string;
+}
+
 export function rowRef(schema: AnySchema, model: string, root: "row" | "viewer", rels: readonly string[] = []): unknown {
   const meta = schema.meta[model];
   if (!meta) throw new Error(`Unknown model "${model}"`);
+  const origin: RowOrigin = { schema, model };
   return new Proxy(
     {},
     {
       get(_target, prop) {
+        if (prop === ROW_ORIGIN) return origin;
         if (typeof prop !== "string") return undefined;
         if (prop === "canRead") {
           if (root !== "row") throw new Error("canRead() is not available on the viewer row");
@@ -145,21 +154,33 @@ export function rowRef(schema: AnySchema, model: string, root: "row" | "viewer",
     },
   );
 }
+
 /* ------------------------------------------------------------------------------------------------
- * Rules: createRules, rules(model, …), rules.fn, definePermissions
+ * Rules: defineModelRules, defineRule, definePermissions
  * ---------------------------------------------------------------------------------------------- */
 
-export type Rule<S extends AnySchema, N extends string> = (row: RowRef<S, N>) => ExprNode | boolean;
+/** The schema's viewer model: the model whose rows are users. */
+export type ViewerOf<S extends AnySchema> = Extract<ViewerModel<S>, ModelNames<S>>;
 
-type Enforced<S extends AnySchema, N extends ModelNames<S>> = { [F in keyof Row<S, N>]?: Row<S, N>[F] | ViewerIdRef };
+/** A rule on rows of model `N`. It receives the row and the permission helpers (`$`). */
+export type Rule<S extends AnySchema, N extends string> = (row: RowRef<S, N>, $: PermissionHelpers<S>) => ExprNode | boolean;
+
+/**
+ * Always `never` once S is known. While S is still being inferred it is a `keyof` type, which keeps string
+ * literals returned from `enforce: ($) => ({ status: "open" })` from widening to `string`.
+ */
+type LiteralHint<S> = keyof (S extends AnySchema ? unknown : never);
+
+type Enforced<S extends AnySchema, N extends ModelNames<S>> = { [F in keyof Row<S, N>]?: Row<S, N>[F] | ViewerIdRef | LiteralHint<S> };
 
 export interface ModelPermissions<S extends AnySchema, N extends ModelNames<S>> {
   readonly read?: Rule<S, N>;
   /**
    * `enforce`: fields that must equal the given value (`$.viewer.id` or a literal) on every row the viewer
-   * creates, and on updates that change them. A write with another value is rejected; nothing is filled in.
+   * creates, and on updates that change them: `enforce: ($) => ({ authorId: $.viewer.id })`. A write with
+   * another value is rejected; nothing is filled in.
    */
-  readonly create?: { readonly when: Rule<S, N>; readonly enforce?: Enforced<S, N> };
+  readonly create?: { readonly when: Rule<S, N>; readonly enforce?: Enforced<S, N> | (($: PermissionHelpers<S>) => Enforced<S, N>) };
   readonly update?: {
     readonly when: Rule<S, N>;
     /** Allowed fields; a function value is an extra rule for writing that field. Default: all fields. */
@@ -195,7 +216,8 @@ export interface ExplicitGroup {
 export type Condition = ExprNode | boolean;
 export type Branch = Condition | readonly Condition[];
 
-export interface PermissionHelpers<S extends AnySchema, V extends string> {
+/** The permission helpers, passed to every rule as `$`. `$.viewer` is the schema's viewer model. */
+export interface PermissionHelpers<S extends AnySchema, V extends string = ViewerOf<S>> {
   readonly viewer: Viewer<S, V>;
   /** Every condition holds. */
   and(...items: Condition[]): ExprNode;
@@ -220,67 +242,46 @@ export interface PermissionHelpers<S extends AnySchema, V extends string> {
   readonly authenticated: ExprNode;
   /** Names a condition: a stable, readable group id, excludable with `canRead({ except })`. */
   named(name: string, item: Condition): ExprNode;
-  /** Membership in an explicit group (see `groups` option), anchored at a field of the row or global. */
+  /** Membership in an explicit group (the `groups` option of `definePermissions`), anchored at a field of the row or global. */
   group(name: string, anchor?: FieldRef<string> | FieldRef<string | null>): ExprNode;
-}
-
-interface RulesOrigin {
-  readonly schema: AnySchema;
-  readonly viewer: string;
-  readonly groups: Readonly<Record<string, ExplicitGroup>>;
 }
 
 const RULE_SET = Symbol.for("clientdb.ruleSet");
 
-/** The rules of one model, from `rules(model, { … })`; combine them with `definePermissions`. */
+/** The rules of one model, from `defineModelRules`; combine them with `definePermissions`. */
 export interface RuleSet<S extends AnySchema = AnySchema> {
-  readonly [RULE_SET]: RulesOrigin;
+  readonly [RULE_SET]: true;
+  readonly schema: S;
   readonly model: ModelNames<S>;
   readonly permissions: ModelPermissions<S, never>;
-}
-
-export interface Rules<S extends AnySchema> {
-  /**
-   * The rules of one model: who may read it, and who may create, update, delete or archive its rows.
-   * Models marked `serverOnly` in the schema never sync and take no rules.
-   */
-  <N extends ClientModelNames<S>>(model: N, permissions: ModelPermissions<S, N>): RuleSet<S>;
-  /**
-   * A reusable, typed condition on rows of `model`. `name` is optional: it gives the condition a readable,
-   * stable group id (as `named()` does); without it the id is derived from the condition itself.
-   */
-  fn<N extends ModelNames<S>>(model: N, condition: (row: RowRef<S, N>) => Condition, options?: { readonly name?: string }): (row: RowRef<S, N>) => ExprNode;
 }
 
 function branchExpr(branch: Branch): Expr {
   return Array.isArray(branch) ? { t: "and", items: (branch as readonly Condition[]).map(toExpr) } : toExpr(branch as Condition);
 }
 
-/**
- * The permission helpers (`$`) and the typed `rules` function for one schema. Call it once and share the
- * result between permission files. `viewer` is the model whose rows are users (default: the model `user`).
- *
- * ```ts
- * export const { $, rules } = createRules(schema);
- * ```
- */
-export function createRules<S extends AnySchema, const V extends ModelNames<S> = Extract<ViewerModel<S>, ModelNames<S>>>(
-  schema: S,
-  options: { readonly viewer?: V; readonly groups?: Readonly<Record<string, ExplicitGroup>> } = {},
-): { readonly $: PermissionHelpers<S, V>; readonly rules: Rules<S> } {
-  if (options.viewer && schema.viewer && options.viewer !== schema.viewer) {
-    throw new Error(`createRules: viewer "${options.viewer}" differs from the schema's viewer model "${schema.viewer}"`);
-  }
-  const viewer = (options.viewer ?? schema.viewer) as V;
-  if (!viewer) throw new Error(`createRules: the schema has no viewer model; declare it with schema(models, relations, { viewer: "<model whose rows are users>" })`);
-  if (!schema.meta[viewer]) throw new Error(`createRules: unknown viewer model "${viewer}"`);
-  const origin: RulesOrigin = { schema, viewer, groups: options.groups ?? {} };
-  const and = (...items: Condition[]) => node({ t: "and", items: items.map(toExpr) });
-  const or = (...items: Condition[]) => node({ t: "or", items: items.map(toExpr) });
-  const $: PermissionHelpers<S, V> = {
-    viewer: { id: viewerIdToken, row: rowRef(schema, viewer, "viewer") as RowRef<S, V> },
-    and,
-    or,
+function isSchema(value: unknown): value is AnySchema {
+  return typeof value === "object" && value !== null && !Array.isArray(value) && "meta" in value && "hash" in value;
+}
+
+function viewerModel(schema: AnySchema, caller: string): string {
+  const viewer = schema.viewer;
+  if (!viewer) throw new Error(`${caller}: the schema has no viewer model; declare it with schema(models, relations, { viewer: "<model whose rows are users>" })`);
+  if (!schema.meta[viewer]) throw new Error(`${caller}: unknown viewer model "${viewer}"`);
+  return viewer;
+}
+
+const helpersCache = new WeakMap<AnySchema, PermissionHelpers<AnySchema, string>>();
+
+/** The `$` passed to rules: it depends only on the schema, so every rule of one schema shares it. */
+function helpersFor<S extends AnySchema>(schema: S, caller: string): PermissionHelpers<S> {
+  const cached = helpersCache.get(schema);
+  if (cached) return cached as unknown as PermissionHelpers<S>;
+  const viewer = viewerModel(schema, caller);
+  const $: PermissionHelpers<AnySchema, string> = {
+    viewer: { id: viewerIdToken, row: rowRef(schema, viewer, "viewer") as RowRef<AnySchema, string> },
+    and: (...items) => node({ t: "and", items: items.map(toExpr) }),
+    or: (...items) => node({ t: "or", items: items.map(toExpr) }),
     not: (item) => node({ t: "not", item: toExpr(item) }),
     anyOf: (branches) => {
       const entries = Object.entries(branches);
@@ -291,28 +292,103 @@ export function createRules<S extends AnySchema, const V extends ModelNames<S> =
     authenticated: node({ t: "authenticated" }),
     named: (name, item) => node({ t: "named", name, item: toExpr(item) }),
     group: (name, anchor) => {
-      if (!origin.groups[name]) throw new Error(`Unknown explicit group "${name}"`);
       const ref = anchor ? (toExpr(anchor as unknown as ExprNode) as Extract<Expr, { t: "cmp" }>).ref : null;
       return node({ t: "explicit", name, ref });
     },
   };
-  const rules = ((model: string, permissions: ModelPermissions<S, never>): RuleSet<S> => {
-    if (!schema.meta[model]) throw new Error(`rules: unknown model "${model}"`);
-    if ((permissions as unknown) === "server-only") {
-      throw new Error(`rules("${model}", "server-only") was removed: mark the model \`serverOnly: true\` in the schema (\`serverOnly: [...]\` in fromPrisma) instead`);
-    }
-    if (schema.meta[model]!.serverOnly) throw new Error(`rules: "${model}" is serverOnly in the schema, so it never syncs and takes no rules`);
-    return { [RULE_SET]: origin, model: model as ModelNames<S>, permissions };
-  }) as Rules<S>;
-  rules.fn = (model, condition, fnOptions) => {
-    if (!schema.meta[model]) throw new Error(`rules.fn: unknown model "${model}"`);
-    const name = fnOptions?.name;
-    return (row) => {
-      const expr = toExpr(condition(row));
-      return node(name ? { t: "named", name, item: expr } : expr);
-    };
+  helpersCache.set(schema, $);
+  return $ as unknown as PermissionHelpers<S>;
+}
+
+/**
+ * The rules of one model: who may read it, and who may create, update, delete or archive its rows. Every
+ * rule receives the row and the permission helpers `$`. Models marked `serverOnly` in the schema never
+ * sync and take no rules.
+ *
+ * ```ts
+ * export const todoRules = defineModelRules(schema, "todo", {
+ *   read: (todo, $) => {
+ *     return todo.authorId.is($.viewer.id);
+ *   },
+ * });
+ * ```
+ */
+export function defineModelRules<S extends AnySchema, N extends ClientModelNames<S>>(schema: S, model: N, permissions: ModelPermissions<NoInfer<S>, NoInfer<N>>): RuleSet<S> {
+  if (!isSchema(schema)) {
+    throw new Error(`defineModelRules takes the schema first: defineModelRules(schema, "${String(schema)}", { read, create, update, delete })`);
+  }
+  if (!schema.meta[model]) throw new Error(`defineModelRules: unknown model "${model}"`);
+  if ((permissions as unknown) === "server-only") {
+    throw new Error(`defineModelRules(schema, "${model}", "server-only") isn't supported: mark the model \`serverOnly: true\` in the schema (\`serverOnly: [...]\` in fromPrisma) instead`);
+  }
+  if (schema.meta[model]!.serverOnly) throw new Error(`defineModelRules: "${model}" is serverOnly in the schema, so it never syncs and takes no rules`);
+  helpersFor(schema, "defineModelRules");
+  return { [RULE_SET]: true, schema, model, permissions: permissions as unknown as ModelPermissions<S, never> };
+}
+
+/**
+ * A reusable, typed condition on rows of `model`, called from rules as `isMember(todo.team)`. `name` is
+ * optional: it gives the condition a readable, stable group id (as `$.named()` does); without it the id is
+ * derived from the condition itself.
+ *
+ * ```ts
+ * export const isMember = defineRule(schema, "team", (team, $) => {
+ *   return team.members.some((member) => member.userId.is($.viewer.id));
+ * }, { name: "team.member" });
+ * ```
+ */
+export function defineRule<S extends AnySchema, N extends ModelNames<S>>(
+  schema: S,
+  model: N,
+  condition: (row: RowRef<NoInfer<S>, N>, $: PermissionHelpers<NoInfer<S>>) => Condition,
+  options?: { readonly name?: string },
+): (row: RowRef<S, N>) => ExprNode {
+  if (!isSchema(schema)) throw new Error(`defineRule takes the schema first: defineRule(schema, "team", (team, $) => …, { name })`);
+  if (!schema.meta[model]) throw new Error(`defineRule: unknown model "${model}"`);
+  const $ = helpersFor(schema, "defineRule");
+  const name = options?.name;
+  const label = name ? `"${name}"` : `on "${model}"`;
+  return (row) => {
+    const origin = (row as unknown as Record<symbol, RowOrigin | undefined>)[ROW_ORIGIN];
+    if (!origin) throw new Error(`defineRule ${label}: call it with a row from a rule, like isMember(todo.team)`);
+    if (origin.schema !== schema) throw new Error(`defineRule ${label}: called with a row from a different schema; build every rule from the schema passed to definePermissions`);
+    if (origin.model !== model) throw new Error(`defineRule ${label}: expects a "${model}" row, got a "${origin.model}" row`);
+    const expr = toExpr(condition(row, $));
+    return node(name ? { t: "named", name, item: expr } : expr);
   };
-  return { $, rules };
+}
+
+/**
+ * Removed in 0.5.0. Rules now receive `$` as an argument: use `defineModelRules(schema, model, { … })`,
+ * `defineRule(schema, model, (row, $) => …)` and `definePermissions(schema, [rules…])`.
+ * @deprecated
+ */
+export function createRules(..._removed: ["createRules was removed in 0.5.0: use defineModelRules, defineRule and definePermissions(schema, [...])"]): never {
+  throw new Error(
+    "createRules was removed in 0.5.0: every rule now receives `$` as an argument. Use defineModelRules(schema, \"todo\", { read: (todo, $) => … }) instead of rules(\"todo\", …), " +
+      "defineRule(schema, \"team\", (team, $) => …, { name }) instead of rules.fn, and definePermissions(schema, [todoRules, …], { groups }) to combine them.",
+  );
+}
+
+function explicitGroups(expr: Expr, out: Set<string>): Set<string> {
+  switch (expr.t) {
+    case "explicit":
+      out.add(expr.name);
+      break;
+    case "and":
+    case "or":
+      for (const item of expr.items) explicitGroups(item, out);
+      break;
+    case "not":
+    case "named":
+    case "label":
+      explicitGroups(expr.item, out);
+      break;
+    case "some":
+      explicitGroups(expr.where, out);
+      break;
+  }
+  return out;
 }
 
 export interface Permissions<S extends AnySchema = AnySchema> {
@@ -341,11 +417,11 @@ function isRuleSet(value: unknown): value is RuleSet<AnySchema> {
 
 /**
  * Combines the rules of every model, given as a list or as a module of rule sets (other values are
- * ignored, so a barrel file works). The schema comes from the rules.
+ * ignored, so a barrel file works). Every rule set must be built from `schema`.
  *
  * ```ts
  * import * as modelRules from "./rules"; // rules/index.ts re-exports each model file
- * export const permissions = definePermissions(modelRules);
+ * export const permissions = definePermissions(schema, modelRules);
  * ```
  *
  * An owned child (`owned: true` relation) without a read rule is readable exactly when its owner is
@@ -353,22 +429,34 @@ function isRuleSet(value: unknown): value is RuleSet<AnySchema> {
  *
  * `strict` (default: on outside production) makes any other model without rules an error; mark models that
  * never sync `serverOnly: true` in the schema. Without strict, models without rules simply never sync.
+ * `groups` defines the explicit groups `$.group(name)` refers to.
  */
-export function definePermissions<S extends AnySchema>(input: readonly RuleSet<S>[] | Readonly<Record<string, unknown>>, options: { readonly strict?: boolean } = {}): Permissions<S> {
-  const sets = (Array.isArray(input) ? input : Object.values(input)).filter(isRuleSet) as RuleSet<S>[];
-  const origin = sets[0]?.[RULE_SET];
-  if (!origin) throw new Error("definePermissions needs at least one rule set (rules(model, { … }))");
-  const schema = origin.schema as S;
+export function definePermissions<S extends AnySchema>(
+  schema: S,
+  rules: readonly RuleSet<NoInfer<S>>[] | Readonly<Record<string, unknown>>,
+  options: { readonly strict?: boolean; readonly groups?: Readonly<Record<string, ExplicitGroup>> } = {},
+): Permissions<S> {
+  if (!isSchema(schema)) {
+    throw new Error(
+      "definePermissions takes the schema first: definePermissions(schema, [todoRules, …]), with each model's rules from defineModelRules(schema, \"todo\", { … })",
+    );
+  }
+  if (typeof rules !== "object" || rules === null) throw new Error("definePermissions: pass the rule sets as a list: definePermissions(schema, [todoRules, …])");
+  const viewer = viewerModel(schema, "definePermissions");
+  const $ = helpersFor(schema, "definePermissions");
+  const groups = options.groups ?? {};
+  const sets = Array.isArray(rules) ? (rules as readonly unknown[]) : Object.values(rules).filter(isRuleSet);
   const byModel: Record<string, ModelPermissions<S, never>> = {};
   const declared = new Set<string>();
-  for (const set of sets) {
-    if (set[RULE_SET] !== origin) throw new Error(`definePermissions: the rules of "${set.model}" come from another createRules() call`);
+  for (const [index, set] of sets.entries()) {
+    if (!isRuleSet(set)) throw new Error(`definePermissions: item ${index} isn't a rule set; build each one with defineModelRules(schema, model, { … })`);
+    if (set.schema !== schema) throw new Error(`definePermissions: the rules of "${set.model}" were built from a different schema; build every rule set from the schema passed to definePermissions`);
     if (declared.has(set.model)) throw new Error(`definePermissions: "${set.model}" has rules in two rule sets`);
     declared.add(set.model);
-    byModel[set.model] = set.permissions;
+    byModel[set.model] = set.permissions as ModelPermissions<S, never>;
   }
   const record = (model: string, fn: Rule<S, never> | undefined): Expr | null =>
-    fn ? toExpr((fn as (row: unknown) => ExprNode | boolean)(rowRef(schema, model, "row"))) : null;
+    fn ? toExpr((fn as (row: unknown, helpers: unknown) => ExprNode | boolean)(rowRef(schema, model, "row"), $)) : null;
 
   const read: Record<string, Expr> = {};
   const writes: Record<string, Partial<Record<"create" | "update" | "delete" | "archive", Expr>>> = {};
@@ -387,7 +475,9 @@ export function definePermissions<S extends AnySchema>(input: readonly RuleSet<S
     if (!fields) fieldRules[model] = null;
     else if (Array.isArray(fields)) fieldRules[model] = Object.fromEntries(fields.map((f) => [f, null]));
     else fieldRules[model] = Object.fromEntries(Object.entries(fields).map(([f, v]) => [f, v === true ? null : record(model, v as never)]));
-    enforced[model] = Object.fromEntries(Object.entries(perms.create?.enforce ?? {}).map(([f, v]) => [f, toValue(v)]));
+    const enforce = perms.create?.enforce as Record<string, unknown> | ((helpers: unknown) => Record<string, unknown>) | undefined;
+    const enforcedValues = typeof enforce === "function" ? enforce($) : (enforce ?? {});
+    enforced[model] = Object.fromEntries(Object.entries(enforcedValues).map(([f, v]) => [f, toValue(v)]));
   }
 
   // An owned child without a read rule is readable exactly when its owner is (once the owner is readable).
@@ -400,12 +490,18 @@ export function definePermissions<S extends AnySchema>(input: readonly RuleSet<S
     }
   }
 
+  for (const expr of [...Object.values(read), ...Object.values(writes).flatMap((rules) => Object.values(rules)), ...Object.values(fieldRules).flatMap((rules) => Object.values(rules ?? {}))]) {
+    for (const name of explicitGroups(expr ?? { t: "true" }, new Set())) {
+      if (!groups[name]) throw new Error(`definePermissions: unknown explicit group "${name}" in $.group(); define it with definePermissions(schema, rules, { groups: { ${name}: { members, affects } } })`);
+    }
+  }
+
   const production = typeof process !== "undefined" && process.env?.NODE_ENV === "production";
   if (options.strict ?? !production) {
     const missing = Object.values(schema.meta).filter((meta) => !meta.serverOnly && !declared.has(meta.name) && !read[meta.name]).map((meta) => meta.name);
     if (missing.length) {
       throw new Error(
-        `definePermissions: no rules for ${missing.join(", ")}. Add rules("${missing[0]}", { read: … }) to sync it, or mark it \`serverOnly: true\` in the schema (\`serverOnly: [...]\` in fromPrisma) to keep it off clients. ` +
+        `definePermissions: no rules for ${missing.join(", ")}. Add defineModelRules(schema, "${missing[0]}", { read: … }) to sync it, or mark it \`serverOnly: true\` in the schema (\`serverOnly: [...]\` in fromPrisma) to keep it off clients. ` +
           `(Checked outside production; pass { strict: false } to let models without rules silently not sync.)`,
       );
     }
@@ -415,14 +511,14 @@ export function definePermissions<S extends AnySchema>(input: readonly RuleSet<S
   const fingerprint = hashString(
     stableStringify({
       schema: schema.hash,
-      viewer: origin.viewer,
+      viewer,
       read,
       writes,
       fieldRules,
       enforced,
       validate: Object.fromEntries(Object.entries(byModel).map(([model, perms]) => [model, source(perms.validate)])),
       groups: Object.fromEntries(
-        Object.entries(origin.groups).map(([name, group]) => [
+        Object.entries(groups).map(([name, group]) => [
           name,
           { members: source(group.members), affects: Object.fromEntries(Object.entries(group.affects ?? {}).map(([model, fn]) => [model, source(fn)])) },
         ]),
@@ -433,9 +529,9 @@ export function definePermissions<S extends AnySchema>(input: readonly RuleSet<S
   return {
     fingerprint,
     schema,
-    viewerModel: origin.viewer,
+    viewerModel: viewer,
     read,
-    groups: origin.groups,
+    groups,
     validator: (model) => byModel[model]?.validate as ModelPermissions<AnySchema, string>["validate"] | undefined,
     rule: (model, kind) => writes[model]?.[kind] ?? null,
     fieldRule: (model, field) => {

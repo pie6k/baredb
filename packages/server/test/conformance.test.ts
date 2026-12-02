@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { issuesSchema } from "@clientdb/fixtures";
 import { toRowObject, type Operation, type Vector } from "@clientdb/core";
-import { createRules, definePermissions } from "@clientdb/server";
+import { defineModelRules, definePermissions } from "@clientdb/server";
 import { describePg, freshEngine } from "./pg";
 
 /**
@@ -19,8 +19,7 @@ const vectors = readdirSync(spec)
   .map((file) => JSON.parse(readFileSync(new URL(file, spec), "utf8")) as Vector)
   .filter((v) => v.schema === "issues.json" && v.steps.every((s) => LOCAL_STEPS.has(s.do)));
 
-const { rules } = createRules(issuesSchema, { viewer: "user" });
-const everyone = definePermissions([rules("user", {})], { strict: false });
+const everyone = definePermissions(issuesSchema, [defineModelRules(issuesSchema, "user", {})], { strict: false });
 
 describePg("server conformance with spec/vectors (expand rules)", () => {
   it(`replays the local writes of ${vectors.length} vectors`, async () => {

@@ -12,23 +12,21 @@ npm install @clientdb/server
 
 ## Example
 
-The rules for todos in a small app with projects, members and todos:
+The rules for todos in a small app with projects, members and todos. Every rule gets the row and `$`, the permission helpers, with `$.viewer` as the signed-in user:
 
 ```ts
 // src/sync/permissions/todo.ts
-import { createRules } from "@clientdb/server";
+import { defineModelRules, defineRule } from "@clientdb/server";
 import { schema } from "../schema";
 
-export const { $, rules } = createRules(schema); // the viewer is a row of your user model
-
-const isMember = rules.fn("project", (project) => {
+const isMember = defineRule(schema, "project", (project, $) => {
   return project.members.some((member) => {
     return member.userId.is($.viewer.id);
   });
 });
 
-export const todoRules = rules("todo", {
-  read: (todo) => {
+export const todoRules = defineModelRules(schema, "todo", {
+  read: (todo, $) => {
     return $.anyOf({
       shared: [todo.isPrivate.is(false), isMember(todo.project)],
       author: todo.authorId.is($.viewer.id),
@@ -38,7 +36,7 @@ export const todoRules = rules("todo", {
     when: (todo) => {
       return isMember(todo.project);
     },
-    enforce: { authorId: $.viewer.id }, // must equal the signed-in user, or the write is rejected
+    enforce: ($) => ({ authorId: $.viewer.id }), // must equal the signed-in user, or the write is rejected
   },
   update: {
     when: (todo) => {
@@ -49,16 +47,29 @@ export const todoRules = rules("todo", {
 });
 ```
 
+Each model has a file like this one. `definePermissions` combines them:
+
+```ts
+// src/sync/permissions/index.ts
+import { definePermissions } from "@clientdb/server";
+import { schema } from "../schema";
+import { projectRules } from "./project";
+import { todoRules } from "./todo";
+import { userRules } from "./user";
+
+export const permissions = definePermissions(schema, [userRules, projectRules, todoRules]);
+```
+
 One route serves every read and write, for every model:
 
 ```ts
 // src/app/api/sync/[...path]/route.ts
-import { createEngine, definePermissions } from "@clientdb/server";
+import { createEngine } from "@clientdb/server";
 import { clientdbHandler } from "@clientdb/server/next";
 import { getSession } from "@/lib/auth"; // your auth, e.g. Better Auth
-import { todoRules } from "@/sync/permissions/todo";
+import { permissions } from "@/sync/permissions";
 
-const engine = createEngine({ permissions: definePermissions([todoRules]) });
+const engine = createEngine({ permissions });
 
 export const { GET, POST } = clientdbHandler(engine, {
   // Who is asking: the signed-in user's id, or null
@@ -75,7 +86,7 @@ In your deploy step, after your Prisma migrations, run `npx clientdb migrate <mo
 
 ## What's inside
 
-- `createRules`, `rules`, `definePermissions`: typed permission rules. See [Permissions](https://clientdblib.vercel.app/docs/server/permissions).
+- `defineModelRules`, `defineRule`, `definePermissions`: typed permission rules. See [Permissions](https://clientdblib.vercel.app/docs/server/permissions).
 - `createEngine`: the sync engine. See [Engine](https://clientdblib.vercel.app/docs/server/engine).
 - `clientdbHandler` (`@clientdb/server/next`), `createFetchHandler` and `createSyncServer`: the endpoint for Next.js, any fetch-style runtime, or a Node.js server with WebSocket push. See [HTTP](https://clientdblib.vercel.app/docs/transports/http) and [WebSocket](https://clientdblib.vercel.app/docs/transports/websocket).
 - `testEngine` (`@clientdb/server/testing`): an engine on a real Postgres for end-to-end permission tests. See [Testing](https://clientdblib.vercel.app/docs/guides/testing).

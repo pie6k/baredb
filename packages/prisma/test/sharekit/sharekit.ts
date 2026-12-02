@@ -1,5 +1,5 @@
 import { fromPrisma } from "@clientdb/prisma";
-import { createRules, definePermissions } from "@clientdb/server";
+import { defineModelRules, definePermissions, defineRule } from "@clientdb/server";
 import { prismaModels } from "./generated/clientdb";
 
 /** ShareKit's clientdb schema: everything comes from schema.prisma except what never syncs. */
@@ -14,37 +14,35 @@ export const sharekitSchema = fromPrisma(prismaModels, {
 
 export type SharekitSchema = typeof sharekitSchema;
 
-export const { $, rules } = createRules(sharekitSchema, { viewer: "user" });
+const isMember = defineRule(sharekitSchema, "team", (team, $) => team.members.some((m) => m.userId.is($.viewer.id)), { name: "team.member" });
+const isAdmin = defineRule(sharekitSchema, "team", (team, $) => team.members.some((m) => $.and(m.userId.is($.viewer.id), m.role.in(["OWNER", "ADMIN"]))), { name: "team.admin" });
 
-const isMember = rules.fn("team", (team) => team.members.some((m) => m.userId.is($.viewer.id)), { name: "team.member" });
-const isAdmin = rules.fn("team", (team) => team.members.some((m) => $.and(m.userId.is($.viewer.id), m.role.in(["OWNER", "ADMIN"]))), { name: "team.admin" });
-
-export const sharekitPermissions = definePermissions([
-  rules("user", {
-    read: (u) => $.or(u.id.is($.viewer.id), u.teamMemberships.some((m) => isMember(m.team))),
-    update: { when: (u) => u.id.is($.viewer.id), fields: ["name", "image"] },
+export const sharekitPermissions = definePermissions(sharekitSchema, [
+  defineModelRules(sharekitSchema, "user", {
+    read: (u, $) => $.or(u.id.is($.viewer.id), u.teamMemberships.some((m) => isMember(m.team))),
+    update: { when: (u, $) => u.id.is($.viewer.id), fields: ["name", "image"] },
   }),
-  rules("team", { read: (t) => isMember(t), update: { when: (t) => isAdmin(t), fields: ["name", "brandColor", "logoObjectKey"] } }),
-  rules("teamSlugRedirect", { read: (r) => isMember(r.team) }),
-  rules("teamMember", {
+  defineModelRules(sharekitSchema, "team", { read: (t) => isMember(t), update: { when: (t) => isAdmin(t), fields: ["name", "brandColor", "logoObjectKey"] } }),
+  defineModelRules(sharekitSchema, "teamSlugRedirect", { read: (r) => isMember(r.team) }),
+  defineModelRules(sharekitSchema, "teamMember", {
     read: (m) => isMember(m.team),
     update: { when: (m) => isAdmin(m.team), fields: ["role"] },
-    delete: { when: (m) => $.anyOf({ admin: isAdmin(m.team), self: m.userId.is($.viewer.id) }) },
+    delete: { when: (m, $) => $.anyOf({ admin: isAdmin(m.team), self: m.userId.is($.viewer.id) }) },
   }),
-  rules("teamInvite", { read: (i) => isAdmin(i.team), update: { when: (i) => isAdmin(i.team), fields: ["revokedAt"] } }),
-  rules("uploadLink", {
+  defineModelRules(sharekitSchema, "teamInvite", { read: (i) => isAdmin(i.team), update: { when: (i) => isAdmin(i.team), fields: ["revokedAt"] } }),
+  defineModelRules(sharekitSchema, "uploadLink", {
     read: (l) => isMember(l.team),
     create: { when: (l) => isMember(l.team) },
     update: { when: (l) => isMember(l.team) },
     delete: { when: (l) => isAdmin(l.team) },
   }),
-  rules("uploadLinkSubscriber", {
+  defineModelRules(sharekitSchema, "uploadLinkSubscriber", {
     read: (s) => isMember(s.link.team),
-    create: { when: (s) => $.and(s.member.userId.is($.viewer.id), isMember(s.link.team)) },
-    delete: { when: (s) => s.member.userId.is($.viewer.id) },
+    create: { when: (s, $) => $.and(s.member.userId.is($.viewer.id), isMember(s.link.team)) },
+    delete: { when: (s, $) => s.member.userId.is($.viewer.id) },
   }),
-  rules("upload", { read: (u) => isMember(u.team), update: { when: (u) => isMember(u.team), fields: ["deletedAt"] } }),
-  rules("uploadFile", { read: (f) => f.upload.canRead() }),
-  rules("notificationSettings", { read: (s) => s.userId.is($.viewer.id), update: { when: (s) => s.userId.is($.viewer.id), fields: ["submissionEmailCadence"] } }),
-  rules("notification", { read: (n) => n.userId.is($.viewer.id), delete: { when: (n) => n.userId.is($.viewer.id) } }),
+  defineModelRules(sharekitSchema, "upload", { read: (u) => isMember(u.team), update: { when: (u) => isMember(u.team), fields: ["deletedAt"] } }),
+  defineModelRules(sharekitSchema, "uploadFile", { read: (f) => f.upload.canRead() }),
+  defineModelRules(sharekitSchema, "notificationSettings", { read: (s, $) => s.userId.is($.viewer.id), update: { when: (s, $) => s.userId.is($.viewer.id), fields: ["submissionEmailCadence"] } }),
+  defineModelRules(sharekitSchema, "notification", { read: (n, $) => n.userId.is($.viewer.id), delete: { when: (n, $) => n.userId.is($.viewer.id) } }),
 ]);

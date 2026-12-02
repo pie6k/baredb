@@ -1,7 +1,7 @@
 import { afterEach, expect, it } from "vitest";
 import { agencySchema, issuesSchema } from "@clientdb/fixtures";
 import { generateId, model, schema, t } from "@clientdb/schema";
-import { connectClient, createFetchHandler, createRules, definePermissions, MemoryData, migration, RuleInterpreter, type SyncEngine } from "@clientdb/server";
+import { connectClient, createFetchHandler, defineModelRules, definePermissions, MemoryData, migration, RuleInterpreter, type SyncEngine } from "@clientdb/server";
 import { makeAgencyPermissions } from "./agency";
 import { issuesPermissions } from "./issuesPermissions";
 import { describePg, freshEngine } from "./pg";
@@ -53,10 +53,9 @@ describePg("migrations", () => {
     cleanups.push(env.close);
     await env.engine.migrate();
     const changed = schema({ ...issuesSchema.models, user: model("user", { id: t.id(), name: t.string(), avatar: t.string().nullable() }) }, () => issuesSchema.edges as never) as unknown as typeof issuesSchema;
-    const { createEngine, createRules, definePermissions } = await import("@clientdb/server");
+    const { createEngine, defineModelRules, definePermissions } = await import("@clientdb/server");
     // A deploy rebuilds the rules from the new schema; the engine takes its schema from them.
-    const { $, rules } = createRules(changed);
-    const permissions = definePermissions([rules("user", { read: (user) => user.id.is($.viewer.id) })], { strict: false });
+    const permissions = definePermissions(changed, [defineModelRules(changed, "user", { read: (user, $) => user.id.is($.viewer.id) })], { strict: false });
     expect(() => createEngine({ schema: changed, permissions: issuesPermissions as never, database: env.pool })).toThrow(/isn't the schema the permissions were made from/);
     const next = createEngine({ permissions, database: env.pool });
     await expect(next.migrate()).rejects.toThrow(/Schema changed without a migration: addField user.avatar/);
@@ -168,8 +167,7 @@ describePg("migrations", () => {
     expect((await bootstrap(env.engine)).status).toBe(200);
 
     // A deploy with changed rules: the new engine refuses until it is migrated.
-    const { $, rules } = createRules(issuesSchema, { viewer: "user" });
-    const changed = definePermissions([rules("user", { read: (user) => user.id.is($.viewer.id) })], { strict: false });
+    const changed = definePermissions(issuesSchema, [defineModelRules(issuesSchema, "user", { read: (user, $) => user.id.is($.viewer.id) })], { strict: false });
     const next = env.another(changed);
     const errors: unknown[] = [];
     const original = console.error;
