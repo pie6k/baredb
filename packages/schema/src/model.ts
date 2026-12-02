@@ -30,6 +30,9 @@ export type ArchiveFields = {
 
 export type FieldsWithArchive<F, O> = O extends { archivable: true } ? F & ArchiveFields : F;
 
+/** Every model has `id: t.id()`; declaring it is optional. */
+export type FieldsWithId<F> = "id" extends keyof F ? F : { id: Field<string, false, true> } & F;
+
 export interface ModelDef<Name extends string = string, F extends Record<string, AnyField> = Record<string, AnyField>, ServerOnly extends boolean = boolean> {
   readonly kind: "model";
   readonly name: Name;
@@ -42,10 +45,10 @@ export type AnyModel = ModelDef<string, Record<string, AnyField>, boolean>;
 
 export function model<
   const Name extends string,
-  F extends { id: Field<string, false, true> } & Record<string, AnyField>,
+  F extends { id?: Field<string, false, true> } & Record<string, AnyField>,
   const O extends ModelOptions<F> = {},
->(name: Name, fields: F, options?: O): ModelDef<Name, FieldsWithArchive<F, O>, O extends { serverOnly: true } ? true : false> {
-  const allFields: Record<string, AnyField> = { ...fields };
+>(name: Name, fields: F, options?: O): ModelDef<Name, FieldsWithArchive<FieldsWithId<F>, O>, O extends { serverOnly: true } ? true : false> {
+  const allFields: Record<string, AnyField> = { id: t.id(), ...fields };
   if (options?.archivable !== undefined && typeof options.archivable !== "boolean") {
     throw new Error(`Model "${name}": archivable takes true or false (archived rows are kept; there is no retention setting)`);
   }
@@ -66,7 +69,7 @@ export function model<
     throw new Error(`Model "${name}": \`sync: false\` was replaced by \`serverOnly: true\``);
   }
   if (!("id" in allFields) || allFields.id!.config.kind !== "id") {
-    throw new Error(`Model "${name}" must declare "id: t.id()"`);
+    throw new Error(`Model "${name}": "id" must be t.id() (or left out; every model gets one)`);
   }
   return { kind: "model", name, fields: allFields as never, serverOnly: (options?.serverOnly === true) as never, options: (options ?? {}) as never };
 }

@@ -84,16 +84,14 @@ export type Schema = typeof schema;`,
     code: `
 import { model, schema as createSchema, t } from "@clientdb/schema";
 
-const user = model("user", { id: t.id(), name: t.string() });
-const project = model("project", { id: t.id(), name: t.string() });
+const user = model("user", { name: t.string() });
+const project = model("project", { name: t.string() });
 const member = model("member", {
-  id: t.id(),
   userId: t.uuid(),
   projectId: t.uuid(),
   role: t.enum(["member", "admin"]).default("member"),
 });
 const todo = model("todo", {
-  id: t.id(),
   projectId: t.uuid(),
   authorId: t.uuid(),
   title: t.string(),
@@ -101,15 +99,16 @@ const todo = model("todo", {
   isPrivate: t.boolean().default(false),
   createdAt: t.timestamp().defaultNow(),
 });
-const comment = model("comment", { id: t.id(), todoId: t.uuid(), authorId: t.uuid(), body: t.string() });
+const comment = model("comment", { todoId: t.uuid(), authorId: t.uuid(), body: t.string() });
 
+// Each model gets an id; each relation is named after its foreign key (member.userId → member.user)
 export const schema = createSchema({ user, project, member, todo, comment }, (relations) => [
-  relations.belongsTo(member, "userId", user, { as: "user", inverse: "memberships" }),
-  relations.belongsTo(member, "projectId", project, { as: "project", inverse: "members" }),
-  relations.belongsTo(todo, "projectId", project, { as: "project", inverse: "todos" }),
-  relations.belongsTo(todo, "authorId", user, { as: "author", inverse: "todos" }),
-  relations.belongsTo(comment, "todoId", todo, { as: "todo", inverse: "comments", owned: true }),
-  relations.belongsTo(comment, "authorId", user, { as: "author", inverse: "comments" }),
+  relations.belongsTo(member, "userId", user, { inverse: "memberships" }),
+  relations.belongsTo(member, "projectId", project, { inverse: "members" }),
+  relations.belongsTo(todo, "projectId", project, { inverse: "todos" }),
+  relations.belongsTo(todo, "authorId", user, { inverse: "todos" }),
+  relations.belongsTo(comment, "todoId", todo, { inverse: "comments", owned: true }),
+  relations.belongsTo(comment, "authorId", user, { inverse: "comments" }),
 ]);
 export type Schema = typeof schema;`,
   },

@@ -9,10 +9,9 @@ The schema is shared by the server and every client. Without Prisma, you write i
 ```ts title="schema.ts"
 import { model, schema, t } from "@clientdb/schema";
 
-const user = model("user", { id: t.id(), name: t.string() }, { load: "eager:critical" });
-const team = model("team", { id: t.id(), name: t.string() });
+const user = model("user", { name: t.string() }, { load: "eager:critical" });
+const team = model("team", { name: t.string() });
 const teamMember = model("teamMember", {
-  id: t.id(),
   userId: t.uuid(),
   teamId: t.uuid(),
   role: t.enum(["member", "admin"]).default("member"),
@@ -20,7 +19,6 @@ const teamMember = model("teamMember", {
 const issue = model(
   "issue",
   {
-    id: t.id(),
     teamId: t.uuid(),
     title: t.string(),
     hidden: t.boolean().default(false),
@@ -29,14 +27,14 @@ const issue = model(
   },
   { archivable: true, indexes: [["teamId", "updatedAt"]] },
 );
-const comment = model("comment", { id: t.id(), issueId: t.uuid(), body: t.string() }, { load: "partial" });
+const comment = model("comment", { issueId: t.uuid(), body: t.string() }, { load: "partial" });
 
 export const issuesSchema = schema({ user, team, teamMember, issue, comment }, (relations) => [
-  relations.belongsTo(teamMember, "userId", user, { as: "user", inverse: "memberships" }),
-  relations.belongsTo(teamMember, "teamId", team, { as: "team", inverse: "members" }),
-  relations.belongsTo(issue, "teamId", team, { as: "team", inverse: "issues" }),
-  relations.belongsTo(issue, "assigneeId", user, { as: "assignee", inverse: "assignedIssues" }), // nullable FK: setNull on delete
-  relations.belongsTo(comment, "issueId", issue, { as: "issue", inverse: "comments", owned: true }),
+  relations.belongsTo(teamMember, "userId", user, { inverse: "memberships" }), // teamMember.user
+  relations.belongsTo(teamMember, "teamId", team, { inverse: "members" }),
+  relations.belongsTo(issue, "teamId", team, { inverse: "issues" }),
+  relations.belongsTo(issue, "assigneeId", user, { inverse: "assignedIssues" }), // nullable FK: setNull on delete
+  relations.belongsTo(comment, "issueId", issue, { inverse: "comments", owned: true }),
 ]);
 ```
 
@@ -44,7 +42,7 @@ export const issuesSchema = schema({ user, team, teamMember, issue, comment }, (
 
 | Field | Value |
 |---|---|
-| `t.id()` | string id; generated client-side as UUIDv7 when omitted |
+| `t.id()` | string id; generated client-side as UUIDv7 when omitted on insert. Every model has one, so declaring `id: t.id()` is optional |
 | `t.string()`, `t.uuid()` | strings |
 | `t.number()`, `t.boolean()` | numbers and booleans |
 | `t.timestamp()` | epoch milliseconds |
@@ -57,7 +55,7 @@ Modifiers: `.nullable()`, `.default(value)`, `.defaultNow()` and `.defaultUuid()
 
 Relations are declared once, as edges between model objects:
 
-- `as` is the to-one property on the child (`issue.team`).
+- `as` is the to-one property on the child (`issue.team`). For a foreign key named `…Id` it defaults to the name without `Id` (`teamId` → `team`); otherwise pass it.
 - `inverse` is the collection on the parent (`team.issues`).
 - Names that collide with a field or another relation are compile-time errors.
 

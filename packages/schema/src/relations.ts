@@ -40,7 +40,11 @@ type StringFieldKeys<C extends AnyModel> = {
 type IsNullableField<C extends AnyModel, K extends keyof C["fields"]> =
   C["fields"][K] extends Field<any, infer N, any> ? N : false;
 
+/** `teamId` → `team`: the default `as` of a foreign key named `…Id`. */
+export type DefaultAs<FK extends string> = FK extends `${infer Base}Id` ? (Base extends "" ? never : Base) : never;
+
 export interface BelongsToOptions<As extends string, Inv extends string, Nullable extends boolean, Own extends boolean> {
+  /** The to-one property on the child. It may be left out for foreign keys named `…Id`: `teamId` → `team`. */
   readonly as: As;
   readonly inverse: Inv;
   /**
@@ -51,6 +55,9 @@ export interface BelongsToOptions<As extends string, Inv extends string, Nullabl
   /** Not with `owned`: owned children always cascade. */
   readonly onDelete?: Own extends true ? never : Nullable extends true ? OnDelete : Exclude<OnDelete, "setNull">;
 }
+
+/** Foreign keys named `…Id`, whose `as` defaults to the name without `Id`. */
+type IdKeys<C extends AnyModel> = Extract<StringFieldKeys<C>, `${string}Id`>;
 
 export interface RelationBuilder<M extends Record<string, AnyModel>> {
   belongsTo<
@@ -66,11 +73,22 @@ export interface RelationBuilder<M extends Record<string, AnyModel>> {
     parent: P,
     options: BelongsToOptions<As, Inv, IsNullableField<C, K>, Own>,
   ): Edge<C["name"], K, P["name"], As, Inv, IsNullableField<C, K>, Own extends true ? true : false>;
+  /** `as` defaults to the foreign key without `Id`: `belongsTo(issue, "teamId", team, { inverse: "issues" })` is `issue.team`. */
+  belongsTo<C extends M[keyof M], K extends IdKeys<C>, P extends M[keyof M], const Inv extends string, const Own extends boolean = false>(
+    child: C,
+    fk: K,
+    parent: P,
+    options: Omit<BelongsToOptions<DefaultAs<K>, Inv, IsNullableField<C, K>, Own>, "as">,
+  ): Edge<C["name"], K, P["name"], DefaultAs<K>, Inv, IsNullableField<C, K>, Own extends true ? true : false>;
 }
 
 export function createRelationBuilder<M extends Record<string, AnyModel>>(): RelationBuilder<M> {
   return {
-    belongsTo(child, fk, parent, options) {
+    belongsTo(child: AnyModel, fk: string, parent: AnyModel, givenOptions: { readonly as?: string; readonly inverse: string; readonly owned?: unknown; readonly onDelete?: OnDelete }) {
+      const fkName = fk;
+      const as = givenOptions.as ?? (/^.+Id$/.test(fkName) ? fkName.slice(0, -2) : undefined);
+      if (!as) throw new Error(`Relation ${child.name}.${fkName}: pass \`as\` (it defaults to the foreign key without "Id" only for keys named …Id)`);
+      const options = { ...givenOptions, as };
       const fieldConfig = child.fields[fk]?.config;
       if (!fieldConfig) throw new Error(`Relation ${child.name}.${options.as}: unknown field "${fk}"`);
       const nullable = fieldConfig.nullable;

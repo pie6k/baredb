@@ -155,3 +155,32 @@ describe("schema types", () => {
     expect(typeof typeOnly).toBe("function");
   });
 });
+
+describe("relation names", () => {
+  it("default `as` to the foreign key without Id, and require it otherwise", () => {
+    const team = model("team", { id: t.id() });
+    const issue = model("issue", { id: t.id(), teamId: t.uuid(), owner: t.uuid() });
+    const s = schema({ team, issue }, (r) => [r.belongsTo(issue, "teamId", team, { inverse: "issues" })]);
+    expect(s.meta.issue.forward.team).toMatchObject({ fk: "teamId", target: "team" });
+    expectTypeOf<keyof ForwardRelations<typeof s, "issue">>().toEqualTypeOf<"team">();
+    const comment = model("comment", { id: t.id(), issueId: t.uuid() });
+    const owned = schema({ issue, comment }, (r) => [r.belongsTo(comment, "issueId", issue, { inverse: "comments", owned: true })]);
+    expect(owned.meta.comment.owner).toMatchObject({ name: "issue", owned: true });
+    expectTypeOf<(typeof owned)["edges"][0]["owned"]>().toEqualTypeOf<true>();
+    // @ts-expect-error "owner" isn't named …Id, so it has no default `as`
+    expect(() => schema({ team, issue }, (r) => [r.belongsTo(issue, "owner", team, { inverse: "owned" })])).toThrow(/pass `as`/);
+  });
+});
+
+describe("ids", () => {
+  it("are implicit: every model gets id: t.id() unless it declares one", () => {
+    const note = model("note", { title: t.string() });
+    const s = schema({ note });
+    expect(s.meta.note.fieldNames).toEqual(["id", "title"]);
+    expect(s.meta.note.fields.id).toMatchObject({ kind: "id" });
+    expectTypeOf<Row<typeof s, "note">>().toEqualTypeOf<{ id: string; title: string }>();
+    expectTypeOf<Insert<typeof s, "note">>().toEqualTypeOf<{ title: string; id?: string }>();
+    expect(() => model("bad", { id: t.string() } as never)).toThrow(/"id" must be t.id\(\)/);
+  });
+});
+
