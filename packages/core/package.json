@@ -1,11 +1,33 @@
 {
   "name": "@baredb/core",
-  "version": "0.0.0-dev",
+  "version": "0.0.0",
   "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pie6k/baredb.git",
+    "directory": "packages/core"
+  },
+  "homepage": "https://baredb.dev",
   "type": "module",
   "sideEffects": false,
   "exports": {
     ".": "./src/index.ts"
+  },
+  "files": [
+    "dist",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    }
+  },
+  "scripts": {
+    "build": "tsdown"
   },
   "dependencies": {
     "@baredb/schema": "workspace:*"

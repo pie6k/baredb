@@ -1,27 +1,51 @@
 {
   "name": "@baredb/server",
-  "version": "0.0.0-dev",
+  "version": "0.0.0",
   "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pie6k/baredb.git",
+    "directory": "packages/server"
+  },
+  "homepage": "https://baredb.dev",
   "type": "module",
   "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
     "./next": "./src/next.ts"
   },
+  "files": [
+    "dist",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "./next": {
+        "types": "./dist/next.d.ts",
+        "default": "./dist/next.js"
+      }
+    }
+  },
   "scripts": {
-    "test:next": "next build test/next-app"
+    "test:next": "next build test/next-app",
+    "build": "tsdown"
   },
   "dependencies": {
     "@baredb/client": "workspace:*",
     "@baredb/core": "workspace:*",
     "@baredb/schema": "workspace:*",
+    "@types/pg": "^8.23.1",
     "pg": "^8.23.1",
     "ws": "^8.23.1"
   },
   "devDependencies": {
     "@baredb/fixtures": "workspace:*",
     "@baredb/react": "workspace:*",
-    "@types/pg": "^8.23.1",
     "@types/react": "^19",
     "@types/ws": "^8.18.2",
     "fake-indexeddb": "^6.2.8",

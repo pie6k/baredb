@@ -1,21 +1,43 @@
 {
   "name": "@baredb/mobx",
-  "version": "0.0.0-dev",
+  "version": "0.0.0",
   "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pie6k/baredb.git",
+    "directory": "packages/mobx"
+  },
+  "homepage": "https://baredb.dev",
   "type": "module",
   "sideEffects": false,
   "exports": {
     ".": "./src/index.ts"
   },
+  "files": [
+    "dist",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    }
+  },
+  "scripts": {
+    "build": "tsdown"
+  },
   "dependencies": {
     "@baredb/client": "workspace:*"
+  },
+  "peerDependencies": {
+    "mobx": ">=6.10"
   },
   "devDependencies": {
     "@baredb/fixtures": "workspace:*",
     "@baredb/schema": "workspace:*",
     "mobx": "^7.1.8"
-  },
-  "peerDependencies": {
-    "mobx": ">=6.10"
   }
 }

@@ -6,7 +6,7 @@
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
-    "url": "https://github.com/pie6k/clientdb.git"
+    "url": "https://github.com/pie6k/baredb.git"
   },
   "type": "module",
   "packageManager": "yarn@4.19.0",
@@ -25,7 +25,10 @@
     "bench:server": "node --max-old-space-size=8192 --import tsx bench/server.ts",
     "bench:prisma": "node --max-old-space-size=8192 --import tsx bench/prisma.ts",
     "spec:generate": "node --import tsx spec/tools/generate.ts",
-    "web": "yarn workspace @baredb/web"
+    "web": "yarn workspace @baredb/web",
+    "build": "yarn workspaces foreach --all --no-private --topological run build",
+    "changeset": "changeset",
+    "release": "yarn build && yarn workspaces foreach --all --no-private --topological npm publish --access public --tolerate-republish && changeset tag"
   },
   "devDependencies": {
     "@baredb/client": "workspace:*",
@@ -35,15 +38,18 @@
     "@baredb/prisma": "workspace:*",
     "@baredb/schema": "workspace:*",
     "@baredb/server": "workspace:*",
+    "@changesets/cli": "^3.1.0",
     "@prisma/adapter-pg": "^7.10.1",
     "@types/node": "^26.6.11",
     "@types/pg": "^8.23.1",
+    "@typescript/native-preview": "^7.0.0-dev.20260707.2",
     "ajv": "^8.20.0",
     "expect-type": "^1.4.0",
     "fast-check": "^4.11.0",
     "mitata": "^1.0.34",
     "mobx": "^7.1.8",
     "pg": "^8.23.1",
+    "tsdown": "^0.23.7",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vite": "^8.4.0",

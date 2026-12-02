@@ -1,0 +1,7 @@
+swift
+bench
+spec
+.yarn/cache
+**/node_modules
+**/.next
+**/dist
