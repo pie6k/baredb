@@ -1,69 +1,77 @@
 ---
 title: "Optimistic writes, conflicts and rejections"
 navTitle: "Conflicts and rejections"
-description: "Pending writes are rebased onto newer server state; conflicts resolve per field in commit order; refused transactions roll back cleanly."
+description: "Pending writes are replayed on top of newer server data; conflicts resolve per field in commit order; refused transactions roll back cleanly."
 ---
 
 <Callout type="note" title="Under the hood">
 You don't need this page to use clientdb. It explains how things work inside, for when you're curious or debugging. The short version is [How it works, in 5 pictures](/docs/how-it-works).
 </Callout>
 
-## The model: base plus pending
+When Bob renames a todo, the new title shows on his screen at once, before the server has seen it. Meanwhile Alice may assign the same todo to someone, and the server may refuse Bob's change. This page explains how his device keeps the screen right through all of that.
 
-For every row, the client keeps:
+## Server data plus pending changes
 
-- the **server base**: the last state the server confirmed;
-- the stack of **pending transactions** that touch it, in commit order;
-- an optional **draft** of unsaved field edits.
+For every row, the device keeps:
 
-The visible row is the base with the pending operations replayed on top (and the draft, if any).
+- the **server base**: the last version the server confirmed;
+- the stack of **pending transactions** that touch it, in the order they were made;
+- an optional **draft** of unsaved edits (see [Edit, then save or revert](/docs/client/mutations#edit-then-save-or-revert)).
+
+The row your components read is the base with the pending changes replayed on top (and the draft, if any).
 
 ```text
-base (revision 7)   { title: "Login bug", assigneeId: null }
-pending tx A   set title = "Fix login redirect"
-visible        { title: "Fix login redirect", assigneeId: null }
+base (revision 7)   { title: "Ship login", assigneeId: null }
+pending tx A        set title = "Ship login page"
+visible             { title: "Ship login page", assigneeId: null }
 
-server sends revision 8 { title: "Login bug", assigneeId: "bob" }   ← someone assigned it
-visible        { title: "Fix login redirect", assigneeId: "bob" }   ← A rebased on top
+server sends revision 8 { title: "Ship login", assigneeId: "alice" }   ← Alice assigned it
+visible             { title: "Ship login page", assigneeId: "alice" }  ← A replayed on top
 ```
 
-## Rebase
+## Replaying on newer data
 
-When a newer base arrives, pending writes are rebased onto it, so a local edit stays visible on top of other people's concurrent changes. When a transaction is confirmed it leaves the stack and its effect is now part of the base.
+When a newer base arrives, pending changes are replayed on top of it, so a local edit stays visible over other people's changes. When the server confirms a transaction, it leaves the stack; its effect is now part of the base.
 
-A transaction is stored as protocol operations. One `expand` step turns each operation into row effects (cascades, `setNull`, `restrict`) and undo steps. After a reload, the same `expand` runs again on the restored outbox, so pending deletes hide their subtrees again.
+A transaction is stored as the operations sent to the server. One step, `expand`, turns each operation into its effects on rows (deleting owned children, `setNull`, `restrict`) and the steps to undo them. After a reload, the same step runs again on the stored outbox, so a pending delete hides its owned children again.
 
-## Conflict resolution
+## Conflicts
 
-Conflicts resolve **per field, in the server's commit order**: the last committed write wins. Two people editing different fields of the same row never conflict. Two people editing the same field converge to whichever transaction committed last, on every client.
+Conflicts resolve **per field, in the server's commit order**: the last committed write wins. Two people editing different fields of the same todo never conflict. Two people editing the same field end up, on every device, with whichever transaction committed last.
 
-## Exactly-once delivery
+## Exactly once
 
-Unconfirmed transactions are kept and resent after reconnects, and across reloads with IndexedDB. The server deduplicates them by `(clientId, clientTransactionId)` in `clientdb_transactions`, so each one applies exactly once. A resend of an already applied transaction is confirmed without effect.
+Unconfirmed transactions are kept and sent again after reconnects, and across reloads when [storage](/docs/storage) is on. The server records each `(clientId, clientTransactionId)` it applied, so each transaction applies exactly once; a resend of an applied one is confirmed without effect. These records are kept as long as `retention.log` (see [The engine](/docs/server/engine)).
 
 ## Rejections
 
-If the server refuses a transaction, the whole transaction is dropped from the pending stack, so its optimistic changes disappear. Then `handle.confirmed` rejects with a `TransactionError`, `onTransactionError` is called, and its undo entry is removed.
+If the server refuses a transaction, the whole transaction is dropped from the pending stack, so its changes disappear from the screen. Then `handle.confirmed` rejects with a `TransactionError`, `db.$onTransactionError` listeners are called, and the transaction leaves the undo history. On the server, the `onWriteRejected` hook is called.
 
 | Code | Meaning |
 |---|---|
-| `Forbidden` | a write rule or field rule refused it; the message names the failed branches, e.g. `Forbidden: issue.update (author: no, editor: no)` |
-| `Validation` | unknown field or model, missing required field, a mutator or `validate()` error, or a changed primary-key field |
-| `Conflict` | create with an existing id, or a delete restricted by references |
-| `NotFound` | update or delete of a row that doesn't exist |
-| `AccessLost` | the client lost read access to a row it had pending writes on (issued locally on eviction) |
-| `SchemaOutdated` | the client's schema hash differs from the server's |
+| `Forbidden` | a write rule refused it, or an update changed a field no `update` group allows; the message names the branches that failed, e.g. `Forbidden: todo.delete (author: no, admin: no)` |
+| `ReadOnly` | the session is read-only: the route says `readOnly: true`, the session callback returned `readOnly: true`, or the session is anonymous |
+| `Validation` | an unknown field or model, a missing required field, a value of the wrong type, a `validate()` message, a generated field or a changed primary key |
+| `Conflict` | a create with an existing id, or a delete of a row that `restrict` relations still point at |
+| `NotFound` | an update or delete of a row that doesn't exist |
+| `AccessLost` | the device lost read access to a row it had pending changes on (issued on the device when the row is removed) |
+| `SchemaOutdated` | the device's schema differs from the server's |
 
 ## Write checks on the server
 
 Each transaction runs in one Postgres transaction:
 
-1. Every operation is validated against the schema (field names are checked by name, so a client built for another schema can't write the wrong column).
-2. Write rules run against the before and after rows: `when` must hold for both, `fields` restricts what may change, `enforce` checks that fields equal their required value, `validate` runs custom checks.
-3. Rows are written, their routing groups and any membership changes computed, and one outbox entry appended.
+1. A read-only session is refused before anything is read.
+2. Every operation is checked against the schema. Fields are sent by name, so a device built for another schema version can't write the wrong column.
+3. The [write rules](/docs/server/permissions) run against the row before and after: `when` must hold for both; each changed field must belong to an `update` group whose `when` holds; a changed restricted field must be readable by the viewer; `enforce` checks that fields hold their required value; `validate` runs last.
+4. Rows are written, their groups and any membership changes worked out, and one outbox entry appended (see [Outbox and sequencer](/docs/server/outbox)).
 
 Serialization failures and deadlocks are retried automatically.
 
+## Server logic: `$action`
+
+Some changes need server code: charging a card, sending an invite email. Those go through your own server action or API route, which writes with Prisma; the device then waits for the change to arrive with `db.$action(…)` (see [Server logic with `$action`](/docs/client/mutations#server-logic-with-action)).
+
 ## Collaborative text
 
-Character-level merging of text fields is out of scope. The design leaves room for it: last-writer-wins is a per-field default rather than a global assumption.
+Character-level merging of text fields is out of scope. Last write wins is a per-field default, not a global assumption, so it can be added later.

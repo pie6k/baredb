@@ -27,7 +27,7 @@ If a client has applied sync id N, no action with an id below N may become visib
 | | Background sequencer | Inline (serverless) |
 |---|---|---|
 | Throughput (benchmark) | 2,855 tx/s, 16 writers | 1,399 tx/s, 8 instances |
-| Push p50 | 1.17 ms (mutation) | 2.21 ms incl. sequencing |
+| Push p50 | 1.17 ms | 2.21 ms incl. sequencing |
 | Process needed | yes | no |
 
 Inline passes are serialized by the advisory lock, which caps throughput below the background sequencer's batching.
@@ -48,4 +48,4 @@ With a `snapshotStore`, the sequencer records in `clientdb_group_touch`, in the 
 
 ## Log retention
 
-Truncating the log is not built yet: it grows until you prune old entries yourself. Clients behind a pruned range need a fresh bootstrap.
+The log grows with every write until `engine.prune()` deletes entries older than `retention.log` (see [The engine](/docs/server/engine#retention)), together with the ids of applied transactions. A device that was offline longer than that can't be caught up from the log: the server answers with `reset`, and the device bootstraps again, keeping its unsent changes (see [Wire protocol](/docs/reference/protocol#starting-over)).
