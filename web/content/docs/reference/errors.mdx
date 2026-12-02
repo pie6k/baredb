@@ -3,25 +3,32 @@ title: "Errors and warnings"
 description: "Every error code and development warning clientdb produces, what it means and how to fix it."
 ---
 
-## Transaction rejections
+## Rejection codes
 
-A refused transaction is dropped from the pending stack (its optimistic changes disappear), `handle.confirmed` rejects with a `TransactionError`, `onTransactionError` is called and its undo entry is removed.
+A transaction the server refuses is dropped from the device's pending changes (they disappear from the screen), `handle.confirmed` rejects with a `TransactionError`, `db.$onTransactionError` listeners and the `onTransactionError` option are called, and the transaction leaves the undo history. On the server, `hooks.onWriteRejected` receives the session, code, model, operation and failed branches.
 
 | Code | Meaning | Fix |
 |---|---|---|
-| `Forbidden` | a write rule or field rule refused it; the message names the branches that failed, e.g. `Forbidden: todo.update (author: no, editor: no)` | check the model's `create` / `update` / `delete` / `archive` rule; `update.when` must hold before and after |
-| `Validation` | unknown field or model, missing required field, a mutator or `validate()` error, or a changed primary-key field | fix the input; the message names the field |
-| `Conflict` | create with an existing id, or a delete restricted by references | use a new id, or delete or re-point the referencing rows |
-| `NotFound` | update or delete of a row that doesn't exist | the row was deleted meanwhile |
-| `AccessLost` | the client lost read access to a row it had pending writes on (issued locally on eviction) | expected after a demotion or removal |
-| `SchemaOutdated` | the client's schema hash differs from the server's | reload the app |
+| `Forbidden` | a write rule refused it; the message names the branches that failed, e.g. `Forbidden: todo.delete (author: no, admin: no)`, or for an update the fields no group allows (`todo.update isPrivate (not in any update group)`) | check the model's `create`, `update`, `delete` or `archive` rule; `when` must hold before and after an update |
+| `Forbidden` (enforce) | `todo.authorId must equal the viewer's id (got "…")` | send the enforced value from the device: `authorId: db.$session.viewerId` |
+| `Forbidden` (restricted field) | `project.update inviteCode (the viewer can't read it)` | only viewers who can read a restricted field may change it |
+| `ReadOnly` | the session is read-only: the route says `readOnly: true`, the session callback returned `readOnly: true`, or the session is anonymous | expected; the client's write methods throw `ReadOnlyError` before sending |
+| `Validation` | an unknown field or model, a missing required field, a value of the wrong type, a `validate()` message, a generated field or a changed primary key | fix the input; the message names the field |
+| `Conflict` | a create with an existing id, or a delete of a row that `restrict` relations still point at | use a new id, or delete or re-point the referencing rows |
+| `NotFound` | an update or delete of a row that doesn't exist | the row was deleted meanwhile |
+| `AccessLost` | the device lost read access to a row it had pending changes on (issued on the device) | expected after a demotion or removal |
+| `SchemaOutdated` | the device's schema differs from the server's | reload the app |
 
 ## Client errors
 
 | Error | When | Fix |
 |---|---|---|
-| `SchemaOutdatedError` | bootstrap or pull reports another schema hash; `db.$status` becomes `outdated` | reload; ship clients and server together |
+| `ReadOnlyError` | a write on a read-only client: `This client is read-only (createDatabaseClient({ readOnly: true }))`, `(anonymous session)` or `(the server's session is read-only)` | check `db.$session.readOnly` before showing write controls |
+| `SyncRequestError` | the server answered a sync request with an error status; `status` holds it, and `unauthorized` is true for 401 and 403. `db.$ready()` rejects with it when the server refuses the session | sign in again; for other statuses the client retries |
+| `SyncRequestError` from `query()` | `query failed: 403 Forbidden: todo.title isn't queryable: list it in todo's query.fields`, or 400 `Validation` for a `limit` over `maxLimit` or a malformed query | list the field and operator in the model's [`query` rules](/docs/server/permissions#server-queries) |
+| `SchemaOutdatedError` | a bootstrap or pull reports another schema hash; `db.$status` becomes `"outdated"` | reload; ship clients and server together |
 | `ProtocolMismatch` | the server speaks another protocol version | reload |
+| `TransactionError` | `handle.confirmed` of a refused transaction; `rejection` holds the code and message | see [Rejection codes](#rejection-codes) |
 | `createDatabaseClient: url "…" is relative and there is no page location to resolve it against` | a relative `url` outside a browser (tests, Node, React Native) | pass an absolute URL |
 | `useLive is not used with MobX reactivity` | `useLive` inside a client using `mobxReactivity` | use `observer()` (or `live()`) and read directly |
 
@@ -29,22 +36,28 @@ A refused transaction is dropped from the pending stack (its optimistic changes 
 
 | Error | When | Fix |
 |---|---|---|
-| `AccessCompileError` | a read rule can't be routed, at engine creation | see [what the compiler rejects](/docs/server/groups#what-the-compiler-rejects) |
-| `AccessCompileError` (no viewer condition) | a read branch like `issue.hidden.is(false)` would expose rows to every signed-in user | write `$.and($.authenticated, …)`, or `$.public` for anonymous access |
-| `401 unauthorized` | your handler's `viewer` function returned `null` (and `anonymous: true` is not set) | check the session cookie or bearer token |
-| `503` with code `NotMigrated` | `clientdb: refusing to serve clients: …. Run \`await engine.migrate()\` (e.g. in your deploy step) and retry.` The sync route refuses to serve until `engine.migrate()` has run against the current schema and rules | run `engine.migrate()` in your deploy step; when upgrading an existing app, re-run `npx clientdb-prisma models` and migrate first, to add the newer engine tables such as `clientdb_changes` |
-| `fromPrisma: User.apiToken looks secret …` | a synced column's name contains token, secret, hash, password, salt or key, and it is in neither `omit` nor `notSecret` (also a type error) | add it to `omit` to keep it on the server, or to `sync` if clients may see it |
-| `definePermissions: no rules for …` | outside production, a synced model has no rule set | add `defineModelRules(schema, "model", { read: … })`, or mark the model `serverOnly` in the schema if it never syncs |
+| `AccessCompileError` | a read rule can't be routed, at engine creation | see [What the compiler rejects](/docs/server/groups#what-the-compiler-rejects) |
+| `AccessCompileError` (no viewer condition) | a read branch like `todo.isPrivate.is(false)` alone would show rows to every signed-in user | write `$.and($.authenticated, …)`, or `$.public` to include anonymous visitors |
+| `401` | your `session` callback returned `null`, and the route doesn't set `anonymous: true` | check the session cookie or bearer token |
+| `403` / `400` on `POST /query` (`QueryError`) | a query outside the model's `query` rules, or malformed | see the client's `SyncRequestError` above |
+| `503` with code `NotMigrated` | `clientdb: refusing to serve clients: …. Run \`await engine.migrate()\` (e.g. in your deploy step) and retry.` The route refuses to serve until `engine.migrate()` has run against the current schema and rules | run `npx clientdb migrate` in your deploy step; after upgrading clientdb, run `npx clientdb-prisma models` and migrate first |
+| `… has no field_readers column: replace the clientdb models in schema.prisma with the current \`npx clientdb-prisma models\`` | clientdb's tables predate this version | re-run `npx clientdb-prisma models`, then `prisma migrate` |
+| `fromPrisma: User.apiToken looks secret …` | a synced column's name matches token, secret, hash, password, salt or key, and is in none of `omit`, `models.<Model>.restricted` or `notSecret` (also a type error) | `omit` keeps it on the server, `restricted` sends it only where a field rule allows, `notSecret` sends it to every reader |
+| `models.Project.archivable: Project can't be archivable without the columns archivedAt DateTime? and archivedBy String?` | an archivable Prisma model lacks the columns (also a type error) | add them to `schema.prisma` |
+| `definePermissions: no rules for …` | outside production, a synced model has no rule set | add `defineModelRules(schema, "model", { read: … })`, or mark the model `serverOnly` if it never syncs |
+| `…: the schema has no viewer model` | rules use `$.viewer`, but no model is named `user` and `createSchema` / `fromPrisma` has no `viewer` option | name the model whose rows are users with `viewer` |
+| `Schema changed without a migration: …` | engine-owned tables, and the schema changed with no versioned migration | add a `migration(…)` (see [Migrations](/docs/server/migrations#engine-owned-tables)) |
 | `engine.migrate() needs a direct database connection` | the database URL goes through a transaction pooler and `DIRECT_URL` isn't set | set `DIRECT_URL` (or the `directUrl` option) to the direct URL |
-| `createEngine: pass \`database\` …, or set DATABASE_URL` | the engine was used without `database` and `DATABASE_URL` is empty | pass `database` or set the variable |
-| `fromPrisma` errors | unsupported Prisma shapes (non-String ids, composite foreign keys, `Bytes`, database-computed defaults on client-created fields) | omit the field or exclude the model |
+| `createEngine: pass \`database\` (a Postgres URL or a pg.Pool), or set DATABASE_URL` | no `database` option and `DATABASE_URL` is empty | pass `database` or set the variable |
+| `createEngine: retention.log must be at least "1h"` | a shorter log retention | processes following the log need at least an hour |
+| `fromPrisma` errors | unsupported Prisma shapes, named in the message: ids that aren't `String`, composite foreign keys, `@map` on enum values, `Bytes` and other unsupported types, unknown `@default` functions | omit the field or exclude the model |
 
 ## Development warnings
 
 **Unhandled rejections** (every rejection nobody handles; in production only `Forbidden` and `Validation`):
 
 ```text
-clientdb: the server rejected a transaction (Forbidden: todo.update (author: no, editor: no)); its optimistic changes were undone.
+clientdb: the server rejected a transaction (Forbidden: todo.delete (author: no, admin: no)); its optimistic changes were undone.
 ```
 
 Handle them with `useTransactionErrors`, `db.$onTransactionError` or the `onTransactionError` option, or await `confirmed`. See [Transactions](/docs/client/transactions#rejections).
@@ -52,7 +65,7 @@ Handle them with `useTransactionErrors`, `db.$onTransactionError` or the `onTran
 **Untracked reads during render** (`@clientdb/react`, once per `model.property`):
 
 ```text
-clientdb: upload.files read during render outside useLive()/live(); this component won't update when it changes. Read it inside useLive(() => …), or wrap the component in live() (observer() with MobX).
+clientdb: todo.title read during render outside useLive()/live(); this component won't update when it changes. Read it inside useLive(() => …), or wrap the component in live() (observer() with MobX).
 ```
 
 See [Reactivity](/docs/client/reactivity#the-untracked-read-warning).
@@ -65,10 +78,27 @@ clientdb: an effect() or computed() from @clientdb/client read data of a client 
 
 See [Reactivity](/docs/client/reactivity#outside-react).
 
-**Untracked rows** (`clientdbHandler` / `createFetchHandler`, first request, unless `NODE_ENV` is `production` or `warnUntracked: false`). With the triggers migration installed this doesn't occur:
+**Untracked rows and missing triggers** (`clientdbHandler`, `createFetchHandler` and `createSyncServer`, first request, unless `NODE_ENV` is `production` or `warnUntracked: false`). With the change triggers installed neither occurs:
 
 ```text
-clientdb: 3 uploadLink rows are not tracked (written outside clientdb, e.g. by a seed script), so clients never receive them. Run engine.migrate() (or engine.reconcile()) to sync them, and capture future writes with the triggers from `npx clientdb-prisma triggers`.
+clientdb: 3 todo rows are not tracked (written outside clientdb, e.g. by a seed script), so clients never receive them. Run engine.migrate() (or engine.reconcile()) to sync them, and capture future writes with the triggers from `npx clientdb-prisma triggers`.
+clientdb: writes to Tag made outside clientdb (Prisma Client, SQL) won't reach clients: their tables have no clientdb capture triggers. Save the output of `npx clientdb-prisma triggers` as a migration, or call engine.changed() after such writes.
 ```
 
-See [Untracked rows](/docs/guides/untracked-rows).
+See [Writes made outside clientdb](/docs/guides/untracked-rows).
+
+**`anonymous` and the rules disagree** (the handler, outside production):
+
+```text
+clientdb: some read rules use $.public, but this handler answers signed-out requests with 401, so nobody signed out sees those rows. Pass `anonymous: true` to serve them.
+```
+
+**Large bootstraps** (once per user, above `bootstrapRowWarning`, default 20,000 rows):
+
+```text
+clientdb: a bootstrap for viewer u_42 sent 31,200 eager rows (todo: 28,000, comment: 3,200). Make large models lazy, or raise bootstrapRowWarning.
+```
+
+See [Load modes](/docs/schema#load-modes).
+
+**`verifyJwt` without `audience`** (outside production): a JWKS-verified token without an audience check accepts tokens your auth provider issued for your other apps. Pass the audience your app's tokens carry.
