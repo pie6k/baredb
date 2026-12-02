@@ -11,6 +11,8 @@
         { "type": "object", "required": ["model", "id"], "properties": { "model": { "type": "string" }, "id": { "type": "string" } }, "additionalProperties": false }
       ]
     },
+    "Claims": { "type": "array", "items": { "type": "string" }, "description": "Names of the claims the server granted to the session, sorted." },
+    "ReadOnly": { "type": "boolean", "description": "The server refuses the session's writes (`ReadOnly`); anonymous sessions are always read-only." },
     "RowData": { "type": "object", "description": "Field name → value." },
     "Row": { "type": "array", "description": "Field values in schema field order (id first)." },
     "WireRow": { "type": "array", "description": "[...fields, revision, groups]: a row with its revision and routing groups (null when unknown)." },
@@ -68,7 +70,7 @@
       "required": ["clientTransactionId", "code", "message"],
       "properties": {
         "clientTransactionId": { "type": "string" },
-        "code": { "enum": ["Forbidden", "AccessLost", "Conflict", "Validation", "SchemaOutdated", "NotFound"] },
+        "code": { "enum": ["Forbidden", "AccessLost", "Conflict", "Validation", "SchemaOutdated", "NotFound", "ReadOnly"] },
         "message": { "type": "string" }
       },
       "additionalProperties": false
@@ -80,7 +82,8 @@
         "syncId": { "type": ["string", "null"] },
         "actions": { "type": "array", "items": { "$ref": "#/$defs/SyncAction" } },
         "confirmed": { "type": "array", "items": { "type": "string" } },
-        "rejected": { "type": "array", "items": { "$ref": "#/$defs/TransactionRejection" } }
+        "rejected": { "type": "array", "items": { "$ref": "#/$defs/TransactionRejection" } },
+        "covered": { "type": "array", "items": { "$ref": "#/$defs/LoadKey" }, "description": "Load keys this packet delivers completely (rows newly visible through added groups, with their eager relations)." }
       },
       "additionalProperties": false
     },
@@ -110,13 +113,27 @@
       "oneOf": [
         {
           "type": "object",
-          "required": ["t", "protocol", "syncId", "groups", "schemaHash", "viewer"],
-          "properties": { "t": { "const": "meta" }, "protocol": { "const": 2 }, "syncId": { "type": "string" }, "groups": { "$ref": "#/$defs/Groups" }, "schemaHash": { "type": "string" }, "viewer": { "$ref": "#/$defs/SessionViewer" } },
+          "required": ["t", "protocol", "syncId", "groups", "schemaHash", "viewer", "claims", "readOnly"],
+          "properties": {
+            "t": { "const": "meta" },
+            "protocol": { "const": 2 },
+            "syncId": { "type": "string" },
+            "groups": { "$ref": "#/$defs/Groups" },
+            "schemaHash": { "type": "string" },
+            "viewer": { "$ref": "#/$defs/SessionViewer" },
+            "claims": { "$ref": "#/$defs/Claims" },
+            "readOnly": { "$ref": "#/$defs/ReadOnly" }
+          },
           "additionalProperties": false
         },
         { "type": "object", "required": ["t", "model", "rows"], "properties": { "t": { "const": "rows" }, "model": { "type": "string" }, "rows": { "type": "array", "items": { "$ref": "#/$defs/WireRow" } } }, "additionalProperties": false },
         { "type": "object", "required": ["t", "model"], "properties": { "t": { "const": "done" }, "model": { "type": "string" } }, "additionalProperties": false },
-        { "type": "object", "required": ["t", "actions"], "properties": { "t": { "const": "actions" }, "actions": { "type": "array", "items": { "$ref": "#/$defs/SyncAction" } } }, "additionalProperties": false },
+        {
+          "type": "object",
+          "required": ["t", "actions"],
+          "properties": { "t": { "const": "actions" }, "actions": { "type": "array", "items": { "$ref": "#/$defs/SyncAction" } }, "covered": { "type": "array", "items": { "$ref": "#/$defs/LoadKey" }, "description": "First actions line of a pull only: see SyncPacket.covered." } },
+          "additionalProperties": false
+        },
         {
           "type": "object",
           "required": ["t"],
@@ -202,13 +219,26 @@
       "description": "WebSocket client → server.",
       "oneOf": [
         { "allOf": [{ "type": "object", "required": ["t"], "properties": { "t": { "const": "hello" } } }, { "$ref": "#/$defs/Hello" }] },
-        { "type": "object", "required": ["t", "transactions"], "properties": { "t": { "const": "transactions" }, "transactions": { "type": "array", "items": { "$ref": "#/$defs/WireTransaction" } } }, "additionalProperties": false }
+        { "type": "object", "required": ["t", "transactions"], "properties": { "t": { "const": "transactions" }, "transactions": { "type": "array", "items": { "$ref": "#/$defs/WireTransaction" } } }, "additionalProperties": false },
+        { "type": "object", "description": "A renewed sync token, before the one the socket opened with expires.", "required": ["t", "token"], "properties": { "t": { "const": "token" }, "token": { "type": "string" } }, "additionalProperties": false }
       ]
     },
     "ServerMessage": {
       "description": "WebSocket server → client.",
       "oneOf": [
-        { "type": "object", "required": ["t", "viewer"], "properties": { "t": { "const": "hello" }, "viewer": { "$ref": "#/$defs/SessionViewer" } }, "additionalProperties": false },
+        {
+          "type": "object",
+          "required": ["t", "viewer", "claims", "readOnly"],
+          "properties": { "t": { "const": "hello" }, "viewer": { "$ref": "#/$defs/SessionViewer" }, "claims": { "$ref": "#/$defs/Claims" }, "readOnly": { "$ref": "#/$defs/ReadOnly" } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "The session changed on a periodic check or a token renewal (claims, read-only); a group delta follows when its groups changed.",
+          "required": ["t", "viewer", "claims", "readOnly"],
+          "properties": { "t": { "const": "session" }, "viewer": { "$ref": "#/$defs/SessionViewer" }, "claims": { "$ref": "#/$defs/Claims" }, "readOnly": { "$ref": "#/$defs/ReadOnly" } },
+          "additionalProperties": false
+        },
         { "type": "object", "required": ["t", "packet"], "properties": { "t": { "const": "packet" }, "packet": { "$ref": "#/$defs/SyncPacket" } }, "additionalProperties": false },
         { "type": "object", "required": ["t", "code", "message"], "properties": { "t": { "const": "error" }, "code": { "type": "string" }, "message": { "type": "string" } }, "additionalProperties": false }
       ]

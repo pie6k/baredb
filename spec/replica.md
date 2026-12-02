@@ -134,7 +134,7 @@ The operations are then committed as transaction `transactionId` in mode `undo`,
 - **Known row:** if `revision` > the row's `revision` → set `base`, `revision`, `groups`, then recompute. If `revision` equals the row's `revision` and groups are given → update groups only.
 - **Unknown row:** skip it if a tombstone ≥ `revision` exists. Otherwise create it visible with `base` = row. New rows are reported as a model *reset*, not per row.
 
-**receive(packet)** handles the actions in order, then `confirmed`, then `rejected`, then sets `syncId` if the packet carries one.
+**receive(packet)** handles the actions in order, then `confirmed`, then `rejected`, then sets `syncId` if the packet carries one. A packet's `covered` load keys (rows of newly granted groups and their eager-relation cascade) are marked covered after its leading `groups` actions and before the rest, so the upserts that follow are kept and the coverage survives the groups change.
 
 - **groups(add, remove):** update the viewer's groups.
   - If any were removed, *evict*: every row with non-null `groups` and a `base` whose groups no longer intersect the viewer's gets `base = null` and `revision = 0`, and each of its sealed pending transactions is settled with rejection `AccessLost`.
@@ -166,6 +166,7 @@ Each call's effects are collected until `take()`, which returns:
 - `drafts`: rows whose draft changed;
 - `coverage`: changed coverage keys;
 - `reload`: invalidated models;
+- `groups`: whether a `groups` action added or removed groups (the shell revalidates what it learned under the old groups, such as server query answers);
 - `persist`: server-confirmed rows (`{model, id, row: base | null, revision, groups}`) plus the current `syncId` and `groups`, or null when nothing changed that needs persisting.
 
 A conformance vector (`spec/vector.schema.json`) lists steps. After each step, the implementation calls `take()` and compares this observation with `expect`, using a canonical JSON comparison with sorted keys:

@@ -1,6 +1,6 @@
 # Wire protocol v2
 
-JSON everywhere; streams are NDJSON (one JSON value per line). Message shapes are in `protocol.schema.json`, and the server's output is validated against it in tests. Version: `PROTOCOL_VERSION = 2`, sent in `meta`, `hello` and pull requests. A server answers a mismatched version with an `error` (`code: "ProtocolMismatch"`). A schema hash mismatch makes the client stop with `SchemaOutdated` and reload.
+JSON everywhere; streams are NDJSON (one JSON value per line). Message shapes are in `protocol.schema.json`, and the server's output is validated against it in tests. Version: `PROTOCOL_VERSION = 2`, sent in `meta`, the client's `hello` and pull requests. A server answers a mismatched version with an `error` (`code: "ProtocolMismatch"`). A schema hash mismatch makes the client stop with `SchemaOutdated` and reload.
 
 ## Encoding
 
@@ -14,16 +14,50 @@ JSON everywhere; streams are NDJSON (one JSON value per line). Message shapes ar
 | Request | Response |
 |---|---|
 | `GET /bootstrap[?models=a,b][?load=lazy]` | NDJSON: `meta`; then per `eager` model, `rows`* and `done`; then the eager-relation cascade under those rows (`rows`* per model, without `done`) and one `covered` with its load keys; then `end`. With `models`, only those models are sent (a client refetching models whose hash changed), without a cascade. With `load=lazy`, only `meta` and `end` (a client that loads every model when it is read). |
-| `POST /pull`, body `PullRequest` | NDJSON: `meta`; `actions`* (group delta, snapshot of newly granted groups, the log range compacted to the latest action per row); `end` with `syncId`, `confirmed`, `rejected`. Or `reset` when the client's `since` is ahead of the server (start over with a bootstrap). Pushed `transactions` are applied before pulling. |
+| `POST /pull`, body `PullRequest` | NDJSON: `meta`; `actions`* (group delta, rows of newly granted groups with their eager-relation cascade, the log range compacted to the latest action per row; the first `actions` line carries the cascade's `covered`); `end` with `syncId`, `confirmed`, `rejected`. Or `reset` when the client's `since` is ahead of the server (start over with a bootstrap). Pushed `transactions` are applied before pulling. |
 | `POST /push`, body `{ clientId, transactions }` | `{ results: [{ clientTransactionId, ok, duplicate?, rejection? }] }` |
 | `GET /partial?model=&field=&key=` | `LoadResult` JSON `{ actions, covered }`: `upsert` actions for the visible rows of `(model, field = key)` (or the whole model without `field`) and the eager-relation cascade under them; `covered` lists the load keys the response delivered completely (see below). `field` must be one of the model's `loadKeys`; other loads return nothing. |
 | `POST /partial`, body `{ loads: [{ model, field, key }] }` | The same for several loads at once (a client's reads in one tick), rows deduplicated; one cascade row limit for the whole response |
 | `POST /query`, body `QueryRequest` | `QueryResult` JSON `{ actions, covered, ids, cursor }`: one page of a server query (see below). Outside the model's query rules: 403 `{ t: "error", code: "Forbidden", message }`; malformed or over `maxLimit`: 400 with `code: "Validation"`. |
-| `WS /live` | client sends `hello` (a `Hello`), then `transactions`; server sends `hello` (the verified `viewer`) first, then `packet` and `error` |
+| `WS /live` | client sends `hello` (a `Hello`), then `transactions`, and `token` to renew a sync token; server sends `hello` (the verified session) first, then `packet`, `session` and `error` |
+| `GET /token` | `{ token, expiresAt }`: a short-lived sync token carrying the verified session (servers with `tokens`) |
 
 With inline sequencing (the default for HTTP servers), bootstraps, pulls, partial loads and queries first sequence pending changes (capture triggers and external tables), so a server without a background sequencer still answers from current data.
 
-**Auth:** HTTP requests send `Authorization: Bearer <token>`. WebSocket clients send `?token=` because browsers can't set WebSocket headers. Cookies work for same-origin HTTP. The server derives the viewer from these credentials only, and reports it back as `viewer` in every `meta` (and in the WebSocket `hello`): `{ model, id }` for a row of the viewer model, or `null` for anonymous sessions. Clients never send their viewer; stored local data belongs to the viewer it was stored for, and a client that sees another viewer deletes it.
+**Auth:** HTTP requests send `Authorization: Bearer <token>`. WebSocket clients send `?token=` because browsers can't set WebSocket headers. Cookies work for same-origin HTTP. The server derives the session from these credentials only, and reports it back in every `meta` (and in the WebSocket `hello`) as three fields:
+
+- `viewer`: `{ model, id }` for a row of the viewer model, or `null` for anonymous sessions.
+- `claims`: the names of the claims granted to the session, sorted.
+- `readOnly`: the server refuses the session's writes. Anonymous sessions are always read-only.
+
+Clients never send their viewer; stored local data belongs to the viewer it was stored for, and a client that sees another viewer deletes it. A client refuses writes locally while its session is read-only.
+
+## Sessions
+
+Each request runs as one session: the viewer, its claims, whether it is read-only, and the tenant. A **claim** grants a global routing group `claim:<name>|*`; a session's groups are the groups its viewer's rules give it plus the groups of its claims, computed again on every request. Rows a claim lets the session read carry the claim's group.
+
+A **sync token** (`GET /token`) is an HS256 JWT with audience `clientdb-sync` carrying the whole session: `sub` (the viewer id, absent for anonymous sessions), `tenant`, `claims`, `readOnly`, `iat` and `exp`. A server that shares the token secret serves it without asking the app who is signed in.
+
+A live WebSocket checks its session again while it is open:
+
+- Opened with a sync token: the client sends `{ t: "token", token }` with a new token before the current one expires; the server takes the new token's session. When the token expires without a renewal, the server closes the socket.
+- Opened otherwise (a cookie, or a token the app verifies): the server asks the app for the session again with the upgrade request, once per token lifetime (default 5 minutes).
+
+When the claims or the read-only flag changed, the server sends `{ t: "session", viewer, claims, readOnly }`, then a `packet` with the group delta: lost groups as `groups` removals (the client evicts what it can no longer reach), granted groups with their rows and cascade. When the session ended, belongs to another viewer, or its token expired, the server sends `{ t: "error", code: "Unauthorized" }` and closes the socket with code 4401; the client reconnects with fresh credentials.
+
+## Rejections
+
+A rejected transaction comes back in `rejected` as `{ clientTransactionId, code, message }`. Its optimistic changes are undone on the client.
+
+| Code | Meaning |
+|---|---|
+| `Forbidden` | A rule refused a write. The message names the rule branches that failed. |
+| `AccessLost` | The client lost the rows the transaction wrote before it was confirmed. |
+| `Conflict` | A created row already exists, or rows still reference a row being deleted through a `restrict` relation. |
+| `Validation` | Malformed operations, unknown fields, values of the wrong type, generated fields. |
+| `SchemaOutdated` | The transaction was written against another schema version. |
+| `NotFound` | The row the operation names doesn't exist. |
+| `ReadOnly` | The session is read-only (`readOnly` route option, a read-only session, or anonymous): its transactions are refused before anything is read or written, on `/push`, `/pull` and the WebSocket alike. |
 
 ## Semantics the client relies on
 
@@ -32,7 +66,8 @@ With inline sequencing (the default for HTTP servers), bootstraps, pulls, partia
 - A client's own transactions come back in `confirmed` or `rejected`, in the packet that contains (or follows) their effects. The `pending` list in a pull lets the server confirm transactions it already applied.
 - **Upserts always carry the full row.** `groups` lists the viewer-visible routing groups of the row.
 - **Deletes:** `delete` with `moved: true` means the row left the viewer's groups. Without `moved`, the row was deleted on the server, and its owned children are deleted with it.
-- `groups` actions change the viewer's memberships; the rows of newly granted groups follow in the same response or packet.
+- `groups` actions change the session's memberships; the rows of newly granted groups follow in the same response or packet, with their eager-relation cascade, and `covered` (on the packet, or the first `actions` line of a pull) lists the cascade's load keys.
+- After a `groups` action that adds or removes groups, the client treats what it learned under the old groups as unverified: lazy loads read as incomplete and load again, and answered server queries read as partial and are asked again.
 - `invalidate` asks the client to re-fetch a model through `/partial` without `field`.
 
 ## Load keys and eager-relation cascades

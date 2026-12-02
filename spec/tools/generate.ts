@@ -262,6 +262,18 @@ const scenarios: { name: string; description: string; schema?: string; load?: "l
     ],
   },
   {
+    name: "granted-groups-covered",
+    description: "A packet granting groups carries the load keys its rows cover: they are marked after the groups change (which drops older coverage) and before the rows, so the rows are kept and later upserts of those keys too.",
+    steps: [
+      ...withComments,
+      {
+        do: "receive",
+        packet: { syncId: "2", actions: [{ type: "groups", add: ["claim:staff|*"], remove: [] }, full("comment", comment("c4", "i3"), 4, ["claim:staff|*"])], covered: [{ model: "comment", field: "issueId", key: "i3" }] },
+      },
+      { do: "receive", packet: { syncId: "3", actions: [full("comment", comment("c5", "i3"), 5, ["claim:staff|*"]), full("comment", comment("c6", "i1"), 6)] } },
+    ],
+  },
+  {
     name: "load-in-flight",
     description: "Upserts skipped while a load is in flight apply when its coverage matches them, and are dropped when it fails.",
     steps: [
