@@ -925,9 +925,9 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     await this.drainChanges();
     let total = 0;
     for (let i = 0; i < maxPasses; i++) {
-      const n = await this.sequencePass();
-      total += n;
-      if (n === 0) break;
+      const sequenced = await this.sequencePass();
+      total += sequenced;
+      if (sequenced === 0) break;
     }
     if (this.connections.size) await this.followAll();
     return total;
@@ -1619,14 +1619,14 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     if (this.tables.kind !== "external") return 0;
     let total = 0;
     for (;;) {
-      const n = await this.withTenant("default", async (client) => {
+      const drained = await this.withTenant("default", async (client) => {
         const taken = await client.query(`DELETE FROM clientdb_changes WHERE id IN (SELECT id FROM clientdb_changes ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED) RETURNING model, row_id`, [batchSize]);
-        const changes = taken.rows.filter((r) => this.schema.meta[r.model]).map((r) => ({ model: r.model as string, id: r.row_id as string }));
+        const changes = taken.rows.filter((change) => this.schema.meta[change.model]).map((change) => ({ model: change.model as string, id: change.row_id as string }));
         if (changes.length) await this.recordChanges(client, "default", changes);
         return taken.rows.length;
       });
-      total += n;
-      if (n < batchSize) return total;
+      total += drained;
+      if (drained < batchSize) return total;
     }
   }
 

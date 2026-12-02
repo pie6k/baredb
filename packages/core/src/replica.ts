@@ -894,21 +894,21 @@ export class Replica {
   }
 
   private cover(model: string, field: string | null, key: unknown, holder: LoadRecord | null) {
-    const k = coverageKey(model, field, key);
-    if (!this.covered.has(k)) {
-      this.covered.set(k, { model, field, key: field === null ? null : key });
-      this.coverageChanged.add(k);
+    const coverageId = coverageKey(model, field, key);
+    if (!this.covered.has(coverageId)) {
+      this.covered.set(coverageId, { model, field, key: field === null ? null : key });
+      this.coverageChanged.add(coverageId);
     }
     if (!this.trackLoads) return;
     if (!holder) {
-      this.permanent.add(k);
-      this.keyHolders.delete(k);
+      this.permanent.add(coverageId);
+      this.keyHolders.delete(coverageId);
       return;
     }
-    if (this.permanent.has(k)) return;
-    holder.keys.add(k);
-    let holders = this.keyHolders.get(k);
-    if (!holders) this.keyHolders.set(k, (holders = new Set()));
+    if (this.permanent.has(coverageId)) return;
+    holder.keys.add(coverageId);
+    let holders = this.keyHolders.get(coverageId);
+    if (!holders) this.keyHolders.set(coverageId, (holders = new Set()));
     holders.add(holder.id);
   }
 
@@ -918,7 +918,7 @@ export class Replica {
   }
 
   private dropCoverage() {
-    for (const k of this.covered.keys()) this.coverageChanged.add(k);
+    for (const coverageId of this.covered.keys()) this.coverageChanged.add(coverageId);
     this.covered.clear();
     this.permanent.clear();
     this.keyHolders.clear();
@@ -957,8 +957,8 @@ export class Replica {
     const coverage = this.coverageOf(this.table(model).meta, field, key);
     if (!coverage) return;
     const usage = ++this.usage;
-    for (const k of new Set([coverageKey(coverage.model, coverage.field, coverage.key), coverageKey(model, null, null)])) {
-      for (const id of this.keyHolders.get(k) ?? []) this.loads.get(id)!.lastUsed = usage;
+    for (const coverageId of new Set([coverageKey(coverage.model, coverage.field, coverage.key), coverageKey(model, null, null)])) {
+      for (const id of this.keyHolders.get(coverageId) ?? []) this.loads.get(id)!.lastUsed = usage;
     }
   }
 
@@ -967,8 +967,8 @@ export class Replica {
     if (this.loads.size === 0) return;
     const usage = ++this.usage;
     for (const id of this.rowHolders.get(row) ?? []) this.loads.get(id)!.lastUsed = usage;
-    for (const k of rowCoverageKeys(row.table, row.data)) {
-      for (const id of this.keyHolders.get(k) ?? []) this.loads.get(id)!.lastUsed = usage;
+    for (const coverageId of rowCoverageKeys(row.table, row.data)) {
+      for (const id of this.keyHolders.get(coverageId) ?? []) this.loads.get(id)!.lastUsed = usage;
     }
   }
 
@@ -999,15 +999,15 @@ export class Replica {
       if (!holders?.size) this.rowHolders.delete(row);
       candidates.add(row);
     }
-    for (const k of load.keys) {
-      const holders = this.keyHolders.get(k);
+    for (const coverageId of load.keys) {
+      const holders = this.keyHolders.get(coverageId);
       holders?.delete(load.id);
       if (holders?.size) continue;
-      this.keyHolders.delete(k);
-      const coverage = this.covered.get(k);
-      if (!coverage || this.permanent.has(k)) continue;
-      this.covered.delete(k);
-      this.coverageChanged.add(k);
+      this.keyHolders.delete(coverageId);
+      const coverage = this.covered.get(coverageId);
+      if (!coverage || this.permanent.has(coverageId)) continue;
+      this.covered.delete(coverageId);
+      this.coverageChanged.add(coverageId);
       const table = this.tables[coverage.model]!;
       if (coverage.field === null) for (const row of table.rows.values()) candidates.add(row);
       else if (coverage.field === "id") {
@@ -1428,6 +1428,6 @@ function* rowCoverageKeys(table: Table, data: readonly unknown[]): Generator<str
 }
 
 function includesRow(coverage: { has(coverageKey: string): boolean }, table: Table, data: readonly unknown[]): boolean {
-  for (const k of rowCoverageKeys(table, data)) if (coverage.has(k)) return true;
+  for (const coverageId of rowCoverageKeys(table, data)) if (coverage.has(coverageId)) return true;
   return false;
 }

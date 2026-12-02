@@ -437,13 +437,13 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
   /** Interned by spec while observed (or until the end of the current task), then released. */
   query(spec: QuerySpec): Query<object> {
     const key = specKey(spec);
-    let q = this.interned.get(key);
-    if (!q) {
-      q = new Query(this, this.replica.table(spec.model), spec, key);
-      this.interned.set(key, q);
+    let query = this.interned.get(key);
+    if (!query) {
+      query = new Query(this, this.replica.table(spec.model), spec, key);
+      this.interned.set(key, query);
       this.scheduleSweep();
     }
-    return q;
+    return query;
   }
 
   private scheduleSweep() {
@@ -488,19 +488,19 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
   coverageStatus(model: string, field: string | null, key: unknown): CollectionStatus {
     const coverage = this.replica.coverageOf(this.schema.meta[model]!, field, key);
     if (!coverage) return "complete";
-    const k = coverageKey(coverage.model, coverage.field, coverage.key);
+    const coverageId = coverageKey(coverage.model, coverage.field, coverage.key);
     const whole = coverageKey(model, null, null);
     if (this.reactivity.isTracking()) {
-      this.coverageAtom(k).report();
-      if (k !== whole) this.coverageAtom(whole).report();
+      this.coverageAtom(coverageId).report();
+      if (coverageId !== whole) this.coverageAtom(whole).report();
     }
     if (this.replica.isCovered(model, field, key)) return "complete";
-    return this.loading.has(k) || this.pendingCoverage.has(k) ? "loading" : "partial";
+    return this.loading.has(coverageId) || this.pendingCoverage.has(coverageId) ? "loading" : "partial";
   }
 
-  private coverageAtom(k: string): ReactiveAtom {
-    let atom = this.coverageAtoms.get(k);
-    if (!atom) this.coverageAtoms.set(k, (atom = this.reactivity.atom(`coverage:${k}`)));
+  private coverageAtom(coverageId: string): ReactiveAtom {
+    let atom = this.coverageAtoms.get(coverageId);
+    if (!atom) this.coverageAtoms.set(coverageId, (atom = this.reactivity.atom(`coverage:${coverageId}`)));
     return atom;
   }
 
@@ -515,28 +515,28 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
       return;
     }
     const coverage = this.replica.coverageOf(this.schema.meta[model]!, field, key)!;
-    const k = coverageKey(coverage.model, coverage.field, coverage.key);
-    if (this.loading.has(k) || this.pendingCoverage.has(k) || this.failedCoverage.has(k)) return;
-    this.queueCoverage(k, coverage);
+    const coverageId = coverageKey(coverage.model, coverage.field, coverage.key);
+    if (this.loading.has(coverageId) || this.pendingCoverage.has(coverageId) || this.failedCoverage.has(coverageId)) return;
+    this.queueCoverage(coverageId, coverage);
   }
 
   /** `preload()`: fetches the coverage now (batched with this tick's other requests) and resolves when it's on the device. */
   loadCoverage(model: string, field: string | null, key: unknown): Promise<void> {
     if (!this.options.loader || this.replica.isCovered(model, field, key)) return Promise.resolve();
     const coverage = this.replica.coverageOf(this.schema.meta[model]!, field, key)!;
-    const k = coverageKey(coverage.model, coverage.field, coverage.key);
-    const existing = this.loading.get(k) ?? this.pendingCoverage.get(k)?.done.promise;
+    const coverageId = coverageKey(coverage.model, coverage.field, coverage.key);
+    const existing = this.loading.get(coverageId) ?? this.pendingCoverage.get(coverageId)?.done.promise;
     if (existing) return existing;
-    this.failedCoverage.delete(k);
-    return this.queueCoverage(k, coverage);
+    this.failedCoverage.delete(coverageId);
+    return this.queueCoverage(coverageId, coverage);
   }
 
-  private queueCoverage(k: string, load: LoadKey): Promise<void> {
+  private queueCoverage(coverageId: string, load: LoadKey): Promise<void> {
     let resolve!: () => void;
     let reject!: (error: unknown) => void;
     const promise = new Promise<void>((res, rej) => ((resolve = res), (reject = rej)));
     promise.catch(() => {});
-    this.pendingCoverage.set(k, { load, done: { promise, resolve, reject } });
+    this.pendingCoverage.set(coverageId, { load, done: { promise, resolve, reject } });
     if (!this.coverageFlushScheduled) {
       this.coverageFlushScheduled = true;
       // Reads happen during renders and derivations: fetch (and change loading state) after them.
@@ -551,23 +551,23 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
     this.pendingCoverage.clear();
     if (batch.length === 0) return;
     const request = this.fetchLoads(batch.map(([, entry]) => entry.load));
-    for (const [k, entry] of batch) {
+    for (const [coverageId, entry] of batch) {
       const done = request
         .then(() => entry.done.resolve())
         .catch((error: unknown) => {
-          this.failedCoverage.add(k);
+          this.failedCoverage.add(coverageId);
           entry.done.reject(error);
         })
         .finally(() => {
-          this.loading.delete(k);
-          this.coverageAtoms.get(k)?.changed();
+          this.loading.delete(coverageId);
+          this.coverageAtoms.get(coverageId)?.changed();
         });
       const settled = done.then(() => entry.done.promise);
       settled.catch(() => {});
-      this.loading.set(k, settled);
+      this.loading.set(coverageId, settled);
     }
     this.reactivity.batch(() => {
-      for (const [k] of batch) this.coverageAtoms.get(k)?.changed();
+      for (const [coverageId] of batch) this.coverageAtoms.get(coverageId)?.changed();
     });
   }
 
@@ -672,15 +672,15 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
     const meta = this.schema.meta[query.spec.model]!;
     const coverage = this.replica.coverageOf(meta, bucket ? meta.fieldNames[bucket.field]! : null, bucket?.key ?? null);
     if (!coverage) return;
-    const k = coverageKey(coverage.model, coverage.field, coverage.key);
-    const count = (this.observedCoverage.get(k) ?? 0) + delta;
-    if (count > 0) this.observedCoverage.set(k, count);
-    else this.observedCoverage.delete(k);
+    const coverageId = coverageKey(coverage.model, coverage.field, coverage.key);
+    const count = (this.observedCoverage.get(coverageId) ?? 0) + delta;
+    if (count > 0) this.observedCoverage.set(coverageId, count);
+    else this.observedCoverage.delete(coverageId);
   }
 
   private isObserved(load: TrackedLoad): boolean {
     for (const query of this.activeServerQueries) if (query.load === load.id) return true;
-    for (const k of load.keys) if (this.observedCoverage.has(k)) return true;
+    for (const coverageId of load.keys) if (this.observedCoverage.has(coverageId)) return true;
     for (const row of this.observedRows) if (this.replica.loadHolds(load, row)) return true;
     return false;
   }

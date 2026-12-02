@@ -95,7 +95,7 @@ public struct HTTPTransport: SyncTransport {
       try await check(response) { data }
       let messages = try data.split(separator: UInt8(ascii: "\n")).map { try StreamMessage(json: JSONValue.parse([UInt8]($0))) }
       return AsyncThrowingStream { continuation in
-        for m in messages { continuation.yield(m) }
+        for message in messages { continuation.yield(message) }
         continuation.finish()
       }
     #else

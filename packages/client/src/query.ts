@@ -108,23 +108,23 @@ export class Query<E> implements Collection<E> {
     const { sort } = this.spec;
     for (let i = 0; i < sort.length; i++) {
       const { field, desc } = sort[i]!;
-      const c = compareFieldValues(this.sortKinds[i]!, a[field], b[field]);
-      if (c !== 0) return desc ? -c : c;
+      const order = compareFieldValues(this.sortKinds[i]!, a[field], b[field]);
+      if (order !== 0) return desc ? -order : order;
     }
     return aId < bId ? -1 : aId > bId ? 1 : 0;
   }
 
   /** Insertion point of `data` (the row's sort key at some moment) in the sorted members. */
   private search(data: readonly unknown[], id: string): number {
-    let lo = 0;
-    let hi = this.members.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1;
-      const m = this.members[mid]!;
-      if (this.compareData(m.data, m.id, data, id) < 0) lo = mid + 1;
-      else hi = mid;
+    let low = 0;
+    let high = this.members.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      const member = this.members[middle]!;
+      if (this.compareData(member.data, member.id, data, id) < 0) low = middle + 1;
+      else high = middle;
     }
-    return lo;
+    return low;
   }
 
   private compute(): RowState[] {

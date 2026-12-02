@@ -213,8 +213,8 @@ export function normalize(value: unknown): unknown {
   if (value && typeof value === "object") {
     const out: Record<string, unknown> = {};
     for (const key of Object.keys(value).sort()) {
-      const v = (value as Record<string, unknown>)[key];
-      if (v !== undefined) out[key] = normalize(v);
+      const entry = (value as Record<string, unknown>)[key];
+      if (entry !== undefined) out[key] = normalize(entry);
     }
     return out;
   }

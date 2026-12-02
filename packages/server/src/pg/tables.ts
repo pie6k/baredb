@@ -318,9 +318,9 @@ export class ExternalTables implements Tables {
   ) {}
 
   private model(model: string) {
-    const m = this.mapping.models[model];
-    if (!m) throw new Error(`Model "${model}" has no external table mapping`);
-    return m;
+    const mapped = this.mapping.models[model];
+    if (!mapped) throw new Error(`Model "${model}" has no external table mapping`);
+    return mapped;
   }
 
   private col(model: string, field: string, alias = "t") {
@@ -333,45 +333,45 @@ export class ExternalTables implements Tables {
 
   /** `id` as text: the key column, or key columns joined with `|`. */
   private idExpr(model: string, alias = "t") {
-    const m = this.model(model);
-    return m.key.length === 1 ? `${this.col(model, m.key[0]!, alias)}::text` : m.key.map((k) => `${this.col(model, k, alias)}::text`).join(` || '|' || `);
+    const mapped = this.model(model);
+    return mapped.key.length === 1 ? `${this.col(model, mapped.key[0]!, alias)}::text` : mapped.key.map((k) => `${this.col(model, k, alias)}::text`).join(` || '|' || `);
   }
 
   /** Index-friendly equality on the key columns for an id parameter. */
   private keyWhere(model: string, id: string, params: unknown[], alias = "t") {
-    const m = this.model(model);
-    const parts = m.key.length === 1 ? [id] : id.split("|");
-    return m.key.map((k, i) => `${this.col(model, k, alias)} = $${params.push(parts[i])}${this.cast(model, k)}`).join(" AND ");
+    const mapped = this.model(model);
+    const parts = mapped.key.length === 1 ? [id] : id.split("|");
+    return mapped.key.map((k, i) => `${this.col(model, k, alias)} = $${params.push(parts[i])}${this.cast(model, k)}`).join(" AND ");
   }
 
   /** Join of the side table `r` to the data table `t` on the key, index-usable from either side. */
   private metaJoin(model: string) {
-    const m = this.model(model);
+    const mapped = this.model(model);
     const toData =
-      m.key.length === 1
-        ? `${this.col(model, m.key[0]!)} = r.id${this.cast(model, m.key[0]!)}`
-        : m.key.map((k, i) => `${this.col(model, k)} = split_part(r.id, '|', ${i + 1})${this.cast(model, k)}`).join(" AND ");
+      mapped.key.length === 1
+        ? `${this.col(model, mapped.key[0]!)} = r.id${this.cast(model, mapped.key[0]!)}`
+        : mapped.key.map((k, i) => `${this.col(model, k)} = split_part(r.id, '|', ${i + 1})${this.cast(model, k)}`).join(" AND ");
     return `r.id = ${this.idExpr(model)} AND ${toData}`;
   }
 
   private selectList(model: string) {
-    const m = this.model(model);
+    const mapped = this.model(model);
     // pg reads `timestamp without time zone` in the process time zone; Prisma stores UTC wall time there.
-    const fields = Object.keys(m.columns).map((f) => {
+    const fields = Object.keys(mapped.columns).map((f) => {
       const column = this.col(model, f);
-      return `${/^timestamp(\(\d+\))?$/.test(m.columns[f]!.sqlType) ? `(${column} AT TIME ZONE 'UTC')` : column} AS ${quote(f)}`;
+      return `${/^timestamp(\(\d+\))?$/.test(mapped.columns[f]!.sqlType) ? `(${column} AT TIME ZONE 'UTC')` : column} AS ${quote(f)}`;
     });
-    if (!("id" in m.columns)) fields.push(`${this.idExpr(model)} AS "id"`);
+    if (!("id" in mapped.columns)) fields.push(`${this.idExpr(model)} AS "id"`);
     return fields.join(", ");
   }
 
   private toRow(model: string, record: Record<string, unknown>): RowObject {
     const meta = this.schema.meta[model]!;
-    const m = this.model(model);
+    const mapped = this.model(model);
     const row: RowObject = {};
     for (const field of meta.fieldNames) {
       const value = record[field];
-      const conversion = m.columns[field]?.conversion ?? "plain";
+      const conversion = mapped.columns[field]?.conversion ?? "plain";
       if (value === null || value === undefined) row[field] = null;
       else if (conversion === "timestamp") row[field] = value instanceof Date ? value.getTime() : new Date(value as string).getTime();
       else if (conversion === "bigint") row[field] = Number(value);
@@ -455,13 +455,13 @@ export class ExternalTables implements Tables {
   }
 
   async insert(q: Queryable, tenantId: string, model: string, row: RowObject, revision: number, routing: Routing) {
-    const m = this.model(model);
+    const mapped = this.model(model);
     const now = Date.now();
-    const fields = insertedFields(this.schema.meta[model]!, row).filter((f) => f in m.columns);
+    const fields = insertedFields(this.schema.meta[model]!, row).filter((f) => f in mapped.columns);
     const params: unknown[] = [];
-    const values = fields.map((f) => `$${params.push(this.param(model, f, m.updatedAt.includes(f) ? (row[f] ?? now) : row[f]))}${this.cast(model, f)}`);
+    const values = fields.map((field) => `$${params.push(this.param(model, field, mapped.updatedAt.includes(field) ? (row[field] ?? now) : row[field]))}${this.cast(model, field)}`);
     const result = await q.query(
-      `INSERT INTO ${quote(m.table)} AS t (${fields.map((f) => quote(m.columns[f]!.column)).join(", ")}) VALUES (${values.join(", ")}) RETURNING ${this.selectList(model)}`,
+      `INSERT INTO ${quote(mapped.table)} AS t (${fields.map((f) => quote(mapped.columns[f]!.column)).join(", ")}) VALUES (${values.join(", ")}) RETURNING ${this.selectList(model)}`,
       params,
     );
     const stored = this.toRow(model, result.rows[0]);
@@ -470,13 +470,13 @@ export class ExternalTables implements Tables {
   }
 
   async update(q: Queryable, tenantId: string, model: string, id: string, patch: RowObject, revision: number, after: RowObject) {
-    const m = this.model(model);
+    const mapped = this.model(model);
     const params: unknown[] = [];
     const now = Date.now();
-    const fields = [...new Set([...Object.keys(patch), ...m.updatedAt])];
-    const sets = fields.map((f) => `${quote(m.columns[f]!.column)} = $${params.push(this.param(model, f, m.updatedAt.includes(f) && !(f in patch) ? now : patch[f]))}${this.cast(model, f)}`);
+    const fields = [...new Set([...Object.keys(patch), ...mapped.updatedAt])];
+    const sets = fields.map((f) => `${quote(mapped.columns[f]!.column)} = $${params.push(this.param(model, f, mapped.updatedAt.includes(f) && !(f in patch) ? now : patch[f]))}${this.cast(model, f)}`);
     const where = this.keyWhere(model, id, params);
-    await q.query(`UPDATE ${quote(m.table)} t SET ${sets.join(", ")} WHERE ${where}`, params);
+    await q.query(`UPDATE ${quote(mapped.table)} t SET ${sets.join(", ")} WHERE ${where}`, params);
     await q.query(`UPDATE ${META} SET revision = $4::bigint, data = $5::jsonb WHERE tenant_id = $1 AND model = $2 AND id = $3`, [tenantId, model, id, String(revision), JSON.stringify(after)]);
   }
 
@@ -548,12 +548,12 @@ export class ExternalTables implements Tables {
   }
 
   async query(q: Queryable, tenantId: string, model: string, groups: readonly string[], query: TableQuery) {
-    const m = this.model(model);
-    const virtualId = (field: string) => field === "id" && !("id" in m.columns);
+    const mapped = this.model(model);
+    const virtualId = (field: string) => field === "id" && !("id" in mapped.columns);
     const columns: QueryColumns = {
       meta: this.schema.meta[model]!,
       column: (field) => (virtualId(field) ? `(${this.idExpr(model)})` : this.col(model, field)),
-      type: (field) => (virtualId(field) ? "text" : m.columns[field]!.sqlType),
+      type: (field) => (virtualId(field) ? "text" : mapped.columns[field]!.sqlType),
       value: (field, value) => (virtualId(field) ? value : this.param(model, field, value)),
     };
     const params: unknown[] = [tenantId, model, groups];
@@ -580,18 +580,18 @@ export class ExternalTables implements Tables {
   readonly tenantId = "default";
 
   async page(q: Queryable, model: string, after: { tenantId: string; id: string } | null, limit: number, options: { tenantId?: string; forUpdate?: boolean; untracked?: boolean }) {
-    const m = this.model(model);
+    const mapped = this.model(model);
     const tenantId = options.tenantId ?? this.tenantId;
     const params: unknown[] = [tenantId, model, limit];
     let where = "TRUE";
     if (after) {
-      const parts = m.key.length === 1 ? [after.id] : after.id.split("|");
-      where = `(${m.key.map((k) => this.col(model, k)).join(", ")}) > (${m.key.map((k, i) => `$${params.push(parts[i])}${this.cast(model, k)}`).join(", ")})`;
+      const parts = mapped.key.length === 1 ? [after.id] : after.id.split("|");
+      where = `(${mapped.key.map((k) => this.col(model, k)).join(", ")}) > (${mapped.key.map((k, i) => `$${params.push(parts[i])}${this.cast(model, k)}`).join(", ")})`;
     }
     const result = await q.query(
-      `SELECT ${this.selectList(model)}, ${this.metaList()} FROM ${quote(m.table)} t
+      `SELECT ${this.selectList(model)}, ${this.metaList()} FROM ${quote(mapped.table)} t
        LEFT JOIN ${META} r ON r.tenant_id = $1 AND r.model = $2 AND ${this.metaJoin(model)}
-       WHERE ${where}${options.untracked ? " AND r.id IS NULL" : ""} ORDER BY ${m.key.map((k) => this.col(model, k)).join(", ")} LIMIT $3${options.forUpdate ? " FOR UPDATE OF t" : ""}`,
+       WHERE ${where}${options.untracked ? " AND r.id IS NULL" : ""} ORDER BY ${mapped.key.map((k) => this.col(model, k)).join(", ")} LIMIT $3${options.forUpdate ? " FOR UPDATE OF t" : ""}`,
       params,
     );
     return result.rows.map((r) => ({ ...this.record(model, r), tenantId, id: String(r.id) }));
@@ -599,17 +599,17 @@ export class ExternalTables implements Tables {
 
   /** Keyset pages of rows with their last synced copy (`snapshot`, null when never synced), for `reconcile()`. */
   async pageWithSnapshots(q: Queryable, model: string, after: { tenantId: string; id: string } | null, limit: number): Promise<(PagedRecord & { snapshot: RowObject | null })[]> {
-    const m = this.model(model);
+    const mapped = this.model(model);
     const params: unknown[] = [this.tenantId, model, limit];
     let where = "TRUE";
     if (after) {
-      const parts = m.key.length === 1 ? [after.id] : after.id.split("|");
-      where = `(${m.key.map((k) => this.col(model, k)).join(", ")}) > (${m.key.map((k, i) => `$${params.push(parts[i])}${this.cast(model, k)}`).join(", ")})`;
+      const parts = mapped.key.length === 1 ? [after.id] : after.id.split("|");
+      where = `(${mapped.key.map((k) => this.col(model, k)).join(", ")}) > (${mapped.key.map((k, i) => `$${params.push(parts[i])}${this.cast(model, k)}`).join(", ")})`;
     }
     const result = await q.query(
-      `SELECT ${this.selectList(model)}, ${this.metaList()}, r.data AS _data FROM ${quote(m.table)} t
+      `SELECT ${this.selectList(model)}, ${this.metaList()}, r.data AS _data FROM ${quote(mapped.table)} t
        LEFT JOIN ${META} r ON r.tenant_id = $1 AND r.model = $2 AND ${this.metaJoin(model)}
-       WHERE ${where} ORDER BY ${m.key.map((k) => this.col(model, k)).join(", ")} LIMIT $3`,
+       WHERE ${where} ORDER BY ${mapped.key.map((k) => this.col(model, k)).join(", ")} LIMIT $3`,
       params,
     );
     return result.rows.map((r) => ({
@@ -653,11 +653,11 @@ export class ExternalTables implements Tables {
   }
 
   async cascadeGroups(q: Queryable, tenantId: string, model: string, fk: string, parentIds: readonly string[], groups: readonly string[]) {
-    const m = this.model(model);
-    const fkCast = m.columns[fk]!.sqlType;
+    const mapped = this.model(model);
+    const fkCast = mapped.columns[fk]!.sqlType;
     const result = await q.query(
       `WITH old AS (
-         SELECT r.id, r.groups FROM ${META} r JOIN ${quote(m.table)} t ON ${this.metaJoin(model)}
+         SELECT r.id, r.groups FROM ${META} r JOIN ${quote(mapped.table)} t ON ${this.metaJoin(model)}
          WHERE r.tenant_id = $1 AND r.model = $2 AND ${this.col(model, fk)} = ANY($3::${fkCast}[]) FOR UPDATE OF r
        )
        UPDATE ${META} AS r SET groups = $4::text[], revision = nextval('${this.mapping.revSequence}') FROM old

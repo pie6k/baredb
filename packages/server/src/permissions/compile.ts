@@ -402,46 +402,46 @@ class Compiler {
     const routes: Route[] = [];
     let denySignature: string | null = null;
     for (const atoms of conjuncts) {
-      const c = this.classify(model, atoms, label);
-      if (c.terminal.t === "authenticated" && !c.denies.length && !atoms.some((a) => a.expr.t === "authenticated")) {
+      const classified = this.classify(model, atoms, label);
+      if (classified.terminal.t === "authenticated" && !classified.denies.length && !atoms.some((a) => a.expr.t === "authenticated")) {
         const branch = atoms.length ? describe(atomsToExpr(atoms)) : "true";
         throw new AccessCompileError(
           `${label} has no viewer condition (${branch}), so every signed-in user could read it. Wrap it in and(authenticated, …) if that's intended, or use public to include anonymous sessions`,
         );
       }
-      const signature = JSON.stringify(c.denies.map((d) => d.expr).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
+      const signature = JSON.stringify(classified.denies.map((d) => d.expr).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
       if (denySignature !== null && signature !== denySignature) {
         throw new AccessCompileError(`${label}: a negated membership must apply to the whole rule (every branch), e.g. and(not(…), or(…))`);
       }
       if (denySignature === null) {
         denySignature = signature;
-        for (const deny of c.denies) {
-          const d = this.classify(model, [deny], `deny in ${label}`);
-          if (d.terminal.t !== "members" && d.terminal.t !== "user") throw new AccessCompileError(`${label}: deny must be a membership (${describe(deny.expr)})`);
+        for (const deny of classified.denies) {
+          const denied = this.classify(model, [deny], `deny in ${label}`);
+          if (denied.terminal.t !== "members" && denied.terminal.t !== "user") throw new AccessCompileError(`${label}: deny must be a membership (${describe(deny.expr)})`);
           // Denies are tagged per denied user, reached through the membership rows themselves, so adding or
           // removing such a row re-routes this row (a move-out/move-in) instead of changing anyone's groups.
-          const steps: AnchorStep[] = d.terminal.t === "members" ? [...d.steps, { t: "inv", inverse: d.terminal.inverse, guard: d.terminal.filter }] : d.steps;
-          const userField = d.terminal.t === "members" ? d.terminal.viewerField : d.terminal.field;
-          const denyViewerFilter = d.viewerFilter.length ? and(d.viewerFilter) : null;
+          const steps: AnchorStep[] = denied.terminal.t === "members" ? [...denied.steps, { t: "inv", inverse: denied.terminal.inverse, guard: denied.terminal.filter }] : denied.steps;
+          const userField = denied.terminal.t === "members" ? denied.terminal.viewerField : denied.terminal.field;
+          const denyViewerFilter = denied.viewerFilter.length ? and(denied.viewerFilter) : null;
           const structure = `user${denyViewerFilter ? `[${describe(denyViewerFilter)}]` : ""}`;
           const kind = this.registerKind({ id: structure, anchor: { t: "user" }, viewerFilter: denyViewerFilter }, structure);
-          const route: Route = { kind, guard: d.guard.length ? and(d.guard) : null, steps, userField, deny: true };
+          const route: Route = { kind, guard: denied.guard.length ? and(denied.guard) : null, steps, userField, deny: true };
           routes.push(route);
           this.collectRouteWatches(model, route);
         }
       }
-      const viewerFilter = c.viewerFilter.length ? and(c.viewerFilter) : null;
-      const anchor: GroupAnchor = c.terminal.t === "user" ? { t: "user" } : c.terminal.t === "explicit" ? { t: "explicit", name: c.terminal.name } : c.terminal;
+      const viewerFilter = classified.viewerFilter.length ? and(classified.viewerFilter) : null;
+      const anchor: GroupAnchor = classified.terminal.t === "user" ? { t: "user" } : classified.terminal.t === "explicit" ? { t: "explicit", name: classified.terminal.name } : classified.terminal;
       if (anchor.t === "claim" && viewerFilter) {
         throw new AccessCompileError(`${label}: a claim combines only with conditions on the row (${describe(atomsToExpr(atoms))}); give the session a claim that already includes the viewer condition`);
       }
       const structure = `${anchorDescription(anchor)}${viewerFilter ? `[${describe(viewerFilter)}]` : ""}`;
       // One group per claim, whatever names the branch carries: sessions are granted it by name.
-      const name = anchor.t === "claim" ? structure : c.names.length ? c.names[c.names.length - 1]! : structure;
+      const name = anchor.t === "claim" ? structure : classified.names.length ? classified.names[classified.names.length - 1]! : structure;
       const kind = this.registerKind({ id: name, anchor, viewerFilter }, structure);
       if (anchor.t === "members") this.addMembershipSource(anchor);
-      const userField = c.terminal.t === "user" ? c.terminal.field : c.terminal.t === "explicit" ? c.terminal.field : null;
-      const route: Route = { kind, guard: c.guard.length ? and(c.guard) : null, steps: c.steps, userField };
+      const userField = classified.terminal.t === "user" ? classified.terminal.field : classified.terminal.t === "explicit" ? classified.terminal.field : null;
+      const route: Route = { kind, guard: classified.guard.length ? and(classified.guard) : null, steps: classified.steps, userField };
       routes.push(route);
       this.collectRouteWatches(model, route);
     }
