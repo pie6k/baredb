@@ -1,0 +1,208 @@
+---
+title: "Thinking in clientdb"
+navTitle: "Thinking in clientdb"
+description: "The mental model in seven ideas: a local replica your UI reads and writes instantly, and a server that has the final say."
+---
+
+In most web apps, data lives on the server and the UI borrows it: a component asks for data, waits, shows a spinner, caches the answer and hopes it stays fresh. clientdb changes one thing, and the rest of this page follows from it: **the data your UI needs is already on the device.**
+
+Hold on to that idea and every other page in these docs will feel obvious. The examples use the same small todo app as the [quick start](/docs/quick-start): users, projects, project members and todos with comments.
+
+## 1. The local replica is the UI's source of truth; the server is the authority
+
+<ReplicaPicture />
+
+Each device keeps a **local replica**: a copy of the rows its user is allowed to read, held in memory and saved to disk. Your components only ever talk to that replica. They never wait for the network.
+
+The replica syncs with your server in the background. Your server, and the Postgres behind it, keep the final word: they decide which rows reach the device and whether a change is allowed. So there are two roles, and they never mix:
+
+- **the replica** answers "what should the screen show right now?";
+- **the server** answers "what is true, and who may change it?".
+
+## 2. Reads are synchronous queries over local data
+
+Because the rows are already on the device, reading them is a plain function call. It returns data, not a promise:
+
+```tsx title="src/app/projects/OpenCount.tsx"
+import { useLive } from "@clientdb/react";
+import { db } from "@/sync/db";
+
+export function OpenCount({ projectId }: { projectId: string }) {
+  const openCount = useLive(() => {
+    return db.todo.where({ projectId, done: false }).count;
+  });
+  return <span>{openCount} open</span>;
+}
+```
+
+The same goes for single rows and the signed-in user:
+
+```ts
+import { db } from "@/sync/db";
+
+const todo = db.todo.get(todoId); // the todo, or undefined: never a promise
+const greeting = `Hi, ${db.$viewer?.name}`; // the signed-in user's own row
+```
+
+There is **no loading state for data already on the device**: no `isPending`, no spinner per component. `useLive` (or a `live()` component) re-runs the query whenever the rows it read change, whoever changed them. See [Reading data](/docs/client/queries) and [Reactivity](/docs/client/reactivity).
+
+## 3. Writes apply instantly, then confirm or roll back
+
+A write changes the replica first, so every query that reads it updates on this frame. The change is then sent to the server in the background:
+
+```ts
+import { db } from "@/sync/db";
+
+const todo = db.todo.create({ projectId, authorId: db.$viewerId!, title: "Write release notes" });
+todo.id; // already there: ids are generated on the device
+
+const handle = todo.update({ done: true }); // on screen now
+await handle.confirmed; // the server accepted it
+```
+
+This is an **optimistic mutation**. If the server accepts it, nothing visible happens: the screen already shows the result. If the server refuses it (a permission rule says no, say), the change is rolled back on screen, `confirmed` rejects with the reason, and you can show it with a toast. Meanwhile, changes from other people keep arriving underneath your pending ones, and when two people edit the same field, the last write the server commits wins on every device.
+
+See [Writing data](/docs/client/mutations), [Transactions and undo](/docs/client/transactions) and, for the details, [Conflicts and rejections](/docs/server/conflicts).
+
+## 4. One shared schema, and the server enforces the rules
+
+The schema is one file that both the server and the browser import. It types every query, write and rule:
+
+```ts title="src/sync/schema.ts"
+import { model, schema as createSchema, t } from "@clientdb/schema";
+
+const user = model("user", { name: t.string() }, { load: "eager:critical" });
+const project = model("project", { name: t.string() }, { load: "eager:critical" });
+const member = model(
+  "member",
+  {
+    userId: t.uuid(),
+    projectId: t.uuid(),
+    role: t.enum(["member", "admin"]).default("member"),
+  },
+  { load: "eager:critical" },
+);
+const todo = model("todo", {
+  projectId: t.uuid(),
+  authorId: t.uuid(),
+  title: t.string(),
+  done: t.boolean().default(false),
+  isPrivate: t.boolean().default(false),
+  createdAt: t.timestamp().defaultNow(),
+  updatedAt: t.timestamp().updatedAt(), // set on create and on every update, on the device at once
+});
+const comment = model("comment", { todoId: t.uuid(), authorId: t.uuid(), body: t.string() }, { load: "partial" });
+
+// Every model gets an `id`; relations are named after their foreign keys (todo.projectId → todo.project)
+export const schema = createSchema({ user, project, member, todo, comment }, (relations) => [
+  relations.belongsTo(member, "userId", user, { inverse: "memberships" }),
+  relations.belongsTo(member, "projectId", project, { inverse: "members" }),
+  relations.belongsTo(todo, "projectId", project, { inverse: "todos" }),
+  relations.belongsTo(todo, "authorId", user, { inverse: "todos" }),
+  relations.belongsTo(comment, "todoId", todo, { inverse: "comments", owned: true }),
+  relations.belongsTo(comment, "authorId", user, { inverse: "comments" }),
+]);
+export type Schema = typeof schema;
+```
+
+With Prisma, [`fromPrisma`](/docs/schema/prisma) builds the same schema from your `schema.prisma`.
+
+The browser can run any code it likes, so it is never trusted. The rules live on the server, next to the schema, and they come in two kinds:
+
+```ts title="src/sync/permissions/todo.ts"
+import { $, rules, isAdmin, isMember } from "./base";
+
+export const todoRules = rules("todo", {
+  read: (todo) => {
+    return $.anyOf({
+      shared: [todo.isPrivate.is(false), isMember(todo.project)],
+      author: todo.authorId.is($.viewer.id),
+      admin: isAdmin(todo.project),
+    });
+  },
+  create: {
+    when: (todo) => {
+      return isMember(todo.project);
+    },
+    enforce: { authorId: $.viewer.id },
+  },
+});
+```
+
+- **Read rules decide which rows ever reach a device.** The server filters before it sends, so a private todo never leaves the server for someone who may not see it. There is nothing to hide in the UI, because it isn't there.
+- **Write rules check every change.** `when` says who may make it. `enforce` lists fields that must equal a value: here, a new todo's `authorId` must be the signed-in user. Rules only check, they never change data, which is why the client passes `authorId: db.$viewerId` itself and shows the right author at once.
+- **Some models never leave the server.** Mark them `serverOnly: true` (with Prisma, list them in the `serverOnly` option of `fromPrisma`): rules can still read them, but devices never receive them and the client has no API for them. For single columns, such as a password hash, the `omit` option of `fromPrisma` does the same.
+
+See [Schema](/docs/schema) and [Permissions](/docs/server/permissions).
+
+## 5. Which data lives on the device
+
+"All the data is on the device" means all the rows **this user may read**, and you choose when each model arrives with its `load` option:
+
+| `load` | When the rows arrive | In the todo app |
+|---|---|---|
+| `"eager:critical"` | first; `DatabaseProvider` shows its fallback until they are there | users, projects, members |
+| `"eager"` (default) | right after, in the background | todos |
+| `"lazy"` | the whole model, the first time it is read | none here; think of an audit log that is rarely opened |
+| `"partial"` | per parent, the first time that parent's collection is read | comments, per todo |
+
+Eager models are what make reads instant everywhere. `"lazy"` and `"partial"` are for data too large or too rarely used to download up front. The first read of a missing part starts the fetch, and that is the one place a loading state shows up:
+
+```tsx title="src/app/Comments.tsx"
+import { live } from "@clientdb/react";
+import type { Todo } from "@/sync/db";
+import { Spinner } from "@/components/ui";
+
+export const Comments = live(({ todo }: { todo: Todo }) => {
+  const comments = todo.comments.all; // the first read fetches this todo's comments
+
+  if (todo.comments.isLoading) {
+    return <Spinner />;
+  }
+  return comments.map((comment) => {
+    return <p key={comment.id}>{comment.body}</p>;
+  });
+});
+```
+
+Once a todo's comments have arrived, they stay on the device and stay current like everything else. See [Partial and lazy models](/docs/client/queries#partial-and-lazy-models) and [Load strategies](/docs/schema#load-strategies).
+
+## 6. Undo, history and offline come with the replica
+
+Every write is a small transaction recorded on the device, so the client keeps a history of them, and undo is one call:
+
+```ts
+import { db } from "@/sync/db";
+
+db.$undo(); // sends the inverse change, checked by the server like any other write
+db.$redo();
+db.$canUndo; // reactive, for an enabled/disabled button
+```
+
+Undo leaves alone any field someone else changed since, so it never overwrites a teammate's work. See [Undo and redo](/docs/client/transactions#undo-and-redo).
+
+Offline works for the same reason. Reads come from the replica, which doesn't need the network. Writes apply locally, wait on disk and are sent when the connection is back, each exactly once. With [storage](/docs/storage), the next visit opens from disk, before any request, and fetches only what changed while the app was closed.
+
+## 7. What you stop writing
+
+Most of the data code in a typical app exists to move data between the server and the screen, and to cope with the wait. With a replica on the device, that code has nothing left to do:
+
+| You used to write | With clientdb |
+|---|---|
+| an API route and a `fetch` per read and per write | one route handler, and the rules file |
+| a client cache, with query keys | the replica is the cache |
+| a loading spinner per component | reads return data; one fallback while the app first loads |
+| invalidation and refetching after each write | every query that read a row updates when it changes |
+| optimistic updates, and rolling them back by hand | every write is optimistic and rolls back on its own |
+| permission checks repeated in each route | read and write rules, declared once per model |
+
+What's left is the part that is about your app: the schema, the rules, and components that read and write data as if it were local, because it is. Server-side logic that must run on the server still can, through your own server actions with [`db.$action`](/docs/quick-start#5-install-the-change-triggers) or [server mutators](/docs/client/mutations#server-mutators).
+
+## Where to go next
+
+<Cards>
+  <Card href="/docs/quick-start" title="Quick start">Add clientdb to your Next.js + Prisma app.</Card>
+  <Card href="/docs/server/permissions" title="Permissions">Read and write rules in full.</Card>
+  <Card href="/docs/client/queries" title="Reading data">Queries, relations and partial models.</Card>
+  <Card href="/docs/client/transactions" title="Transactions and undo">Atomic writes, undo and rejections.</Card>
+</Cards>

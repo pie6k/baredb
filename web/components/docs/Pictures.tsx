@@ -1,6 +1,20 @@
 "use client";
 
-import { ArrowDownIcon, ArrowRightIcon, CheckIcon, DatabaseIcon, LaptopIcon, LockIcon, ServerIcon, SmartphoneIcon, XIcon } from "lucide-react";
+import {
+  ArrowDownIcon,
+  ArrowLeftRightIcon,
+  ArrowRightIcon,
+  ArrowUpDownIcon,
+  CheckIcon,
+  DatabaseIcon,
+  HardDriveIcon,
+  LaptopIcon,
+  LayoutListIcon,
+  LockIcon,
+  ServerIcon,
+  SmartphoneIcon,
+  XIcon,
+} from "lucide-react";
 import type { ReactNode } from "react";
 import styled from "styled-components";
 import { theme } from "../../ui/theme";
@@ -8,6 +22,56 @@ import { theme } from "../../ui/theme";
 /** Small diagrams for the "How it works" page, one per idea. */
 export function Picture({ n }: { n: 1 | 2 | 3 | 4 | 5 }) {
   return <Frame data-slot="picture">{pictures()[n]}</Frame>;
+}
+
+/** The mental model on one line: the UI talks to the replica, the replica syncs with the server. */
+export function ReplicaPicture() {
+  return (
+    <Frame data-slot="picture">
+      <Stack>
+        <Device>
+          <DeviceLabel>
+            <LaptopIcon /> This device
+          </DeviceLabel>
+          <Row>
+            <Node data-kind="device">
+              <LayoutListIcon />
+              <strong>Your components</strong>
+              <small>read and write</small>
+            </Node>
+            <LabeledArrow>
+              <ArrowLeftRightIcon />
+              <small>instant</small>
+            </LabeledArrow>
+            <Node data-kind="device">
+              <HardDriveIcon />
+              <strong>The local replica</strong>
+              <small>the rows this user may read</small>
+            </Node>
+          </Row>
+        </Device>
+        <LabeledArrow data-direction="vertical">
+          <ArrowUpDownIcon />
+          <small>sync, in the background</small>
+        </LabeledArrow>
+        <Row>
+          <Node>
+            <ServerIcon />
+            <strong>Your server</strong>
+            <small>checks every write against your rules</small>
+          </Node>
+          <Arrow>
+            <ArrowRightIcon />
+          </Arrow>
+          <Node>
+            <DatabaseIcon />
+            <strong>Postgres</strong>
+            <small>the final word</small>
+          </Node>
+        </Row>
+      </Stack>
+    </Frame>
+  );
 }
 
 const pictures = (): Record<1 | 2 | 3 | 4 | 5, ReactNode> => ({
@@ -177,6 +241,41 @@ const Arrow = styled.span`
   flex-shrink: 0;
   ${theme.color.textSecondary.asColor}
   ${theme.icon.size(theme.size(5))}
+`;
+
+const Stack = styled.div`
+  ${theme.flex.column.alignCenter.gap("inline")}
+  min-width: fit-content;
+`;
+
+const Device = styled.div`
+  ${theme.flex.column.alignCenter.gap("inline")}
+  padding: ${theme.size(3)};
+  border: 1px dashed ${theme.color.brand.alpha(50)};
+  border-radius: ${theme.radius.xl};
+`;
+
+const DeviceLabel = styled.span`
+  ${theme.flex.alignCenter.gap("tight")}
+  ${theme.type.caption.secondary}
+  ${theme.icon.size(theme.size(3.5))}
+  ${theme.icon.color(theme.color.brand)}
+`;
+
+const LabeledArrow = styled.span`
+  ${theme.flex.column.alignCenter.gap("tight")}
+  flex-shrink: 0;
+  max-width: ${theme.size(24)};
+  text-align: center;
+  ${theme.color.textSecondary.asColor}
+  ${theme.icon.size(theme.size(5))}
+  small {
+    ${theme.type.caption.secondary}
+  }
+  &[data-direction="vertical"] {
+    flex-direction: row;
+    max-width: none;
+  }
 `;
 
 const Result = styled.div`

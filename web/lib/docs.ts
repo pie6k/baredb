@@ -6,7 +6,7 @@ import { SITE_URL } from "../components/site";
 
 /** The docs, in reading order. A slug is the path under `/docs`; `""` is the introduction. */
 const NAV: readonly { title: string; slugs: readonly string[] }[] = [
-  { title: "Get started", slugs: ["", "how-it-works", "quick-start", "installation"] },
+  { title: "Get started", slugs: ["", "how-it-works", "quick-start", "thinking-in-clientdb", "installation"] },
   {
     title: "Guides",
     slugs: [
