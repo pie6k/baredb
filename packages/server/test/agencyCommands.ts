@@ -30,14 +30,14 @@ export const commands: Record<string, Command> = {
     if (!m) return null;
     const role = choose(["owner", "admin", "staff", "guest"] as const, pick)!;
     const orgId = role === "guest" ? (choose(data.all("clientOrg"), pick)?.id ?? null) : null;
-    await engine.systemWrite([{ op: "update", model: "member", id: m.id as string, data: { role, orgId } }], { tenant });
+    await engine.systemWrite([{ type: "update", model: "member", id: m.id as string, data: { role, orgId } }], { tenant });
     return `member ${m.name} → ${role}`;
   },
   memberStatus: async ({ engine, data, pick }) => {
     const m = choose(data.all("member"), pick);
     if (!m) return null;
     const status = m.status === "active" ? "suspended" : "active";
-    await engine.systemWrite([{ op: "update", model: "member", id: m.id as string, data: { status } }], { tenant });
+    await engine.systemWrite([{ type: "update", model: "member", id: m.id as string, data: { status } }], { tenant });
     return `member ${m.name} ${status}`;
   },
   addMembership: async ({ engine, data, pick }) => {
@@ -46,38 +46,38 @@ export const commands: Record<string, Command> = {
     if (!m || !t || data.all("teamMembership").some((x) => x.memberId === m.id && x.teamId === t.id)) return null;
     const role = choose(["lead", "member"] as const, pick)!;
     const id = generateId();
-    await engine.systemWrite([{ op: "create", model: "teamMembership", id, data: { id, memberId: m.id, teamId: t.id, role } }], { tenant });
+    await engine.systemWrite([{ type: "create", model: "teamMembership", id, data: { id, memberId: m.id, teamId: t.id, role } }], { tenant });
     return `${m.name} joins ${t.name} as ${role}`;
   },
   removeMembership: async ({ engine, data, pick }) => {
     const tm = choose(data.all("teamMembership"), pick);
     if (!tm) return null;
-    await engine.systemWrite([{ op: "delete", model: "teamMembership", id: tm.id as string }], { tenant });
+    await engine.systemWrite([{ type: "delete", model: "teamMembership", id: tm.id as string }], { tenant });
     return `membership ${tm.id} removed`;
   },
   membershipRole: async ({ engine, data, pick }) => {
     const tm = choose(data.all("teamMembership"), pick);
     if (!tm) return null;
-    await engine.systemWrite([{ op: "update", model: "teamMembership", id: tm.id as string, data: { role: tm.role === "lead" ? "member" : "lead" } }], { tenant });
+    await engine.systemWrite([{ type: "update", model: "teamMembership", id: tm.id as string, data: { role: tm.role === "lead" ? "member" : "lead" } }], { tenant });
     return `membership ${tm.id} role flip`;
   },
   teamVisibility: async ({ engine, data, pick }) => {
     const t = choose(data.all("team"), pick);
     if (!t) return null;
-    await engine.systemWrite([{ op: "update", model: "team", id: t.id as string, data: { visibility: t.visibility === "open" ? "private" : "open" } }], { tenant });
+    await engine.systemWrite([{ type: "update", model: "team", id: t.id as string, data: { visibility: t.visibility === "open" ? "private" : "open" } }], { tenant });
     return `team ${t.name} visibility flip`;
   },
   moveProject: async ({ engine, data, pick }) => {
     const p = choose(data.all("project"), pick);
     const t = choose(data.all("team"), pick);
     if (!p || !t) return null;
-    await engine.systemWrite([{ op: "update", model: "project", id: p.id as string, data: { teamId: t.id } }], { tenant });
+    await engine.systemWrite([{ type: "update", model: "project", id: p.id as string, data: { teamId: t.id } }], { tenant });
     return `project ${p.name} → team ${t.name}`;
   },
   publicLink: async ({ engine, data, pick }) => {
     const p = choose(data.all("project"), pick);
     if (!p) return null;
-    await engine.systemWrite([{ op: "update", model: "project", id: p.id as string, data: { publicLink: !p.publicLink } }], { tenant });
+    await engine.systemWrite([{ type: "update", model: "project", id: p.id as string, data: { publicLink: !p.publicLink } }], { tenant });
     return `project ${p.name} publicLink flip`;
   },
   share: async ({ engine, data, pick }) => {
@@ -85,10 +85,10 @@ export const commands: Record<string, Command> = {
     const o = choose(data.all("clientOrg"), pick);
     if (!p || !o) return null;
     const existing = data.all("projectShare").find((s) => s.projectId === p.id && s.orgId === o.id);
-    if (existing) await engine.systemWrite([{ op: "delete", model: "projectShare", id: existing.id as string }], { tenant });
+    if (existing) await engine.systemWrite([{ type: "delete", model: "projectShare", id: existing.id as string }], { tenant });
     else {
       const id = generateId();
-      await engine.systemWrite([{ op: "create", model: "projectShare", id, data: { id, projectId: p.id, orgId: o.id } }], { tenant });
+      await engine.systemWrite([{ type: "create", model: "projectShare", id, data: { id, projectId: p.id, orgId: o.id } }], { tenant });
     }
     return `share ${p.name}/${o.name} toggled`;
   },
@@ -96,21 +96,21 @@ export const commands: Record<string, Command> = {
     const task = choose(data.all("task"), pick);
     if (!task) return null;
     const sensitivity = choose(["normal", "restricted", "confidential"] as const, pick)!;
-    await engine.systemWrite([{ op: "update", model: "task", id: task.id as string, data: { sensitivity, clientVisible: pick(2) === 0 } }], { tenant });
+    await engine.systemWrite([{ type: "update", model: "task", id: task.id as string, data: { sensitivity, clientVisible: pick(2) === 0 } }], { tenant });
     return `task ${task.title} → ${sensitivity}`;
   },
   taskAssignee: async ({ engine, data, pick }) => {
     const task = choose(data.all("task"), pick);
     if (!task) return null;
     const assignee = pick(3) === 0 ? null : (choose(data.all("member"), pick)?.id ?? null);
-    await engine.systemWrite([{ op: "update", model: "task", id: task.id as string, data: { assigneeId: assignee } }], { tenant });
+    await engine.systemWrite([{ type: "update", model: "task", id: task.id as string, data: { assigneeId: assignee } }], { tenant });
     return `task ${task.title} assignee change`;
   },
   moveTask: async ({ engine, data, pick }) => {
     const task = choose(data.all("task"), pick);
     const p = choose(data.all("project"), pick);
     if (!task || !p) return null;
-    await engine.systemWrite([{ op: "update", model: "task", id: task.id as string, data: { projectId: p.id } }], { tenant });
+    await engine.systemWrite([{ type: "update", model: "task", id: task.id as string, data: { projectId: p.id } }], { tenant });
     return `task ${task.title} → project ${p.name}`;
   },
   watcher: async ({ engine, data, pick }) => {
@@ -118,17 +118,17 @@ export const commands: Record<string, Command> = {
     const m = choose(data.all("member"), pick);
     if (!task || !m) return null;
     const existing = data.all("taskWatcher").find((w) => w.taskId === task.id && w.memberId === m.id);
-    if (existing) await engine.systemWrite([{ op: "delete", model: "taskWatcher", id: existing.id as string }], { tenant });
+    if (existing) await engine.systemWrite([{ type: "delete", model: "taskWatcher", id: existing.id as string }], { tenant });
     else {
       const id = generateId();
-      await engine.systemWrite([{ op: "create", model: "taskWatcher", id, data: { id, taskId: task.id, memberId: m.id } }], { tenant });
+      await engine.systemWrite([{ type: "create", model: "taskWatcher", id, data: { id, taskId: task.id, memberId: m.id } }], { tenant });
     }
     return `watcher ${m.name}/${task.title} toggled`;
   },
   commentInternal: async ({ engine, data, pick }) => {
     const c = choose(data.all("comment"), pick);
     if (!c) return null;
-    await engine.systemWrite([{ op: "update", model: "comment", id: c.id as string, data: { internal: !c.internal } }], { tenant });
+    await engine.systemWrite([{ type: "update", model: "comment", id: c.id as string, data: { internal: !c.internal } }], { tenant });
     return `comment ${c.id} internal flip`;
   },
   addComment: async ({ engine, data, pick }) => {
@@ -136,13 +136,13 @@ export const commands: Record<string, Command> = {
     const m = choose(data.all("member"), pick);
     if (!task || !m) return null;
     const id = generateId();
-    await engine.systemWrite([{ op: "create", model: "comment", id, data: { id, taskId: task.id, authorId: m.id, body: "new", internal: pick(2) === 0 } }], { tenant });
+    await engine.systemWrite([{ type: "create", model: "comment", id, data: { id, taskId: task.id, authorId: m.id, body: "new", internal: pick(2) === 0 } }], { tenant });
     return `comment on ${task.title}`;
   },
   deleteTask: async ({ engine, data, pick }) => {
     const task = choose(data.all("task"), pick);
     if (!task) return null;
-    await engine.systemWrite([{ op: "delete", model: "task", id: task.id as string }], { tenant });
+    await engine.systemWrite([{ type: "delete", model: "task", id: task.id as string }], { tenant });
     return `task ${task.title} deleted`;
   },
 };

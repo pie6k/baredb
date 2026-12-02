@@ -53,7 +53,7 @@ extension BareDB {
 
   /// Waits until every local write committed so far is confirmed or rejected by the server.
   public func settled() async {
-    for tx in replica.outbox() { try? await waitForSettlement(tx.clientTxId) }
+    for tx in replica.outbox() { try? await waitForSettlement(tx.clientTransactionId) }
   }
 }
 
@@ -247,7 +247,7 @@ final class SyncClient {
     var hello = self.hello
     hello.since = db.replica.syncId ?? "0"
     var actions: [SyncAction] = []
-    for try await message in try await transport.pull(PullRequest(hello: hello, txs: outbox, pending: outbox.map(\.clientTxId))) {
+    for try await message in try await transport.pull(PullRequest(hello: hello, transactions: outbox, pending: outbox.map(\.clientTransactionId))) {
       switch message {
       case .meta(let version, _, _, let schemaHash, let viewer):
         if version != protocolVersion { throw SyncError.server(code: "ProtocolMismatch", message: "server speaks protocol \(version)") }
@@ -291,10 +291,10 @@ final class SyncClient {
 
   private func sendOutbox() async {
     guard let db, let live else { return }
-    let txs = db.replica.outbox().filter { !sentTxIds.contains($0.clientTxId) }
-    guard !txs.isEmpty else { return }
-    for tx in txs { sentTxIds.insert(tx.clientTxId) }
-    do { try await live.send(.txs(txs)) } catch { for tx in txs { sentTxIds.remove(tx.clientTxId) } }
+    let transactions = db.replica.outbox().filter { !sentTxIds.contains($0.clientTransactionId) }
+    guard !transactions.isEmpty else { return }
+    for tx in transactions { sentTxIds.insert(tx.clientTransactionId) }
+    do { try await live.send(.transactions(transactions)) } catch { for tx in transactions { sentTxIds.remove(tx.clientTransactionId) } }
   }
 
   // MARK: Live

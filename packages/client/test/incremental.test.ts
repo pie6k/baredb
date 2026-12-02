@@ -4,7 +4,7 @@ import { generateId } from "@baredb/schema";
 import { ids, setup } from "./helpers";
 import { toRowObject } from "@baredb/core";
 
-type Op =
+type Operation =
   | { t: "create"; team: number; hidden: boolean; updatedAt: number }
   | { t: "update"; pick: number; field: "hidden" | "updatedAt" | "teamId" | "title"; value: number }
   | { t: "delete"; pick: number }
@@ -12,7 +12,7 @@ type Op =
   | { t: "comment"; pick: number }
   | { t: "server"; pick: number; updatedAt: number };
 
-const op: fc.Arbitrary<Op> = fc.oneof(
+const op: fc.Arbitrary<Operation> = fc.oneof(
   fc.record({ t: fc.constant("create" as const), team: fc.nat({ max: 1 }), hidden: fc.boolean(), updatedAt: fc.nat({ max: 20 }) }),
   fc.record({ t: fc.constant("update" as const), pick: fc.nat(), field: fc.constantFrom("hidden" as const, "updatedAt" as const, "teamId" as const, "title" as const), value: fc.nat({ max: 20 }) }),
   fc.record({ t: fc.constant("delete" as const), pick: fc.nat() }),
@@ -24,7 +24,7 @@ const op: fc.Arbitrary<Op> = fc.oneof(
 describe("incremental collections", () => {
   it("observed collections always equal a brute-force evaluation", async () => {
     await fc.assert(
-      fc.asyncProperty(fc.array(op, { minLength: 1, maxLength: 40 }), async (ops) => {
+      fc.asyncProperty(fc.array(op, { minLength: 1, maxLength: 40 }), async (operations) => {
         const { db, server } = setup({ issueCount: 4 });
         const teamIds = [ids.teamA, ids.teamB];
         const collections = {
@@ -66,7 +66,7 @@ describe("incremental collections", () => {
         };
         const byId = (list: string[]) => [...list].sort();
 
-        for (const step of ops) {
+        for (const step of operations) {
           const issues = db.issue.includeArchived().all;
           const target = issues.length ? issues[(step as { pick?: number }).pick! % issues.length] : undefined;
           switch (step.t) {
@@ -100,7 +100,7 @@ describe("incremental collections", () => {
               }
               break;
             case "server":
-              if (target && !target.isDeleted) server.serverWrite({ op: "update", model: "issue", id: target.id, data: { updatedAt: step.updatedAt } });
+              if (target && !target.isDeleted) server.serverWrite({ type: "update", model: "issue", id: target.id, data: { updatedAt: step.updatedAt } });
               break;
           }
           await new Promise((r) => setTimeout(r, 0));

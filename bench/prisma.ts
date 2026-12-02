@@ -95,20 +95,20 @@ async function main() {
     const link = generateId();
     const now = Date.now();
     await engine.systemWrite([
-      { op: "create", model: "user", id: alice, data: { id: alice, name: "alice", email: "a@x", emailVerified: false, createdAt: now, updatedAt: now } },
-      { op: "create", model: "team", id: team, data: { id: team, slug: "acme", name: "Acme" } },
-      { op: "create", model: "teamMember", id: generateId(), data: { teamId: team, userId: alice, role: "OWNER" } },
-      { op: "create", model: "uploadLink", id: link, data: { id: link, teamId: team, slug: "inbox", title: "Inbox" } },
+      { type: "create", model: "user", id: alice, data: { id: alice, name: "alice", email: "a@x", emailVerified: false, createdAt: now, updatedAt: now } },
+      { type: "create", model: "team", id: team, data: { id: team, slug: "acme", name: "Acme" } },
+      { type: "create", model: "teamMember", id: generateId(), data: { teamId: team, userId: alice, role: "OWNER" } },
+      { type: "create", model: "uploadLink", id: link, data: { id: link, teamId: team, slug: "inbox", title: "Inbox" } },
     ], { tenant: "default" });
     const s0 = performance.now();
     for (let i = 0; i < UPLOADS; i += 500) {
-      const ops = [];
+      const operations = [];
       for (let j = i; j < Math.min(UPLOADS, i + 500); j++) {
         const upload = generateId();
-        ops.push({ op: "create" as const, model: "upload", id: upload, data: { id: upload, teamId: team, linkId: link, status: "COMPLETE", totalBytes: 2 ** 33 } });
-        ops.push({ op: "create" as const, model: "uploadFile", id: generateId(), data: { uploadId: upload, teamId: team, objectKey: `k/${j}`, filename: "f", mimeType: "x", sizeBytes: 2 ** 33 } });
+        operations.push({ type: "create" as const, model: "upload", id: upload, data: { id: upload, teamId: team, linkId: link, status: "COMPLETE", totalBytes: 2 ** 33 } });
+        operations.push({ type: "create" as const, model: "uploadFile", id: generateId(), data: { uploadId: upload, teamId: team, objectKey: `k/${j}`, filename: "f", mimeType: "x", sizeBytes: 2 ** 33 } });
       }
-      await engine.systemWrite(ops, { tenant: "default" });
+      await engine.systemWrite(operations, { tenant: "default" });
     }
     await engine.idle();
     results["native.seedViaEngineMs"] = +(performance.now() - s0).toFixed(0);

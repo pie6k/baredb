@@ -5,9 +5,9 @@ import Observation
 import Testing
 
 /// Deterministic ids and clock.
-func testEnv() -> Env {
+func testEnvironment() -> ClientEnvironment {
   let counter = Counter()
-  return Env(now: { 1_000_000 }, newId: { "id-\(counter.next())" })
+  return ClientEnvironment(now: { 1_000_000 }, newId: { "id-\(counter.next())" })
 }
 
 final class Counter: @unchecked Sendable {
@@ -23,7 +23,7 @@ final class Counter: @unchecked Sendable {
 
 @MainActor
 func seeded() throws -> (BareDB, Team, User) {
-  let db = BareDB(schema: .generated, clientId: "c1", env: testEnv())
+  let db = BareDB(schema: .generated, clientId: "c1", environment: testEnvironment())
   let team = try db.teams.create(.init(name: "Core"))
   let alice = try db.users.create(.init(name: "Alice"))
   return (db, team, alice)
@@ -144,7 +144,7 @@ struct ClientTests {
     try issue.edit { $0.title = "Saved" }
     try issue.save()
     #expect(!issue.isDirty)
-    #expect(db.replica.outbox().last?.ops == [.update(model: "issue", id: issue.id, data: ["title": "Saved"])])
+    #expect(db.replica.outbox().last?.operations == [.update(model: "issue", id: issue.id, data: ["title": "Saved"])])
 
     let before = db.pendingCount
     try db.transaction { tx in
@@ -180,7 +180,7 @@ struct ClientTests {
 @Suite("Sync driver")
 struct SyncTests {
   func open(_ server: FakeServer, storage: any ClientStorage = MemoryStorage()) async throws -> BareDB {
-    try await BareDB.open(schema: .generated, storage: storage, sync: SyncOptions(transport: server, pollInterval: nil, pushDelay: .zero), env: testEnv())
+    try await BareDB.open(schema: .generated, storage: storage, sync: SyncOptions(transport: server, pollInterval: nil, pushDelay: .zero), environment: testEnvironment())
   }
 
   func eventually(_ condition: @MainActor () -> Bool) async {
@@ -285,7 +285,7 @@ struct SyncTests {
   @Test func realtimeConnection() async throws {
     let server = FakeServer(schema: .generated)
     await server.seed("team", ["id": "t1", "name": "Core"])
-    let db = try await BareDB.open(schema: .generated, sync: SyncOptions(transport: server, realtime: true, pollInterval: nil), env: testEnv())
+    let db = try await BareDB.open(schema: .generated, sync: SyncOptions(transport: server, realtime: true, pollInterval: nil), environment: testEnvironment())
     await eventually { db.isLive }
     #expect(db.isLive)
     #expect(db.syncStatus == .online)
@@ -311,7 +311,7 @@ struct SyncTests {
   @Test func realtimeFallsBackToPolling() async throws {
     let server = FakeServer(schema: .generated)
     await server.setLiveEnabled(false)
-    let db = try await BareDB.open(schema: .generated, sync: SyncOptions(transport: server, realtime: true, pollInterval: nil), env: testEnv())
+    let db = try await BareDB.open(schema: .generated, sync: SyncOptions(transport: server, realtime: true, pollInterval: nil), environment: testEnvironment())
     await eventually { db.syncStatus == .online }
     #expect(db.syncStatus == .online)
     #expect(!db.isLive)

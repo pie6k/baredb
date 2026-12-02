@@ -389,18 +389,18 @@ function createDriver(host: DriverHost): Driver {
   async function pendingTxs(): Promise<WireTransaction[]> {
     const own = view.unconfirmed();
     if (!storage || !multiTab) return own;
-    const ids = new Set(own.map((tx) => tx.clientTxId));
-    return [...own, ...(await storage.outbox()).filter((tx) => !ids.has(tx.clientTxId))];
+    const ids = new Set(own.map((tx) => tx.clientTransactionId));
+    return [...own, ...(await storage.outbox()).filter((tx) => !ids.has(tx.clientTransactionId))];
   }
 
   /** Keeps the durable outbox in step with this tab's unconfirmed transactions. */
   async function journal() {
     if (!storage) return;
     const current = view.unconfirmed();
-    const ids = new Set(current.map((tx) => tx.clientTxId));
-    const added = current.filter((tx) => !journaled.has(tx.clientTxId));
+    const ids = new Set(current.map((tx) => tx.clientTransactionId));
+    const added = current.filter((tx) => !journaled.has(tx.clientTransactionId));
     const removed = [...journaled].filter((id) => !ids.has(id));
-    for (const tx of added) journaled.add(tx.clientTxId);
+    for (const tx of added) journaled.add(tx.clientTransactionId);
     for (const id of removed) journaled.delete(id);
     await storage.outboxPut(added);
     await storage.outboxDelete(removed);
@@ -423,16 +423,16 @@ function createDriver(host: DriverHost): Driver {
     if (closed || role !== "leader") return;
     if (!realtime) return schedulePush();
     if (socket?.readyState !== 1) return;
-    const txs = (await pendingTxs()).filter((tx) => !sentOnSocket.has(tx.clientTxId));
-    if (!txs.length) return;
-    for (const tx of txs) sentOnSocket.add(tx.clientTxId);
-    socket.send(JSON.stringify({ t: "txs", txs }));
+    const transactions = (await pendingTxs()).filter((tx) => !sentOnSocket.has(tx.clientTransactionId));
+    if (!transactions.length) return;
+    for (const tx of transactions) sentOnSocket.add(tx.clientTransactionId);
+    socket.send(JSON.stringify({ t: "transactions", transactions }));
   }
 
   function onServerPacket(packet: SyncPacket) {
     view.receive(packet);
     channel?.postMessage({ t: "packet", packet } satisfies TabMessage);
-    const settled = [...(packet.confirmed ?? []), ...(packet.rejected ?? []).map((r) => r.clientTxId)];
+    const settled = [...(packet.confirmed ?? []), ...(packet.rejected ?? []).map((r) => r.clientTransactionId)];
     if (settled.length && storage) void storage.outboxDelete(settled).catch(report);
     void journal().catch(report);
   }
@@ -469,16 +469,16 @@ function createDriver(host: DriverHost): Driver {
 
   async function pullOnce() {
     if (view.replica.syncId === null) return bootstrap();
-    const txs = await pendingTxs();
+    const transactions = await pendingTxs();
     const own = view.clientId;
     try {
       for await (const message of await http.pull({
         clientId: own,
         since: view.replica.syncId,
         knownGroups: [...view.replica.groups],
-        clientIds: [...new Set(txs.map((tx) => tx.clientId).filter((id) => id !== own))],
-        pending: txs.map((tx) => tx.clientTxId),
-        txs,
+        clientIds: [...new Set(transactions.map((tx) => tx.clientId).filter((id) => id !== own))],
+        pending: transactions.map((tx) => tx.clientTransactionId),
+        transactions,
       })) {
         if (message.t === "meta") await verifiedViewer(message.viewer, true);
         else if (message.t === "actions") onServerPacket({ syncId: null, actions: message.actions });
@@ -560,13 +560,13 @@ function createDriver(host: DriverHost): Driver {
     ws.onopen = () => {
       attempt = 0;
       sentOnSocket.clear();
-      void pendingTxs().then((txs) => {
+      void pendingTxs().then((transactions) => {
         if (socket !== ws) return;
         const own = view.clientId;
-        ws.send(JSON.stringify({ t: "hello", protocol: PROTOCOL_VERSION, clientId: own, since: view.replica.syncId, knownGroups: [...view.replica.groups], clientIds: [...new Set(txs.map((tx) => tx.clientId).filter((id) => id !== own))] }));
-        if (txs.length) {
-          for (const tx of txs) sentOnSocket.add(tx.clientTxId);
-          ws.send(JSON.stringify({ t: "txs", txs }));
+        ws.send(JSON.stringify({ t: "hello", protocol: PROTOCOL_VERSION, clientId: own, since: view.replica.syncId, knownGroups: [...view.replica.groups], clientIds: [...new Set(transactions.map((tx) => tx.clientId).filter((id) => id !== own))] }));
+        if (transactions.length) {
+          for (const tx of transactions) sentOnSocket.add(tx.clientTransactionId);
+          ws.send(JSON.stringify({ t: "transactions", transactions }));
         }
         setStatus("online");
         all.resolve();
@@ -608,7 +608,7 @@ function createDriver(host: DriverHost): Driver {
       storedViewer = state.viewer;
       if (state.viewer !== undefined) view.setViewer(state.viewer);
       view.restore({ rows: state.rows, groups: state.groups, syncId: state.syncId, outbox: state.outbox });
-      for (const tx of state.outbox) journaled.add(tx.clientTxId);
+      for (const tx of state.outbox) journaled.add(tx.clientTransactionId);
       critical.resolve();
       if (state.staleModels.length) await bootstrap(state.staleModels).catch(report);
       all.resolve();

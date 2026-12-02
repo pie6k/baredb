@@ -13,19 +13,19 @@ afterEach(async () => {
 
 async function seedIssues(engine: SyncEngine, tenant: string, issues = 3) {
   const ids = { alice: generateId(), bob: generateId(), team: generateId(), issues: [] as string[] };
-  const ops = [
-    { op: "create" as const, model: "user", id: ids.alice, data: { id: ids.alice, name: "Alice" } },
-    { op: "create" as const, model: "user", id: ids.bob, data: { id: ids.bob, name: "Bob" } },
-    { op: "create" as const, model: "team", id: ids.team, data: { id: ids.team, name: "T" } },
-    { op: "create" as const, model: "teamMember", id: generateId(), data: { id: generateId(), userId: ids.alice, teamId: ids.team, role: "admin" } },
-    { op: "create" as const, model: "teamMember", id: generateId(), data: { id: generateId(), userId: ids.bob, teamId: ids.team, role: "member" } },
+  const operations = [
+    { type: "create" as const, model: "user", id: ids.alice, data: { id: ids.alice, name: "Alice" } },
+    { type: "create" as const, model: "user", id: ids.bob, data: { id: ids.bob, name: "Bob" } },
+    { type: "create" as const, model: "team", id: ids.team, data: { id: ids.team, name: "T" } },
+    { type: "create" as const, model: "teamMember", id: generateId(), data: { id: generateId(), userId: ids.alice, teamId: ids.team, role: "admin" } },
+    { type: "create" as const, model: "teamMember", id: generateId(), data: { id: generateId(), userId: ids.bob, teamId: ids.team, role: "member" } },
   ];
   for (let i = 0; i < issues; i++) {
     const id = generateId();
     ids.issues.push(id);
-    ops.push({ op: "create" as const, model: "issue", id, data: { id, teamId: ids.team, title: `Issue ${i}`, hidden: false, assigneeId: null, updatedAt: i, archivedAt: null, archivedBy: null } } as never);
+    operations.push({ type: "create" as const, model: "issue", id, data: { id, teamId: ids.team, title: `Issue ${i}`, hidden: false, assigneeId: null, updatedAt: i, archivedAt: null, archivedBy: null } } as never);
   }
-  await engine.systemWrite(ops, { tenant });
+  await engine.systemWrite(operations, { tenant });
   await engine.idle();
   return ids;
 }
@@ -75,7 +75,7 @@ describePg("migrations", () => {
     // Above the threshold: one invalidation; the client re-fetches and reconciles (deleted rows vanish).
     for (let i = 0; i < 4; i++) {
       const id = generateId();
-      await env.pool.query(`INSERT INTO m_issue (tenant_id, id, "teamId", title, hidden, "assigneeId", "updatedAt", "archivedAt", "archivedBy", _rev, _groups) VALUES ($1, $2, $3, $4, false, NULL, 0, NULL, NULL, 0, '{}')`, [tenant, id, ids.team, `Bulk ${i}`]);
+      await env.pool.query(`INSERT INTO m_issue (tenant_id, id, "teamId", title, hidden, "assigneeId", "updatedAt", "archivedAt", "archivedBy", _revision, _groups) VALUES ($1, $2, $3, $4, false, NULL, 0, NULL, NULL, 0, '{}')`, [tenant, id, ids.team, `Bulk ${i}`]);
     }
     await env.pool.query(`DELETE FROM m_issue WHERE tenant_id = $1 AND id = $2`, [tenant, ids.issues[0]]);
     expect(await env.engine.resync("issue", { tenant })).toMatchObject({ mode: "invalidate" });
@@ -110,12 +110,12 @@ describePg("migrations", () => {
     const project = generateId();
     const restricted = generateId();
     await env.engine.systemWrite([
-      ...Object.entries(m).map(([name, id]) => ({ op: "create" as const, model: "member", id, data: { id, name, role: name === "admin" ? "admin" : "staff", status: "active", orgId: null } })),
-      { op: "create" as const, model: "team", id: team, data: { id: team, name: "Eng", visibility: "private" } },
-      { op: "create" as const, model: "teamMembership", id: generateId(), data: { id: generateId(), teamId: team, memberId: m.lead, role: "lead" } },
-      { op: "create" as const, model: "teamMembership", id: generateId(), data: { id: generateId(), teamId: team, memberId: m.member, role: "member" } },
-      { op: "create" as const, model: "project", id: project, data: { id: project, teamId: team, name: "P", publicLink: false, archivedAt: null, archivedBy: null } },
-      { op: "create" as const, model: "task", id: restricted, data: { id: restricted, projectId: project, title: "Restricted", sensitivity: "restricted", clientVisible: false, assigneeId: null, updatedAt: 0, archivedAt: null, archivedBy: null } },
+      ...Object.entries(m).map(([name, id]) => ({ type: "create" as const, model: "member", id, data: { id, name, role: name === "admin" ? "admin" : "staff", status: "active", orgId: null } })),
+      { type: "create" as const, model: "team", id: team, data: { id: team, name: "Eng", visibility: "private" } },
+      { type: "create" as const, model: "teamMembership", id: generateId(), data: { id: generateId(), teamId: team, memberId: m.lead, role: "lead" } },
+      { type: "create" as const, model: "teamMembership", id: generateId(), data: { id: generateId(), teamId: team, memberId: m.member, role: "member" } },
+      { type: "create" as const, model: "project", id: project, data: { id: project, teamId: team, name: "P", publicLink: false, archivedAt: null, archivedBy: null } },
+      { type: "create" as const, model: "task", id: restricted, data: { id: restricted, projectId: project, title: "Restricted", sensitivity: "restricted", clientVisible: false, assigneeId: null, updatedAt: 0, archivedAt: null, archivedBy: null } },
     ], { tenant });
     await env.engine.idle();
     const clients = await Promise.all(Object.values(m).map((viewerId) => connectClient(env.engine, { schema: agencySchema, tenant: tenant, viewer: viewerId })));

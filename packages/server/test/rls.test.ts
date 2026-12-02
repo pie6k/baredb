@@ -15,12 +15,12 @@ async function seedTenant(engine: ReturnType<typeof createEngine>, tenant: strin
   const user = generateId();
   const team = generateId();
   await engine.systemWrite([
-    { op: "create", model: "user", id: user, data: { id: user, name: `${tenant} user` } },
-    { op: "create", model: "team", id: team, data: { id: team, name: `${tenant} team` } },
-    { op: "create", model: "teamMember", id: generateId(), data: { id: generateId(), userId: user, teamId: team, role: "admin" } },
+    { type: "create", model: "user", id: user, data: { id: user, name: `${tenant} user` } },
+    { type: "create", model: "team", id: team, data: { id: team, name: `${tenant} team` } },
+    { type: "create", model: "teamMember", id: generateId(), data: { id: generateId(), userId: user, teamId: team, role: "admin" } },
     ...[1, 2].map((i) => {
       const id = generateId();
-      return { op: "create" as const, model: "issue", id, data: { id, teamId: team, title: `${tenant} issue ${i}`, hidden: false, assigneeId: null, updatedAt: i, archivedAt: null, archivedBy: null } };
+      return { type: "create" as const, model: "issue", id, data: { id, teamId: team, title: `${tenant} issue ${i}`, hidden: false, assigneeId: null, updatedAt: i, archivedAt: null, archivedBy: null } };
     }),
   ], { tenant });
   return { user, team };
@@ -58,7 +58,7 @@ describePg("row-level security tenant guard", () => {
       await client.query(`SELECT set_config('baredb.tenant', 'tenant-a', true)`);
       expect((await client.query(`SELECT title FROM m_issue ORDER BY title`)).rows.map((r) => r.title)).toEqual(["tenant-a issue 1", "tenant-a issue 2"]);
       await expect(
-        client.query(`INSERT INTO m_team (tenant_id, id, name, _rev, _groups) VALUES ('tenant-b', $1, 'smuggled', 0, '{}')`, [generateId()]),
+        client.query(`INSERT INTO m_team (tenant_id, id, name, _revision, _groups) VALUES ('tenant-b', $1, 'smuggled', 0, '{}')`, [generateId()]),
       ).rejects.toThrow(/row-level security/);
       await client.query("ROLLBACK");
       await client.query("BEGIN");

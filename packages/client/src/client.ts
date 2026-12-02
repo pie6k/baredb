@@ -3,8 +3,8 @@ import {
   Replica,
   toRowObject,
   type ChangeSet,
-  type Env,
-  type Op,
+  type ClientEnvironment,
+  type Operation,
   type PersistDelta,
   type PersistRow,
   type RowData,
@@ -44,10 +44,10 @@ export interface ClientOptions<S extends AnySchema, M extends ModelsOption<S>> {
    */
   readonly loader?: (loads: readonly CoverageLoad[]) => Promise<void>;
   /** Clock and id source (tests). */
-  readonly env?: Env;
+  readonly environment?: ClientEnvironment;
 }
 
-const defaultEnv: Env = { now: () => Date.now(), newId: () => generateId() };
+const defaultEnvironment: ClientEnvironment = { now: () => Date.now(), newId: () => generateId() };
 
 class Handle implements TransactionHandle {
   status: TransactionHandle["status"] = "pending";
@@ -118,7 +118,7 @@ export class ClientView implements EntityHost, QueryHost {
   /** The viewer the server verified (`undefined` until the server has answered; `null` = anonymous). */
   private sessionViewer: SessionViewer | undefined = undefined;
   private viewerAtom: ReactiveAtom | undefined;
-  private readonly env: Env;
+  private readonly environment: ClientEnvironment;
   private readonly classes: Record<string, new () => object> = {};
   private readonly membership = new Map<string, ReactiveAtom>();
   private readonly queries = new Map<string, ModelQueries>();
@@ -144,8 +144,8 @@ export class ClientView implements EntityHost, QueryHost {
     private readonly options: ClientOptions<AnySchema, ModelsOption<AnySchema>>,
   ) {
     this.reactivity = options.reactivity ?? signals;
-    const env = options.env ?? defaultEnv;
-    this.env = { now: () => env.now(), newId: () => env.newId(), viewer: () => this.viewerId };
+    const environment = options.environment ?? defaultEnvironment;
+    this.environment = { now: () => environment.now(), newId: () => environment.newId(), viewer: () => this.viewerId };
     this.replica = new Replica(schema, { clientId: options.clientId ?? generateId(), ...(options.undoLimit ? { undoLimit: options.undoLimit } : {}) });
     for (const meta of Object.values(schema.meta)) {
       if (meta.name.startsWith("$")) throw new Error(`Model name "${meta.name}": names starting with $ are reserved for client members`);
@@ -511,7 +511,7 @@ export class ClientView implements EntityHost, QueryHost {
   tx<T>(fn: () => T): { result: T; handle: TransactionHandle } {
     this.assertWritable();
     if (this.openHandle) return { result: fn(), handle: this.openHandle };
-    const id = this.env.newId();
+    const id = this.environment.newId();
     const handle = new Handle(id);
     this.replica.begin(id);
     this.openHandle = handle;
@@ -547,7 +547,7 @@ export class ClientView implements EntityHost, QueryHost {
   }
 
   /** Applies an op to the open transaction (opening one when needed). */
-  private applyOp(op: Op): { handle: TransactionHandle; unloaded: number } {
+  private applyOp(op: Operation): { handle: TransactionHandle; unloaded: number } {
     let unloaded = 0;
     const { handle } = this.tx(() => {
       unloaded = this.replica.apply(op).unloaded;
@@ -597,23 +597,23 @@ export class ClientView implements EntityHost, QueryHost {
     this.assertWritable();
     const meta = this.schema.meta[model];
     if (!meta) throw new Error(`Unknown model "${model}"`);
-    const data = completeRow(meta, input, this.env);
-    this.applyOp({ op: "create", model, id: data.id as string, data });
+    const data = completeRow(meta, input, this.environment);
+    this.applyOp({ type: "create", model, id: data.id as string, data });
     return this.entityFor(this.replica.table(model).rows.get(data.id as string)!);
   }
 
   archive(row: RowState): TransactionHandle {
-    return this.applyOp({ op: "archive", model: row.model, id: row.id, archivedAt: this.env.now(), archivedBy: this.viewerId }).handle;
+    return this.applyOp({ type: "archive", model: row.model, id: row.id, archivedAt: this.environment.now(), archivedBy: this.viewerId }).handle;
   }
 
   unarchive(row: RowState): TransactionHandle {
-    return this.applyOp({ op: "unarchive", model: row.model, id: row.id }).handle;
+    return this.applyOp({ type: "unarchive", model: row.model, id: row.id }).handle;
   }
 
   delete(row: RowState): DeleteResult {
     this.assertWritable();
     if (!row.visible) throw new Error(`${row.model} ${row.id} is already deleted`);
-    const { handle, unloaded } = this.applyOp({ op: "delete", model: row.model, id: row.id });
+    const { handle, unloaded } = this.applyOp({ type: "delete", model: row.model, id: row.id });
     return { handle, undoable: unloaded === 0, unloadedDescendants: unloaded };
   }
 
@@ -626,7 +626,7 @@ export class ClientView implements EntityHost, QueryHost {
   }
 
   call(name: string, args: unknown): TransactionHandle {
-    return this.applyOp({ op: "call", name, args }).handle;
+    return this.applyOp({ type: "call", name, args }).handle;
   }
 
   /* --------------------------------------------------------------------------------------------
@@ -657,7 +657,7 @@ export class ClientView implements EntityHost, QueryHost {
 
   private invert(kind: "undo" | "redo"): UndoResult | null {
     this.assertWritable();
-    const id = this.env.newId();
+    const id = this.environment.newId();
     let result;
     try {
       result = kind === "undo" ? this.replica.undo(id) : this.replica.redo(id);
@@ -693,15 +693,15 @@ export class ClientView implements EntityHost, QueryHost {
   /** Sends sealed transactions that weren't sent yet. */
   flush() {
     this.flushScheduled = false;
-    const batch = this.replica.outbox().filter((tx) => !this.sent.has(tx.clientTxId));
+    const batch = this.replica.outbox().filter((tx) => !this.sent.has(tx.clientTransactionId));
     if (batch.length === 0) return;
-    for (const tx of batch) this.markSent(tx.clientTxId);
+    for (const tx of batch) this.markSent(tx.clientTransactionId);
     this.options.transport?.send(batch);
   }
 
-  private markSent(txId: string) {
-    this.sent.add(txId);
-    const handle = this.handles.get(txId);
+  private markSent(transactionId: string) {
+    this.sent.add(transactionId);
+    const handle = this.handles.get(transactionId);
     if (handle && handle.status === "pending") {
       handle.status = "sent";
       handle.resolveSent();
@@ -715,7 +715,7 @@ export class ClientView implements EntityHost, QueryHost {
 
   /** Marks every pending transaction as sent (transports that send the whole outbox themselves). */
   markAllSent() {
-    for (const tx of this.replica.outbox()) this.markSent(tx.clientTxId);
+    for (const tx of this.replica.outbox()) this.markSent(tx.clientTransactionId);
   }
 
   receive(packet: SyncPacket) {
@@ -723,7 +723,7 @@ export class ClientView implements EntityHost, QueryHost {
     this.flushChanges();
   }
 
-  /** Wire rows (`[...fields, rev, groups]`) from a bootstrap or storage; persisted only while someone persists (storage). */
+  /** Wire rows (`[...fields, revision, groups]`) from a bootstrap or storage; persisted only while someone persists (storage). */
   ingest(model: string, rows: readonly WireRow[], persist = this.persistListeners.size > 0) {
     this.replica.ingest(model, rows, { persist });
     this.flushChanges();
@@ -742,7 +742,7 @@ export class ClientView implements EntityHost, QueryHost {
   restore(state: Parameters<Replica["load"]>[0]) {
     this.replica.load(state);
     this.flushChanges();
-    for (const tx of this.replica.outbox()) this.handles.set(tx.clientTxId, new Handle(tx.clientTxId));
+    for (const tx of this.replica.outbox()) this.handles.set(tx.clientTransactionId, new Handle(tx.clientTransactionId));
     if (state.outbox.length) {
       this.scheduleFlush();
       this.emitOutbox();

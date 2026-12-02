@@ -58,8 +58,8 @@ import { engine } from "./engine";
 // Without permission checks: seeding, jobs, admin tools.
 // On engine-owned tables with several tenants, pass { tenant } as a second argument.
 await engine.systemWrite([
-  { op: "create", model: "team", id: teamId, data: { id: teamId, name: "Core" } },
-  { op: "update", model: "issue", id: issueId, data: { hidden: true } },
+  { type: "create", model: "team", id: teamId, data: { id: teamId, name: "Core" } },
+  { type: "update", model: "issue", id: issueId, data: { hidden: true } },
 ]);
 
 // Announce bulk SQL changes you made yourself: one model, or every synced model.
@@ -96,16 +96,16 @@ export const engine = createEngine({
       run: async (api, args) => {
         const { projectId } = args as { projectId: string };
         for (const task of await api.find("task", "projectId", projectId)) {
-          await api.apply({ op: "archive", model: "task", id: task.id as string, archivedAt: Date.now(), archivedBy: api.viewer });
+          await api.apply({ type: "archive", model: "task", id: task.id as string, archivedAt: Date.now(), archivedBy: api.viewer });
         }
-        await api.asSystem().apply({ op: "create", model: "auditEntry", id: crypto.randomUUID(), data: { projectId, action: "archive" } });
+        await api.asSystem().apply({ type: "create", model: "auditEntry", id: crypto.randomUUID(), data: { projectId, action: "archive" } });
       },
     },
   },
 });
 ```
 
-The mutator API has `get(model, id)`, `find(model, field, value)`, `apply(op)` (checked), `asSystem().apply(op)` (unchecked) and `viewer` (the viewer's id). Clients call it with `db.$call("archiveProject", { projectId })`.
+The mutator API has `get(model, id)`, `find(model, field, value)`, `apply(operation)` (checked), `asSystem().apply(operation)` (unchecked) and `viewer` (the viewer's id). Clients call it with `db.$call("archiveProject", { projectId })`.
 
 ## Inspecting the compiled plan
 

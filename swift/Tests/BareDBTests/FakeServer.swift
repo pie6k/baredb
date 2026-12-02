@@ -2,11 +2,11 @@ import BareDB
 import BareDBCore
 import Foundation
 
-/// A tiny in-process sync server for driver tests: applies ops naively (no permissions, no cascades),
+/// A tiny in-process sync server for driver tests: applies operations naively (no permissions, no cascades),
 /// keeps a log, and answers bootstrap / pull / partial like the real one.
 actor FakeServer: SyncTransport {
   let schema: Schema
-  var rows: [String: OrderedDictionary<String, (row: [JSONValue], rev: Int)>] = [:]
+  var rows: [String: OrderedDictionary<String, (row: [JSONValue], revision: Int)>] = [:]
   var log: [(syncId: Int, action: SyncAction)] = []
   var syncId = 0
   var applied = Set<String>()
@@ -37,22 +37,22 @@ actor FakeServer: SyncTransport {
 
   private func write(_ model: String, _ row: [JSONValue]) {
     let id = row[0].stringValue!
-    let rev = (rows[model]?[id]?.rev ?? 0) + 1
-    rows[model, default: OrderedDictionary()][id] = (row, rev)
+    let revision = (rows[model]?[id]?.revision ?? 0) + 1
+    rows[model, default: OrderedDictionary()][id] = (row, revision)
     syncId += 1
-    log.append((syncId, .upsert(model: model, id: id, rev: rev, row: row, groups: groups)))
+    log.append((syncId, .upsert(model: model, id: id, revision: revision, row: row, groups: groups)))
   }
 
   private func remove(_ model: String, _ id: String) {
     guard let existing = rows[model]?[id] else { return }
     rows[model]?[id] = nil
     syncId += 1
-    log.append((syncId, .delete(model: model, id: id, rev: existing.rev + 1, moved: false)))
+    log.append((syncId, .delete(model: model, id: id, revision: existing.revision + 1, moved: false)))
   }
 
   private func apply(_ tx: WireTransaction) -> TransactionRejection? {
-    if let message = reject(tx) { return TransactionRejection(clientTxId: tx.clientTxId, code: "Forbidden", message: message) }
-    for op in tx.ops {
+    if let message = reject(tx) { return TransactionRejection(clientTransactionId: tx.clientTransactionId, code: "Forbidden", message: message) }
+    for op in tx.operations {
       switch op {
       case .create(let model, let id, let data):
         let meta = schema[model]!
@@ -98,7 +98,7 @@ actor FakeServer: SyncTransport {
     var out: [StreamMessage] = [.meta(protocol: protocolVersion, syncId: String(syncId), groups: groups, schemaHash: schemaHash, viewer: viewer)]
     for meta in schema.models where models?.contains(meta.name) ?? true {
       if meta.isPartialSource(nil) || { if case .partial = meta.load { return true } else { return false } }() { continue }
-      let list = (rows[meta.name] ?? OrderedDictionary()).values.map { $0.row + [.number(Double($0.rev)), .array(groups.map(JSONValue.string))] }
+      let list = (rows[meta.name] ?? OrderedDictionary()).values.map { $0.row + [.number(Double($0.revision)), .array(groups.map(JSONValue.string))] }
       if !list.isEmpty { out.append(.rows(model: meta.name, rows: list)) }
       out.append(.done(model: meta.name))
     }
@@ -112,13 +112,13 @@ actor FakeServer: SyncTransport {
     pulls.append(request)
     var confirmed: [String] = []
     var rejected: [TransactionRejection] = []
-    for tx in request.txs {
-      if applied.contains(tx.clientTxId) {
-        confirmed.append(tx.clientTxId)
+    for tx in request.transactions {
+      if applied.contains(tx.clientTransactionId) {
+        confirmed.append(tx.clientTransactionId)
         continue
       }
-      applied.insert(tx.clientTxId)
-      if let r = apply(tx) { rejected.append(r) } else { confirmed.append(tx.clientTxId) }
+      applied.insert(tx.clientTransactionId)
+      if let r = apply(tx) { rejected.append(r) } else { confirmed.append(tx.clientTransactionId) }
     }
     let since = Int(request.hello.since ?? "0") ?? 0
     let actions = log.filter { $0.syncId > since }.map(\.action)
@@ -129,7 +129,7 @@ actor FakeServer: SyncTransport {
     ])
   }
 
-  nonisolated func push(clientId: String, txs: [WireTransaction]) async throws -> [PushResult] { [] }
+  nonisolated func push(clientId: String, transactions: [WireTransaction]) async throws -> [PushResult] { [] }
 
   nonisolated func partial(_ loads: [CoverageLoad]) async throws -> [SyncAction] { await partialActions(loads) }
 
@@ -139,7 +139,7 @@ actor FakeServer: SyncTransport {
       let meta = schema[load.model]!
       return (rows[load.model] ?? OrderedDictionary()).values
         .filter { load.field == nil || $0.row[meta.fieldIndex[load.field!]!] == load.key }
-        .map { .upsert(model: load.model, id: $0.row[0].stringValue!, rev: $0.rev, row: $0.row, groups: groups) }
+        .map { .upsert(model: load.model, id: $0.row[0].stringValue!, revision: $0.revision, row: $0.row, groups: groups) }
     }
   }
 
@@ -160,11 +160,11 @@ actor FakeServer: SyncTransport {
     return live
   }
 
-  func received(_ txs: [WireTransaction], from live: FakeLive) {
+  func received(_ transactions: [WireTransaction], from live: FakeLive) {
     var confirmed: [String] = []
     var rejected: [TransactionRejection] = []
-    for tx in txs {
-      if applied.insert(tx.clientTxId).inserted, let r = apply(tx) { rejected.append(r) } else { confirmed.append(tx.clientTxId) }
+    for tx in transactions {
+      if applied.insert(tx.clientTransactionId).inserted, let r = apply(tx) { rejected.append(r) } else { confirmed.append(tx.clientTransactionId) }
     }
     broadcast(to: live, confirmed: confirmed, rejected: rejected)
   }
@@ -201,7 +201,7 @@ final class FakeLive: LiveConnection, @unchecked Sendable {
   }
 
   func send(_ message: ClientMessage) async throws {
-    if case .txs(let txs) = message { await server.received(txs, from: self) }
+    if case .transactions(let transactions) = message { await server.received(transactions, from: self) }
   }
 
   func close() { continuation.finish() }

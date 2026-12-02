@@ -35,7 +35,7 @@ public final class BareDB {
   @ObservationIgnored private var readyFailure: Error?
 
   @ObservationIgnored public internal(set) var replica: Replica
-  @ObservationIgnored let env: Env
+  @ObservationIgnored let environment: ClientEnvironment
   @ObservationIgnored let storage: (any ClientStorage)?
   @ObservationIgnored var sync: SyncClient?
   @ObservationIgnored private var entities: [String: [String: WeakEntity]] = [:]
@@ -55,18 +55,18 @@ public final class BareDB {
   @ObservationIgnored public var onError: (@MainActor (Error) -> Void)?
 
   /// An in-memory database (tests, previews). Use `open` for persistence and sync.
-  public init(schema: Schema, clientId: String? = nil, env: Env = .live, undoLimit: Int = 100) {
+  public init(schema: Schema, clientId: String? = nil, environment: ClientEnvironment = .live, undoLimit: Int = 100) {
     self.schema = schema
-    self.env = env
+    self.environment = environment
     self.undoLimit = undoLimit
-    self.clientId = clientId ?? env.newId()
+    self.clientId = clientId ?? environment.newId()
     replica = Replica(schema: schema, clientId: self.clientId, undoLimit: undoLimit)
     storage = nil
   }
 
-  private init(schema: Schema, clientId: String, env: Env, undoLimit: Int, storage: any ClientStorage) {
+  private init(schema: Schema, clientId: String, environment: ClientEnvironment, undoLimit: Int, storage: any ClientStorage) {
     self.schema = schema
-    self.env = env
+    self.environment = environment
     self.undoLimit = undoLimit
     self.clientId = clientId
     self.storage = storage
@@ -75,11 +75,11 @@ public final class BareDB {
 
   /// Opens a database: restores the stored rows and outbox, then starts syncing when `sync` is given.
   public static func open(
-    schema: Schema, storage: any ClientStorage = MemoryStorage(), sync options: SyncOptions? = nil, env: Env = .live, undoLimit: Int = 100
+    schema: Schema, storage: any ClientStorage = MemoryStorage(), sync options: SyncOptions? = nil, environment: ClientEnvironment = .live, undoLimit: Int = 100
   ) async throws -> BareDB {
     let stored = try await storage.load()
-    let clientId = stored?.clientId ?? env.newId()
-    let db = BareDB(schema: schema, clientId: clientId, env: env, undoLimit: undoLimit, storage: storage)
+    let clientId = stored?.clientId ?? environment.newId()
+    let db = BareDB(schema: schema, clientId: clientId, environment: environment, undoLimit: undoLimit, storage: storage)
     var refetch: [String] = []
     if var stored {
       if stored.schemaHash != schema.hash {
@@ -171,21 +171,21 @@ public final class BareDB {
 
   // MARK: Writing
 
-  /// Commits protocol ops as one transaction.
+  /// Commits protocol operations as one transaction.
   @discardableResult
-  public func commit(_ ops: [Op]) throws -> Mutation {
-    let txId = env.newId()
+  public func commit(_ operations: [WriteOperation]) throws -> Mutation {
+    let transactionId = environment.newId()
     defer { flush() }
-    let tx = try replica.commit(txId, ops)
+    let tx = try replica.commit(transactionId, operations)
     committed(tx)
-    return Mutation(transactionId: txId, db: self)
+    return Mutation(transactionId: transactionId, db: self)
   }
 
   /// Several writes as one transaction (one undo step, one server round trip).
   @discardableResult
   public func transaction(_ body: (Transaction) throws -> Void) throws -> Mutation {
-    let txId = env.newId()
-    try replica.begin(txId)
+    let transactionId = environment.newId()
+    try replica.begin(transactionId)
     defer { flush() }
     do {
       try body(Transaction(db: self))
@@ -194,7 +194,7 @@ public final class BareDB {
       throw error
     }
     committed(try replica.seal())
-    return Mutation(transactionId: txId, db: self)
+    return Mutation(transactionId: transactionId, db: self)
   }
 
   /// Groups every transaction committed in `body` into one undo step.
@@ -214,26 +214,26 @@ public final class BareDB {
   public func redo() throws -> UndoResult? { try invert(redo: true) }
 
   private func invert(redo: Bool) throws -> UndoResult? {
-    let txId = env.newId()
+    let transactionId = environment.newId()
     defer { flush() }
-    guard let result = redo ? try replica.redo(txId) : try replica.undo(txId) else { return nil }
+    guard let result = redo ? try replica.redo(transactionId) : try replica.undo(transactionId) else { return nil }
     committed(result.transaction)
-    return UndoResult(mutation: result.transaction.map { _ in Mutation(transactionId: txId, db: self) }, skipped: result.skipped)
+    return UndoResult(mutation: result.transaction.map { _ in Mutation(transactionId: transactionId, db: self) }, skipped: result.skipped)
   }
 
   /// Commits the unsaved drafts of these rows as one transaction.
   @discardableResult
   public func saveDrafts(_ rows: [(model: String, id: String)]) throws -> Mutation? {
-    let txId = env.newId()
-    try replica.begin(txId)
+    let transactionId = environment.newId()
+    try replica.begin(transactionId)
     defer { flush() }
     for (model, id) in rows { try replica.includeDraft(model, id) }
     let tx = try replica.seal()
     committed(tx)
-    return tx.map { _ in Mutation(transactionId: txId, db: self) }
+    return tx.map { _ in Mutation(transactionId: transactionId, db: self) }
   }
 
-  func createOp(_ model: String, _ input: RowData) throws -> (Op, String) {
+  func createOp(_ model: String, _ input: RowData) throws -> (WriteOperation, String) {
     guard let meta = schema[model] else { throw CoreError(.validation, "Unknown model \(model)") }
     var input = input
     // `.viewer` fields hold the signed-in viewer's id; the server sets the same value.
@@ -246,7 +246,7 @@ public final class BareDB {
         throw CoreError(.validation, "\"\(field.name)\" of \(model) is set from the signed-in viewer, but no viewer is known yet")
       }
     }
-    var data = try completeRow(meta, input, env: env)
+    var data = try completeRow(meta, input, environment: environment)
     let id = data["id"]!.stringValue!
     data["id"] = nil
     return (.create(model: model, id: id, data: data), id)
@@ -256,20 +256,20 @@ public final class BareDB {
     guard let tx else { return }
     txRows[tx.id] = tx.rows
     for row in tx.rows { entities[row.model]?[row.id]?.value?._row.refreshStatus() }
-    let wire = WireTransaction(clientId: clientId, clientTxId: tx.id, ops: tx.ops)
+    let wire = WireTransaction(clientId: clientId, clientTransactionId: tx.id, operations: tx.operations)
     enqueueStorage { try await $0.outboxPut(wire) }
     sync?.outboxChanged()
   }
 
   // MARK: Settlement
 
-  func waitForSettlement(_ txId: String) async throws {
-    if let result = settledResults[txId] {
+  func waitForSettlement(_ transactionId: String) async throws {
+    if let result = settledResults[transactionId] {
       if let rejection = result { throw rejection }
       return
     }
-    guard replica.isPending(txId) else { return }
-    try await withCheckedThrowingContinuation { waiters[txId, default: []].append($0) }
+    guard replica.isPending(transactionId) else { return }
+    try await withCheckedThrowingContinuation { waiters[transactionId, default: []].append($0) }
   }
 
   // MARK: Change sets

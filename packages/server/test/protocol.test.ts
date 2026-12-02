@@ -29,13 +29,13 @@ describePg("wire protocol v2 (spec/protocol.schema.json)", () => {
     const ids = { alice: generateId(), bob: generateId(), team: generateId(), i1: generateId(), i2: generateId() };
     const issue = (id: string, extra: Record<string, unknown> = {}) => ({ id, teamId: ids.team, title: id, hidden: false, assigneeId: null, updatedAt: 1, archivedAt: null, archivedBy: null, ...extra });
     await engine.systemWrite([
-      { op: "create", model: "user", id: ids.alice, data: { id: ids.alice, name: "Alice" } },
-      { op: "create", model: "user", id: ids.bob, data: { id: ids.bob, name: "Bob" } },
-      { op: "create", model: "team", id: ids.team, data: { id: ids.team, name: "T" } },
-      { op: "create", model: "teamMember", id: "m1", data: { id: "m1", userId: ids.alice, teamId: ids.team, role: "admin" } },
-      { op: "create", model: "teamMember", id: "m2", data: { id: "m2", userId: ids.bob, teamId: ids.team, role: "member" } },
-      { op: "create", model: "issue", id: ids.i1, data: issue(ids.i1) },
-      { op: "create", model: "comment", id: "c1", data: { id: "c1", issueId: ids.i1, body: "hi" } },
+      { type: "create", model: "user", id: ids.alice, data: { id: ids.alice, name: "Alice" } },
+      { type: "create", model: "user", id: ids.bob, data: { id: ids.bob, name: "Bob" } },
+      { type: "create", model: "team", id: ids.team, data: { id: ids.team, name: "T" } },
+      { type: "create", model: "teamMember", id: "m1", data: { id: "m1", userId: ids.alice, teamId: ids.team, role: "admin" } },
+      { type: "create", model: "teamMember", id: "m2", data: { id: "m2", userId: ids.bob, teamId: ids.team, role: "member" } },
+      { type: "create", model: "issue", id: ids.i1, data: issue(ids.i1) },
+      { type: "create", model: "comment", id: "c1", data: { id: "c1", issueId: ids.i1, body: "hi" } },
     ], { tenant });
     await engine.idle();
 
@@ -53,17 +53,17 @@ describePg("wire protocol v2 (spec/protocol.schema.json)", () => {
     const packets: SyncPacket[] = [];
     const bob = await engine.connect({ tenantId: tenant, viewerId: ids.bob, clientId: "bob", send: (p) => packets.push(p) });
     const alice = await engine.connect({ tenantId: tenant, viewerId: ids.alice, clientId: "alice", send: () => {} });
-    await bob.mutate([{ clientId: "bob", clientTxId: "t1", ops: [{ op: "create", model: "issue", id: ids.i2, data: issue(ids.i2) }] }]);
-    await bob.mutate([{ clientId: "bob", clientTxId: "t2", ops: [{ op: "update", model: "issue", id: ids.i2, data: { hidden: true } }] }]);
+    await bob.mutate([{ clientId: "bob", clientTransactionId: "t1", operations: [{ type: "create", model: "issue", id: ids.i2, data: issue(ids.i2) }] }]);
+    await bob.mutate([{ clientId: "bob", clientTransactionId: "t2", operations: [{ type: "update", model: "issue", id: ids.i2, data: { hidden: true } }] }]);
     await engine.idle();
-    await alice.mutate([{ clientId: "alice", clientTxId: "t2b", ops: [{ op: "update", model: "issue", id: ids.i2, data: { hidden: true } }] }]);
-    await alice.mutate([{ clientId: "alice", clientTxId: "t3", ops: [{ op: "update", model: "teamMember", id: "m2", data: { role: "admin" } }] }]);
-    await alice.mutate([{ clientId: "alice", clientTxId: "t4", ops: [{ op: "delete", model: "issue", id: ids.i1 }] }]);
+    await alice.mutate([{ clientId: "alice", clientTransactionId: "t2b", operations: [{ type: "update", model: "issue", id: ids.i2, data: { hidden: true } }] }]);
+    await alice.mutate([{ clientId: "alice", clientTransactionId: "t3", operations: [{ type: "update", model: "teamMember", id: "m2", data: { role: "admin" } }] }]);
+    await alice.mutate([{ clientId: "alice", clientTransactionId: "t4", operations: [{ type: "delete", model: "issue", id: ids.i1 }] }]);
     await engine.idle();
     await new Promise((r) => setTimeout(r, 50));
     for (const packet of packets) check("ServerMessage", { t: "packet", packet });
     const actions = packets.flatMap((p) => p.actions);
-    expect(packets.some((p) => p.rejected?.some((r) => r.clientTxId === "t2" && r.code === "Forbidden"))).toBe(true);
+    expect(packets.some((p) => p.rejected?.some((r) => r.clientTransactionId === "t2" && r.code === "Forbidden"))).toBe(true);
     expect(actions.some((a) => a.type === "delete" && a.moved)).toBe(true);
     expect(actions.some((a) => a.type === "groups" && a.add.length)).toBe(true);
     expect(actions.some((a) => a.type === "delete" && !a.moved && a.id === ids.i1)).toBe(true);
@@ -71,7 +71,7 @@ describePg("wire protocol v2 (spec/protocol.schema.json)", () => {
     const pulled: unknown[] = [];
     for await (const m of engine.pull({ tenantId: tenant, viewerId: ids.bob, clientId: "bob2", since: 0, knownGroups: [] })) pulled.push(m);
     for (const m of pulled) check("StreamMessage", m);
-    check("PullRequest", { protocol: PROTOCOL_VERSION, clientId: "x", since: "0", knownGroups: [], txs: [{ clientId: "x", clientTxId: "y", ops: [{ op: "delete", model: "issue", id: "z" }] }] });
+    check("PullRequest", { protocol: PROTOCOL_VERSION, clientId: "x", since: "0", knownGroups: [], transactions: [{ clientId: "x", clientTransactionId: "y", operations: [{ type: "delete", model: "issue", id: "z" }] }] });
     const only: { t: string; model?: string }[] = [];
     for await (const m of engine.bootstrap(tenant, ids.bob, undefined, ["comment"])) only.push(m as never);
     expect(only.filter((m) => m.t === "rows" || m.t === "done").every((m) => m.model === "comment")).toBe(true);

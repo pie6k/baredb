@@ -6,7 +6,7 @@ import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { agencySchema, issuesSchema } from "@baredb/fixtures";
 import { exportSchema, type AnySchema } from "@baredb/schema";
-import { createReplica, runStep, toRowArray, type Op, type Step, type StepInput, type SyncAction, type Vector, type WireTransaction } from "@baredb/core";
+import { createReplica, runStep, toRowArray, type Operation, type Step, type StepInput, type SyncAction, type Vector, type WireTransaction } from "@baredb/core";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const schemas: Record<string, AnySchema> = { "issues.json": issuesSchema, "agency.json": agencySchema };
@@ -19,16 +19,16 @@ for (const [file, s] of Object.entries(schemas)) writeFileSync(`${root}/schemas/
  * ---------------------------------------------------------------------------------------------- */
 
 const meta = issuesSchema.meta;
-const row = (model: keyof typeof meta, data: Record<string, unknown>, rev = 1, groups: string[] | null = null) => [...toRowArray(meta[model]!, data), rev, groups];
+const row = (model: keyof typeof meta, data: Record<string, unknown>, revision = 1, groups: string[] | null = null) => [...toRowArray(meta[model]!, data), revision, groups];
 const user = (id: string, name: string) => ({ id, name });
 const team = (id: string, name: string) => ({ id, name });
 const issue = (id: string, extra: Record<string, unknown> = {}) => ({ id, teamId: "t1", title: `Issue ${id}`, hidden: false, assigneeId: null, updatedAt: 1000, archivedAt: null, archivedBy: null, ...extra });
 const comment = (id: string, issueId: string, body = `c ${id}`) => ({ id, issueId, body });
-const full = (model: keyof typeof meta, data: Record<string, unknown>, rev: number, groups?: string[]): SyncAction => ({
+const full = (model: keyof typeof meta, data: Record<string, unknown>, revision: number, groups?: string[]): SyncAction => ({
   type: "upsert",
   model,
   id: data.id as string,
-  rev,
+  revision,
   row: toRowArray(meta[model]!, data),
   ...(groups ? { groups } : {}),
 });
@@ -44,9 +44,9 @@ const withComments: StepInput[] = [
   { do: "markCovered", model: "comment", field: "issueId", key: "i1" },
   { do: "markCovered", model: "comment", field: "issueId", key: "i2" },
 ];
-const update = (model: string, id: string, data: Record<string, unknown>): Op => ({ op: "update", model, id, data });
-const del = (model: string, id: string): Op => ({ op: "delete", model, id });
-const create = (model: keyof typeof meta, data: Record<string, unknown>): Op => ({ op: "create", model, id: data.id as string, data });
+const update = (model: string, id: string, data: Record<string, unknown>): Operation => ({ type: "update", model, id, data });
+const del = (model: string, id: string): Operation => ({ type: "delete", model, id });
+const create = (model: keyof typeof meta, data: Record<string, unknown>): Operation => ({ type: "create", model, id: data.id as string, data });
 
 const scenarios: { name: string; description: string; steps: StepInput[] }[] = [
   { name: "ingest", description: "Bulk ingest creates visible rows with revisions and groups.", steps: seed },
@@ -55,7 +55,7 @@ const scenarios: { name: string; description: string; steps: StepInput[] }[] = [
     description: "A local create is visible and in the outbox until confirmed; the server row becomes the base.",
     steps: [
       ...seed,
-      { do: "commit", txId: "tx1", ops: [create("issue", issue("i9", { title: "New" }))] },
+      { do: "commit", transactionId: "tx1", operations: [create("issue", issue("i9", { title: "New" }))] },
       { do: "receive", packet: { syncId: "5", actions: [full("issue", issue("i9", { title: "New" }), 7)], confirmed: ["tx1"] } },
     ],
   },
@@ -64,9 +64,9 @@ const scenarios: { name: string; description: string; steps: StepInput[] }[] = [
     description: "Pending writes stay on top of newer server state (per field) until confirmed.",
     steps: [
       ...seed,
-      { do: "commit", txId: "tx1", ops: [update("issue", "i1", { title: "Local" })] },
+      { do: "commit", transactionId: "tx1", operations: [update("issue", "i1", { title: "Local" })] },
       { do: "receive", packet: { syncId: "2", actions: [full("issue", issue("i1", { assigneeId: "u1", hidden: true }), 3)] } },
-      { do: "commit", txId: "tx2", ops: [update("issue", "i1", { title: "Local 2" })] },
+      { do: "commit", transactionId: "tx2", operations: [update("issue", "i1", { title: "Local 2" })] },
       { do: "receive", packet: { syncId: "3", actions: [full("issue", issue("i1", { assigneeId: "u1", hidden: true, title: "Local" }), 4)], confirmed: ["tx1"] } },
       { do: "receive", packet: { syncId: "4", actions: [full("issue", issue("i1", { assigneeId: "u1", hidden: true, title: "Local 2" }), 5)], confirmed: ["tx2"] } },
     ],
@@ -76,8 +76,8 @@ const scenarios: { name: string; description: string; steps: StepInput[] }[] = [
     description: "A rejected transaction is rolled back and leaves the undo history.",
     steps: [
       ...seed,
-      { do: "commit", txId: "tx1", ops: [update("issue", "i1", { title: "Forbidden" })] },
-      { do: "receive", packet: { syncId: null, actions: [], rejected: [{ clientTxId: "tx1", code: "Forbidden", message: "no" }] } },
+      { do: "commit", transactionId: "tx1", operations: [update("issue", "i1", { title: "Forbidden" })] },
+      { do: "receive", packet: { syncId: null, actions: [], rejected: [{ clientTransactionId: "tx1", code: "Forbidden", message: "no" }] } },
     ],
   },
   {
@@ -95,7 +95,7 @@ const scenarios: { name: string; description: string; steps: StepInput[] }[] = [
     description: "A server delete leaves a tombstone: older upserts can't resurrect the row, newer ones can.",
     steps: [
       ...seed,
-      { do: "receive", packet: { syncId: "2", actions: [{ type: "delete", model: "issue", id: "i1", rev: 10 }] } },
+      { do: "receive", packet: { syncId: "2", actions: [{ type: "delete", model: "issue", id: "i1", revision: 10 }] } },
       { do: "receive", packet: { syncId: "3", actions: [full("issue", issue("i1"), 5)] } },
       { do: "receive", packet: { syncId: "4", actions: [full("issue", issue("i1", { title: "back" }), 11)] } },
     ],
@@ -103,36 +103,36 @@ const scenarios: { name: string; description: string; steps: StepInput[] }[] = [
   {
     name: "server-delete-cascade",
     description: "A server delete removes owned children locally and tombstones them.",
-    steps: [...withComments, { do: "receive", packet: { syncId: "2", actions: [{ type: "delete", model: "issue", id: "i1", rev: 9 }] } }, { do: "receive", packet: { syncId: "3", actions: [full("comment", comment("c1", "i1"), 2)] } }],
+    steps: [...withComments, { do: "receive", packet: { syncId: "2", actions: [{ type: "delete", model: "issue", id: "i1", revision: 9 }] } }, { do: "receive", packet: { syncId: "3", actions: [full("comment", comment("c1", "i1"), 2)] } }],
   },
   {
     name: "delete-cascade",
     description: "Local deletes cascade to owned children, null nullable references, and refuse restricted ones.",
     steps: [
       ...withComments,
-      { do: "commit", txId: "tx1", ops: [del("user", "u1")] },
-      { do: "commit", txId: "tx2", ops: [del("issue", "i1")] },
-      { do: "commit", txId: "tx3", ops: [del("team", "t1")] },
-      { do: "undo", txId: "tx4" },
-      { do: "undo", txId: "tx5" },
-      { do: "redo", txId: "tx6" },
+      { do: "commit", transactionId: "tx1", operations: [del("user", "u1")] },
+      { do: "commit", transactionId: "tx2", operations: [del("issue", "i1")] },
+      { do: "commit", transactionId: "tx3", operations: [del("team", "t1")] },
+      { do: "undo", transactionId: "tx4" },
+      { do: "undo", transactionId: "tx5" },
+      { do: "redo", transactionId: "tx6" },
     ],
   },
   {
     name: "delete-unloaded",
     description: "Deleting a row with partially loaded owned children is not undoable.",
-    steps: [...seed, { do: "commit", txId: "tx1", ops: [del("issue", "i2")] }, { do: "markCovered", model: "comment", field: "issueId", key: "i1" }, { do: "commit", txId: "tx2", ops: [del("issue", "i1")] }],
+    steps: [...seed, { do: "commit", transactionId: "tx1", operations: [del("issue", "i2")] }, { do: "markCovered", model: "comment", field: "issueId", key: "i1" }, { do: "commit", transactionId: "tx2", operations: [del("issue", "i1")] }],
   },
   {
     name: "undo-skips-foreign-changes",
     description: "Undo restores only fields nobody else changed since; redo re-applies.",
     steps: [
       ...seed,
-      { do: "commit", txId: "tx1", ops: [update("issue", "i1", { title: "Mine", hidden: true })] },
+      { do: "commit", transactionId: "tx1", operations: [update("issue", "i1", { title: "Mine", hidden: true })] },
       { do: "receive", packet: { syncId: "2", actions: [full("issue", issue("i1", { assigneeId: "u1", title: "Mine", hidden: true }), 2)], confirmed: ["tx1"] } },
       { do: "receive", packet: { syncId: "3", actions: [full("issue", issue("i1", { assigneeId: "u1", title: "Mine", hidden: false }), 3)] } },
-      { do: "undo", txId: "tx2" },
-      { do: "redo", txId: "tx3" },
+      { do: "undo", transactionId: "tx2" },
+      { do: "redo", transactionId: "tx3" },
     ],
   },
   {
@@ -140,11 +140,11 @@ const scenarios: { name: string; description: string; steps: StepInput[] }[] = [
     description: "Undo of a create deletes it; an undo group undoes several transactions at once; new writes clear redo.",
     steps: [
       ...seed,
-      { do: "commit", txId: "tx1", ops: [create("issue", issue("n1"))] },
-      { do: "undo", txId: "tx2" },
-      { do: "undoGroup", steps: [{ do: "commit", txId: "tx3", ops: [create("issue", issue("n2"))] }, { do: "commit", txId: "tx4", ops: [create("issue", issue("n3"))] }] },
-      { do: "undo", txId: "tx5" },
-      { do: "commit", txId: "tx6", ops: [update("issue", "i2", { title: "x" })] },
+      { do: "commit", transactionId: "tx1", operations: [create("issue", issue("n1"))] },
+      { do: "undo", transactionId: "tx2" },
+      { do: "undoGroup", steps: [{ do: "commit", transactionId: "tx3", operations: [create("issue", issue("n2"))] }, { do: "commit", transactionId: "tx4", operations: [create("issue", issue("n3"))] }] },
+      { do: "undo", transactionId: "tx5" },
+      { do: "commit", transactionId: "tx6", operations: [update("issue", "i2", { title: "x" })] },
     ],
   },
   {
@@ -152,11 +152,11 @@ const scenarios: { name: string; description: string; steps: StepInput[] }[] = [
     description: "Archiving sets the archived flag on the row and its owned descendants; undo unarchives.",
     steps: [
       ...withComments,
-      { do: "commit", txId: "tx1", ops: [{ op: "archive", model: "issue", id: "i1", archivedAt: 5000, archivedBy: "u1" }] },
-      { do: "undo", txId: "tx2" },
-      { do: "redo", txId: "tx3" },
-      { do: "commit", txId: "tx4", ops: [{ op: "unarchive", model: "issue", id: "i1" }] },
-      { do: "commit", txId: "tx5", ops: [{ op: "archive", model: "team", id: "t1", archivedAt: 1, archivedBy: null }] },
+      { do: "commit", transactionId: "tx1", operations: [{ type: "archive", model: "issue", id: "i1", archivedAt: 5000, archivedBy: "u1" }] },
+      { do: "undo", transactionId: "tx2" },
+      { do: "redo", transactionId: "tx3" },
+      { do: "commit", transactionId: "tx4", operations: [{ type: "unarchive", model: "issue", id: "i1" }] },
+      { do: "commit", transactionId: "tx5", operations: [{ type: "archive", model: "team", id: "t1", archivedAt: 1, archivedBy: null }] },
     ],
   },
   {
@@ -176,8 +176,8 @@ const scenarios: { name: string; description: string; steps: StepInput[] }[] = [
       { do: "draft", model: "issue", id: "i1", data: { title: "Draft", hidden: false } },
       { do: "revertDraft", model: "issue", id: "i1" },
       { do: "draft", model: "issue", id: "i1", data: { title: "Saved", hidden: false } },
-      { do: "save", txId: "tx1", rows: [["issue", "i1"]] },
-      { do: "commit", txId: "tx2", ops: [del("issue", "i2")] },
+      { do: "save", transactionId: "tx1", rows: [["issue", "i1"]] },
+      { do: "commit", transactionId: "tx2", operations: [del("issue", "i2")] },
       { do: "draft", model: "issue", id: "i2", data: { title: "x" } },
     ],
   },
@@ -186,12 +186,12 @@ const scenarios: { name: string; description: string; steps: StepInput[] }[] = [
     description: "Unknown fields, key changes, duplicates and missing rows are refused locally.",
     steps: [
       ...seed,
-      { do: "commit", txId: "tx1", ops: [update("issue", "i1", { nope: 1 })] },
-      { do: "commit", txId: "tx2", ops: [update("issue", "i1", { id: "x" })] },
-      { do: "commit", txId: "tx3", ops: [create("issue", issue("i1"))] },
-      { do: "commit", txId: "tx4", ops: [update("issue", "missing", { title: "x" })] },
-      { do: "commit", txId: "tx5", ops: [{ op: "create", model: "issue", id: "i8", data: { teamId: "t1" } }] },
-      { do: "commit", txId: "tx6", ops: [{ op: "archive", model: "team", id: "t1", archivedAt: 1, archivedBy: null }] },
+      { do: "commit", transactionId: "tx1", operations: [update("issue", "i1", { nope: 1 })] },
+      { do: "commit", transactionId: "tx2", operations: [update("issue", "i1", { id: "x" })] },
+      { do: "commit", transactionId: "tx3", operations: [create("issue", issue("i1"))] },
+      { do: "commit", transactionId: "tx4", operations: [update("issue", "missing", { title: "x" })] },
+      { do: "commit", transactionId: "tx5", operations: [{ type: "create", model: "issue", id: "i8", data: { teamId: "t1" } }] },
+      { do: "commit", transactionId: "tx6", operations: [{ type: "archive", model: "team", id: "t1", archivedAt: 1, archivedBy: null }] },
     ],
   },
   {
@@ -200,7 +200,7 @@ const scenarios: { name: string; description: string; steps: StepInput[] }[] = [
     steps: [
       { do: "receive", packet: { syncId: "1", actions: [{ type: "groups", add: ["team.member|t1", "team.admin|t1"], remove: [] }] } },
       { do: "receive", packet: { syncId: "2", actions: [full("issue", issue("i1"), 3, ["team.member|t1"]), full("issue", issue("i2", { hidden: true }), 4, ["team.admin|t1"])] } },
-      { do: "commit", txId: "tx1", ops: [update("issue", "i2", { title: "editing" })] },
+      { do: "commit", transactionId: "tx1", operations: [update("issue", "i2", { title: "editing" })] },
       { do: "receive", packet: { syncId: "3", actions: [{ type: "groups", add: [], remove: ["team.admin|t1"] }] } },
       { do: "receive", packet: { syncId: "4", actions: [{ type: "groups", add: ["team.admin|t1"], remove: [] }, full("issue", issue("i2", { hidden: true }), 4, ["team.admin|t1"])] } },
     ],
@@ -210,7 +210,7 @@ const scenarios: { name: string; description: string; steps: StepInput[] }[] = [
     description: "A moved delete evicts only that row (no cascade, no tombstone).",
     steps: [
       ...withComments,
-      { do: "receive", packet: { syncId: "2", actions: [{ type: "delete", model: "issue", id: "i1", rev: 5, moved: true }] } },
+      { do: "receive", packet: { syncId: "2", actions: [{ type: "delete", model: "issue", id: "i1", revision: 5, moved: true }] } },
       { do: "receive", packet: { syncId: "3", actions: [full("issue", issue("i1", { title: "moved back" }), 6)] } },
     ],
   },
@@ -238,11 +238,11 @@ const scenarios: { name: string; description: string; steps: StepInput[] }[] = [
         groups: ["team.member|t1"],
         syncId: "42",
         outbox: [
-          { clientId: "client-a", clientTxId: "tx1", ops: [del("issue", "i2")] },
-          { clientId: "client-a", clientTxId: "tx2", ops: [del("user", "u1")] },
+          { clientId: "client-a", clientTransactionId: "tx1", operations: [del("issue", "i2")] },
+          { clientId: "client-a", clientTransactionId: "tx2", operations: [del("user", "u1")] },
         ],
       },
-      { do: "receive", packet: { syncId: "43", actions: [{ type: "delete", model: "issue", id: "i2", rev: 50 }], confirmed: ["tx1"], rejected: [{ clientTxId: "tx2", code: "Forbidden", message: "no" }] } },
+      { do: "receive", packet: { syncId: "43", actions: [{ type: "delete", model: "issue", id: "i2", revision: 50 }], confirmed: ["tx1"], rejected: [{ clientTransactionId: "tx2", code: "Forbidden", message: "no" }] } },
     ],
   },
   {
@@ -250,9 +250,9 @@ const scenarios: { name: string; description: string; steps: StepInput[] }[] = [
     description: "Only server-confirmed state is persisted, together with the sync id and groups.",
     steps: [
       { do: "receive", packet: { syncId: "1", actions: [{ type: "groups", add: ["g"], remove: [] }, full("team", team("t1", "A"), 1, ["g"])] } },
-      { do: "commit", txId: "tx1", ops: [update("team", "t1", { name: "B" })] },
+      { do: "commit", transactionId: "tx1", operations: [update("team", "t1", { name: "B" })] },
       { do: "receive", packet: { syncId: "2", actions: [full("team", team("t1", "B"), 2, ["g"])], confirmed: ["tx1"] } },
-      { do: "receive", packet: { syncId: "3", actions: [{ type: "delete", model: "team", id: "t1", rev: 3 }] } },
+      { do: "receive", packet: { syncId: "3", actions: [{ type: "delete", model: "team", id: "t1", revision: 3 }] } },
     ],
   },
 ];
@@ -282,29 +282,29 @@ function randomTrace(seedValue: number, length: number): StepInput[] {
     { do: "ingest", model: "comment", rows: [row("comment", comment("c1", "i1")), row("comment", comment("c2", "i1")), row("comment", comment("c3", "i2"))] },
   ];
   let tx = 0;
-  let rev = 10;
+  let revision = 10;
   let sync = 10;
   const sent: string[] = [];
   for (let i = 0; i < length; i++) {
     const r = rnd();
     const id = pick(issues);
-    if (r < 0.15) steps.push({ do: "commit", txId: `tx${++tx}`, ops: [update("issue", id, { title: `t${i}`, ...(rnd() < 0.3 ? { hidden: rnd() < 0.5 } : {}) })] });
-    else if (r < 0.22) steps.push({ do: "commit", txId: `tx${++tx}`, ops: [create("comment", comment(`n${i}`, id))] });
-    else if (r < 0.28) steps.push({ do: "commit", txId: `tx${++tx}`, ops: [del(pick(["issue", "comment", "user"]), pick([id, pick(comments), "u1", "u2"]))] });
-    else if (r < 0.34) steps.push({ do: "commit", txId: `tx${++tx}`, ops: [rnd() < 0.6 ? { op: "archive", model: "issue", id, archivedAt: i, archivedBy: "u1" } : { op: "unarchive", model: "issue", id }] });
+    if (r < 0.15) steps.push({ do: "commit", transactionId: `tx${++tx}`, operations: [update("issue", id, { title: `t${i}`, ...(rnd() < 0.3 ? { hidden: rnd() < 0.5 } : {}) })] });
+    else if (r < 0.22) steps.push({ do: "commit", transactionId: `tx${++tx}`, operations: [create("comment", comment(`n${i}`, id))] });
+    else if (r < 0.28) steps.push({ do: "commit", transactionId: `tx${++tx}`, operations: [del(pick(["issue", "comment", "user"]), pick([id, pick(comments), "u1", "u2"]))] });
+    else if (r < 0.34) steps.push({ do: "commit", transactionId: `tx${++tx}`, operations: [rnd() < 0.6 ? { type: "archive", model: "issue", id, archivedAt: i, archivedBy: "u1" } : { type: "unarchive", model: "issue", id }] });
     else if (r < 0.4) steps.push({ do: "draft", model: "issue", id, data: { title: `d${i}` } });
-    else if (r < 0.44) steps.push({ do: "save", txId: `tx${++tx}`, rows: [["issue", id]] });
+    else if (r < 0.44) steps.push({ do: "save", transactionId: `tx${++tx}`, rows: [["issue", id]] });
     else if (r < 0.52) {
       for (let t = 1; t <= tx; t++) if (!sent.includes(`tx${t}`)) sent.push(`tx${t}`);
       const target = sent.shift();
-      if (target) steps.push({ do: "receive", packet: { syncId: String(++sync), actions: [], ...(rnd() < 0.8 ? { confirmed: [target] } : { rejected: [{ clientTxId: target, code: "Conflict", message: "x" }] }) } });
-    } else if (r < 0.64) steps.push({ do: "receive", packet: { syncId: String(++sync), actions: [full("issue", issue(id, { title: `server ${i}`, hidden: rnd() < 0.3, archivedAt: rnd() < 0.2 ? i : null }), (rev += 1 + Math.floor(rnd() * 3)) - Math.floor(rnd() * 4), rnd() < 0.5 ? ["g1"] : ["g2"])] } });
-    else if (r < 0.7) steps.push({ do: "receive", packet: { syncId: String(++sync), actions: [{ type: "delete", model: pick(["issue", "comment"]), id: pick([id, pick(comments)]), rev: ++rev, ...(rnd() < 0.5 ? { moved: true } : {}) }] } });
+      if (target) steps.push({ do: "receive", packet: { syncId: String(++sync), actions: [], ...(rnd() < 0.8 ? { confirmed: [target] } : { rejected: [{ clientTransactionId: target, code: "Conflict", message: "x" }] }) } });
+    } else if (r < 0.64) steps.push({ do: "receive", packet: { syncId: String(++sync), actions: [full("issue", issue(id, { title: `server ${i}`, hidden: rnd() < 0.3, archivedAt: rnd() < 0.2 ? i : null }), (revision += 1 + Math.floor(rnd() * 3)) - Math.floor(rnd() * 4), rnd() < 0.5 ? ["g1"] : ["g2"])] } });
+    else if (r < 0.7) steps.push({ do: "receive", packet: { syncId: String(++sync), actions: [{ type: "delete", model: pick(["issue", "comment"]), id: pick([id, pick(comments)]), revision: ++revision, ...(rnd() < 0.5 ? { moved: true } : {}) }] } });
     else if (r < 0.76) steps.push({ do: "receive", packet: { syncId: String(++sync), actions: [{ type: "groups", add: rnd() < 0.5 ? ["g1", "g2"] : [], remove: rnd() < 0.5 ? [pick(["g1", "g2"])] : [] }] } });
-    else if (r < 0.84) steps.push({ do: "undo", txId: `tx${++tx}` });
-    else if (r < 0.9) steps.push({ do: "redo", txId: `tx${++tx}` });
+    else if (r < 0.84) steps.push({ do: "undo", transactionId: `tx${++tx}` });
+    else if (r < 0.9) steps.push({ do: "redo", transactionId: `tx${++tx}` });
     else if (r < 0.95) steps.push({ do: "markCovered", model: "comment", field: "issueId", key: id });
-    else steps.push({ do: "receive", packet: { syncId: String(++sync), actions: [full("comment", comment(pick(comments), id, `s${i}`), ++rev)] } });
+    else steps.push({ do: "receive", packet: { syncId: String(++sync), actions: [full("comment", comment(pick(comments), id, `s${i}`), ++revision)] } });
   }
   return steps;
 }
@@ -323,13 +323,13 @@ function localTrace(seedValue: number, length: number): StepInput[] {
   for (let i = 0; i < length; i++) {
     const r = rnd();
     const id = pick(["i1", "i2", "i3", `n${Math.floor(rnd() * i)}`]);
-    if (r < 0.25) steps.push({ do: "commit", txId: `tx${++tx}`, ops: [update("issue", id, { title: `t${i}`, assigneeId: pick([null, "u1", "u2"]) })] });
-    else if (r < 0.37) steps.push({ do: "commit", txId: `tx${++tx}`, ops: [create("issue", issue(`n${i}`, { teamId: pick(["t1", "t2"]), assigneeId: pick([null, "u2"]) }))] });
-    else if (r < 0.47) steps.push({ do: "commit", txId: `tx${++tx}`, ops: [create("comment", comment(`k${i}`, id))] });
-    else if (r < 0.57) steps.push({ do: "commit", txId: `tx${++tx}`, ops: [del(pick(["issue", "issue", "comment", "user", "team"]), pick([id, "c1", "c3", "u1", "u2", "t2"]))] });
-    else if (r < 0.67) steps.push({ do: "commit", txId: `tx${++tx}`, ops: [rnd() < 0.6 ? { op: "archive", model: "issue", id, archivedAt: i + 1, archivedBy: "u1" } : { op: "unarchive", model: "issue", id }] });
-    else if (r < 0.82) steps.push({ do: "undo", txId: `tx${++tx}` });
-    else steps.push({ do: "redo", txId: `tx${++tx}` });
+    if (r < 0.25) steps.push({ do: "commit", transactionId: `tx${++tx}`, operations: [update("issue", id, { title: `t${i}`, assigneeId: pick([null, "u1", "u2"]) })] });
+    else if (r < 0.37) steps.push({ do: "commit", transactionId: `tx${++tx}`, operations: [create("issue", issue(`n${i}`, { teamId: pick(["t1", "t2"]), assigneeId: pick([null, "u2"]) }))] });
+    else if (r < 0.47) steps.push({ do: "commit", transactionId: `tx${++tx}`, operations: [create("comment", comment(`k${i}`, id))] });
+    else if (r < 0.57) steps.push({ do: "commit", transactionId: `tx${++tx}`, operations: [del(pick(["issue", "issue", "comment", "user", "team"]), pick([id, "c1", "c3", "u1", "u2", "t2"]))] });
+    else if (r < 0.67) steps.push({ do: "commit", transactionId: `tx${++tx}`, operations: [rnd() < 0.6 ? { type: "archive", model: "issue", id, archivedAt: i + 1, archivedBy: "u1" } : { type: "unarchive", model: "issue", id }] });
+    else if (r < 0.82) steps.push({ do: "undo", transactionId: `tx${++tx}` });
+    else steps.push({ do: "redo", transactionId: `tx${++tx}` });
   }
   return steps;
 }

@@ -20,7 +20,7 @@ function makeWorld() {
     m,
     acme: id(),
     eng: id(),
-    ops: id(),
+    operations: id(),
     apollo: id(),
     beacon: id(),
     share: id(),
@@ -39,26 +39,26 @@ function makeWorld() {
     teAdam: id(),
   };
   const task = (taskId: string, projectId: string, title: string, sensitivity: string, clientVisible: boolean, assigneeId: string | null) => ({
-    op: "create" as const,
+    type: "create" as const,
     model: "task",
     id: taskId,
     data: { id: taskId, projectId, title, sensitivity, clientVisible, assigneeId, updatedAt: 0, archivedAt: null, archivedBy: null },
   });
-  const ops = [
-    { op: "create" as const, model: "clientOrg", id: w.acme, data: { id: w.acme, name: "Acme" } },
+  const operations = [
+    { type: "create" as const, model: "clientOrg", id: w.acme, data: { id: w.acme, name: "Acme" } },
     ...(["olivia", "adam", "sam", "tina", "pete", "gina"] as const).map((name) => ({
-      op: "create" as const,
+      type: "create" as const,
       model: "member",
       id: m[name],
       data: { id: m[name], name, role: { olivia: "owner", adam: "admin", gina: "guest" }[name as string] ?? "staff", status: "active", orgId: name === "gina" ? w.acme : null },
     })),
-    { op: "create" as const, model: "team", id: w.eng, data: { id: w.eng, name: "Eng", visibility: "private" } },
-    { op: "create" as const, model: "team", id: w.ops, data: { id: w.ops, name: "Ops", visibility: "open" } },
-    { op: "create" as const, model: "teamMembership", id: w.samEng, data: { id: w.samEng, teamId: w.eng, memberId: m.sam, role: "lead" } },
-    { op: "create" as const, model: "teamMembership", id: w.tinaEng, data: { id: w.tinaEng, teamId: w.eng, memberId: m.tina, role: "member" } },
-    { op: "create" as const, model: "project", id: w.apollo, data: { id: w.apollo, teamId: w.eng, name: "Apollo", publicLink: false, archivedAt: null, archivedBy: null } },
-    { op: "create" as const, model: "project", id: w.beacon, data: { id: w.beacon, teamId: w.ops, name: "Beacon", publicLink: false, archivedAt: null, archivedBy: null } },
-    { op: "create" as const, model: "projectShare", id: w.share, data: { id: w.share, projectId: w.apollo, orgId: w.acme } },
+    { type: "create" as const, model: "team", id: w.eng, data: { id: w.eng, name: "Eng", visibility: "private" } },
+    { type: "create" as const, model: "team", id: w.operations, data: { id: w.operations, name: "Ops", visibility: "open" } },
+    { type: "create" as const, model: "teamMembership", id: w.samEng, data: { id: w.samEng, teamId: w.eng, memberId: m.sam, role: "lead" } },
+    { type: "create" as const, model: "teamMembership", id: w.tinaEng, data: { id: w.tinaEng, teamId: w.eng, memberId: m.tina, role: "member" } },
+    { type: "create" as const, model: "project", id: w.apollo, data: { id: w.apollo, teamId: w.eng, name: "Apollo", publicLink: false, archivedAt: null, archivedBy: null } },
+    { type: "create" as const, model: "project", id: w.beacon, data: { id: w.beacon, teamId: w.operations, name: "Beacon", publicLink: false, archivedAt: null, archivedBy: null } },
+    { type: "create" as const, model: "projectShare", id: w.share, data: { id: w.share, projectId: w.apollo, orgId: w.acme } },
     task(w.tN, w.apollo, "Normal visible", "normal", true, null),
     task(w.tH, w.apollo, "Normal internal", "normal", false, null),
     task(w.tR, w.apollo, "Restricted (Tina)", "restricted", false, m.tina),
@@ -66,17 +66,17 @@ function makeWorld() {
     task(w.tR3, w.apollo, "Restricted 3", "restricted", false, null),
     task(w.tC, w.apollo, "Confidential", "confidential", false, null),
     task(w.tB, w.beacon, "Beacon task", "normal", false, null),
-    { op: "create" as const, model: "taskWatcher", id: id(), data: { id: id(), taskId: w.tR3, memberId: m.sam } },
-    { op: "create" as const, model: "comment", id: w.cPub, data: { id: w.cPub, taskId: w.tN, authorId: m.sam, body: "public", internal: false } },
-    { op: "create" as const, model: "comment", id: w.cInt, data: { id: w.cInt, taskId: w.tN, authorId: m.sam, body: "internal", internal: true } },
-    { op: "create" as const, model: "timeEntry", id: w.teTina, data: { id: w.teTina, taskId: w.tN, memberId: m.tina, minutes: 30 } },
-    { op: "create" as const, model: "timeRate", id: id(), data: { id: id(), timeEntryId: w.teTina, rate: 120 } },
-    { op: "create" as const, model: "timeEntry", id: w.teAdam, data: { id: w.teAdam, taskId: w.tB, memberId: m.adam, minutes: 10 } },
-    { op: "create" as const, model: "timeRate", id: id(), data: { id: id(), timeEntryId: w.teAdam, rate: 200 } },
+    { type: "create" as const, model: "taskWatcher", id: id(), data: { id: id(), taskId: w.tR3, memberId: m.sam } },
+    { type: "create" as const, model: "comment", id: w.cPub, data: { id: w.cPub, taskId: w.tN, authorId: m.sam, body: "public", internal: false } },
+    { type: "create" as const, model: "comment", id: w.cInt, data: { id: w.cInt, taskId: w.tN, authorId: m.sam, body: "internal", internal: true } },
+    { type: "create" as const, model: "timeEntry", id: w.teTina, data: { id: w.teTina, taskId: w.tN, memberId: m.tina, minutes: 30 } },
+    { type: "create" as const, model: "timeRate", id: id(), data: { id: id(), timeEntryId: w.teTina, rate: 120 } },
+    { type: "create" as const, model: "timeEntry", id: w.teAdam, data: { id: w.teAdam, taskId: w.tB, memberId: m.adam, minutes: 10 } },
+    { type: "create" as const, model: "timeRate", id: id(), data: { id: id(), timeEntryId: w.teAdam, rate: 200 } },
   ];
   // Stable ids for watcher/rate rows created above.
-  for (const op of ops) if ("data" in op && op.data.id !== op.id) (op as { id: string }).id = op.data.id as string;
-  return { w, ops };
+  for (const op of operations) if ("data" in op && op.data.id !== op.id) (op as { id: string }).id = op.data.id as string;
+  return { w, operations };
 }
 
 describePg("agency scenarios (design doc §3.13)", () => {
@@ -99,7 +99,7 @@ describePg("agency scenarios (design doc §3.13)", () => {
     const made = makeWorld();
     w = made.w;
     const t = `${tenant}-${world}`;
-    await engine.systemWrite(made.ops, { tenant: t });
+    await engine.systemWrite(made.operations, { tenant: t });
     await engine.idle();
     const connect = (viewerId: string | null) => connectClient(engine, { schema: agencySchema, tenant: t, viewer: viewerId });
     c = {
@@ -145,9 +145,9 @@ describePg("agency scenarios (design doc §3.13)", () => {
   });
 
   it("3. switching a team from open to private hides it, its projects and tasks from non-members", async () => {
-    await c.adam.db.team.get(w.ops)!.update({ visibility: "private" }).confirmed;
+    await c.adam.db.team.get(w.operations)!.update({ visibility: "private" }).confirmed;
     await idle();
-    expect(has("pete", "team", w.ops)).toBe(false);
+    expect(has("pete", "team", w.operations)).toBe(false);
     expect(has("pete", "project", w.beacon)).toBe(false);
     expect(has("pete", "task", w.tB)).toBe(false);
     expect(has("adam", "task", w.tB)).toBe(true);

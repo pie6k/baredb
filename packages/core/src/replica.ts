@@ -1,5 +1,5 @@
 import type { AnySchema, ModelMeta } from "@baredb/schema";
-import type { Op, RowData, SyncAction, SyncPacket, TransactionRejection, WireRow, WireTransaction } from "./protocol";
+import type { Operation, RowData, SyncAction, SyncPacket, TransactionRejection, WireRow, WireTransaction } from "./protocol";
 import { CoreError, toRowArray, toRowObject } from "./rows";
 
 /* ------------------------------------------------------------------------------------------------
@@ -14,7 +14,7 @@ import { CoreError, toRowArray, toRowObject } from "./rows";
 export class RowState {
   /** Reserved for the shell (entity instance, reactive atoms). The core never reads it. */
   slot: unknown = undefined;
-  txs: LocalTransaction[] | undefined = undefined;
+  transactions: LocalTransaction[] | undefined = undefined;
   draft: Map<number, unknown> | undefined = undefined;
   groups: readonly string[] | null = null;
   /** Effectively archived: its own `archivedAt` is set, or its owner (transitively) is archived. */
@@ -27,7 +27,7 @@ export class RowState {
     readonly id: string,
     public data: unknown[],
     public base: unknown[] | null,
-    public rev: number,
+    public revision: number,
     public visible: boolean,
   ) {}
 
@@ -103,7 +103,7 @@ export interface LocalTransaction {
   readonly id: string;
   /** The client that created it (another session's id for transactions restored from storage). */
   readonly clientId: string;
-  readonly ops: Op[];
+  readonly operations: Operation[];
   readonly effects: Map<RowState, Effect[]>;
   /** Inverse steps in application order (undo applies them from the last to the first). */
   readonly undo: UndoStep[];
@@ -135,7 +135,7 @@ export interface PersistRow {
   readonly id: string;
   /** Server-confirmed row, or null when the row is gone. */
   readonly row: readonly unknown[] | null;
-  readonly rev: number;
+  readonly revision: number;
   readonly groups: readonly string[] | null;
 }
 
@@ -244,10 +244,10 @@ export class Replica {
     return this.tombstones.size ? this.tombstones.get(model)?.get(id) : undefined;
   }
 
-  private setTombstone(model: string, id: string, rev: number) {
+  private setTombstone(model: string, id: string, revision: number) {
     let byId = this.tombstones.get(model);
     if (!byId) this.tombstones.set(model, (byId = new Map()));
-    byId.set(id, Math.max(rev, byId.get(id) ?? 0));
+    byId.set(id, Math.max(revision, byId.get(id) ?? 0));
   }
 
   /** Returns everything that changed since the last call. */
@@ -272,7 +272,7 @@ export class Replica {
     let persist: PersistDelta | null = null;
     if (this.persistRows.size || this.persistDeleted.length || this.persistMeta) {
       const out: PersistRow[] = [...this.persistDeleted];
-      for (const row of this.persistRows) out.push({ model: row.model, id: row.id, row: row.base, rev: row.rev, groups: row.groups });
+      for (const row of this.persistRows) out.push({ model: row.model, id: row.id, row: row.base, revision: row.revision, groups: row.groups });
       persist = { rows: out, syncId: this.syncId, groups: [...this.groups] };
     }
     const result: ChangeSet = {
@@ -303,8 +303,8 @@ export class Replica {
   private replay(row: RowState, withDraft: boolean): { exists: boolean; data: unknown[] } {
     let exists = row.base !== null;
     let data = (row.base ?? row.data).slice();
-    if (row.txs) {
-      for (const tx of row.txs) {
+    if (row.transactions) {
+      for (const tx of row.transactions) {
         for (const effect of tx.effects.get(row) ?? []) {
           if (effect.kind === "create") {
             exists = true;
@@ -319,7 +319,7 @@ export class Replica {
   }
 
   private recompute(row: RowState) {
-    if (!row.txs && !row.draft) {
+    if (!row.transactions && !row.draft) {
       if (row.base === null) this.drop(row);
       else this.setVisible(row, row.base, true);
       return;
@@ -380,8 +380,8 @@ export class Replica {
     table.rows.delete(row.id);
   }
 
-  private newRow(table: Table, id: string, data: unknown[], base: unknown[] | null, rev: number): RowState {
-    const row = new RowState(table, id, data, base, rev, false);
+  private newRow(table: Table, id: string, data: unknown[], base: unknown[] | null, revision: number): RowState {
+    const row = new RowState(table, id, data, base, revision, false);
     table.rows.set(id, row);
     for (const [field, index] of table.indexes) addToBucket(index, row, data[field]);
     return row;
@@ -438,7 +438,7 @@ export class Replica {
 
   begin(id: string, mode: TransactionMode = "normal", clientId = this.clientId) {
     if (this.open) throw new CoreError("Validation", "A transaction is already open");
-    const tx: LocalTransaction = { id, clientId, ops: [], effects: new Map(), undo: [], draftRows: new Set(), mode, undoable: true, sealed: false };
+    const tx: LocalTransaction = { id, clientId, operations: [], effects: new Map(), undo: [], draftRows: new Set(), mode, undoable: true, sealed: false };
     this.open = tx;
     this.pending.push(tx);
   }
@@ -447,18 +447,18 @@ export class Replica {
     let list = tx.effects.get(row);
     if (!list) {
       tx.effects.set(row, (list = []));
-      (row.txs ??= []).push(tx);
+      (row.transactions ??= []).push(tx);
     }
     list.push(effect);
   }
 
   /** Expands and applies one op to the open transaction. Returns the number of unloaded partial descendants of a delete. */
-  apply(op: Op): { unloaded: number } {
+  apply(op: Operation): { unloaded: number } {
     const tx = this.open;
     if (!tx) throw new CoreError("Validation", "No open transaction");
     const touched = new Set<RowState>();
     const result = this.expand(tx, op, touched);
-    tx.ops.push(op);
+    tx.operations.push(op);
     for (const row of touched) this.recompute(row);
     return result;
   }
@@ -467,8 +467,8 @@ export class Replica {
    * `expand` (`spec/replica.md` §4): turns one op into row effects plus its undo steps. The server
    * implements the same rules in SQL and is checked against the same vectors.
    */
-  private expand(tx: LocalTransaction, op: Op, touched: Set<RowState>): { unloaded: number } {
-    switch (op.op) {
+  private expand(tx: LocalTransaction, op: Operation, touched: Set<RowState>): { unloaded: number } {
+    switch (op.type) {
       case "create": {
         const table = this.table(op.model);
         const data = toRowArray(table.meta, { ...op.data, id: op.id });
@@ -520,7 +520,7 @@ export class Replica {
         const byField = table.meta.fieldIndex.archivedBy!;
         const current = this.replay(row, false).data;
         const fields = new Map<number, unknown>(
-          op.op === "archive"
+          op.type === "archive"
             ? [
                 [table.archivedAt, op.archivedAt],
                 [byField, op.archivedBy],
@@ -535,7 +535,7 @@ export class Replica {
         // Undo restores the previous archive state exactly.
         const previous = current[table.archivedAt] as number | null;
         if (previous !== null) tx.undo.push({ kind: "archive", model: op.model, id: op.id, archivedAt: previous, archivedBy: current[byField] as string | null });
-        else if (op.op === "archive") tx.undo.push({ kind: "unarchive", model: op.model, id: op.id });
+        else if (op.type === "archive") tx.undo.push({ kind: "unarchive", model: op.model, id: op.id });
         return { unloaded: 0 };
       }
       case "delete":
@@ -602,8 +602,8 @@ export class Replica {
   }
 
   /**
-   * Seals the open transaction: unsaved drafts of the rows it touched become update ops. Returns null
-   * when it has no ops (nothing to send), otherwise the transaction, now in the outbox.
+   * Seals the open transaction: unsaved drafts of the rows it touched become update operations. Returns null
+   * when it has no operations (nothing to send), otherwise the transaction, now in the outbox.
    */
   seal(): LocalTransaction | null {
     const tx = this.open;
@@ -616,11 +616,11 @@ export class Replica {
       const current = this.replay(row, false).data;
       const data: RowData = {};
       for (const [field, value] of draft) if (!Object.is(current[field], value)) data[row.table.meta.fieldNames[field]!] = value;
-      if (Object.keys(data).length) this.apply({ op: "update", model: row.model, id: row.id, data });
+      if (Object.keys(data).length) this.apply({ type: "update", model: row.model, id: row.id, data });
       else this.recompute(row);
     }
     this.open = null;
-    if (tx.ops.length === 0) {
+    if (tx.operations.length === 0) {
       this.remove(tx);
       return null;
     }
@@ -644,10 +644,10 @@ export class Replica {
   }
 
   /** begin + apply each op + seal. */
-  commit(id: string, ops: readonly Op[], mode: TransactionMode = "normal", clientId = this.clientId): LocalTransaction | null {
+  commit(id: string, operations: readonly Operation[], mode: TransactionMode = "normal", clientId = this.clientId): LocalTransaction | null {
     this.begin(id, mode, clientId);
     try {
-      for (const op of ops) this.apply(op);
+      for (const op of operations) this.apply(op);
     } catch (error) {
       this.abort();
       throw error;
@@ -659,9 +659,9 @@ export class Replica {
     const index = this.pending.indexOf(tx);
     if (index >= 0) this.pending.splice(index, 1);
     for (const row of tx.effects.keys()) {
-      if (row.txs) {
-        row.txs = row.txs.filter((t) => t !== tx);
-        if (row.txs.length === 0) row.txs = undefined;
+      if (row.transactions) {
+        row.transactions = row.transactions.filter((t) => t !== tx);
+        if (row.transactions.length === 0) row.transactions = undefined;
       }
       this.recompute(row);
     }
@@ -669,15 +669,15 @@ export class Replica {
 
   /** Sealed transactions not yet confirmed or rejected, in commit order. */
   outbox(): WireTransaction[] {
-    return this.pending.filter((tx) => tx.sealed).map((tx) => ({ clientId: tx.clientId, clientTxId: tx.id, ops: tx.ops }));
+    return this.pending.filter((tx) => tx.sealed).map((tx) => ({ clientId: tx.clientId, clientTransactionId: tx.id, operations: tx.operations }));
   }
 
   get pendingCount(): number {
     return this.pending.filter((tx) => tx.sealed).length;
   }
 
-  isPending(txId: string): boolean {
-    return this.pending.some((tx) => tx.id === txId && tx.sealed);
+  isPending(transactionId: string): boolean {
+    return this.pending.some((tx) => tx.id === transactionId && tx.sealed);
   }
 
   /* --------------------------------------------------------------------------------------------
@@ -734,9 +734,9 @@ export class Replica {
     return entry ? this.invert(entry, transactionId, "redo") : null;
   }
 
-  private invert(entry: UndoEntry, txId: string, mode: TransactionMode) {
+  private invert(entry: UndoEntry, transactionId: string, mode: TransactionMode) {
     const skipped: { model: string; id: string; field: string }[] = [];
-    const ops: Op[] = [];
+    const operations: Operation[] = [];
     for (const step of [...entry.steps].reverse()) {
       switch (step.kind) {
         case "update": {
@@ -750,31 +750,31 @@ export class Replica {
             if (Object.is(row.data[row.table.meta.fieldIndex[name]!], value)) data[name] = step.before[name];
             else if (!step.silent) skipped.push({ model: step.model, id: step.id, field: name });
           }
-          if (Object.keys(data).length) ops.push({ op: "update", model: step.model, id: step.id, data });
+          if (Object.keys(data).length) operations.push({ type: "update", model: step.model, id: step.id, data });
           break;
         }
         case "delete":
-          if (this.get(step.model, step.id)) ops.push({ op: "delete", model: step.model, id: step.id });
+          if (this.get(step.model, step.id)) operations.push({ type: "delete", model: step.model, id: step.id });
           break;
         case "restore": {
           const rows = step.rows.filter((r) => !this.get(r.model, r.data.id as string));
-          if (rows.length) ops.push({ op: "restore", rows });
+          if (rows.length) operations.push({ type: "restore", rows });
           break;
         }
         case "unarchive":
-          if (this.get(step.model, step.id)) ops.push({ op: "unarchive", model: step.model, id: step.id });
+          if (this.get(step.model, step.id)) operations.push({ type: "unarchive", model: step.model, id: step.id });
           else skipped.push({ model: step.model, id: step.id, field: "archivedAt" });
           break;
         case "archive":
-          if (this.get(step.model, step.id)) ops.push({ op: "archive", model: step.model, id: step.id, archivedAt: step.archivedAt, archivedBy: step.archivedBy });
+          if (this.get(step.model, step.id)) operations.push({ type: "archive", model: step.model, id: step.id, archivedAt: step.archivedAt, archivedBy: step.archivedBy });
           break;
       }
     }
     // Each op is applied against the state left by the previous ones, so a cascade that already removed a row is skipped.
-    this.begin(txId, mode);
+    this.begin(transactionId, mode);
     try {
-      for (const op of ops) {
-        if (op.op !== "restore" && op.op !== "create" && op.op !== "call" && !this.get(op.model, op.id)) continue;
+      for (const op of operations) {
+        if (op.type !== "restore" && op.type !== "create" && op.type !== "call" && !this.get(op.model, op.id)) continue;
         this.apply(op);
       }
     } catch (error) {
@@ -784,9 +784,9 @@ export class Replica {
     return { transaction: this.seal(), skipped };
   }
 
-  private dropUndoFor(txId: string) {
+  private dropUndoFor(transactionId: string) {
     for (const stack of [this.undoStack, this.redoStack]) {
-      for (let i = stack.length - 1; i >= 0; i--) if (stack[i]!.transactionIds.has(txId)) stack.splice(i, 1);
+      for (let i = stack.length - 1; i >= 0; i--) if (stack[i]!.transactionIds.has(transactionId)) stack.splice(i, 1);
     }
   }
 
@@ -822,8 +822,8 @@ export class Replica {
    * ------------------------------------------------------------------------------------------ */
 
   /**
-   * Bulk rows from a bootstrap or local storage: `[...fields, rev, groups]`. Existing rows update only
-   * when `rev` is newer. Takes ownership of the arrays (they become row data, truncated to the fields).
+   * Bulk rows from a bootstrap or local storage: `[...fields, revision, groups]`. Existing rows update only
+   * when `revision` is newer. Takes ownership of the arrays (they become row data, truncated to the fields).
    */
   ingest(model: string, rows: readonly WireRow[], options: { persist?: boolean } = {}) {
     const table = this.tables[model];
@@ -833,26 +833,26 @@ export class Replica {
     let added = false;
     for (const wire of rows) {
       const data = wire as unknown[];
-      const rev = (data[width] as number | undefined) ?? 1;
+      const revision = (data[width] as number | undefined) ?? 1;
       const groups = (data[width + 1] as string[] | null | undefined) ?? null;
       if (data.length > width) data.length = width;
       const id = data[0] as string;
       const existing = table.rows.get(id);
       if (existing) {
         existing.seen = table.generation;
-        if (this.applyServer(existing, data, rev)) {
+        if (this.applyServer(existing, data, revision)) {
           existing.groups = groups;
           if (persist) this.persist(existing);
           this.recompute(existing);
-        } else if (rev === existing.rev && groups) {
+        } else if (revision === existing.revision && groups) {
           existing.groups = groups;
           if (persist) this.persist(existing);
         }
         continue;
       }
       const tomb = this.tombstone(model, id);
-      if (tomb !== undefined && tomb >= rev) continue;
-      const row = this.newRow(table, id, data, data, rev);
+      if (tomb !== undefined && tomb >= revision) continue;
+      const row = this.newRow(table, id, data, data, revision);
       row.groups = groups;
       row.seen = table.generation;
       row.visible = true;
@@ -880,9 +880,9 @@ export class Replica {
     }
   }
 
-  private applyServer(row: RowState, data: unknown[] | null, rev: number): boolean {
-    if (rev <= row.rev) return false;
-    row.rev = rev;
+  private applyServer(row: RowState, data: unknown[] | null, revision: number): boolean {
+    if (revision <= row.revision) return false;
+    row.revision = revision;
     row.base = data;
     return true;
   }
@@ -890,7 +890,7 @@ export class Replica {
   receive(packet: SyncPacket) {
     for (const action of packet.actions) this.receiveAction(action);
     for (const id of packet.confirmed ?? []) this.settle(id, null);
-    for (const rejection of packet.rejected ?? []) this.settle(rejection.clientTxId, rejection);
+    for (const rejection of packet.rejected ?? []) this.settle(rejection.clientTransactionId, rejection);
     if (packet.syncId !== null && packet.syncId !== this.syncId) {
       this.syncId = packet.syncId;
       this.persistMeta = true;
@@ -916,10 +916,10 @@ export class Replica {
     const row = table.rows.get(action.id);
     if (action.type === "upsert") {
       const tomb = this.tombstone(action.model, action.id);
-      if (tomb !== undefined && tomb >= action.rev) return;
+      if (tomb !== undefined && tomb >= action.revision) return;
       const data = action.row as unknown[];
       if (!row) {
-        const created = this.newRow(table, action.id, data, data, action.rev);
+        const created = this.newRow(table, action.id, data, data, action.revision);
         created.groups = action.groups ?? null;
         created.seen = table.generation;
         this.persist(created);
@@ -928,11 +928,11 @@ export class Replica {
         return;
       }
       row.seen = table.generation;
-      if (this.applyServer(row, data, action.rev)) {
+      if (this.applyServer(row, data, action.revision)) {
         if (action.groups) row.groups = action.groups;
         this.persist(row);
         this.recompute(row);
-      } else if (action.rev === row.rev && action.groups) {
+      } else if (action.revision === row.revision && action.groups) {
         // Same revision re-delivered through another group (e.g. a newly granted one).
         row.groups = action.groups;
         this.persist(row);
@@ -940,28 +940,28 @@ export class Replica {
       return;
     }
     if (action.moved) {
-      if (row && action.rev > row.rev) {
+      if (row && action.revision > row.revision) {
         row.base = null;
-        row.rev = action.rev;
+        row.revision = action.revision;
         this.persist(row);
         this.recompute(row);
       }
       return;
     }
-    this.setTombstone(action.model, action.id, action.rev);
-    if (row) this.serverDelete(row, action.rev);
-    else this.persistDeleted.push({ model: action.model, id: action.id, row: null, rev: action.rev, groups: null });
+    this.setTombstone(action.model, action.id, action.revision);
+    if (row) this.serverDelete(row, action.revision);
+    else this.persistDeleted.push({ model: action.model, id: action.id, row: null, revision: action.revision, groups: null });
   }
 
-  private serverDelete(row: RowState, rev: number) {
+  private serverDelete(row: RowState, revision: number) {
     row.base = null;
-    row.rev = Math.max(row.rev, rev);
+    row.revision = Math.max(row.revision, revision);
     this.persist(row);
     for (const child of row.table.meta.ownedChildren) {
       const childTable = this.tables[child.source]!;
       for (const c of [...childTable.bucket(childTable.meta.fieldIndex[child.fk]!, row.id)]) {
-        this.setTombstone(child.source, c.id, Math.max(rev, c.rev));
-        this.serverDelete(c, rev);
+        this.setTombstone(child.source, c.id, Math.max(revision, c.revision));
+        this.serverDelete(c, revision);
       }
     }
     this.recompute(row);
@@ -975,22 +975,22 @@ export class Replica {
         if (row.groups.some((g) => this.groups.has(g))) continue;
         // Eviction is not a server delete: a later re-delivery with the same revision must apply.
         row.base = null;
-        row.rev = 0;
+        row.revision = 0;
         this.persist(row);
-        for (const tx of [...(row.txs ?? [])]) {
-          if (tx.sealed) this.settle(tx.id, { clientTxId: tx.id, code: "AccessLost", message: `Lost access to ${table.name} ${row.id}` });
+        for (const tx of [...(row.transactions ?? [])]) {
+          if (tx.sealed) this.settle(tx.id, { clientTransactionId: tx.id, code: "AccessLost", message: `Lost access to ${table.name} ${row.id}` });
         }
         this.recompute(row);
       }
     }
   }
 
-  private settle(txId: string, rejection: TransactionRejection | null) {
-    const tx = this.pending.find((t) => t.id === txId && t.sealed);
+  private settle(transactionId: string, rejection: TransactionRejection | null) {
+    const tx = this.pending.find((t) => t.id === transactionId && t.sealed);
     if (!tx) return;
     this.remove(tx);
-    if (rejection) this.dropUndoFor(txId);
-    this.settled.push({ transactionId: txId, rejection });
+    if (rejection) this.dropUndoFor(transactionId);
+    this.settled.push({ transactionId: transactionId, rejection });
   }
 
   /** Starts re-fetching a model after `invalidate`; rows the reload doesn't see are dropped by `finishReload`. */
@@ -1004,7 +1004,7 @@ export class Replica {
     for (const row of [...table.rows.values()]) {
       if (!row.base || row.seen === generation) continue;
       row.base = null;
-      row.rev = 0;
+      row.revision = 0;
       this.persist(row);
       this.recompute(row);
     }
@@ -1025,15 +1025,15 @@ export class Replica {
     this.syncId = state.syncId;
     for (const wire of state.outbox) {
       try {
-        this.commit(wire.clientTxId, wire.ops, "replay", wire.clientId);
+        this.commit(wire.clientTransactionId, wire.operations, "replay", wire.clientId);
       } catch {
         // An op that no longer applies locally (e.g. its row is gone) is still sent; the server decides.
-        this.begin(wire.clientTxId, "replay", wire.clientId);
-        for (const op of wire.ops) {
+        this.begin(wire.clientTransactionId, "replay", wire.clientId);
+        for (const op of wire.operations) {
           try {
             this.apply(op);
           } catch {
-            this.open!.ops.push(op);
+            this.open!.operations.push(op);
           }
         }
         this.seal();
@@ -1048,7 +1048,7 @@ export class Replica {
   clear() {
     if (this.open) this.abort();
     for (const table of Object.values(this.tables)) for (const row of [...table.rows.values()]) this.drop(row);
-    for (const tx of this.pending.splice(0)) this.settled.push({ transactionId: tx.id, rejection: { clientTxId: tx.id, code: "AccessLost", message: "local data was cleared" } });
+    for (const tx of this.pending.splice(0)) this.settled.push({ transactionId: tx.id, rejection: { clientTransactionId: tx.id, code: "AccessLost", message: "local data was cleared" } });
     this.undoStack.length = 0;
     this.redoStack.length = 0;
     this.undoGroupEntry = null;
@@ -1065,7 +1065,7 @@ export class Replica {
   snapshot(): PersistRow[] {
     const out: PersistRow[] = [];
     for (const table of Object.values(this.tables)) {
-      for (const row of table.rows.values()) if (row.base) out.push({ model: table.name, id: row.id, row: row.base, rev: row.rev, groups: row.groups });
+      for (const row of table.rows.values()) if (row.base) out.push({ model: table.name, id: row.id, row: row.base, revision: row.revision, groups: row.groups });
     }
     return out;
   }

@@ -1,7 +1,7 @@
 import type { Pool } from "pg";
 import type { Insert, ModelNames, Row, Update, AnySchema } from "@baredb/schema";
 import { generateId } from "@baredb/schema";
-import type { Op } from "@baredb/core";
+import type { Operation } from "@baredb/core";
 import { createEngine, type EngineOptions, type SyncEngine } from "./engine";
 import { connectClient, type ConnectedClient } from "./testing";
 
@@ -46,7 +46,7 @@ export async function testEngine<S extends AnySchema>(options: EngineOptions<S> 
   await engine.start();
   const tenant = options.tenant ?? (engine.tables.kind === "external" ? "default" : `test-${generateId()}`);
   const clients: ConnectedClient<S>[] = [];
-  const write = async (op: Op) => {
+  const write = async (op: Operation) => {
     await engine.systemWrite([op], { tenant });
     await engine.idle();
   };
@@ -56,11 +56,11 @@ export async function testEngine<S extends AnySchema>(options: EngineOptions<S> 
       return {
         async create(data: Record<string, unknown>) {
           const id = (data.id as string | undefined) ?? generateId();
-          await write({ op: "create", model, id, data: { ...data, id } });
+          await write({ type: "create", model, id, data: { ...data, id } });
           return { ...data, id };
         },
-        update: (id: string, data: Record<string, unknown>) => write({ op: "update", model, id, data }),
-        delete: (id: string) => write({ op: "delete", model, id }),
+        update: (id: string, data: Record<string, unknown>) => write({ type: "update", model, id, data }),
+        delete: (id: string) => write({ type: "delete", model, id }),
       };
     },
   });

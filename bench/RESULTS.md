@@ -59,7 +59,7 @@ Measured through the fetch-standard handler (the same code the Next.js route han
 |---|---|
 | Push of one transaction incl. inline sequencing, p50 / p99 | 2.21 / 4.23 ms |
 | Pull with nothing new, p50 / p99 | 0.76 / 2.47 ms |
-| Push + pull in one request (`POST …/pull` with `txs`), p50 / p99 | 2.78 / 6.45 ms |
+| Push + pull in one request (`POST …/pull` with `transactions`), p50 / p99 | 2.78 / 6.45 ms |
 | Pull after 1,000 changes (compacted, streamed) | 12.6 ms, 274 KB (protocol v2 rows as arrays; was 369 KB with v1 objects) |
 | Throughput, 8 concurrent serverless instances (each push sequences inline) | 1,399 tx/s |
 

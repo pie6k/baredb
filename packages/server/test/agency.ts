@@ -29,8 +29,8 @@ export const makeAgencyPermissions = (options: { restrictedVisibleToTeam?: boole
       create: { when: () => admin },
       update: { when: (m) => or(m.id.is(viewer.id), admin), fields: { name: true, role: () => admin, status: () => admin, orgId: () => admin } },
       delete: { when: () => admin },
-      validate: async ({ op, before, after, db }) => {
-        const demotesOwner = before?.role === "owner" && (op === "delete" || (after !== null && after.role !== "owner"));
+      validate: async ({ operation, before, after, db }) => {
+        const demotesOwner = before?.role === "owner" && (operation === "delete" || (after !== null && after.role !== "owner"));
         if (!demotesOwner) return null;
         const owners = (await db.find("member", "role", "owner")).filter((m) => m.status === "active");
         return owners.length <= 1 ? "Cannot remove the last owner" : null;

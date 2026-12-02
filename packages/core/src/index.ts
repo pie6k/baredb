@@ -1,5 +1,5 @@
 export * from "./protocol";
-export { CoreError, completeRow, toRowArray, toRowObject, type CoreErrorCode, type Env } from "./rows";
+export { CoreError, completeRow, toRowArray, toRowObject, type CoreErrorCode, type ClientEnvironment } from "./rows";
 export {
   Replica,
   RowState,

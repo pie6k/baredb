@@ -20,9 +20,9 @@ Each known row has:
 | Field | Meaning |
 |---|---|
 | `base` | last server-confirmed row, or null when the server copy is unknown or gone |
-| `rev` | revision of `base` (0 when none) |
+| `revision` | revision of `base` (0 when none) |
 | `groups` | routing groups the server reported for the row, or null |
-| `txs` | pending local transactions that touch the row, in commit order |
+| `transactions` | pending local transactions that touch the row, in commit order |
 | `draft` | unsaved field values (field index → value), or none |
 | `data`, `visible` | the visible state, derived (§3) |
 | `archived` | effectively archived, derived (§5) |
@@ -36,7 +36,7 @@ The replica also holds the viewer's `groups`, the last applied `syncId`, tombsto
 ```
 replay(row, withDraft):
   exists = base != null;  data = copy(base ?? data)
-  for tx in row.txs, for effect of tx on row (in order):
+  for tx in row.transactions, for effect of tx on row (in order):
     create(d) → exists = true; data = copy(d)
     delete    → exists = false
     set(f→v)  → if exists: data[f] = v
@@ -44,7 +44,7 @@ replay(row, withDraft):
   return (exists, data)
 
 recompute(row):
-  if no txs and no draft: base == null ? forget(row) : (data, visible) = (base, true)
+  if no transactions and no draft: base == null ? forget(row) : (data, visible) = (base, true)
   else (visible, data) = replay(row, true); if !visible: discard draft
 ```
 
@@ -52,9 +52,9 @@ Every change to `data` or `visible` goes through one transition, which updates t
 
 ## 4. Local transactions and `expand`
 
-A transaction is `{ id, clientId, ops }` (the creating client; transactions restored from storage keep the id of the session that made them, because the server deduplicates by `(clientId, id)`). The ops are protocol ops (`spec/protocol.md`). `begin(id)` opens one, `apply(op)` adds an op, `seal()` closes it, and `abort()` discards it. `commit(id, ops)` is begin, apply each op, then seal; any error aborts. Exactly one transaction is open at a time.
+A transaction is `{ id, clientId, operations }` (the creating client; transactions restored from storage keep the id of the session that made them, because the server deduplicates by `(clientId, id)`). The operations are protocol operations (`spec/protocol.md`). `begin(id)` opens one, `apply(operation)` adds an operation, `seal()` closes it, and `abort()` discards it. `commit(id, operations)` is begin, apply each operation, then seal; any error aborts. Exactly one transaction is open at a time.
 
-`apply(op)` **expands** the op into row effects, applies them to the open transaction, and records undo steps. Errors carry a code: `Validation`, `Conflict`, `NotFound` or `Restrict`.
+`apply(operation)` **expands** the operation into row effects, applies them to the open transaction, and records undo steps. Errors carry a code: `Validation`, `Conflict`, `NotFound` or `Restrict`.
 
 - **create(model, id, data):** `data` must hold every field (shells complete inserts first, §4.1), otherwise `Validation`. If a visible row with this id exists → `Conflict`. Effect: `create(row)`. Undo step: delete the row.
 - **restore(rows):** each row gets effect `create(row)`. Undo step per row: delete it.
@@ -73,16 +73,16 @@ A transaction is `{ id, clientId, ops }` (the creating client; transactions rest
   Undo steps, only when there are no unloaded descendants: one silent `update(fk: parent id, expect fk: null)` per nulled row, then `restore(all visited rows as they were)`. Otherwise the transaction is marked not undoable.
 - **call:** no local effect.
 
-`seal()` first turns the drafts of rows touched by the transaction into one `update` op per row, holding only fields that differ from the replay without draft. If the transaction then has no ops, it disappears. Otherwise it joins the outbox in commit order and its undo entry is recorded (§6).
+`seal()` first turns the drafts of rows touched by the transaction into one `update` operation per row, holding only fields that differ from the replay without draft. If the transaction then has no operations, it disappears. Otherwise it joins the outbox in commit order and its undo entry is recorded (§6).
 
 ### 4.1 Completing inserts (shell responsibility, shared rules)
 
-`completeRow(model, input, env)`:
+`completeRow(model, input, environment)`:
 
 - unknown fields → `Validation`;
-- `@updatedAt` fields default to `env.now()`;
-- other fields use their IR default: `now` → `env.now()`, `uuid` → `env.newId()`, `value` → the value; nullable fields default to null; otherwise `Validation`;
-- `id` = `idFrom` fields joined with `|`, else the given id, else `env.newId()` (UUIDv7).
+- `@updatedAt` fields default to `environment.now()`;
+- other fields use their IR default: `now` → `environment.now()`, `uuid` → `environment.newId()`, `value` → the value; nullable fields default to null; otherwise `Validation`;
+- `id` = `idFrom` fields joined with `|`, else the given id, else `environment.newId()` (UUIDv7).
 
 ### 4.2 Drafts
 
@@ -98,7 +98,7 @@ A transaction is `{ id, clientId, ops }` (the creating client; transactions rest
 
 ## 6. Undo and redo
 
-A sealed transaction with undo steps creates an entry `{ txIds, steps }`:
+A sealed transaction with undo steps creates an entry `{ transactionIds, steps }`:
 
 | Mode | Where the entry goes |
 |---|---|
@@ -107,7 +107,7 @@ A sealed transaction with undo steps creates an entry `{ txIds, steps }`:
 | `redo` | the undo stack |
 | `replay` (outbox restore) | none |
 
-`undo(txId)` pops an entry and builds inverse ops, walking its steps from last to first:
+`undo(transactionId)` pops an entry and builds inverse operations, walking its steps from last to first:
 
 - **update(before, after):** for each field, if the row is visible and its current value equals `after` → restore `before`. Otherwise skip, and report `{model, id, field}` (or `field: "*"` if the row is gone), unless the step is silent.
 - **delete:** only if the row is visible.
@@ -115,31 +115,31 @@ A sealed transaction with undo steps creates an entry `{ txIds, steps }`:
 - **unarchive:** if the row is visible; otherwise report `archivedAt`.
 - **archive:** if the row is visible.
 
-The ops are then committed as transaction `txId` in mode `undo`, skipping any op whose row is no longer visible by the time it applies (a cascade earlier in the same undo removed it). `redo` is the same with the redo stack and mode `redo`. A rejected transaction removes every entry that contains it.
+The operations are then committed as transaction `transactionId` in mode `undo`, skipping any operation whose row is no longer visible by the time it applies (a cascade earlier in the same undo removed it). `redo` is the same with the redo stack and mode `redo`. A rejected transaction removes every entry that contains it.
 
 ## 7. Server input
 
-**ingest(model, rows)** takes wire rows `[...fields, rev, groups]`; `rev` defaults to 1 and `groups` to null. For each row:
+**ingest(model, rows)** takes wire rows `[...fields, revision, groups]`; `revision` defaults to 1 and `groups` to null. For each row:
 
-- **Known row:** if `rev` > the row's `rev` → set `base`, `rev`, `groups`, then recompute. If `rev` equals the row's `rev` and groups are given → update groups only.
-- **Unknown row:** skip it if a tombstone ≥ `rev` exists. Otherwise create it visible with `base` = row. New rows are reported as a model *reset*, not per row.
+- **Known row:** if `revision` > the row's `revision` → set `base`, `revision`, `groups`, then recompute. If `revision` equals the row's `revision` and groups are given → update groups only.
+- **Unknown row:** skip it if a tombstone ≥ `revision` exists. Otherwise create it visible with `base` = row. New rows are reported as a model *reset*, not per row.
 
 **receive(packet)** handles the actions in order, then `confirmed`, then `rejected`, then sets `syncId` if the packet carries one.
 
 - **groups(add, remove):** update the viewer's groups.
-  - If any were removed, *evict*: every row with non-null `groups` and a `base` whose groups no longer intersect the viewer's gets `base = null` and `rev = 0`, and each of its sealed pending transactions is settled with rejection `AccessLost`.
+  - If any were removed, *evict*: every row with non-null `groups` and a `base` whose groups no longer intersect the viewer's gets `base = null` and `revision = 0`, and each of its sealed pending transactions is settled with rejection `AccessLost`.
   - If any were added or removed, drop all coverage.
-- **invalidate(model):** report `reload: [model]`. The shell then calls `startReload` (bumps the model's generation), fetches the rows (each received row is stamped with the generation), and calls `finishReload`, which sets `base = null, rev = 0` on rows not seen.
-- **upsert(model, id, rev, row, groups?):**
-  - skip if a tombstone ≥ `rev` exists;
+- **invalidate(model):** report `reload: [model]`. The shell then calls `startReload` (bumps the model's generation), fetches the rows (each received row is stamped with the generation), and calls `finishReload`, which sets `base = null, revision = 0` on rows not seen.
+- **upsert(model, id, revision, row, groups?):**
+  - skip if a tombstone ≥ `revision` exists;
   - unknown row → create it visible;
-  - known row with `rev` > its `rev` → set `base`, `rev` and `groups` (if given);
-  - known row with equal `rev` and groups given → update groups only.
-- **delete(model, id, rev, moved: true):** if the row is known and `rev` > its `rev`: `base = null, rev = rev`. No tombstone, no cascade.
-- **delete(model, id, rev):** tombstone = max(existing, `rev`). The row gets `base = null` and `rev = max(rev, row.rev)`, and the same applies recursively to its owned children (each also tombstoned).
+  - known row with `revision` > its `revision` → set `base`, `revision` and `groups` (if given);
+  - known row with equal `revision` and groups given → update groups only.
+- **delete(model, id, revision, moved: true):** if the row is known and `revision` > its `revision`: `base = null, revision = revision`. No tombstone, no cascade.
+- **delete(model, id, revision):** tombstone = max(existing, `revision`). The row gets `base = null` and `revision = max(revision, row.revision)`, and the same applies recursively to its owned children (each also tombstoned).
 - **confirmed / rejected:** settle the transaction: remove it and its effects, and recompute the touched rows. On rejection, also drop its undo entries. Settlements are reported in order.
 
-**load(state)** ingests the persisted rows (critical models first, without reporting persistence), sets `groups` and `syncId`, then commits each outbox transaction again in mode `replay` with its original `clientId`, **re-expanding its ops against the loaded rows**. An op that no longer applies locally is kept in the transaction without local effects; the server decides.
+**load(state)** ingests the persisted rows (critical models first, without reporting persistence), sets `groups` and `syncId`, then commits each outbox transaction again in mode `replay` with its original `clientId`, **re-expanding its operations against the loaded rows**. An operation that no longer applies locally is kept in the transaction without local effects; the server decides.
 
 **Coverage:** `markCovered(model, field, key)` records that every visible row of `(model, field = key)` is present (`field` null means the whole model). A source that is not partial is always covered.
 
@@ -153,7 +153,7 @@ Each call's effects are collected until `take()`, which returns:
 - `drafts`: rows whose draft changed;
 - `coverage`: changed coverage keys;
 - `reload`: invalidated models;
-- `persist`: server-confirmed rows (`{model, id, row: base | null, rev, groups}`) plus the current `syncId` and `groups`, or null when nothing changed that needs persisting.
+- `persist`: server-confirmed rows (`{model, id, row: base | null, revision, groups}`) plus the current `syncId` and `groups`, or null when nothing changed that needs persisting.
 
 A conformance vector (`spec/vector.schema.json`) lists steps. After each step, the implementation calls `take()` and compares this observation with `expect`, using a canonical JSON comparison with sorted keys:
 

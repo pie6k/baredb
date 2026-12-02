@@ -437,15 +437,15 @@ class Compiler {
   /** Dependencies of a path of forward relations starting at `model` (whose rows are reached by `reverse`). */
   private watchPath(target: string, model: string, rels: readonly string[], field: string | null, reverse: readonly ReverseStep[]) {
     let current = model;
-    let rev = reverse;
+    let revision = reverse;
     for (const rel of rels) {
       const relation = this.schema.meta[current]!.forward[rel]!;
-      this.watch(target, current, [relation.fk], rev);
-      rev = [{ t: "fwd", model: current, fk: relation.fk }, ...rev];
+      this.watch(target, current, [relation.fk], revision);
+      revision = [{ t: "fwd", model: current, fk: relation.fk }, ...revision];
       current = relation.target;
     }
-    if (field !== null) this.watch(target, current, [field], rev);
-    return { model: current, reverse: rev };
+    if (field !== null) this.watch(target, current, [field], revision);
+    return { model: current, reverse: revision };
   }
 
   private watchExpr(target: string, model: string, expr: Expr, reverse: readonly ReverseStep[]) {

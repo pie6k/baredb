@@ -228,8 +228,8 @@ export const uploadLinkRules = rules("uploadLink", {
       return isMember(link.team);
     },
   },
-  validate: async ({ op, after, db }) => {
-    if (op !== "create") {
+  validate: async ({ operation, after, db }) => {
+    if (operation !== "create") {
       return null;
     }
     const links = await db.find("uploadLink", "teamId", after!.teamId);

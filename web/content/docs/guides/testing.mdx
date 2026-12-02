@@ -27,7 +27,7 @@ Options:
 - `mode: "manual"`: hold server packets until `server.deliver()`, to test optimistic state and rebase.
 - `viewer: { model: "user", id: "alice" }`: the signed-in viewer, as a server would report it.
 
-The server (`LoopbackServer`) can also refuse writes, to test rollbacks and `onTransactionError`: `new LoopbackServer(schema, { validate: (transaction, server) => { … } })`, passed as `server`. `server.serverWrite(op)` simulates someone else's write.
+The server (`LoopbackServer`) can also refuse writes, to test rollbacks and `onTransactionError`: `new LoopbackServer(schema, { validate: (transaction, server) => { … } })`, passed as `server`. `server.serverWrite(operation)` simulates someone else's write.
 
 ## Permissions and sync: `testEngine`
 

@@ -21,7 +21,7 @@ function setup(options: { fail?: boolean } = {}) {
       const actions = loads.flatMap((load) =>
         (comments[String(load.key)] ?? []).map((body, index) => {
           const id = `${String(load.key)}-c${index}`;
-          return { type: "upsert" as const, model: "comment", id, rev: 1, row: [id, load.key, body] };
+          return { type: "upsert" as const, model: "comment", id, revision: 1, row: [id, load.key, body] };
         }),
       );
       db.$receive({ syncId: null, actions });

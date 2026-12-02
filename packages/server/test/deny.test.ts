@@ -104,12 +104,12 @@ describePg("deny groups and explicit groups on Postgres", () => {
     const docId = generateId();
     const auditedId = generateId();
     await env.engine.systemWrite([
-      ...[alice, bob, carol].map((id, i) => ({ op: "create" as const, model: "user", id, data: { id, name: ["alice", "bob", "carol"][i], auditor: false } })),
-      { op: "create", model: "team", id: teamId, data: { id: teamId, name: "T" } },
-      { op: "create", model: "teamMember", id: generateId(), data: { id: generateId(), teamId, userId: alice } },
-      { op: "create", model: "teamMember", id: generateId(), data: { id: generateId(), teamId, userId: bob } },
-      { op: "create", model: "doc", id: docId, data: { id: docId, teamId, title: "Plan", audited: false } },
-      { op: "create", model: "doc", id: auditedId, data: { id: auditedId, teamId, title: "Books", audited: true } },
+      ...[alice, bob, carol].map((id, i) => ({ type: "create" as const, model: "user", id, data: { id, name: ["alice", "bob", "carol"][i], auditor: false } })),
+      { type: "create", model: "team", id: teamId, data: { id: teamId, name: "T" } },
+      { type: "create", model: "teamMember", id: generateId(), data: { id: generateId(), teamId, userId: alice } },
+      { type: "create", model: "teamMember", id: generateId(), data: { id: generateId(), teamId, userId: bob } },
+      { type: "create", model: "doc", id: docId, data: { id: docId, teamId, title: "Plan", audited: false } },
+      { type: "create", model: "doc", id: auditedId, data: { id: auditedId, teamId, title: "Books", audited: true } },
     ], { tenant });
     await env.engine.idle();
     const [a, b, c] = await Promise.all([alice, bob, carol].map((viewerId) => connectClient(env.engine, { schema: docsSchema, tenant: tenant, viewer: viewerId })));
@@ -126,7 +126,7 @@ describePg("deny groups and explicit groups on Postgres", () => {
     expect(b!.db.doc.get(docId)?.title).toBe("Plan");
 
     expect(c!.db.doc.count).toBe(0);
-    await env.engine.systemWrite([{ op: "update", model: "user", id: carol, data: { auditor: true } }], { tenant });
+    await env.engine.systemWrite([{ type: "update", model: "user", id: carol, data: { auditor: true } }], { tenant });
     await env.engine.idle();
     expect(c!.db.doc.all.map((d) => d.title)).toEqual(["Books"]);
   });

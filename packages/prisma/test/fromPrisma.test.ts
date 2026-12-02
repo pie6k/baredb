@@ -81,7 +81,7 @@ describe("fromPrisma (ShareKit schema)", () => {
   it("maps models onto Prisma's tables and native column types, carried by the schema for createEngine", () => {
     const mapping = prismaMapping(datamodel, sharekitSchema);
     expect(storageOf(sharekitSchema)).toEqual(mapping);
-    expect(JSON.stringify(sharekitSchema)).not.toContain("baredb_rev_id_seq");
+    expect(JSON.stringify(sharekitSchema)).not.toContain("baredb_revision_id_seq");
     expect(mapping.models.team).toMatchObject({ table: "Team", key: ["id"], updatedAt: ["updatedAt"] });
     expect(mapping.models.team!.columns.id).toEqual({ column: "id", sqlType: "uuid", conversion: "plain" });
     expect(mapping.models.team!.columns.plan).toEqual({ column: "plan", sqlType: '"TeamPlan"', conversion: "plain" });
@@ -90,7 +90,7 @@ describe("fromPrisma (ShareKit schema)", () => {
     expect(mapping.models.uploadLink!.columns.allowedMimeTypes).toEqual({ column: "allowedMimeTypes", sqlType: "text[]", conversion: "plain" });
     expect(mapping.models.uploadLinkSubscriber).toMatchObject({ key: ["linkId", "memberId"] });
     expect(mapping.models.uploadLinkSubscriber!.columns.id).toBeUndefined();
-    expect(mapping.revSequence).toBe("baredb_rev_id_seq");
+    expect(mapping.revSequence).toBe("baredb_revision_id_seq");
   });
 
   it("leaves viewerFields out of create input (filled from the signed-in viewer)", () => {

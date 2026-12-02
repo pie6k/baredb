@@ -19,11 +19,11 @@ For every row, the client keeps:
 The visible row is the base with the pending operations replayed on top (and the draft, if any).
 
 ```text
-base (rev 7)   { title: "Login bug", assigneeId: null }
+base (revision 7)   { title: "Login bug", assigneeId: null }
 pending tx A   set title = "Fix login redirect"
 visible        { title: "Fix login redirect", assigneeId: null }
 
-server sends rev 8 { title: "Login bug", assigneeId: "bob" }   ← someone assigned it
+server sends revision 8 { title: "Login bug", assigneeId: "bob" }   ← someone assigned it
 visible        { title: "Fix login redirect", assigneeId: "bob" }   ← A rebased on top
 ```
 
@@ -31,7 +31,7 @@ visible        { title: "Fix login redirect", assigneeId: "bob" }   ← A rebase
 
 When a newer base arrives, pending writes are rebased onto it, so a local edit stays visible on top of other people's concurrent changes. When a transaction is confirmed it leaves the stack and its effect is now part of the base.
 
-A transaction is stored as protocol ops. One `expand` step turns each op into row effects (cascades, `setNull`, `restrict`) and undo steps. After a reload, the same `expand` runs again on the restored outbox, so pending deletes hide their subtrees again.
+A transaction is stored as protocol operations. One `expand` step turns each operation into row effects (cascades, `setNull`, `restrict`) and undo steps. After a reload, the same `expand` runs again on the restored outbox, so pending deletes hide their subtrees again.
 
 ## Conflict resolution
 
@@ -39,7 +39,7 @@ Conflicts resolve **per field, in the server's commit order**: the last committe
 
 ## Exactly-once delivery
 
-Unconfirmed transactions are kept and resent after reconnects, and across reloads with IndexedDB. The server deduplicates them by `(clientId, clientTxId)` in `baredb_tx`, so each one applies exactly once. A resend of an already applied transaction is confirmed without effect.
+Unconfirmed transactions are kept and resent after reconnects, and across reloads with IndexedDB. The server deduplicates them by `(clientId, clientTransactionId)` in `baredb_transactions`, so each one applies exactly once. A resend of an already applied transaction is confirmed without effect.
 
 ## Rejections
 
@@ -58,7 +58,7 @@ If the server refuses a transaction, the whole transaction is dropped from the p
 
 Each transaction runs in one Postgres transaction:
 
-1. Every op is validated against the schema (field names are checked by name, so a client built for another schema can't write the wrong column).
+1. Every operation is validated against the schema (field names are checked by name, so a client built for another schema can't write the wrong column).
 2. Write rules run against the before and after rows: `when` must hold for both, `fields` restricts what may change, `enforce` fills fields on create, `validate` runs custom checks.
 3. Rows are written, their routing groups and any membership changes computed, and one outbox entry appended.
 

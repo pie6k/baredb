@@ -28,7 +28,7 @@ describePg("oracle property over HTTP pull (serverless, Next.js handlers)", () =
             try {
               const world = buildWorld(shape);
               const order = ["clientOrg", "member", "memberPrivate", "team", "teamMembership", "project", "projectShare", "task", "taskWatcher", "comment", "attachment", "timeEntry", "timeRate"];
-              await engine.systemWrite(order.flatMap((model) => world.rows[model]!.map((row) => ({ op: "create" as const, model, id: row.id as string, data: row }))), { tenant });
+              await engine.systemWrite(order.flatMap((model) => world.rows[model]!.map((row) => ({ type: "create" as const, model, id: row.id as string, data: row }))), { tenant });
               await engine.sequenceNow();
               const route = baredbHandler(engine, { anonymous: true, viewer: (request) => ({ viewer: request.headers.get("x-viewer") || null, tenant }) });
               const received: { viewerId: string | null; actions: SyncAction[] }[] = [];
@@ -49,7 +49,7 @@ describePg("oracle property over HTTP pull (serverless, Next.js handlers)", () =
                         for (const line of text.trim().split("\n")) {
                           const m = JSON.parse(line);
                           if (m.t === "actions") actions.push(...m.actions);
-                          if (m.t === "rows") for (const row of m.rows) actions.push({ type: "upsert", model: m.model, id: row[0], rev: 0, row: row.slice(0, agencySchema.meta[m.model as keyof typeof agencySchema.meta].fieldNames.length) });
+                          if (m.t === "rows") for (const row of m.rows) actions.push({ type: "upsert", model: m.model, id: row[0], revision: 0, row: row.slice(0, agencySchema.meta[m.model as keyof typeof agencySchema.meta].fieldNames.length) });
                         }
                       received.push({ viewerId, actions });
                     }

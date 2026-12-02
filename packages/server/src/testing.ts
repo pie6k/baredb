@@ -38,9 +38,9 @@ export async function connectClient<S extends AnySchema>(engine: SyncEngine<any>
     reactivity: options.reactivity,
     models: options.models as never,
     transport: {
-      send: (txs) => {
-        if (online && connection) void connection.mutate(txs);
-        else queued.push(txs);
+      send: (transactions) => {
+        if (online && connection) void connection.mutate(transactions);
+        else queued.push(transactions);
       },
     },
     loader: async (loads) => {
@@ -78,7 +78,7 @@ export async function connectClient<S extends AnySchema>(engine: SyncEngine<any>
       if (to) current = to;
       online = true;
       await open(true);
-      for (const txs of queued.splice(0)) await connection!.mutate(txs);
+      for (const transactions of queued.splice(0)) await connection!.mutate(transactions);
     },
   };
 }

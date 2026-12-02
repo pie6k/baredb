@@ -28,7 +28,7 @@ public protocol ClientStorage: Sendable {
   /// Drops every stored row of these models (their schema changed).
   func dropModels(_ models: [String]) async throws
   func outboxPut(_ tx: WireTransaction) async throws
-  func outboxDelete(_ txIds: [String]) async throws
+  func outboxDelete(_ transactionIds: [String]) async throws
   /// Forgets everything except the outbox (the server asked for a fresh bootstrap).
   func reset() async throws
 }
@@ -55,7 +55,7 @@ public actor MemoryStorage: ClientStorage {
   public func write(_ delta: PersistDelta) {
     for r in delta.rows {
       if let row = r.row {
-        rows[r.model, default: OrderedDictionary()][r.id] = row + [.number(Double(r.rev)), r.groups.map { .array($0.map(JSONValue.string)) } ?? .null]
+        rows[r.model, default: OrderedDictionary()][r.id] = row + [.number(Double(r.revision)), r.groups.map { .array($0.map(JSONValue.string)) } ?? .null]
       } else {
         rows[r.model]?[r.id] = nil
       }
@@ -74,10 +74,10 @@ public actor MemoryStorage: ClientStorage {
     for m in models { rows[m] = nil }
   }
 
-  public func outboxPut(_ tx: WireTransaction) { outbox[tx.clientTxId] = tx }
+  public func outboxPut(_ tx: WireTransaction) { outbox[tx.clientTransactionId] = tx }
 
-  public func outboxDelete(_ txIds: [String]) {
-    for id in txIds { outbox[id] = nil }
+  public func outboxDelete(_ transactionIds: [String]) {
+    for id in transactionIds { outbox[id] = nil }
   }
 
   public func reset() {

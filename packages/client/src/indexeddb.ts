@@ -18,7 +18,7 @@ interface StoredRow {
   readonly model: string;
   readonly id: string;
   readonly row: unknown[];
-  readonly rev: number;
+  readonly revision: number;
   readonly groups: string[] | null;
 }
 
@@ -31,7 +31,7 @@ interface Meta {
 }
 
 interface OutboxEntry {
-  readonly clientTxId: string;
+  readonly clientTransactionId: string;
   /** Insertion order across tabs. */
   readonly at: number;
   readonly tx: WireTransaction;
@@ -87,7 +87,7 @@ function indexedDbStorage(schema: AnySchema, options: IndexedDbOptions): Indexed
         for (const name of [...database.objectStoreNames]) database.deleteObjectStore(name);
         database.createObjectStore(ROWS, { keyPath: ["model", "id"] }).createIndex("model", "model");
         database.createObjectStore(META);
-        database.createObjectStore(OUTBOX, { keyPath: "clientTxId" });
+        database.createObjectStore(OUTBOX, { keyPath: "clientTransactionId" });
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
@@ -103,7 +103,7 @@ function indexedDbStorage(schema: AnySchema, options: IndexedDbOptions): Indexed
     for (const r of rows) {
       if (!(r.model in modelHashes)) continue;
       if (r.row === null) os.delete([r.model, r.id]);
-      else os.put({ model: r.model, id: r.id, row: [...r.row], rev: r.rev, groups: r.groups ? [...r.groups] : null } satisfies StoredRow);
+      else os.put({ model: r.model, id: r.id, row: [...r.row], revision: r.revision, groups: r.groups ? [...r.groups] : null } satisfies StoredRow);
     }
   };
 
@@ -142,7 +142,7 @@ function indexedDbStorage(schema: AnySchema, options: IndexedDbOptions): Indexed
       for (const m of models) {
         if (stale.includes(m.name)) continue;
         const stored = (await request(index.getAll(m.name))) as StoredRow[];
-        if (stored.length) rows[m.name] = stored.map((r) => [...r.row, r.rev, r.groups]);
+        if (stored.length) rows[m.name] = stored.map((r) => [...r.row, r.revision, r.groups]);
       }
       const outbox = ((await request(read.objectStore(OUTBOX).getAll())) as OutboxEntry[]).sort((a, b) => a.at - b.at).map((e) => e.tx);
       return { rows, groups: stored.groups, syncId: stored.syncId, outbox, staleModels: stale, viewer: stored.viewer };
@@ -173,12 +173,12 @@ function indexedDbStorage(schema: AnySchema, options: IndexedDbOptions): Indexed
       return entries.sort((a, b) => a.at - b.at).map((e) => e.tx);
     },
 
-    async outboxPut(txs) {
-      if (txs.length === 0) return;
+    async outboxPut(transactions) {
+      if (transactions.length === 0) return;
       const database = await open();
       const tx = database.transaction(OUTBOX, "readwrite", { durability: "strict" });
       const os = tx.objectStore(OUTBOX);
-      for (const wire of txs) os.put({ clientTxId: wire.clientTxId, at: Date.now() * 1000 + (sequence++ % 1000), tx: JSON.parse(JSON.stringify(wire)) } satisfies OutboxEntry);
+      for (const wire of transactions) os.put({ clientTransactionId: wire.clientTransactionId, at: Date.now() * 1000 + (sequence++ % 1000), tx: JSON.parse(JSON.stringify(wire)) } satisfies OutboxEntry);
       await done(tx);
     },
 

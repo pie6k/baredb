@@ -60,7 +60,7 @@ describePg("identity on the sync endpoints", () => {
     const env = await freshEngine(issuesSchema, issuesPermissions);
     cleanups.push(env.close);
     const alice = generateId();
-    await env.engine.systemWrite([{ op: "create", model: "user", id: alice, data: { id: alice, name: "Alice" } }], { tenant: "default" });
+    await env.engine.systemWrite([{ type: "create", model: "user", id: alice, data: { id: alice, name: "Alice" } }], { tenant: "default" });
     // The session (here: a cookie) is only readable on the app's origin.
     const handler = createFetchHandler(env.engine, {
       viewer: (req) => (req.headers.get("cookie") === "session=alice" ? alice : null),
@@ -83,12 +83,12 @@ describePg("identity on the sync endpoints", () => {
     cleanups.push(env.close);
     const [alice, bob, team, membership] = [generateId(), generateId(), generateId(), generateId()];
     await env.engine.systemWrite([
-      { op: "create", model: "user", id: alice, data: { id: alice, name: "Alice" } },
-      { op: "create", model: "user", id: bob, data: { id: bob, name: "Bob" } },
-      { op: "create", model: "team", id: team, data: { id: team, name: "T" } },
-      { op: "create", model: "teamMember", id: membership, data: { id: membership, userId: alice, teamId: team, role: "member" } },
+      { type: "create", model: "user", id: alice, data: { id: alice, name: "Alice" } },
+      { type: "create", model: "user", id: bob, data: { id: bob, name: "Bob" } },
+      { type: "create", model: "team", id: team, data: { id: team, name: "T" } },
+      { type: "create", model: "teamMember", id: membership, data: { id: membership, userId: alice, teamId: team, role: "member" } },
     ], { tenant: "default" });
-    const result = await env.engine.mutate({ tenantId: "default", viewerId: bob, clientId: "c" }, { clientId: "c", clientTxId: generateId(), ops: [{ op: "delete", model: "teamMember", id: membership }] });
+    const result = await env.engine.mutate({ tenantId: "default", viewerId: bob, clientId: "c" }, { clientId: "c", clientTransactionId: generateId(), operations: [{ type: "delete", model: "teamMember", id: membership }] });
     expect(result).toMatchObject({ ok: false, rejection: { code: "Forbidden", message: "teamMember.delete (admin: no, self: no)" } });
   });
 });

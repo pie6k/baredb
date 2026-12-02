@@ -20,7 +20,7 @@ describePg("oracle property: every client sees exactly what the rules allow, and
             const { engine } = env;
             const world = buildWorld(shape);
             const order = ["clientOrg", "member", "memberPrivate", "team", "teamMembership", "project", "projectShare", "task", "taskWatcher", "comment", "attachment", "timeEntry", "timeRate"];
-            await engine.systemWrite(order.flatMap((model) => world.rows[model]!.map((row) => ({ op: "create" as const, model, id: row.id as string, data: row }))), { tenant });
+            await engine.systemWrite(order.flatMap((model) => world.rows[model]!.map((row) => ({ type: "create" as const, model, id: row.id as string, data: row }))), { tenant });
             await engine.idle();
 
             const viewers: Viewer[] = [];

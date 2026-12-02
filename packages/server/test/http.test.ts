@@ -12,13 +12,13 @@ const ids = { alice: generateId(), bob: generateId(), team: generateId(), mBob: 
 
 async function seed(engine: SyncEngine, tenant: string) {
   await engine.systemWrite([
-    { op: "create", model: "user", id: ids.alice, data: { id: ids.alice, name: "Alice" } },
-    { op: "create", model: "user", id: ids.bob, data: { id: ids.bob, name: "Bob" } },
-    { op: "create", model: "team", id: ids.team, data: { id: ids.team, name: "T" } },
-    { op: "create", model: "teamMember", id: generateId(), data: { id: generateId(), userId: ids.alice, teamId: ids.team, role: "admin" } },
-    { op: "create", model: "teamMember", id: ids.mBob, data: { id: ids.mBob, userId: ids.bob, teamId: ids.team, role: "member" } },
-    { op: "create", model: "issue", id: ids.i1, data: { id: ids.i1, teamId: ids.team, title: "Visible", hidden: false, assigneeId: null, updatedAt: 1, archivedAt: null, archivedBy: null } },
-    { op: "create", model: "issue", id: ids.i2, data: { id: ids.i2, teamId: ids.team, title: "Hidden", hidden: true, assigneeId: null, updatedAt: 2, archivedAt: null, archivedBy: null } },
+    { type: "create", model: "user", id: ids.alice, data: { id: ids.alice, name: "Alice" } },
+    { type: "create", model: "user", id: ids.bob, data: { id: ids.bob, name: "Bob" } },
+    { type: "create", model: "team", id: ids.team, data: { id: ids.team, name: "T" } },
+    { type: "create", model: "teamMember", id: generateId(), data: { id: generateId(), userId: ids.alice, teamId: ids.team, role: "admin" } },
+    { type: "create", model: "teamMember", id: ids.mBob, data: { id: ids.mBob, userId: ids.bob, teamId: ids.team, role: "member" } },
+    { type: "create", model: "issue", id: ids.i1, data: { id: ids.i1, teamId: ids.team, title: "Visible", hidden: false, assigneeId: null, updatedAt: 1, archivedAt: null, archivedBy: null } },
+    { type: "create", model: "issue", id: ids.i2, data: { id: ids.i2, teamId: ids.team, title: "Hidden", hidden: true, assigneeId: null, updatedAt: 2, archivedAt: null, archivedBy: null } },
   ], { tenant });
   await engine.idle();
 }
@@ -120,8 +120,8 @@ describePg("HTTP + WebSocket transport", () => {
     expect(rows.rows[0].n).toBe(1);
     expect(alice.issue.get(twice.id)?.title).toBe("Sent twice");
 
-    // Engine-level: the same (clientId, clientTxId) applied twice is a confirmed no-op.
-    const tx = { clientId: "dup-client", clientTxId: generateId(), ops: [{ op: "update" as const, model: "issue", id: ids.i1, data: { title: "once" } }] };
+    // Engine-level: the same (clientId, clientTransactionId) applied twice is a confirmed no-op.
+    const tx = { clientId: "dup-client", clientTransactionId: generateId(), operations: [{ type: "update" as const, model: "issue", id: ids.i1, data: { title: "once" } }] };
     const first = await engine.mutate({ tenantId: "http", viewerId: ids.alice, clientId: "dup-client" }, tx);
     const second = await engine.mutate({ tenantId: "http", viewerId: ids.alice, clientId: "dup-client" }, tx);
     expect(first).toEqual({ ok: true });

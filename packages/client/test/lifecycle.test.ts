@@ -113,11 +113,11 @@ describe("hard delete", () => {
   it("tombstones stop stale upserts from resurrecting deleted rows", () => {
     const { db, seeded } = setup();
     const id = seeded.issueRows[0]!.id;
-    db.$receive({ syncId: "1", actions: [{ type: "delete", model: "issue", id, rev: 10 }] });
+    db.$receive({ syncId: "1", actions: [{ type: "delete", model: "issue", id, revision: 10 }] });
     expect(db.issue.get(id)).toBeUndefined();
-    db.$receive({ syncId: "2", actions: [{ type: "upsert", model: "issue", id, rev: 5, row: issueRow(seeded.issueRows[0]!) }] });
+    db.$receive({ syncId: "2", actions: [{ type: "upsert", model: "issue", id, revision: 5, row: issueRow(seeded.issueRows[0]!) }] });
     expect(db.issue.get(id)).toBeUndefined();
-    db.$receive({ syncId: "3", actions: [{ type: "upsert", model: "issue", id, rev: 11, row: issueRow(seeded.issueRows[0]!) }] });
+    db.$receive({ syncId: "3", actions: [{ type: "upsert", model: "issue", id, revision: 11, row: issueRow(seeded.issueRows[0]!) }] });
     expect(db.issue.get(id)?.title).toBe("Issue 0");
   });
 });
@@ -127,7 +127,7 @@ describe("undo / redo", () => {
     const { db, seeded, server } = setup();
     const issue = db.issue.get(seeded.issueRows[0]!.id)!;
     await issue.update({ title: "Mine", hidden: true }).confirmed;
-    server.serverWrite({ op: "update", model: "issue", id: issue.id, data: { hidden: false } });
+    server.serverWrite({ type: "update", model: "issue", id: issue.id, data: { hidden: false } });
     await tick();
     const result = db.$undo()!;
     expect(result.skipped).toEqual([{ model: "issue", id: issue.id, field: "hidden" }]);
@@ -154,7 +154,7 @@ describe("undo / redo", () => {
   });
 
   it("a new change clears the redo stack; rejected transactions leave the undo stack", async () => {
-    const { db, seeded } = setup({ loopback: { validate: (tx) => (tx.ops.some((o) => o.op === "update" && o.data.title === "bad") ? { code: "Forbidden", message: "no" } : null) } });
+    const { db, seeded } = setup({ loopback: { validate: (tx) => (tx.operations.some((o) => o.type === "update" && o.data.title === "bad") ? { code: "Forbidden", message: "no" } : null) } });
     const issue = db.issue.get(seeded.issueRows[0]!.id)!;
     await issue.update({ title: "one" }).confirmed;
     db.$undo();
@@ -174,7 +174,7 @@ describe("permission groups", () => {
     const { db, seeded, server } = setup({ loopback: { mode: "manual" } });
     const hidden = seeded.issueRows[0]!;
     db.$receive({ syncId: "1", actions: [{ type: "groups", add: ["team.member:A", "team.admin:A"], remove: [] }] });
-    db.$receive({ syncId: "2", actions: [{ type: "upsert", model: "issue", id: hidden.id, rev: 100, row: issueRow({ ...hidden, hidden: true }), groups: ["team.admin:A"] }] });
+    db.$receive({ syncId: "2", actions: [{ type: "upsert", model: "issue", id: hidden.id, revision: 100, row: issueRow({ ...hidden, hidden: true }), groups: ["team.admin:A"] }] });
     const issue = db.issue.get(hidden.id)!;
     const handle = issue.update({ title: "editing" });
     await tick();

@@ -91,9 +91,9 @@ Access can change in two ways, and both produce precise deltas:
 Every row has a **revision** drawn from one database sequence, bumped on each write and on each routing change. The client applies a server row only if its revision is newer than the one it holds, so a row that arrives through two groups, or a re-delivered one, is never applied twice or out of order. Hard deletes leave a client-side **tombstone** (the delete's revision), so a stale upsert delivered later can't resurrect the row. Evictions caused by access changes are not tombstones: if access comes back, the row is delivered and applied again.
 
 ### Optimistic writes and rebase
-The client keeps, for each row, the **server base** (the last confirmed server state) and the stack of **pending transactions** that touch it. The visible row is the base with the pending operations replayed on top. When the server sends a newer base, pending writes are rebased onto it, so a local edit stays visible on top of other people's concurrent changes. When a transaction is confirmed it leaves the stack, and its effect is now part of the base. A transaction is stored as protocol ops. One `expand` step turns each op into row effects (cascades, setNull, restrict) and undo steps. Reloads run the same `expand` again on the restored outbox, so pending deletes hide their subtrees again.
+The client keeps, for each row, the **server base** (the last confirmed server state) and the stack of **pending transactions** that touch it. The visible row is the base with the pending operations replayed on top. When the server sends a newer base, pending writes are rebased onto it, so a local edit stays visible on top of other people's concurrent changes. When a transaction is confirmed it leaves the stack, and its effect is now part of the base. A transaction is stored as protocol operations. One `expand` step turns each operation into row effects (cascades, setNull, restrict) and undo steps. Reloads run the same `expand` again on the restored outbox, so pending deletes hide their subtrees again.
 
-Conflicts resolve per field, in the server's commit order: the last committed write wins. Unconfirmed transactions are kept and resent after reconnects, or across reloads with IndexedDB. The server deduplicates them by `(clientId, clientTxId)` in `baredb_tx`, so each one applies exactly once.
+Conflicts resolve per field, in the server's commit order: the last committed write wins. Unconfirmed transactions are kept and resent after reconnects, or across reloads with IndexedDB. The server deduplicates them by `(clientId, clientTransactionId)` in `baredb_transactions`, so each one applies exactly once.
 
 ### Rejections
 If the server refuses a transaction, the whole transaction is dropped from the pending stack, so its optimistic changes disappear. Then `handle.confirmed` rejects with a `TransactionError`, `onTransactionError` is called, and its undo entry is removed.
@@ -648,7 +648,7 @@ export const todoRules = rules("todo", {
   update: { when: (todo) => { return …; }, fields: ["title"] | { title: true, isPrivate: (todo) => { return …; } } },
   delete: { when: (todo) => { return …; } },
   archive: { when: (todo) => { return …; } },        // archive and unarchive
-  validate: async ({ op, before, after, viewer, db }) => { return null | "error message"; },
+  validate: async ({ operation, before, after, viewer, db }) => { return null | "error message"; },
 });
 ```
 
@@ -728,7 +728,7 @@ export const { $, rules } = createRules(schema, {
 - **One group name is used for two different access paths.** For example, a `rules.fn` named `"project.staff"` that returns `$.any(member.role.is("member"), member.role.is("admin"))`; write `member.role.in(["member", "admin"])` instead.
 - **`canRead()` references are cyclic**, or a relation is unknown.
 
-**Server-side mutators** (optional, non-optimistic): `createEngine({ mutators: { archiveProject: { validate, run: async (api, args) => { await api.apply(op); } } } })`, called from clients with `db.$call("archiveProject", args)`. They run in one transaction with permission checks; `api.asSystem()` applies ops without them. Results arrive through sync.
+**Server-side mutators** (optional, non-optimistic): `createEngine({ mutators: { archiveProject: { validate, run: async (api, args) => { await api.apply(operation); } } } })`, called from clients with `db.$call("archiveProject", args)`. They run in one transaction with permission checks; `api.asSystem()` applies operations without them. Results arrive through sync.
 
 **Engine options:**
 
@@ -740,7 +740,7 @@ export const { $, rules } = createRules(schema, {
 
 Server-side helpers:
 
-- `engine.systemWrite(ops, { tenant })` writes without permission checks (seeding, jobs); `tenant` is only needed on engine-owned tables with several tenants.
+- `engine.systemWrite(operations, { tenant })` writes without permission checks (seeding, jobs); `tenant` is only needed on engine-owned tables with several tenants.
 - `engine.changed({ todo: [todo.id] })` reports rows changed outside baredb, for apps without the triggers; `engine.reconcile()` finds and syncs any that were missed.
 - `engine.resync(model)` announces bulk SQL changes; `engine.resync()` does it for every synced model.
 - `engine.untracked()` lists rows written outside baredb that clients never receive (Prisma tables without triggers); `engine.reconcile()` and `engine.migrate()` adopt them.
@@ -840,7 +840,7 @@ Both modes share the same log, so mixed deployments work (e.g. a WebSocket serve
 **Endpoints:**
 
 - `GET /bootstrap[?models=a,b]` (NDJSON)
-- `POST /pull`, with `{ protocol: 2, clientId, since, knownGroups, txs? }`, answered with NDJSON messages: `meta`, `actions`, `end` (with confirmations and rejections), or `reset` if the client is ahead of the server
+- `POST /pull`, with `{ protocol: 2, clientId, since, knownGroups, transactions? }`, answered with NDJSON messages: `meta`, `actions`, `end` (with confirmations and rejections), or `reset` if the client is ahead of the server
 - `POST /push`
 - `GET /partial?model=&field=&key=`
 - `GET /token` (only with the `tokens` handler option)

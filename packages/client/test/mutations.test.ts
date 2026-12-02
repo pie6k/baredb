@@ -25,7 +25,7 @@ describe("mutation API", () => {
     expect(issue.isDirty).toBe(false);
     await handle.confirmed;
     expect(handle.status).toBe("confirmed");
-    expect(server.received[0]!.ops).toEqual([{ op: "update", model: "issue", id: issue.id, data: { title: "Saved", hidden: true } }]);
+    expect(server.received[0]!.operations).toEqual([{ type: "update", model: "issue", id: issue.id, data: { title: "Saved", hidden: true } }]);
     expect(server.rows.issue!.get(issue.id)!.title).toBe("Saved");
     expect(issue.save()).toBeNull();
   });
@@ -59,7 +59,7 @@ describe("mutation API", () => {
     });
     await handle.confirmed;
     expect(server.received).toHaveLength(1);
-    expect(server.received[0]!.ops.map((o) => o.op)).toEqual(["create", "update", "update"]);
+    expect(server.received[0]!.operations.map((o) => o.type)).toEqual(["create", "update", "update"]);
 
     expect(() =>
       db.$transaction(() => {
@@ -98,7 +98,7 @@ describe("sync with a server", () => {
     issue.update({ title: "Local" });
     await tick();
     // Another user changes a different field and, later, the same field.
-    server.serverWrite({ op: "update", model: "issue", id: issue.id, data: { hidden: true } });
+    server.serverWrite({ type: "update", model: "issue", id: issue.id, data: { hidden: true } });
     server.deliver();
     expect(issue.title).toBe("Local");
     expect(issue.hidden).toBe(true);
@@ -109,7 +109,7 @@ describe("sync with a server", () => {
   it("keeps the pending value until confirmation, then shows server state", async () => {
     const { db, seeded, server } = setup({ loopback: { mode: "manual" } });
     const issue = db.issue.get(seeded.issueRows[0]!.id)!;
-    server.serverWrite({ op: "update", model: "issue", id: issue.id, data: { title: "Theirs" } });
+    server.serverWrite({ type: "update", model: "issue", id: issue.id, data: { title: "Theirs" } });
     issue.update({ title: "Mine" });
     await tick();
     // The other write was applied first on the server, ours second: ours wins after confirmation.
@@ -121,7 +121,7 @@ describe("sync with a server", () => {
   it("rolls back rejected transactions and reports them", async () => {
     const errors: string[] = [];
     const { db, seeded } = setup({
-      loopback: { validate: (tx) => (tx.ops.some((o) => o.op === "update" && o.data.title === "forbidden") ? { code: "Forbidden", message: "no" } : null) },
+      loopback: { validate: (tx) => (tx.operations.some((o) => o.type === "update" && o.data.title === "forbidden") ? { code: "Forbidden", message: "no" } : null) },
       client: { onTransactionError: (r) => errors.push(r.code) },
     });
     const issue = db.issue.get(seeded.issueRows[0]!.id)!;
@@ -148,8 +148,8 @@ describe("sync with a server", () => {
   it("ignores stale actions by revision", () => {
     const { db, seeded } = setup();
     const id = seeded.issueRows[0]!.id;
-    db.$receive({ syncId: "1", actions: [{ type: "upsert", model: "issue", id, rev: 100, row: issueRow({ ...seeded.issueRows[0]!, title: "new" }) }] });
-    db.$receive({ syncId: "2", actions: [{ type: "upsert", model: "issue", id, rev: 50, row: issueRow({ ...seeded.issueRows[0]!, title: "old" }) }] });
+    db.$receive({ syncId: "1", actions: [{ type: "upsert", model: "issue", id, revision: 100, row: issueRow({ ...seeded.issueRows[0]!, title: "new" }) }] });
+    db.$receive({ syncId: "2", actions: [{ type: "upsert", model: "issue", id, revision: 50, row: issueRow({ ...seeded.issueRows[0]!, title: "old" }) }] });
     expect(db.issue.get(id)!.title).toBe("new");
   });
 });

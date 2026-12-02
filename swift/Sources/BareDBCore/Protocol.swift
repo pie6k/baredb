@@ -1,11 +1,11 @@
 import Foundation
 
 /// Wire protocol v2 (`spec/protocol.md`, `spec/protocol.schema.json`). Rows travel as arrays in schema
-/// field order; ops are keyed by field name.
+/// field order; operations are keyed by field name.
 public let protocolVersion = 2
 
 public typealias RowData = JSONObject
-/// A row as stored and bootstrapped: `[...fields, rev, groups]`.
+/// A row as stored and bootstrapped: `[...fields, revision, groups]`.
 public typealias WireRow = [JSONValue]
 
 public struct ProtocolError: Error, CustomStringConvertible {
@@ -29,7 +29,7 @@ public struct RestoreRow: Sendable, Hashable {
   }
 }
 
-public enum Op: Sendable, Hashable {
+public enum WriteOperation: Sendable, Hashable {
   case create(model: String, id: String, data: RowData)
   case update(model: String, id: String, data: RowData)
   case delete(model: String, id: String)
@@ -57,7 +57,7 @@ public enum Op: Sendable, Hashable {
   public var isDelete: Bool { if case .delete = self { true } else { false } }
 
   public init(json: JSONValue) throws {
-    switch json["op"]?.stringValue {
+    switch json["type"]?.stringValue {
     case "create": self = .create(model: try string(json, "model"), id: try string(json, "id"), data: json["data"]?.objectValue ?? [:])
     case "update": self = .update(model: try string(json, "model"), id: try string(json, "id"), data: json["data"]?.objectValue ?? [:])
     case "delete": self = .delete(model: try string(json, "model"), id: try string(json, "id"))
@@ -67,49 +67,49 @@ public enum Op: Sendable, Hashable {
     case "restore":
       self = .restore(rows: try (json["rows"]?.arrayValue ?? []).map { RestoreRow(model: try string($0, "model"), data: $0["data"]?.objectValue ?? [:]) })
     case "call": self = .call(name: try string(json, "name"), args: json["args"] ?? .null)
-    default: throw ProtocolError("Unknown op \(json.serialized())")
+    default: throw ProtocolError("Unknown operation \(json.serialized())")
     }
   }
 
   public var json: JSONValue {
     switch self {
-    case .create(let model, let id, let data): ["op": "create", "model": .string(model), "id": .string(id), "data": .object(data)]
-    case .update(let model, let id, let data): ["op": "update", "model": .string(model), "id": .string(id), "data": .object(data)]
-    case .delete(let model, let id): ["op": "delete", "model": .string(model), "id": .string(id)]
+    case .create(let model, let id, let data): ["type": "create", "model": .string(model), "id": .string(id), "data": .object(data)]
+    case .update(let model, let id, let data): ["type": "update", "model": .string(model), "id": .string(id), "data": .object(data)]
+    case .delete(let model, let id): ["type": "delete", "model": .string(model), "id": .string(id)]
     case .archive(let model, let id, let at, let by):
-      ["op": "archive", "model": .string(model), "id": .string(id), "archivedAt": .number(at), "archivedBy": by.map(JSONValue.string) ?? .null]
-    case .unarchive(let model, let id): ["op": "unarchive", "model": .string(model), "id": .string(id)]
-    case .restore(let rows): ["op": "restore", "rows": .array(rows.map { ["model": .string($0.model), "data": .object($0.data)] })]
-    case .call(let name, let args): ["op": "call", "name": .string(name), "args": args]
+      ["type": "archive", "model": .string(model), "id": .string(id), "archivedAt": .number(at), "archivedBy": by.map(JSONValue.string) ?? .null]
+    case .unarchive(let model, let id): ["type": "unarchive", "model": .string(model), "id": .string(id)]
+    case .restore(let rows): ["type": "restore", "rows": .array(rows.map { ["model": .string($0.model), "data": .object($0.data)] })]
+    case .call(let name, let args): ["type": "call", "name": .string(name), "args": args]
     }
   }
 }
 
 public struct WireTransaction: Sendable, Hashable {
   public let clientId: String
-  public let clientTxId: String
-  public let ops: [Op]
+  public let clientTransactionId: String
+  public let operations: [WriteOperation]
 
-  public init(clientId: String, clientTxId: String, ops: [Op]) {
+  public init(clientId: String, clientTransactionId: String, operations: [WriteOperation]) {
     self.clientId = clientId
-    self.clientTxId = clientTxId
-    self.ops = ops
+    self.clientTransactionId = clientTransactionId
+    self.operations = operations
   }
 
   public init(json: JSONValue) throws {
     clientId = try string(json, "clientId")
-    clientTxId = try string(json, "clientTxId")
-    ops = try (json["ops"]?.arrayValue ?? []).map(Op.init(json:))
+    clientTransactionId = try string(json, "clientTransactionId")
+    operations = try (json["operations"]?.arrayValue ?? []).map(WriteOperation.init(json:))
   }
 
-  public var json: JSONValue { ["clientId": .string(clientId), "clientTxId": .string(clientTxId), "ops": .array(ops.map(\.json))] }
+  public var json: JSONValue { ["clientId": .string(clientId), "clientTransactionId": .string(clientTransactionId), "operations": .array(operations.map(\.json))] }
 }
 
 public enum SyncAction: Sendable, Hashable {
   /// Full row (schema field order), its revision and the groups through which the viewer sees it.
-  case upsert(model: String, id: String, rev: Int, row: [JSONValue], groups: [String]?)
+  case upsert(model: String, id: String, revision: Int, row: [JSONValue], groups: [String]?)
   /// `moved`: the row left the viewer's groups; otherwise it was deleted and owned children cascade.
-  case delete(model: String, id: String, rev: Int, moved: Bool)
+  case delete(model: String, id: String, revision: Int, moved: Bool)
   /// Re-fetch every visible row of the model and drop rows no longer present.
   case invalidate(model: String)
   /// Group membership change for the viewer.
@@ -119,10 +119,10 @@ public enum SyncAction: Sendable, Hashable {
     switch json["type"]?.stringValue {
     case "upsert":
       self = .upsert(
-        model: try string(json, "model"), id: try string(json, "id"), rev: json["rev"]?.intValue ?? 0, row: json["row"]?.arrayValue ?? [],
+        model: try string(json, "model"), id: try string(json, "id"), revision: json["revision"]?.intValue ?? 0, row: json["row"]?.arrayValue ?? [],
         groups: json["groups"]?.arrayValue.map { $0.compactMap(\.stringValue) })
     case "delete":
-      self = .delete(model: try string(json, "model"), id: try string(json, "id"), rev: json["rev"]?.intValue ?? 0, moved: json["moved"]?.boolValue ?? false)
+      self = .delete(model: try string(json, "model"), id: try string(json, "id"), revision: json["revision"]?.intValue ?? 0, moved: json["moved"]?.boolValue ?? false)
     case "invalidate": self = .invalidate(model: try string(json, "model"))
     case "groups": self = .groups(add: strings(json["add"]), remove: strings(json["remove"]))
     default: throw ProtocolError("Unknown action \(json.serialized())")
@@ -131,12 +131,12 @@ public enum SyncAction: Sendable, Hashable {
 
   public var json: JSONValue {
     switch self {
-    case .upsert(let model, let id, let rev, let row, let groups):
-      var o: JSONObject = ["type": "upsert", "model": .string(model), "id": .string(id), "rev": .number(Double(rev)), "row": .array(row)]
+    case .upsert(let model, let id, let revision, let row, let groups):
+      var o: JSONObject = ["type": "upsert", "model": .string(model), "id": .string(id), "revision": .number(Double(revision)), "row": .array(row)]
       if let groups { o["groups"] = .array(groups.map(JSONValue.string)) }
       return .object(o)
-    case .delete(let model, let id, let rev, let moved):
-      var o: JSONObject = ["type": "delete", "model": .string(model), "id": .string(id), "rev": .number(Double(rev))]
+    case .delete(let model, let id, let revision, let moved):
+      var o: JSONObject = ["type": "delete", "model": .string(model), "id": .string(id), "revision": .number(Double(revision))]
       if moved { o["moved"] = true }
       return .object(o)
     case .invalidate(let model): return ["type": "invalidate", "model": .string(model)]
@@ -146,24 +146,24 @@ public enum SyncAction: Sendable, Hashable {
 }
 
 public struct TransactionRejection: Sendable, Hashable, Error {
-  public let clientTxId: String
+  public let clientTransactionId: String
   /// `Forbidden`, `AccessLost`, `Conflict`, `Validation`, `SchemaOutdated` or `NotFound`.
   public let code: String
   public let message: String
 
-  public init(clientTxId: String, code: String, message: String) {
-    self.clientTxId = clientTxId
+  public init(clientTransactionId: String, code: String, message: String) {
+    self.clientTransactionId = clientTransactionId
     self.code = code
     self.message = message
   }
 
   public init(json: JSONValue) throws {
-    clientTxId = try string(json, "clientTxId")
+    clientTransactionId = try string(json, "clientTransactionId")
     code = json["code"]?.stringValue ?? "Validation"
     message = json["message"]?.stringValue ?? ""
   }
 
-  public var json: JSONValue { ["clientTxId": .string(clientTxId), "code": .string(code), "message": .string(message)] }
+  public var json: JSONValue { ["clientTransactionId": .string(clientTransactionId), "code": .string(code), "message": .string(message)] }
 }
 
 public struct SyncPacket: Sendable, Hashable {
@@ -208,32 +208,32 @@ public struct Hello: Sendable, Hashable {
 public struct PullRequest: Sendable, Hashable {
   public var hello: Hello
   /// Pushed before pulling, in one round trip.
-  public var txs: [WireTransaction]
+  public var transactions: [WireTransaction]
   /// Transaction ids the client awaits; the server confirms those already applied.
   public var pending: [String]
 
-  public init(hello: Hello, txs: [WireTransaction] = [], pending: [String] = []) {
+  public init(hello: Hello, transactions: [WireTransaction] = [], pending: [String] = []) {
     self.hello = hello
-    self.txs = txs
+    self.transactions = transactions
     self.pending = pending
   }
 
   public var json: JSONValue {
     var o = hello.json
-    if !txs.isEmpty { o["txs"] = .array(txs.map(\.json)) }
+    if !transactions.isEmpty { o["transactions"] = .array(transactions.map(\.json)) }
     if !pending.isEmpty { o["pending"] = .array(pending.map(JSONValue.string)) }
     return .object(o)
   }
 }
 
 public struct PushResult: Sendable, Hashable {
-  public let clientTxId: String
+  public let clientTransactionId: String
   public let ok: Bool
   public let duplicate: Bool
   public let rejection: TransactionRejection?
 
   public init(json: JSONValue) throws {
-    clientTxId = try string(json, "clientTxId")
+    clientTransactionId = try string(json, "clientTransactionId")
     ok = json["ok"]?.boolValue ?? false
     duplicate = json["duplicate"]?.boolValue ?? false
     rejection = try json["rejection"].flatMap { $0.isNull ? nil : try TransactionRejection(json: $0) }
@@ -305,7 +305,7 @@ public enum ServerMessage: Sendable, Hashable {
 
 public enum ClientMessage: Sendable, Hashable {
   case hello(Hello)
-  case txs([WireTransaction])
+  case transactions([WireTransaction])
 
   public var json: JSONValue {
     switch self {
@@ -313,7 +313,7 @@ public enum ClientMessage: Sendable, Hashable {
       var o: JSONObject = ["t": "hello"]
       for (k, v) in hello.json { o[k] = v }
       return .object(o)
-    case .txs(let txs): return ["t": "txs", "txs": .array(txs.map(\.json))]
+    case .transactions(let transactions): return ["t": "transactions", "transactions": .array(transactions.map(\.json))]
     }
   }
 }

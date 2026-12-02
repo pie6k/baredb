@@ -59,11 +59,11 @@ async function main() {
 
   try {
     await engine.systemWrite([
-      { op: "create", model: "user", id: alice, data: { id: alice, name: "Alice" } },
-      { op: "create", model: "user", id: bob, data: { id: bob, name: "Bob" } },
-      { op: "create", model: "team", id: team, data: { id: team, name: "T" } },
-      { op: "create", model: "teamMember", id: generateId(), data: { id: generateId(), userId: alice, teamId: team, role: "admin" } },
-      { op: "create", model: "teamMember", id: bobMembership, data: { id: bobMembership, userId: bob, teamId: team, role: "member" } },
+      { type: "create", model: "user", id: alice, data: { id: alice, name: "Alice" } },
+      { type: "create", model: "user", id: bob, data: { id: bob, name: "Bob" } },
+      { type: "create", model: "team", id: team, data: { id: team, name: "T" } },
+      { type: "create", model: "teamMember", id: generateId(), data: { id: generateId(), userId: alice, teamId: team, role: "admin" } },
+      { type: "create", model: "teamMember", id: bobMembership, data: { id: bobMembership, userId: bob, teamId: team, role: "member" } },
     ], { tenant });
 
     // Seeding through the engine (routing + outbox per transaction), 500 rows per transaction.
@@ -71,13 +71,13 @@ async function main() {
     const s0 = performance.now();
     const total = VISIBLE + HIDDEN;
     for (let start = 0; start < total; start += 500) {
-      const ops = [];
+      const operations = [];
       for (let i = start; i < Math.min(total, start + 500); i++) {
         const issueId = generateId();
         issueIds.push(issueId);
-        ops.push({ op: "create" as const, model: "issue", id: issueId, data: { id: issueId, teamId: team, title: `Issue ${i}`, hidden: i >= VISIBLE, assigneeId: null, updatedAt: i, archivedAt: null, archivedBy: null } });
+        operations.push({ type: "create" as const, model: "issue", id: issueId, data: { id: issueId, teamId: team, title: `Issue ${i}`, hidden: i >= VISIBLE, assigneeId: null, updatedAt: i, archivedAt: null, archivedBy: null } });
       }
-      await engine.systemWrite(ops, { tenant });
+      await engine.systemWrite(operations, { tenant });
     }
     await engine.idle();
     results.seedRowsPerSec = Math.round(total / ((performance.now() - s0) / 1000));
@@ -98,7 +98,7 @@ async function main() {
     for (let i = 0; i < 200; i++) {
       const target = issueIds[i]!;
       const t0 = performance.now();
-      const result = await engine.mutate({ tenantId: tenant, viewerId: alice, clientId: null }, { clientId: "bench", clientTxId: generateId(), ops: [{ op: "update", model: "issue", id: target, data: { title: `t${i}` } }] });
+      const result = await engine.mutate({ tenantId: tenant, viewerId: alice, clientId: null }, { clientId: "bench", clientTransactionId: generateId(), operations: [{ type: "update", model: "issue", id: target, data: { title: `t${i}` } }] });
       if (!result.ok) throw new Error(result.rejection.message);
       mutate.push(performance.now() - t0);
       while (bobClient.db.issue.get(target)?.title !== `t${i}`) await new Promise((r) => setImmediate(r));
@@ -115,7 +115,7 @@ async function main() {
       Array.from({ length: 16 }, async () => {
         while (next < N) {
           const i = next++;
-          const result = await engine.mutate({ tenantId: tenant, viewerId: alice, clientId: null }, { clientId: "bench", clientTxId: generateId(), ops: [{ op: "update", model: "issue", id: issueIds[i % VISIBLE]!, data: { title: `c${i}` } }] });
+          const result = await engine.mutate({ tenantId: tenant, viewerId: alice, clientId: null }, { clientId: "bench", clientTransactionId: generateId(), operations: [{ type: "update", model: "issue", id: issueIds[i % VISIBLE]!, data: { title: `c${i}` } }] });
           if (!result.ok) throw new Error(result.rejection.message);
         }
       }),
@@ -127,8 +127,8 @@ async function main() {
     // Catch-up after 1,000 changes while offline.
     bobClient.disconnect();
     for (let i = 0; i < 1000; i += 50) {
-      const ops = Array.from({ length: 50 }, (_, j) => ({ op: "update" as const, model: "issue", id: issueIds[i + j]!, data: { title: `offline ${i + j}` } }));
-      await engine.systemWrite(ops, { tenant });
+      const operations = Array.from({ length: 50 }, (_, j) => ({ type: "update" as const, model: "issue", id: issueIds[i + j]!, data: { title: `offline ${i + j}` } }));
+      await engine.systemWrite(operations, { tenant });
     }
     await engine.idle();
     const r0 = performance.now();
@@ -138,18 +138,18 @@ async function main() {
 
     // Access change end to end: promote Bob, wait until all hidden issues are usable on his client.
     const p0 = performance.now();
-    const promote = await engine.mutate({ tenantId: tenant, viewerId: alice, clientId: null }, { clientId: "bench", clientTxId: generateId(), ops: [{ op: "update", model: "teamMember", id: bobMembership, data: { role: "admin" } }] });
+    const promote = await engine.mutate({ tenantId: tenant, viewerId: alice, clientId: null }, { clientId: "bench", clientTransactionId: generateId(), operations: [{ type: "update", model: "teamMember", id: bobMembership, data: { role: "admin" } }] });
     if (!promote.ok) throw new Error(promote.rejection.message);
     while (bobClient.db.issue.count < total) await new Promise((r) => setImmediate(r));
     results.promoteToHiddenUsableMs = +(performance.now() - p0).toFixed(1);
     const d0 = performance.now();
-    await engine.mutate({ tenantId: tenant, viewerId: alice, clientId: null }, { clientId: "bench", clientTxId: generateId(), ops: [{ op: "update", model: "teamMember", id: bobMembership, data: { role: "member" } }] });
+    await engine.mutate({ tenantId: tenant, viewerId: alice, clientId: null }, { clientId: "bench", clientTransactionId: generateId(), operations: [{ type: "update", model: "teamMember", id: bobMembership, data: { role: "member" } }] });
     while (bobClient.db.issue.count > VISIBLE) await new Promise((r) => setImmediate(r));
     results.demoteToEvictedMs = +(performance.now() - d0).toFixed(1);
 
     // Row move: hide one issue → members get a move-out.
     const h0 = performance.now();
-    await engine.mutate({ tenantId: tenant, viewerId: alice, clientId: null }, { clientId: "bench", clientTxId: generateId(), ops: [{ op: "update", model: "issue", id: issueIds[0]!, data: { hidden: true } }] });
+    await engine.mutate({ tenantId: tenant, viewerId: alice, clientId: null }, { clientId: "bench", clientTransactionId: generateId(), operations: [{ type: "update", model: "issue", id: issueIds[0]!, data: { hidden: true } }] });
     while (bobClient.db.issue.get(issueIds[0]!)) await new Promise((r) => setImmediate(r));
     results.hideToMoveOutMs = +(performance.now() - h0).toFixed(1);
 
@@ -178,11 +178,11 @@ async function main() {
     // Owned subtree: one issue with 2,000 comments; hiding it re-tags every comment.
     const parent = issueIds[1]!;
     for (let start = 0; start < 2000; start += 500) {
-      const ops = Array.from({ length: 500 }, () => {
+      const operations = Array.from({ length: 500 }, () => {
         const id = generateId();
-        return { op: "create" as const, model: "comment", id, data: { id, issueId: parent, body: "c" } };
+        return { type: "create" as const, model: "comment", id, data: { id, issueId: parent, body: "c" } };
       });
-      await engine.systemWrite(ops, { tenant });
+      await engine.systemWrite(operations, { tenant });
     }
     await engine.idle();
     const subtree: Record<string, number> = {};
@@ -191,7 +191,7 @@ async function main() {
       const times: number[] = [];
       for (let i = 0; i < 4; i++) {
         const t0 = performance.now();
-        const r = await engine.mutate({ tenantId: tenant, viewerId: alice, clientId: null }, { clientId: "bench", clientTxId: generateId(), ops: [{ op: "update", model: "issue", id: parent, data: { hidden: i % 2 === 0 } }] });
+        const r = await engine.mutate({ tenantId: tenant, viewerId: alice, clientId: null }, { clientId: "bench", clientTransactionId: generateId(), operations: [{ type: "update", model: "issue", id: parent, data: { hidden: i % 2 === 0 } }] });
         if (!r.ok) throw new Error(r.rejection.message);
         times.push(performance.now() - t0);
       }
@@ -215,19 +215,19 @@ async function main() {
     const roundTrip: number[] = [];
     for (let i = 0; i < 100; i++) {
       const t0 = performance.now();
-      await call("push", { clientId: "bench-http", txs: [{ clientId: "bench-http", clientTxId: generateId(), ops: [{ op: "update", model: "issue", id: issueIds[i]!, data: { title: `http ${i}` } }] }] });
+      await call("push", { clientId: "bench-http", transactions: [{ clientId: "bench-http", clientTransactionId: generateId(), operations: [{ type: "update", model: "issue", id: issueIds[i]!, data: { title: `http ${i}` } }] }] });
       pushTimes.push(performance.now() - t0);
       const since = await headNow();
       const t1 = performance.now();
       await call("pull", { clientId: "bench-http", since, knownGroups: groups });
       emptyPull.push(performance.now() - t1);
       const t2 = performance.now();
-      await call("pull", { clientId: "bench-http", since, knownGroups: groups, txs: [{ clientId: "bench-http", clientTxId: generateId(), ops: [{ op: "update", model: "issue", id: issueIds[i]!, data: { title: `rt ${i}` } }] }] });
+      await call("pull", { clientId: "bench-http", since, knownGroups: groups, transactions: [{ clientId: "bench-http", clientTransactionId: generateId(), operations: [{ type: "update", model: "issue", id: issueIds[i]!, data: { title: `rt ${i}` } }] }] });
       roundTrip.push(performance.now() - t2);
     }
     const before = await headNow();
     for (let i = 0; i < 1000; i += 50) {
-      await lambda.systemWrite(Array.from({ length: 50 }, (_, j) => ({ op: "update" as const, model: "issue", id: issueIds[i + j]!, data: { title: `bulk ${i + j}` } })), { tenant });
+      await lambda.systemWrite(Array.from({ length: 50 }, (_, j) => ({ type: "update" as const, model: "issue", id: issueIds[i + j]!, data: { title: `bulk ${i + j}` } })), { tenant });
     }
     const pullStart = performance.now();
     const pulled = await call("pull", { clientId: "bench-http", since: before, knownGroups: groups });
@@ -240,7 +240,7 @@ async function main() {
       lambdas.map(async (instance) => {
         while (k < M) {
           const i = k++;
-          await instance.push({ tenantId: tenant, viewerId: alice, clientId: `lambda-${i % 8}`, txs: [{ clientId: `lambda-${i % 8}`, clientTxId: generateId(), ops: [{ op: "update", model: "issue", id: issueIds[i % VISIBLE]!, data: { title: `l${i}` } }] }] });
+          await instance.push({ tenantId: tenant, viewerId: alice, clientId: `lambda-${i % 8}`, transactions: [{ clientId: `lambda-${i % 8}`, clientTransactionId: generateId(), operations: [{ type: "update", model: "issue", id: issueIds[i % VISIBLE]!, data: { title: `l${i}` } }] }] });
         }
       }),
     );

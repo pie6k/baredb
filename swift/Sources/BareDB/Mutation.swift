@@ -58,5 +58,5 @@ public struct Transaction {
   public func call(_ name: String, _ args: JSONValue) throws { try db.replica.apply(.call(name: name, args: args)) }
 
   /// Any protocol op.
-  public func apply(_ op: Op) throws { try db.replica.apply(op) }
+  public func apply(_ op: WriteOperation) throws { try db.replica.apply(op) }
 }

@@ -16,7 +16,7 @@ If a client has applied sync id N, no action with an id below N may become visib
 1. **Write side.** Each write transaction appends its actions to `baredb_outbox`, tagged with its transaction id. The outbox row takes effect only if the transaction commits.
 2. **Per-row revisions.** Every synced row gets a revision from one database sequence on each write. Concurrent writers of a row are serialized by the row lock, so a row's revisions strictly increase.
 3. **Sequencer.** It drains only *committed* outbox entries, assigns sync ids in commit order, and writes them to `baredb_log`, one log row per transaction, in one database transaction. A transaction that commits later is sequenced later, so a hole can never appear behind a reader.
-4. **Clients apply a row only if its revision is newer**, so the order of actions inside a pass doesn't matter for correctness, and re-deliveries are no-ops.
+4. **Clients apply a row only if its revision is newer**, so the order of actions inside a pass doesn't matter for correctness, and re-deliveries are no-operations.
 
 ## Two ways to run it
 
@@ -40,7 +40,7 @@ Writes made outside baredb take a similar path: the [change triggers](/docs/guid
 
 ## Bootstrap splicing
 
-A bootstrap first reads the current head sync id, then opens a `REPEATABLE READ` snapshot. Everything sequenced at or before the head committed before the snapshot began, so it is in the snapshot; everything after gets a larger id and arrives as a delta. Actions seen twice are no-ops because of revisions.
+A bootstrap first reads the current head sync id, then opens a `REPEATABLE READ` snapshot. Everything sequenced at or before the head committed before the snapshot began, so it is in the snapshot; everything after gets a larger id and arrives as a delta. Actions seen twice are no-operations because of revisions.
 
 ## Snapshot cache validity
 
