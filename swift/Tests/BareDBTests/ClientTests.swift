@@ -208,7 +208,7 @@ struct SyncTests {
     await server.setReject { _ in "no" }
     let rejected = try issue.update { $0.title = "Nope" }
     #expect(issue.title == "Nope")
-    await #expect(throws: TxRejection.self) { try await rejected.confirmed() }
+    await #expect(throws: TransactionRejection.self) { try await rejected.confirmed() }
     #expect(issue.title == "Local")
     #expect(!db.canRedo)
     await db.close()

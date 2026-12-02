@@ -1,4 +1,4 @@
-import type { PersistDelta, PersistRow, SessionViewer, WireRow, WireTx } from "@baredb/core";
+import type { PersistDelta, PersistRow, SessionViewer, WireRow, WireTransaction } from "@baredb/core";
 import type { AnySchema } from "@baredb/schema";
 
 /** What a client restores at startup. */
@@ -8,7 +8,7 @@ export interface StoredState {
   readonly groups: readonly string[];
   readonly syncId: string | null;
   /** Unconfirmed transactions of every session and tab, in commit order. */
-  readonly outbox: readonly WireTx[];
+  readonly outbox: readonly WireTransaction[];
   /** Models whose stored rows were dropped because their shape changed: re-fetch them. */
   readonly staleModels: readonly string[];
   /** The viewer the stored data belongs to (as verified by the server when it was stored). */
@@ -26,8 +26,8 @@ export interface ClientStorage {
   write(delta: PersistDelta): Promise<void>;
   /** Replaces everything stored with a full snapshot (a tab taking over as leader). */
   writeAll(rows: readonly PersistRow[], meta: { readonly syncId: string | null; readonly groups: readonly string[] }): Promise<void>;
-  outbox(): Promise<WireTx[]>;
-  outboxPut(txs: readonly WireTx[]): Promise<void>;
+  outbox(): Promise<WireTransaction[]>;
+  outboxPut(txs: readonly WireTransaction[]): Promise<void>;
   outboxDelete(txIds: readonly string[]): Promise<void>;
   /** Records which viewer the stored data belongs to. */
   setViewer(viewer: SessionViewer): Promise<void>;

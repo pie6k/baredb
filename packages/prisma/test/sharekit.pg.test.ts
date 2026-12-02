@@ -236,7 +236,7 @@ describePg("ShareKit on Prisma-managed tables", () => {
     // Promotion through Prisma, also passed to engine.changed() in the same transaction: logged once.
     await prisma.$transaction(async (tx) => {
       await tx.teamMember.update({ where: { id: bobMember }, data: { role: "ADMIN" } });
-      await engine.changed({ teamMember: [bobMember] }, { tx: prismaExecutor(tx) });
+      await engine.changed({ teamMember: [bobMember] }, { transaction: prismaExecutor(tx) });
     });
     await engine.idle();
     const promotions = await pool.query(`SELECT count(*)::int AS n FROM baredb_log, jsonb_array_elements(actions) a WHERE a->>'model' = 'teamMember' AND a->>'id' = $1 AND a->'data'->>'role' = 'ADMIN'`, [bobMember]);

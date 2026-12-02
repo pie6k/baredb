@@ -1,6 +1,6 @@
 import type { AnySchema } from "@baredb/schema";
-import type { Op, SyncPacket, WireRow, WireTx } from "./protocol";
-import { Replica, type PersistRow, type Settled, type TxMode } from "./replica";
+import type { Op, SyncPacket, WireRow, WireTransaction } from "./protocol";
+import { Replica, type PersistRow, type Settled, type TransactionMode } from "./replica";
 import { CoreError } from "./rows";
 
 /**
@@ -21,7 +21,7 @@ export type Step = StepInput & { readonly expect?: Observation };
 
 export type StepInput =
   | { readonly do: "ingest"; readonly model: string; readonly rows: readonly WireRow[] }
-  | { readonly do: "commit"; readonly txId: string; readonly ops: readonly Op[]; readonly mode?: TxMode }
+  | { readonly do: "commit"; readonly txId: string; readonly ops: readonly Op[]; readonly mode?: TransactionMode }
   | { readonly do: "draft"; readonly model: string; readonly id: string; readonly data: Record<string, unknown> }
   | { readonly do: "revertDraft"; readonly model: string; readonly id: string }
   /** Seals the drafts of these rows as transaction `txId`. */
@@ -32,7 +32,7 @@ export type StepInput =
   | { readonly do: "undoGroup"; readonly steps: readonly StepInput[] }
   | { readonly do: "markCovered"; readonly model: string; readonly field: string | null; readonly key: unknown }
   | { readonly do: "reload"; readonly model: string; readonly packet: SyncPacket }
-  | { readonly do: "load"; readonly rows: Readonly<Record<string, readonly WireRow[]>>; readonly groups: readonly string[]; readonly syncId: string | null; readonly outbox: readonly WireTx[] };
+  | { readonly do: "load"; readonly rows: Readonly<Record<string, readonly WireRow[]>>; readonly groups: readonly string[]; readonly syncId: string | null; readonly outbox: readonly WireTransaction[] };
 
 export interface Observation {
   /** Error code of the step (`CoreError.code`), or null. */
@@ -43,8 +43,8 @@ export interface Observation {
   readonly archived: readonly string[];
   /** Unsaved drafts: `model:id` → field → value. */
   readonly drafts: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
-  readonly outbox: readonly WireTx[];
-  readonly settled: readonly Settled[];
+  readonly outbox: readonly WireTransaction[];
+  readonly settled: readonly { readonly txId: string; readonly rejection: Settled["rejection"] }[];
   /** Server-confirmed rows to persist, sorted by model and id. */
   readonly persist: readonly PersistRow[];
   readonly syncId: string | null;
@@ -169,7 +169,8 @@ export function observe(
     archived: archived.sort(),
     drafts,
     outbox: replica.outbox().map((tx) => ({ clientId: tx.clientId, clientTxId: tx.clientTxId, ops: tx.ops })),
-    settled: [...settled],
+    // The vector format keeps its wire-style key.
+    settled: settled.map((s) => ({ txId: s.transactionId, rejection: s.rejection })),
     persist: [...persist].map((p) => ({ model: p.model, id: p.id, row: p.row ? [...p.row] : null, rev: p.rev, groups: p.groups ? [...p.groups] : null })).sort((a, b) => (a.model + a.id < b.model + b.id ? -1 : a.model + a.id > b.model + b.id ? 1 : 0)),
     syncId: replica.syncId,
     groups: [...replica.groups].sort(),

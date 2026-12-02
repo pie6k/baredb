@@ -85,7 +85,7 @@ public enum Op: Sendable, Hashable {
   }
 }
 
-public struct WireTx: Sendable, Hashable {
+public struct WireTransaction: Sendable, Hashable {
   public let clientId: String
   public let clientTxId: String
   public let ops: [Op]
@@ -145,7 +145,7 @@ public enum SyncAction: Sendable, Hashable {
   }
 }
 
-public struct TxRejection: Sendable, Hashable, Error {
+public struct TransactionRejection: Sendable, Hashable, Error {
   public let clientTxId: String
   /// `Forbidden`, `AccessLost`, `Conflict`, `Validation`, `SchemaOutdated` or `NotFound`.
   public let code: String
@@ -170,9 +170,9 @@ public struct SyncPacket: Sendable, Hashable {
   public var syncId: String?
   public var actions: [SyncAction]
   public var confirmed: [String]
-  public var rejected: [TxRejection]
+  public var rejected: [TransactionRejection]
 
-  public init(syncId: String?, actions: [SyncAction] = [], confirmed: [String] = [], rejected: [TxRejection] = []) {
+  public init(syncId: String?, actions: [SyncAction] = [], confirmed: [String] = [], rejected: [TransactionRejection] = []) {
     self.syncId = syncId
     self.actions = actions
     self.confirmed = confirmed
@@ -183,7 +183,7 @@ public struct SyncPacket: Sendable, Hashable {
     syncId = json["syncId"]?.stringValue
     actions = try (json["actions"]?.arrayValue ?? []).map(SyncAction.init(json:))
     confirmed = strings(json["confirmed"])
-    rejected = try (json["rejected"]?.arrayValue ?? []).map(TxRejection.init(json:))
+    rejected = try (json["rejected"]?.arrayValue ?? []).map(TransactionRejection.init(json:))
   }
 }
 
@@ -208,11 +208,11 @@ public struct Hello: Sendable, Hashable {
 public struct PullRequest: Sendable, Hashable {
   public var hello: Hello
   /// Pushed before pulling, in one round trip.
-  public var txs: [WireTx]
+  public var txs: [WireTransaction]
   /// Transaction ids the client awaits; the server confirms those already applied.
   public var pending: [String]
 
-  public init(hello: Hello, txs: [WireTx] = [], pending: [String] = []) {
+  public init(hello: Hello, txs: [WireTransaction] = [], pending: [String] = []) {
     self.hello = hello
     self.txs = txs
     self.pending = pending
@@ -230,13 +230,13 @@ public struct PushResult: Sendable, Hashable {
   public let clientTxId: String
   public let ok: Bool
   public let duplicate: Bool
-  public let rejection: TxRejection?
+  public let rejection: TransactionRejection?
 
   public init(json: JSONValue) throws {
     clientTxId = try string(json, "clientTxId")
     ok = json["ok"]?.boolValue ?? false
     duplicate = json["duplicate"]?.boolValue ?? false
-    rejection = try json["rejection"].flatMap { $0.isNull ? nil : try TxRejection(json: $0) }
+    rejection = try json["rejection"].flatMap { $0.isNull ? nil : try TransactionRejection(json: $0) }
   }
 }
 
@@ -264,7 +264,7 @@ public enum StreamMessage: Sendable, Hashable {
   case rows(model: String, rows: [WireRow])
   case done(model: String)
   case actions([SyncAction])
-  case end(syncId: String?, confirmed: [String], rejected: [TxRejection])
+  case end(syncId: String?, confirmed: [String], rejected: [TransactionRejection])
   case reset(reason: String)
   case error(code: String, message: String)
 
@@ -278,7 +278,7 @@ public enum StreamMessage: Sendable, Hashable {
     case "done": self = .done(model: try string(json, "model"))
     case "actions": self = .actions(try (json["actions"]?.arrayValue ?? []).map(SyncAction.init(json:)))
     case "end":
-      self = .end(syncId: json["syncId"]?.stringValue, confirmed: strings(json["confirmed"]), rejected: try (json["rejected"]?.arrayValue ?? []).map(TxRejection.init(json:)))
+      self = .end(syncId: json["syncId"]?.stringValue, confirmed: strings(json["confirmed"]), rejected: try (json["rejected"]?.arrayValue ?? []).map(TransactionRejection.init(json:)))
     case "reset": self = .reset(reason: json["reason"]?.stringValue ?? "")
     case "error": self = .error(code: json["code"]?.stringValue ?? "Error", message: json["message"]?.stringValue ?? "")
     default: throw ProtocolError("Unknown stream message \(json.serialized())")
@@ -305,7 +305,7 @@ public enum ServerMessage: Sendable, Hashable {
 
 public enum ClientMessage: Sendable, Hashable {
   case hello(Hello)
-  case txs([WireTx])
+  case txs([WireTransaction])
 
   public var json: JSONValue {
     switch self {

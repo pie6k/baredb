@@ -49,7 +49,7 @@ team.issues    // the same kind of query, interned per team
 // Writes are visible at once and sent in the background.
 let issue = try db.issues.create(.init(teamId: teamID, title: "New"))
 try issue.update { $0.title = "Renamed" }
-try await issue.archive().confirmed()       // throws the TxRejection if the server refuses
+try await issue.archive().confirmed()       // throws the TransactionRejection if the server refuses
 try db.transaction { tx in
   let other = try tx.create(Issue.self, .init(teamId: teamID, title: "Second"))
   try tx.update(other) { $0.assigneeId = me.id }

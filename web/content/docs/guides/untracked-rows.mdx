@@ -84,7 +84,7 @@ import { engine } from "@/sync/engine";
 
 await prisma.$transaction(async (tx) => {
   const link = await tx.uploadLink.create({ data: { teamId, title: "Inbox" } });
-  await engine.changed({ uploadLink: [link.id] }, { tx: prismaExecutor(tx) });
+  await engine.changed({ uploadLink: [link.id] }, { transaction: prismaExecutor(tx) });
 });
 ```
 

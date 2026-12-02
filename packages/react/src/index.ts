@@ -1,6 +1,6 @@
 import * as React from "react";
 import { createContext, createElement, Fragment, memo, useCallback, useContext, useEffect, useReducer, useRef, useState, useSyncExternalStore, type FunctionComponent, type NamedExoticComponent, type ReactNode } from "react";
-import { onUntrackedRead, signals, type ReactiveComputed, type Reactivity } from "@baredb/client";
+import { onUntrackedRead, signals, type ReactiveComputed, type Reactivity, type TransactionRejection } from "@baredb/client";
 
 /** The parts of a database client the React bindings use. */
 interface DatabaseLike {
@@ -43,6 +43,23 @@ export function DatabaseProvider<D extends DatabaseLike>({ db, ready, fallback =
   if (ready && current.error) throw current.error;
   const content = ready && !current.done ? fallback : children;
   return createElement(DatabaseContext.Provider, { value: db }, createElement(ReactivityContext.Provider, { value: db.$reactivity }, createElement(Fragment, null, content)));
+}
+
+interface RejectionSource {
+  $onTransactionError(listener: (rejection: TransactionRejection) => void): () => void;
+}
+
+/**
+ * Calls `listener` for every transaction the server rejects (their optimistic changes are already undone),
+ * for example to show a toast. Uses the client of the nearest `DatabaseProvider`, or `db`.
+ */
+export function useTransactionErrors(listener: (rejection: TransactionRejection) => void, db?: RejectionSource): void {
+  const provided = useContext(DatabaseContext) as unknown as RejectionSource | null;
+  const target = db ?? provided;
+  if (!target) throw new Error("useTransactionErrors() needs a <DatabaseProvider db={db}> above this component, or the db as its second argument");
+  const latest = useRef(listener);
+  latest.current = listener;
+  useEffect(() => target.$onTransactionError((rejection) => latest.current(rejection)), [target]);
 }
 
 /** The database client from the nearest `DatabaseProvider`. */

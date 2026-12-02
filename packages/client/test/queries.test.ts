@@ -29,7 +29,7 @@ describe("live queries", () => {
     const q = db.issue.orderBy("updatedAt").limit(4);
     let ids: string[] = [];
     const dispose = db.$reactivity.effect(() => void (ids = q.all.map((i) => i.title)));
-    db.$tx(() => {
+    db.$transaction(() => {
       for (const issue of db.issue.all) issue.updatedAt = 2000 - issue.updatedAt;
     });
     expect(ids).toEqual(["Issue 5", "Issue 4", "Issue 3", "Issue 2"]);

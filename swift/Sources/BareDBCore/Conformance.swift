@@ -57,7 +57,7 @@ public enum Conformance {
     case "ingest":
       replica.ingest(model, (step["rows"]?.arrayValue ?? []).map { $0.arrayValue ?? [] })
     case "commit":
-      let mode = step["mode"]?.stringValue.flatMap(TxMode.init(rawValue:)) ?? .normal
+      let mode = step["mode"]?.stringValue.flatMap(TransactionMode.init(rawValue:)) ?? .normal
       let ops = try (step["ops"]?.arrayValue ?? []).map(Op.init(json:))
       try replica.begin(step["txId"]?.stringValue ?? "", mode: mode)
       var unloaded = 0
@@ -103,7 +103,7 @@ public enum Conformance {
       replica.load(
         ReplicaSnapshot(
           rows: rows, groups: step["groups"]?.arrayValue?.compactMap(\.stringValue) ?? [], syncId: step["syncId"]?.stringValue,
-          outbox: try (step["outbox"]?.arrayValue ?? []).map(WireTx.init(json:))))
+          outbox: try (step["outbox"]?.arrayValue ?? []).map(WireTransaction.init(json:))))
     default:
       throw ProtocolError("Unknown step \(step["do"]?.serialized() ?? "")")
     }

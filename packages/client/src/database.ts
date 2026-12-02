@@ -1,9 +1,9 @@
-import { PROTOCOL_VERSION, type ServerMessage, type SessionViewer, type StreamMessage, type SyncAction, type SyncPacket, type WireRow, type WireTx } from "@baredb/core";
+import { PROTOCOL_VERSION, type TransactionRejection, type ServerMessage, type SessionViewer, type StreamMessage, type SyncAction, type SyncPacket, type WireRow, type WireTransaction } from "@baredb/core";
 import type { AnySchema, ModelNames } from "@baredb/schema";
 import { ClientView, sameViewer, type ClientOptions, type CoverageLoad } from "./client";
 import type { ReactiveAtom, Reactivity } from "./reactivity";
 import type { ClientStorage, StorageFactory } from "./storage";
-import type { EntityOf, ModelAccessors, ModelsOption, TxHandle, UndoResult } from "./types";
+import type { EntityOf, ModelAccessors, ModelsOption, TransactionHandle, UndoResult } from "./types";
 
 export type SyncStatus = "idle" | "loading" | "bootstrapping" | "connecting" | "online" | "offline" | "outdated" | "closed";
 
@@ -82,13 +82,18 @@ export interface DatabaseApi<S extends AnySchema> {
   /** `leader` owns the connection; `follower` tabs relay through it. Single-tab clients are leaders. */
   readonly $role: "leader" | "follower";
   /** Runs `fn` as one transaction: applied immediately, sent atomically, undone as one step. */
-  $tx(fn: () => void): TxHandle;
+  $transaction(fn: () => void): TransactionHandle;
   $undo(): UndoResult | null;
   $redo(): UndoResult | null;
   /** Several transactions as one undo step. */
   $undoGroup<T>(fn: () => T): T;
+  /**
+   * Listens to every transaction the server rejects (their optimistic changes are already undone); returns
+   * an unsubscribe function. Without any listener or `onTransactionError`, rejections are logged.
+   */
+  $onTransactionError(listener: (rejection: TransactionRejection) => void): () => void;
   /** Calls a server-side mutator. */
-  $call(name: string, args: unknown): TxHandle;
+  $call(name: string, args: unknown): TransactionHandle;
   /**
    * Resolves when critical models (or everything) are usable, from local storage or the network. Starts the
    * client if it hasn't started yet; safe to call any number of times.
@@ -372,7 +377,7 @@ function createDriver(host: DriverHost): Driver {
   }
 
   /** Everything not yet confirmed: this tab's outbox plus (multi-tab) other tabs' journaled transactions. */
-  async function pendingTxs(): Promise<WireTx[]> {
+  async function pendingTxs(): Promise<WireTransaction[]> {
     const own = view.unconfirmed();
     if (!storage || !multiTab) return own;
     const ids = new Set(own.map((tx) => tx.clientTxId));
@@ -800,8 +805,9 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
     $schema: options.schema,
     $reactivity: view.reactivity,
     $view: view,
-    $tx: (fn: () => void) => view.tx(fn).handle,
+    $transaction: (fn: () => void) => view.tx(fn).handle,
     $undo: () => view.undo(),
+    $onTransactionError: (listener: (rejection: TransactionRejection) => void) => view.onTransactionError(listener),
     $redo: () => view.redo(),
     $undoGroup: <T>(fn: () => T) => view.undoGroup(fn),
     $call: (name: string, args: unknown) => view.call(name, args),

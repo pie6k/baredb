@@ -39,7 +39,7 @@
         { "type": "object", "required": ["op", "name", "args"], "properties": { "op": { "const": "call" }, "name": { "type": "string" }, "args": {} }, "additionalProperties": false }
       ]
     },
-    "WireTx": {
+    "WireTransaction": {
       "type": "object",
       "required": ["clientId", "clientTxId", "ops"],
       "properties": { "clientId": { "type": "string" }, "clientTxId": { "type": "string" }, "ops": { "type": "array", "items": { "$ref": "#/$defs/Op" } } },
@@ -63,7 +63,7 @@
         { "type": "object", "required": ["type", "add", "remove"], "properties": { "type": { "const": "groups" }, "add": { "$ref": "#/$defs/Groups" }, "remove": { "$ref": "#/$defs/Groups" } }, "additionalProperties": false }
       ]
     },
-    "TxRejection": {
+    "TransactionRejection": {
       "type": "object",
       "required": ["clientTxId", "code", "message"],
       "properties": {
@@ -80,7 +80,7 @@
         "syncId": { "type": ["string", "null"] },
         "actions": { "type": "array", "items": { "$ref": "#/$defs/SyncAction" } },
         "confirmed": { "type": "array", "items": { "type": "string" } },
-        "rejected": { "type": "array", "items": { "$ref": "#/$defs/TxRejection" } }
+        "rejected": { "type": "array", "items": { "$ref": "#/$defs/TransactionRejection" } }
       },
       "additionalProperties": false
     },
@@ -101,7 +101,7 @@
         {
           "type": "object",
           "required": ["since"],
-          "properties": { "since": { "type": "string" }, "txs": { "type": "array", "items": { "$ref": "#/$defs/WireTx" } }, "pending": { "type": "array", "items": { "type": "string" } } }
+          "properties": { "since": { "type": "string" }, "txs": { "type": "array", "items": { "$ref": "#/$defs/WireTransaction" } }, "pending": { "type": "array", "items": { "type": "string" } } }
         }
       ]
     },
@@ -124,7 +124,7 @@
             "t": { "const": "end" },
             "syncId": { "type": "string" },
             "confirmed": { "type": "array", "items": { "type": "string" } },
-            "rejected": { "type": "array", "items": { "$ref": "#/$defs/TxRejection" } }
+            "rejected": { "type": "array", "items": { "$ref": "#/$defs/TransactionRejection" } }
           },
           "additionalProperties": false
         },
@@ -136,7 +136,7 @@
       "description": "WebSocket client → server.",
       "oneOf": [
         { "allOf": [{ "type": "object", "required": ["t"], "properties": { "t": { "const": "hello" } } }, { "$ref": "#/$defs/Hello" }] },
-        { "type": "object", "required": ["t", "txs"], "properties": { "t": { "const": "txs" }, "txs": { "type": "array", "items": { "$ref": "#/$defs/WireTx" } } }, "additionalProperties": false }
+        { "type": "object", "required": ["t", "txs"], "properties": { "t": { "const": "txs" }, "txs": { "type": "array", "items": { "$ref": "#/$defs/WireTransaction" } } }, "additionalProperties": false }
       ]
     },
     "ServerMessage": {

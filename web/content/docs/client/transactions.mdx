@@ -6,10 +6,10 @@ description: "Group writes into one atomic server transaction, undo and redo the
 
 ## Transactions
 
-Wrap several writes in `db.$tx` to send them as one atomic server transaction. Either all apply or none do.
+Wrap several writes in `db.$transaction` to send them as one atomic server transaction. Either all apply or none do.
 
 ```ts
-const handle = db.$tx(() => {
+const handle = db.$transaction(() => {
   const issue = db.issue.create({ teamId, title: "Bug report" });
   db.comment.create({ issueId: issue.id, body: "Steps to reproduce…" });
   other.update({ assigneeId: me.id });
@@ -17,7 +17,7 @@ const handle = db.$tx(() => {
 await handle.confirmed;
 ```
 
-Writes outside `db.$tx` are still transactions, one per call.
+Writes outside `db.$transaction` are still transactions, one per call.
 
 ## Undo and redo
 
@@ -52,8 +52,8 @@ for (const { model, id, field } of result?.skipped ?? []) {
 
 If the server refuses a transaction, the whole transaction is dropped from the pending stack, so its optimistic changes disappear. Then:
 
-- `handle.confirmed` rejects with a `TxError`;
-- the client's `onTxError` callback is called;
+- `handle.confirmed` rejects with a `TransactionError`;
+- the client's `onTransactionError` callback is called;
 - its undo entry is removed.
 
 ```ts
@@ -65,7 +65,7 @@ import { schema } from "./schema";
 
 export const db = createDatabaseClient({
   schema,
-  onTxError: (rejection) => {
+  onTransactionError: (rejection) => {
     toast.error(`${rejection.code}: ${rejection.message}`);
   },
 });

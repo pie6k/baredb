@@ -18,7 +18,7 @@ export type Op =
   /** Custom server mutator call. */
   | { readonly op: "call"; readonly name: string; readonly args: unknown };
 
-export interface WireTx {
+export interface WireTransaction {
   readonly clientId: string;
   readonly clientTxId: string;
   readonly ops: readonly Op[];
@@ -42,7 +42,7 @@ export type SyncAction =
 
 export type RejectionCode = "Forbidden" | "AccessLost" | "Conflict" | "Validation" | "SchemaOutdated" | "NotFound";
 
-export interface TxRejection {
+export interface TransactionRejection {
   readonly clientTxId: string;
   readonly code: RejectionCode;
   readonly message: string;
@@ -52,7 +52,7 @@ export interface SyncPacket {
   readonly syncId: string | null;
   readonly actions: readonly SyncAction[];
   readonly confirmed?: readonly string[];
-  readonly rejected?: readonly TxRejection[];
+  readonly rejected?: readonly TransactionRejection[];
 }
 
 /** Resume point sent by `POST …/pull` and the WebSocket `hello`. */
@@ -69,7 +69,7 @@ export interface Hello {
 export interface PullRequest extends Hello {
   readonly since: string;
   /** Pushed before pulling, in one round trip. */
-  readonly txs?: readonly WireTx[];
+  readonly txs?: readonly WireTransaction[];
   /** Transaction ids the client awaits; the server confirms those already applied. */
   readonly pending?: readonly string[];
 }
@@ -83,12 +83,12 @@ export type StreamMessage =
   | { readonly t: "rows"; readonly model: string; readonly rows: readonly WireRow[] }
   | { readonly t: "done"; readonly model: string }
   | { readonly t: "actions"; readonly actions: readonly SyncAction[] }
-  | { readonly t: "end"; readonly syncId?: string; readonly confirmed?: readonly string[]; readonly rejected?: readonly TxRejection[] }
+  | { readonly t: "end"; readonly syncId?: string; readonly confirmed?: readonly string[]; readonly rejected?: readonly TransactionRejection[] }
   | { readonly t: "reset"; readonly reason: string }
   | { readonly t: "error"; readonly code: string; readonly message: string };
 
 /** WebSocket messages. */
-export type ClientMessage = ({ readonly t: "hello" } & Hello) | { readonly t: "txs"; readonly txs: readonly WireTx[] };
+export type ClientMessage = ({ readonly t: "hello" } & Hello) | { readonly t: "txs"; readonly txs: readonly WireTransaction[] };
 export type ServerMessage =
   /** First message on a WebSocket: who the server verified this connection as. */
   | { readonly t: "hello"; readonly viewer: SessionViewer }

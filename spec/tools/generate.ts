@@ -6,7 +6,7 @@ import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { agencySchema, issuesSchema } from "@baredb/fixtures";
 import { exportSchema, type AnySchema } from "@baredb/schema";
-import { createReplica, runStep, toRowArray, type Op, type Step, type StepInput, type SyncAction, type Vector, type WireTx } from "@baredb/core";
+import { createReplica, runStep, toRowArray, type Op, type Step, type StepInput, type SyncAction, type Vector, type WireTransaction } from "@baredb/core";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const schemas: Record<string, AnySchema> = { "issues.json": issuesSchema, "agency.json": agencySchema };
@@ -355,4 +355,4 @@ for (const scenario of scenarios) {
 }
 console.log(`${scenarios.length} vectors written`);
 
-export type { WireTx };
+export type { WireTransaction };

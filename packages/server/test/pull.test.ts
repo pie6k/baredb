@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { afterEach, expect, it } from "vitest";
-import { createDatabaseClient, type WireTx } from "@baredb/client";
+import { createDatabaseClient, type WireTransaction } from "@baredb/client";
 import { issuesSchema } from "@baredb/fixtures";
 import { generateId } from "@baredb/schema";
 import { baredbHandler, connectClient, type SyncEngine } from "@baredb/server";
@@ -71,7 +71,7 @@ async function serverless() {
   return { env, engine, ids, route, client, focus, pulls, setOnline: (value: boolean) => (online = value) };
 }
 
-const tx = (clientId: string, ops: WireTx["ops"]): WireTx => ({ clientId, clientTxId: generateId(), ops });
+const tx = (clientId: string, ops: WireTransaction["ops"]): WireTransaction => ({ clientId, clientTxId: generateId(), ops });
 
 describePg("socket-free sync (HTTP pull/push, Next.js route handlers)", () => {
   it("Next.js route handlers: auth, NDJSON bootstrap, idempotent push, pull with confirmations", async () => {

@@ -5,7 +5,7 @@ description: "Every error code and development warning baredb produces, what it 
 
 ## Transaction rejections
 
-A refused transaction is dropped from the pending stack (its optimistic changes disappear), `handle.confirmed` rejects with a `TxError`, `onTxError` is called and its undo entry is removed.
+A refused transaction is dropped from the pending stack (its optimistic changes disappear), `handle.confirmed` rejects with a `TransactionError`, `onTransactionError` is called and its undo entry is removed.
 
 | Code | Meaning | Fix |
 |---|---|---|

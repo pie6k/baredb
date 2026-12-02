@@ -27,7 +27,7 @@ public protocol ClientStorage: Sendable {
   func writeIdentity(clientId: String, schemaHash: String, modelHashes: [String: String]) async throws
   /// Drops every stored row of these models (their schema changed).
   func dropModels(_ models: [String]) async throws
-  func outboxPut(_ tx: WireTx) async throws
+  func outboxPut(_ tx: WireTransaction) async throws
   func outboxDelete(_ txIds: [String]) async throws
   /// Forgets everything except the outbox (the server asked for a fresh bootstrap).
   func reset() async throws
@@ -41,7 +41,7 @@ public actor MemoryStorage: ClientStorage {
   private var rows: [String: OrderedDictionary<String, WireRow>] = [:]
   private var syncId: String?
   private var groups: [String] = []
-  private var outbox = OrderedDictionary<String, WireTx>()
+  private var outbox = OrderedDictionary<String, WireTransaction>()
 
   public init() {}
 
@@ -74,7 +74,7 @@ public actor MemoryStorage: ClientStorage {
     for m in models { rows[m] = nil }
   }
 
-  public func outboxPut(_ tx: WireTx) { outbox[tx.clientTxId] = tx }
+  public func outboxPut(_ tx: WireTransaction) { outbox[tx.clientTxId] = tx }
 
   public func outboxDelete(_ txIds: [String]) {
     for id in txIds { outbox[id] = nil }

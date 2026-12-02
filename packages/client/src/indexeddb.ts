@@ -1,4 +1,4 @@
-import type { PersistDelta, PersistRow, SessionViewer, WireRow, WireTx } from "@baredb/core";
+import type { PersistDelta, PersistRow, SessionViewer, WireRow, WireTransaction } from "@baredb/core";
 import type { AnySchema } from "@baredb/schema";
 import type { ClientStorage, StoredState } from "./storage";
 
@@ -34,7 +34,7 @@ interface OutboxEntry {
   readonly clientTxId: string;
   /** Insertion order across tabs. */
   readonly at: number;
-  readonly tx: WireTx;
+  readonly tx: WireTransaction;
 }
 
 const ROWS = "rows";

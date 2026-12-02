@@ -1,4 +1,4 @@
-import { PROTOCOL_VERSION, type WireTx } from "@baredb/core";
+import { PROTOCOL_VERSION, type WireTransaction } from "@baredb/core";
 import { authContext, mintSyncToken, requestToken, verifyJwtToken, type AuthContext, type SyncTokenOptions, type ViewerFn } from "./auth";
 import type { SyncEngine } from "./engine";
 
@@ -49,7 +49,7 @@ export interface PullRequestBody {
   readonly knownGroups?: readonly string[];
   readonly clientIds?: readonly string[];
   readonly pending?: readonly string[];
-  readonly txs?: readonly WireTx[];
+  readonly txs?: readonly WireTransaction[];
 }
 
 /** Body of `POST …/partial`: the coverages a client read in one tick. */
@@ -59,7 +59,7 @@ export interface PartialRequestBody {
 
 export interface PushRequestBody {
   readonly clientId: string;
-  readonly txs: readonly WireTx[];
+  readonly txs: readonly WireTransaction[];
 }
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });

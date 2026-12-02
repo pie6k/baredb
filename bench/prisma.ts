@@ -156,7 +156,7 @@ async function main() {
         const t0 = performance.now();
         await prisma.$transaction(async (tx) => {
           const u = await tx.upload.create({ data: { teamId: team, uploadTokenHash: `b${i}${track}`, files: { create: [{ teamId: team, objectKey: `b/${i}/${track}`, filename: "f", mimeType: "x", sizeBytes: 1n }] } }, include: { files: true } });
-          if (track) await engine.changed({ upload: [u.id], uploadFile: [u.files[0]!.id] }, { tx: prismaExecutor(tx) });
+          if (track) await engine.changed({ upload: [u.id], uploadFile: [u.files[0]!.id] }, { transaction: prismaExecutor(tx) });
         });
         (track ? tracked : plain).push(performance.now() - t0);
       }

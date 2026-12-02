@@ -53,7 +53,7 @@ public final class SQLiteStorage: ClientStorage {
         wire.append(try (row["groups"] as String?).map(JSONValue.parse) ?? .null)
         rows[model, default: []].append(wire)
       }
-      let outbox = try String.fetchAll(db, sql: "SELECT tx FROM outbox ORDER BY seq").map { try WireTx(json: JSONValue.parse($0)) }
+      let outbox = try String.fetchAll(db, sql: "SELECT tx FROM outbox ORDER BY seq").map { try WireTransaction(json: JSONValue.parse($0)) }
       var hashes: [String: String] = [:]
       for (k, v) in try meta["modelHashes"].map(JSONValue.parse)?.objectValue ?? [:] { hashes[k] = v.stringValue }
       let groups = try meta["groups"].map(JSONValue.parse)?.arrayValue?.compactMap(\.stringValue) ?? []
@@ -96,7 +96,7 @@ public final class SQLiteStorage: ClientStorage {
     }
   }
 
-  public func outboxPut(_ tx: WireTx) async throws {
+  public func outboxPut(_ tx: WireTransaction) async throws {
     try await writer.write { db in
       try db.execute(sql: "INSERT OR REPLACE INTO outbox (txId, tx) VALUES (?, ?)", arguments: [tx.clientTxId, tx.json.serialized()])
     }

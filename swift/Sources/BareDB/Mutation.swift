@@ -7,7 +7,7 @@ public struct Mutation: Sendable {
   public let txId: String
   weak var db: BareDB?
 
-  /// Waits until the server confirms the transaction; throws its `TxRejection` when it was rejected
+  /// Waits until the server confirms the transaction; throws its `TransactionRejection` when it was rejected
   /// (the local effects are already rolled back by then).
   public func confirmed() async throws {
     guard let db else { return }
