@@ -14,32 +14,31 @@ npm install @clientdb/schema
 
 ```ts
 // src/sync/schema.ts
-import { model, schema as createSchema, t } from "@clientdb/schema";
+import { createSchema, model, t } from "@clientdb/schema";
 
-const user = model("user", { id: t.id(), name: t.string() });
-const project = model("project", { id: t.id(), name: t.string() });
-const member = model("member", {
-  id: t.id(),
-  userId: t.uuid(),
-  projectId: t.uuid(),
-  role: t.enum(["member", "admin"]).default("member"),
-});
-const todo = model("todo", {
-  id: t.id(),
-  projectId: t.uuid(),
-  authorId: t.uuid(),
+// Every model has a uuid `id`, generated on the device; `id: t.uuid({ prefix: "pay" }).id()` prefixes it.
+const user = model({ name: t.string() }, { load: "eager" });
+const project = model({ name: t.string() }, { load: "eager" });
+const member = model(
+  {
+    // Adds the `userId` column, `member.user` and `user.memberships`.
+    user: t.belongsTo("user", { inverse: "memberships" }),
+    project: t.belongsTo("project", { inverse: "members" }),
+    role: t.enum(["member", "admin"]).default("member"),
+  },
+  { load: "eager" },
+);
+const todo = model({
+  project: t.belongsTo("project", { inverse: "todos" }),
+  author: t.belongsTo("user", { inverse: "todos" }),
   title: t.string(),
   done: t.boolean().default(false),
   isPrivate: t.boolean().default(false),
   createdAt: t.timestamp().defaultNow(),
 });
 
-export const schema = createSchema({ user, project, member, todo }, (relations) => [
-  relations.belongsTo(member, "userId", user, { as: "user", inverse: "memberships" }),
-  relations.belongsTo(member, "projectId", project, { as: "project", inverse: "members" }),
-  relations.belongsTo(todo, "projectId", project, { as: "project", inverse: "todos" }),
-  relations.belongsTo(todo, "authorId", user, { as: "author", inverse: "todos" }),
-]);
+// Models are named by their key. Models without `load: "eager"` load when first read.
+export const schema = createSchema({ user, project, member, todo });
 export type Schema = typeof schema;
 ```
 
