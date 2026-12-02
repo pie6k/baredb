@@ -7,7 +7,7 @@ import { prismaModels as datamodel } from "./sharekit/generated/clientdb";
 import { sharekitSchema, type SharekitSchema } from "./sharekit/sharekit";
 
 /** ShareKit's columns that look secret but are storage keys. */
-const SYNC = { Team: ["logoObjectKey"], UploadFile: ["objectKey"] } as const;
+const NOT_SECRET = { Team: ["logoObjectKey"], UploadFile: ["objectKey"] } as const;
 const SECRETS = { TeamInvite: ["tokenHash"], Upload: ["uploadTokenHash", "ipHash"] } as const;
 
 describe("fromPrisma (ShareKit schema)", () => {
@@ -96,26 +96,27 @@ describe("fromPrisma (ShareKit schema)", () => {
   it("refuses secret-looking columns until each is omitted or allowed, and excludes auth models by default", () => {
     // @ts-expect-error the type names the undecided columns
     expect(() => fromPrisma(datamodel, { omit: { TeamInvite: ["tokenHash"], Upload: ["uploadTokenHash", "ipHash"] } })).toThrow(
-      /Team\.logoObjectKey, UploadFile\.objectKey look secret .*Add each to `omit` .* or to `sync`/,
+      /Team\.logoObjectKey, UploadFile\.objectKey look secret .*Add each to `omit` .* or to `notSecret`/,
     );
-    const schema = fromPrisma(datamodel, { omit: { TeamInvite: ["tokenHash"], Upload: ["uploadTokenHash", "ipHash"] }, sync: SYNC });
+    const schema = fromPrisma(datamodel, { omit: { TeamInvite: ["tokenHash"], Upload: ["uploadTokenHash", "ipHash"] }, notSecret: NOT_SECRET });
     expect(Object.keys(schema.meta)).not.toContain("session");
     expect(Object.keys(schema.meta)).not.toContain("account");
     expect("objectKey" in schema.meta.uploadFile.fields).toBe(true);
     // Auth models come back only when included, and then their secrets need a decision too.
     // @ts-expect-error Account.password and the tokens are undecided
-    expect(() => fromPrisma(datamodel, { include: ["Account"], omit: { TeamInvite: ["tokenHash"], Upload: ["uploadTokenHash", "ipHash"] }, sync: SYNC })).toThrow(/Account\.accessToken/);
+    expect(() => fromPrisma(datamodel, { include: ["Account"], omit: { TeamInvite: ["tokenHash"], Upload: ["uploadTokenHash", "ipHash"] }, notSecret: NOT_SECRET })).toThrow(/Account\.accessToken/);
   });
 
   it("keeps serverOnly models for rules, skips their secret check, and hides them from clients", () => {
     // TeamInvite's tokenHash needs no decision: the model never syncs.
-    const schema = fromPrisma(datamodel, { serverOnly: ["TeamInvite"], omit: { Upload: ["uploadTokenHash", "ipHash"] }, sync: SYNC });
+    const schema = fromPrisma(datamodel, { serverOnly: ["TeamInvite"], omit: { Upload: ["uploadTokenHash", "ipHash"] }, notSecret: NOT_SECRET });
     expect(schema.meta.teamInvite.serverOnly).toBe(true);
     expect(schema.meta.team.serverOnly).toBe(false);
     expect("tokenHash" in schema.meta.teamInvite.fields).toBe(true);
     expectTypeOf<typeof schema.models.teamInvite.serverOnly>().toEqualTypeOf<true>();
     expectTypeOf<typeof schema.models.team.serverOnly>().toEqualTypeOf<false>();
-    expect(() => fromPrisma(datamodel, { serverOnly: ["TeamInvite"], exclude: ["TeamInvite"], omit: SECRETS, sync: SYNC })).toThrow(/also excluded/);
+    expect(() => fromPrisma(datamodel, { serverOnly: ["TeamInvite"], exclude: ["TeamInvite"], omit: SECRETS, notSecret: NOT_SECRET })).toThrow(/also excluded/);
+    expect(() => fromPrisma(datamodel, { omit: SECRETS, sync: NOT_SECRET } as never)).toThrow(/renamed to `notSecret`/);
   });
 
   it("keeps columns marked `/// @clientdb.omit` in schema.prisma off clients, in types and at runtime", () => {
@@ -137,14 +138,14 @@ describe("fromPrisma (ShareKit schema)", () => {
         m.name !== "UploadFile" ? m : { ...m, fields: m.fields.map((f) => (f.name === "upload" ? { ...f, relationOnDelete: "Restrict" } : f)) },
       ),
     };
-    expect(() => fromPrisma(restrict as unknown as typeof datamodel, { omit: SECRETS, sync: SYNC, owned: ["UploadFile.upload"] })).toThrow(
+    expect(() => fromPrisma(restrict as unknown as typeof datamodel, { omit: SECRETS, notSecret: NOT_SECRET, owned: ["UploadFile.upload"] })).toThrow(
       /owned: UploadFile\.upload .* onDelete: Restrict\. Add onDelete: Cascade/,
     );
   });
 
   it("rejects what cannot sync, with actionable errors", () => {
-    expect(() => fromPrisma(datamodel, { omit: SECRETS, sync: SYNC, owned: ["Upload.link"] })).toThrow(/non-null foreign key/);
-    expect(() => fromPrisma(datamodel, { sync: SYNC, omit: { ...SECRETS, UploadLinkSubscriber: ["linkId"] } })).toThrow(/primary key/);
+    expect(() => fromPrisma(datamodel, { omit: SECRETS, notSecret: NOT_SECRET, owned: ["Upload.link"] })).toThrow(/non-null foreign key/);
+    expect(() => fromPrisma(datamodel, { notSecret: NOT_SECRET, omit: { ...SECRETS, UploadLinkSubscriber: ["linkId"] } })).toThrow(/primary key/);
     const autoincrement = {
       models: [{ name: "Counter", dbName: null, primaryKey: null, fields: [{ ...datamodel.models[0]!.fields[0]!, type: "Int", default: { name: "autoincrement", args: [] }, hasDefaultValue: true }] }],
       enums: [],

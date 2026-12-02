@@ -94,7 +94,7 @@ const project = await db.$action(() => createProject("Launch"));
 |---|---|---|
 | `url` | `"/api/sync"` | the sync endpoint; relative URLs resolve against the page, absolute ones are used as is |
 | `live` | `false` | `true` adds a [WebSocket](/docs/transports/websocket) for instant updates |
-| `sync` | `true` | `false` turns off the network entirely (tests, custom setups) |
+| `network` | `true` | `false` turns off the network entirely (tests, custom setups) |
 | `syncOnLoad` | `true` | pull right after start |
 | `syncOnFocus` | `!live` | pull when the window regains focus, becomes visible or comes back online |
 | `syncIntervalMs` | `30_000` without `live` | pull every N ms while the tab is visible (hidden tabs catch up on focus); `false` turns it off |

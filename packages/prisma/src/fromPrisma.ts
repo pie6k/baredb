@@ -37,7 +37,7 @@ export interface FromPrismaOptions<D extends PrismaDatamodel> {
    * Columns whose names look secret (token, secret, hash, password, salt, key) that are fine to sync. Every such
    * column must be in `omit` or here, so a new `apiToken` column never reaches browsers by accident.
    */
-  readonly sync?: { readonly [N in PrismaModelName<D>]?: readonly ScalarFields<ModelNamed<D, N>>["name"][] };
+  readonly notSecret?: { readonly [N in PrismaModelName<D>]?: readonly ScalarFields<ModelNamed<D, N>>["name"][] };
   /** Fields that never sync (token hashes, secrets). Omitted columns keep their database defaults on insert. */
   readonly omit?: { readonly [N in PrismaModelName<D>]?: readonly ScalarFields<ModelNamed<D, N>>["name"][] };
   /**
@@ -59,10 +59,10 @@ type OmittedOf<O, N, M extends PrismaModel = PrismaModel> = ListedOf<O, "omit", 
 
 type SecretWord = "token" | "secret" | "hash" | "password" | "salt" | "key";
 type LooksSecret<F extends string> = Lowercase<F> extends `${string}${SecretWord}${string}` ? true : false;
-/** `Model.field` keys of synced columns that look secret and are neither omitted nor listed in `sync`. */
+/** `Model.field` keys of synced columns that look secret and are neither omitted nor listed in `notSecret`. */
 type UndecidedSecrets<D extends PrismaDatamodel, O> = {
   [N in Exclude<Kept<D, O>, ServerOnlyOf<O>>]: {
-    [F in ScalarFields<ModelNamed<D, N>>["name"]]: LooksSecret<F> extends true ? (F extends OmittedOf<O, N, ModelNamed<D, N>> | ListedOf<O, "sync", N> | "id" ? never : `${N}.${F}`) : never;
+    [F in ScalarFields<ModelNamed<D, N>>["name"]]: LooksSecret<F> extends true ? (F extends OmittedOf<O, N, ModelNamed<D, N>> | ListedOf<O, "notSecret", N> | "id" ? never : `${N}.${F}`) : never;
   }[ScalarFields<ModelNamed<D, N>>["name"]];
 }[Exclude<Kept<D, O>, ServerOnlyOf<O>>];
 /** A type error naming the undecided columns (the runtime check names them too). */
@@ -201,7 +201,8 @@ const SECRET = /token|secret|hash|password|salt|key/i;
 export function fromPrisma<const D extends PrismaDatamodel, const O extends FromPrismaOptions<D> = {}>(datamodel: D, options?: O & SecretCheck<D, O>): PrismaSchema<D, O> {
   const included = new Set<string>(options?.include ?? []);
   const excluded = new Set<string>([...(options?.exclude ?? []), ...AUTH_MODELS.filter((name) => !included.has(name) && datamodel.models.some((m) => m.name === name))]);
-  const allowed = (options?.sync ?? {}) as Record<string, readonly string[] | undefined>;
+  if ((options as { sync?: unknown } | undefined)?.sync !== undefined) throw new Error("fromPrisma: the `sync` option was renamed to `notSecret`");
+  const allowed = (options?.notSecret ?? {}) as Record<string, readonly string[] | undefined>;
   const owned = new Set<string>(options?.owned ?? []);
   const omit = (options?.omit ?? {}) as Record<string, readonly string[] | undefined>;
   const load = (options?.load ?? {}) as Record<string, LoadStrategy | undefined>;
@@ -248,7 +249,7 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
   if (undecided.length) {
     throw new Error(
       `fromPrisma: ${undecided.join(", ")} ${undecided.length === 1 ? "looks" : "look"} secret (the name matches ${SECRET}). ` +
-        `Add ${undecided.length === 1 ? "it" : "each"} to \`omit\` to keep it on the server, or to \`sync\` to send it to clients (or add \`/// @clientdb.omit\` above it in schema.prisma).`,
+        `Add ${undecided.length === 1 ? "it" : "each"} to \`omit\` to keep it on the server, or to \`notSecret\` to send it to clients (or add \`/// @clientdb.omit\` above it in schema.prisma).`,
     );
   }
 

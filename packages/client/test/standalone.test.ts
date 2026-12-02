@@ -7,7 +7,7 @@ import { expectTypeOf } from "expect-type";
 import { generateId, model, schema, t } from "@clientdb/schema";
 
 function seeded(reactivity?: ReturnType<typeof mobxReactivity>) {
-  const db = createDatabaseClient({ schema: issuesSchema, sync: false, ...(reactivity ? { reactivity } : {}) });
+  const db = createDatabaseClient({ schema: issuesSchema, network: false, ...(reactivity ? { reactivity } : {}) });
   const teamId = generateId();
   db.$ingest("team", [[teamId, "Team"]]);
   return { db, teamId };

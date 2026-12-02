@@ -12,7 +12,7 @@ function setup(options: { fail?: boolean } = {}) {
   const comments: Record<string, string[]> = { i1: ["first", "second"], i2: ["third"], i3: [] };
   const db = createDatabaseClient({
     schema: issuesSchema,
-    sync: false,
+    network: false,
     reactivity: testReactivity,
     loader: async (loads) => {
       calls.push([...loads]);
@@ -114,7 +114,7 @@ describe("partially loaded collections load themselves when read", () => {
     const stored = [["c1", "k1", "m1", "on k1", false], ["c2", "k2", "m1", "on k2", false]] as const;
     const db = createDatabaseClient({
       schema: agencySchema,
-      sync: false,
+      network: false,
       reactivity: testReactivity,
       loader: async (loads) => {
         calls.push([...loads]);

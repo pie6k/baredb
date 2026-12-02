@@ -12,7 +12,7 @@ The client is the database: models hang directly off it (`db.issue`), and the cl
 
 ```ts
 import { db } from "@/sync/db"; // export const db = createDatabaseClient({ schema, … })
-// createDatabaseClient({ schema, sync: false }) gives a client without network, for tests
+// createDatabaseClient({ schema, network: false }) gives a client without network, for tests
 ```
 
 ## Lookups and whole models

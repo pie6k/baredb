@@ -13,7 +13,7 @@ import { generateId } from "@clientdb/schema";
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 function makeDb(reactivity?: Reactivity) {
-  const db = createDatabaseClient({ schema: issuesSchema, reactivity, sync: false });
+  const db = createDatabaseClient({ schema: issuesSchema, reactivity, network: false });
   const teamId = generateId();
   db.$ingest("team", [[teamId, "Team"]]);
   const meta = issuesSchema.meta.issue;
@@ -61,7 +61,7 @@ describe("useLive (default signals)", () => {
 
 /** Teams arrive before their issues, like the README's uploads before their files (both eager). */
 function teamsThenIssues(reactivity?: Reactivity) {
-  const db = createDatabaseClient({ schema: issuesSchema, reactivity, sync: false });
+  const db = createDatabaseClient({ schema: issuesSchema, reactivity, network: false });
   const teams = [generateId(), generateId()];
   db.$ingest("team", teams.map((id, i) => [id, `Team ${i}`]));
   const addIssues = (teamId: string, count: number) =>
@@ -236,7 +236,7 @@ describe("partially loaded relations in a list", () => {
     const calls: number[] = [];
     const db = createDatabaseClient({
       schema: issuesSchema,
-      sync: false,
+      network: false,
       loader: async (loads) => {
         calls.push(loads.length);
         await new Promise((resolve) => setTimeout(resolve, 0));

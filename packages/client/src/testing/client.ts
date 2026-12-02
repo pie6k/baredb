@@ -48,7 +48,7 @@ export function createTestClient<S extends AnySchema, const M extends ModelsOpti
   const db = createDatabaseClient({
     ...(clientOptions as Omit<DatabaseClientOptions<S, M>, "schema">),
     schema,
-    sync: false,
+    network: false,
     transport: {
       send: (transactions) => {
         if (!online) return void waitingUp.push([...transactions]);

@@ -37,7 +37,7 @@ function bench(reactivity: Reactivity, N: number): Result {
   const rows = Array.from({ length: N }, (_, i) => [generateId(), `d${i}`, owners[i % 100]![0], i]);
 
   // Bulk ingest (bootstrap path).
-  const db = createDatabaseClient({ schema: benchSchema, reactivity, sync: false });
+  const db = createDatabaseClient({ schema: benchSchema, reactivity, network: false });
   db.$ingest("owner", owners);
   const m0 = heap();
   const t0 = performance.now();
@@ -47,7 +47,7 @@ function bench(reactivity: Reactivity, N: number): Result {
   void rows;
 
   // Optimistic creates (the legacy "create" path), on a separate client.
-  const createDb = createDatabaseClient({ schema: benchSchema, reactivity, sync: false });
+  const createDb = createDatabaseClient({ schema: benchSchema, reactivity, network: false });
   createDb.$ingest("owner", owners);
   const createN = Math.min(N, 20_000);
   const c0 = performance.now();

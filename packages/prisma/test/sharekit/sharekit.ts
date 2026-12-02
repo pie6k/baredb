@@ -7,7 +7,7 @@ export const sharekitSchema = fromPrisma(prismaModels, {
   // Better Auth sessions/accounts/verifications and the email queue stay server-only.
   exclude: ["Session", "Account", "Verification", "OutboundEmail"],
   omit: { TeamInvite: ["tokenHash"], Upload: ["uploadTokenHash", "ipHash"], UploadFile: ["multipartUploadId"] },
-  sync: { Team: ["logoObjectKey"], UploadFile: ["objectKey"] }, // storage keys, not secrets
+  notSecret: { Team: ["logoObjectKey"], UploadFile: ["objectKey"] }, // storage keys, not secrets
   owned: ["UploadFile.upload"],
   load: { User: "eager:critical", Team: "eager:critical", TeamMember: "eager:critical" },
 });

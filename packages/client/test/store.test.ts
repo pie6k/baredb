@@ -48,7 +48,7 @@ describe("entities and relations", () => {
     expect(issue.title).toBe("Renamed");
     expectTypeOf(issue).toEqualTypeOf<Issue>();
     class NotAModel {}
-    expect(() => createDatabaseClient({ schema: issuesSchema, sync: false, models: { issue: NotAModel as never } })).toThrow(/must extend/);
+    expect(() => createDatabaseClient({ schema: issuesSchema, network: false, models: { issue: NotAModel as never } })).toThrow(/must extend/);
   });
 
   it("refuses direct construction", () => {

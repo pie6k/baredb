@@ -26,7 +26,7 @@ import { prismaModels } from "../generated/clientdb";
 export const schema = fromPrisma(prismaModels, {
   exclude: ["AuditLog"],
   omit: { TeamInvite: ["tokenHash"] },
-  sync: { UploadFile: ["objectKey"] },
+  notSecret: { UploadFile: ["objectKey"] },
   owned: ["UploadFile.upload"],
   load: { Team: "eager:critical", Comment: "partial" },
 });
@@ -39,7 +39,7 @@ Options, all typed against your Prisma models (typos are compile errors):
 - `exclude`: models left out of the schema entirely. Relations into them are dropped; the foreign key stays a plain field. Auth models (`Session`, `Account`, `Verification`, `VerificationToken`) are excluded by default; `include: ["Account"]` syncs one anyway.
 - `serverOnly`: models that stay in the schema, so rules can read them, but never sync: they need no rules and clients get no API for them or their relations.
 - `omit`: columns that never leave the server. They keep their database defaults when clients insert. A `/// @clientdb.omit` comment above a field in schema.prisma does the same.
-- `sync`: columns whose names look secret (they contain `token`, `secret`, `hash`, `password`, `salt` or `key`) but are fine to send to clients, such as `UploadFile.objectKey`. Every such column must be in `omit` or `sync`; otherwise `fromPrisma` fails with a type error and a runtime error that name it. So adding `apiToken` to a synced model in a later migration can't leak it.
+- `notSecret`: columns whose names look secret (they contain `token`, `secret`, `hash`, `password`, `salt` or `key`) but are fine to send to clients, such as `UploadFile.objectKey`. Every such column must be in `omit` or `notSecret`; otherwise `fromPrisma` fails with a type error and a runtime error that name it. So adding `apiToken` to a synced model in a later migration can't leak it.
 - `owned`: [owned relations](/docs/schema#owned-relations), written `"Child.relationField"`. The relation must say `onDelete: Cascade` in schema.prisma, so deleting a parent with Prisma Client and with clientdb does the same thing; `fromPrisma` refuses it otherwise.
 - `load`: a [load strategy](/docs/schema#load-strategies) per model. A `"partial"` model loads by each of its foreign keys, so give each one an index (`@@index([issueId])`): Postgres doesn't index foreign keys on its own, and without one every load scans the table.
 

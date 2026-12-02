@@ -49,7 +49,7 @@ function createBigDb(): Demo {
   const server = new LoopbackServer(bigSchema);
   let db: BigDb;
   const transport = server.connect((packet) => db.$receive(packet));
-  db = createDatabaseClient({ schema: bigSchema, sync: false, transport });
+  db = createDatabaseClient({ schema: bigSchema, network: false, transport });
   const rows: unknown[][] = new Array(ROWS);
   let seed = 7;
   const random = () => (seed = (seed * 16807) % 2147483647) / 2147483647;

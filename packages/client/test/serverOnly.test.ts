@@ -12,7 +12,7 @@ const serverOnlySchema = schema({ user, team, membership }, (relations) => [
 
 describe("serverOnly models", () => {
   it("have no accessor, no relations and no model class on the client", () => {
-    const db = createDatabaseClient({ schema: serverOnlySchema, sync: false });
+    const db = createDatabaseClient({ schema: serverOnlySchema, network: false });
     expect("membership" in db).toBe(false);
     const created = db.team.create({ name: "Core" });
     expect("memberships" in created).toBe(false);
@@ -33,5 +33,6 @@ describe("serverOnly models", () => {
     expect(() => model("draft", { id: t.id() }, { load: "local" } as never)).toThrow(/serverOnly: true/);
     expect(() => model("log", { id: t.id() }, { sync: false } as never)).toThrow(/replaced by `serverOnly: true`/);
     expect(() => model("audit", { id: t.id() }, { load: "onDemand" } as never)).toThrow(/use `load: "lazy"`/);
+    expect(() => createDatabaseClient({ schema: serverOnlySchema, sync: false } as never)).toThrow(/renamed to `network: false`/);
   });
 });

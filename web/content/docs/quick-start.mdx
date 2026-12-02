@@ -60,7 +60,7 @@ export const schema = fromPrisma(prismaModels, {
 export type Schema = typeof schema;
 ```
 
-Everything is typed against your Prisma models: a misspelled model or field is a compile error. `schema` also remembers which table and columns each model uses, so it's the only thing the rest of your code passes around. Auth models such as `Session` and `Account` never sync. A column whose name looks secret (token, secret, hash, password, salt, key) must be listed in `omit` (stays on the server) or `sync` (fine to send) before the schema builds, so a new `apiToken` column never reaches browsers by accident. `owned` marks children that belong to their parent; see [Prisma](/docs/schema/prisma) for the mapping.
+Everything is typed against your Prisma models: a misspelled model or field is a compile error. `schema` also remembers which table and columns each model uses, so it's the only thing the rest of your code passes around. Auth models such as `Session` and `Account` never sync. A column whose name looks secret (token, secret, hash, password, salt, key) must be listed in `omit` (stays on the server) or `notSecret` (fine to send) before the schema builds, so a new `apiToken` column never reaches browsers by accident. `owned` marks children that belong to their parent; see [Prisma](/docs/schema/prisma) for the mapping.
 
 ## 3. Permissions, server only
 

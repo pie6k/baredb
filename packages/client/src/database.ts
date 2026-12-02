@@ -22,7 +22,7 @@ export interface DatabaseClientOptions<S extends AnySchema, M extends ModelsOpti
   /**
    * `false`: a local database with no server (tests, previews). Default: sync with the server at `url`.
    */
-  readonly sync?: false;
+  readonly network?: false;
   /** A custom transport instead of HTTP (tests, in-process servers); `loader` serves partial loads. */
   readonly transport?: ClientOptions<S, M>["transport"];
   readonly loader?: ClientOptions<S, M>["loader"];
@@ -765,7 +765,8 @@ const autoStart = typeof window !== "undefined" && typeof document !== "undefine
  * ```
  */
 export function createDatabaseClient<S extends AnySchema, const M extends ModelsOption<S> = {}>(options: DatabaseClientOptions<S, M>): ClientDb<S, M> {
-  const networked = options.sync !== false && !options.transport;
+  if ((options as { sync?: unknown }).sync !== undefined) throw new Error("createDatabaseClient: `sync: false` was renamed to `network: false`");
+  const networked = options.network !== false && !options.transport;
   if (networked && options.multiTab && !options.storage) throw new Error("multiTab needs storage: tabs share the outbox through it");
   const http = networked ? new HttpTransport(options, options.schema.hash) : null;
   let driver: Driver | null = null;

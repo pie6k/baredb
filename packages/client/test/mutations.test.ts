@@ -82,7 +82,7 @@ describe("mutation API", () => {
 
   it("read-only clients refuse writes", () => {
     const { server, seeded } = setup();
-    const db = createDatabaseClient({ schema: issuesSchema, sync: false });
+    const db = createDatabaseClient({ schema: issuesSchema, network: false });
     db.$view.setViewer(null);
     db.$ingest("issue", server.snapshot("issue"));
     const issue = db.issue.get(seeded.issueRows[0]!.id)!;
