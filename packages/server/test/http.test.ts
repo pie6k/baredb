@@ -93,7 +93,7 @@ describePg("HTTP + WebSocket transport", () => {
     alice.comment.create({ issueId: ids.i1, body: "hello" });
     await until(() => alice.$pendingCount === 0);
     const issue = bob.issue.get(ids.i1)!;
-    await issue.comments.load();
+    await issue.comments.preload();
     expect(issue.comments.all.map((c) => c.body)).toEqual(["hello"]);
   });
 

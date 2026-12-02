@@ -22,6 +22,13 @@ import { signals, type ReactiveAtom, type Reactivity } from "./reactivity";
 import type { Transport } from "./protocol";
 import type { Collection, CollectionStatus, DeleteResult, ModelAccessors, ModelsOption, TxHandle, UndoResult } from "./types";
 
+/** One coverage to fetch: every row of `model` with `field = key` the viewer may read (`field: null`: the whole model). */
+export interface CoverageLoad {
+  readonly model: string;
+  readonly field: string | null;
+  readonly key: unknown;
+}
+
 export interface ClientOptions<S extends AnySchema, M extends ModelsOption<S>> {
   readonly schema: S;
   readonly models?: M;
@@ -31,8 +38,11 @@ export interface ClientOptions<S extends AnySchema, M extends ModelsOption<S>> {
   readonly autoSave?: false | "microtask";
   readonly undoLimit?: number;
   readonly onTxError?: (rejection: TxRejection) => void;
-  /** Fetches rows for partial models (`model`, index field, key). Wired to `/partial` by the sync client. */
-  readonly loader?: (model: string, field: string | null, key: unknown) => Promise<void>;
+  /**
+   * Fetches rows of partially loaded models and receives them (`$receive`): one call per batch of
+   * coverages read in the same tick. Wired to `POST …/partial` by the database client.
+   */
+  readonly loader?: (loads: readonly CoverageLoad[]) => Promise<void>;
   /** Clock and id source (tests). */
   readonly env?: Env;
 }
@@ -109,6 +119,9 @@ export class ClientView implements EntityHost, QueryHost {
   private sweepScheduled = false;
   private readonly coverageAtoms = new Map<string, ReactiveAtom>();
   private readonly loading = new Map<string, Promise<void>>();
+  private readonly pendingCoverage = new Map<string, { load: CoverageLoad; done: { promise: Promise<void>; resolve(): void; reject(error: unknown): void } }>();
+  private readonly failedCoverage = new Set<string>();
+  private coverageFlushScheduled = false;
   private readonly handles = new Map<string, Handle>();
   private readonly sent = new Set<string>();
   private flushScheduled = false;
@@ -376,34 +389,82 @@ export class ClientView implements EntityHost, QueryHost {
     const meta = this.schema.meta[model]!;
     if (!this.replica.isPartialSource(meta, field)) return "complete";
     const k = coverageKeyOf(model, field, key);
-    if (this.reactivity.isTracking()) {
-      let atom = this.coverageAtoms.get(k);
-      if (!atom) this.coverageAtoms.set(k, (atom = this.reactivity.atom(`coverage:${k}`)));
-      atom.report();
-    }
+    if (this.reactivity.isTracking()) this.coverageAtom(k).report();
     if (this.replica.isCovered(model, field, key)) return "complete";
-    return this.loading.has(k) ? "loading" : "partial";
+    return this.loading.has(k) || this.pendingCoverage.has(k) ? "loading" : "partial";
   }
 
-  loadCoverage(model: string, field: string | null, key: unknown): Promise<void> {
-    if (this.replica.isCovered(model, field, key)) return Promise.resolve();
+  private coverageAtom(k: string): ReactiveAtom {
+    let atom = this.coverageAtoms.get(k);
+    if (!atom) this.coverageAtoms.set(k, (atom = this.reactivity.atom(`coverage:${k}`)));
+    return atom;
+  }
+
+  /**
+   * A collection that isn't fully on the device was read: fetch it. Requests made in the same tick go
+   * out as one batch, and each coverage is fetched once (a failed one only again through `preload()`).
+   */
+  requestCoverage(model: string, field: string | null, key: unknown): void {
+    if (!this.options.loader) return;
+    if (!this.replica.isPartialSource(this.schema.meta[model]!, field) || this.replica.isCovered(model, field, key)) return;
     const k = coverageKeyOf(model, field, key);
-    const existing = this.loading.get(k);
+    if (this.loading.has(k) || this.pendingCoverage.has(k) || this.failedCoverage.has(k)) return;
+    this.queueCoverage(k, { model, field, key });
+  }
+
+  /** `preload()`: fetches the coverage now (batched with this tick's other requests) and resolves when it's on the device. */
+  loadCoverage(model: string, field: string | null, key: unknown): Promise<void> {
+    if (!this.options.loader || !this.replica.isPartialSource(this.schema.meta[model]!, field) || this.replica.isCovered(model, field, key)) return Promise.resolve();
+    const k = coverageKeyOf(model, field, key);
+    const existing = this.loading.get(k) ?? this.pendingCoverage.get(k)?.done.promise;
     if (existing) return existing;
-    const loader = this.options.loader;
-    if (!loader) return Promise.resolve();
-    const promise = loader(model, field, key)
-      .then(() => {
-        this.replica.markCovered(model, field, key);
-        this.flushChanges();
-      })
-      .finally(() => {
-        this.loading.delete(k);
-        this.coverageAtoms.get(k)?.changed();
-      });
-    this.loading.set(k, promise);
-    this.coverageAtoms.get(k)?.changed();
+    this.failedCoverage.delete(k);
+    return this.queueCoverage(k, { model, field, key });
+  }
+
+  private queueCoverage(k: string, load: CoverageLoad): Promise<void> {
+    let resolve!: () => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<void>((res, rej) => ((resolve = res), (reject = rej)));
+    promise.catch(() => {});
+    this.pendingCoverage.set(k, { load, done: { promise, resolve, reject } });
+    if (!this.coverageFlushScheduled) {
+      this.coverageFlushScheduled = true;
+      // Reads happen during renders and derivations: fetch (and change loading state) after them.
+      queueMicrotask(() => this.flushCoverage());
+    }
     return promise;
+  }
+
+  private flushCoverage() {
+    this.coverageFlushScheduled = false;
+    const batch = [...this.pendingCoverage.entries()];
+    this.pendingCoverage.clear();
+    if (batch.length === 0) return;
+    const request = this.options.loader!(batch.map(([, entry]) => entry.load));
+    for (const [k, entry] of batch) {
+      const { model, field, key } = entry.load;
+      const done = request
+        .then(() => {
+          this.replica.markCovered(model, field, key);
+          this.flushChanges();
+          entry.done.resolve();
+        })
+        .catch((error: unknown) => {
+          this.failedCoverage.add(k);
+          entry.done.reject(error);
+        })
+        .finally(() => {
+          this.loading.delete(k);
+          this.coverageAtoms.get(k)?.changed();
+        });
+      const settled = done.then(() => entry.done.promise);
+      settled.catch(() => {});
+      this.loading.set(k, settled);
+    }
+    this.reactivity.batch(() => {
+      for (const [k] of batch) this.coverageAtoms.get(k)?.changed();
+    });
   }
 
   markCovered(model: string, field: string | null, key: unknown) {
@@ -645,7 +706,7 @@ export class ClientView implements EntityHost, QueryHost {
     const loader = this.options.loader;
     if (!loader || !this.schema.meta[model]) return;
     const generation = this.replica.startReload(model);
-    await loader(model, null, undefined);
+    await loader([{ model, field: null, key: undefined }]);
     this.replica.finishReload(model, generation);
     this.flushChanges();
   }

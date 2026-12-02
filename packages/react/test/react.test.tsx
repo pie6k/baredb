@@ -230,3 +230,36 @@ describe("DatabaseProvider", () => {
     }
   });
 });
+
+describe("partially loaded relations in a list", () => {
+  it("one fetch for a list whose rows each read a relation, then the rows fill in", async () => {
+    const calls: number[] = [];
+    const db = createDatabaseClient({
+      schema: issuesSchema,
+      sync: false,
+      loader: async (loads) => {
+        calls.push(loads.length);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        db.$receive({ syncId: null, actions: loads.map((load) => ({ type: "upsert" as const, model: "comment", id: `c-${String(load.key)}`, rev: 1, row: [`c-${String(load.key)}`, load.key, "hi"] })) });
+      },
+    });
+    const teamId = generateId();
+    db.$ingest("team", [[teamId, "Team"]]);
+    db.$ingest("issue", Array.from({ length: 25 }, (_, i) => [`i${i}`, teamId, `Issue ${i}`, false, null, i, null, null]));
+
+    const IssueRow = live(({ id }: { id: string }) => {
+      const issue = db.issue.get(id)!;
+      return <li>{issue.comments.isLoading ? "…" : `${issue.title}: ${issue.comments.count}`}</li>;
+    });
+    function List() {
+      const issues = useLive(() => db.issue.all);
+      return <ul>{issues.map((issue) => <IssueRow key={issue.id} id={issue.id} />)}</ul>;
+    }
+    const view = render(<DatabaseProvider db={db}><List /></DatabaseProvider>);
+    await act(async () => {
+      for (let i = 0; i < 5; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(calls).toEqual([25]);
+    expect(view.container.querySelectorAll("li")[3]!.textContent).toBe("Issue 3: 1");
+  });
+});

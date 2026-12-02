@@ -34,8 +34,8 @@ export async function connectClient<S extends AnySchema>(
         else queued.push(txs);
       },
     },
-    loader: async (model, field, key) => {
-      const actions = await current.partial(tenantId, viewerId, model, field, key);
+    loader: async (loads) => {
+      const actions = await current.partialMany(tenantId, viewerId, loads);
       db.$receive({ syncId: null, actions });
     },
   }) as unknown as BareDb<S>;

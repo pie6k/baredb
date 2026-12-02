@@ -56,6 +56,6 @@ export {
 export { MemorySnapshotStore, FsSnapshotStore, type SnapshotChunk, type SnapshotStore } from "./snapshots";
 export type { BootstrapMessage } from "./engine";
 export { migration, reroute, recomputeViewers, runMigrations, type MigrateResult, type Migration, type MigrationContext } from "./migrations";
-export { createFetchHandler, type FetchHandlerOptions, type PullRequestBody, type PushRequestBody } from "./fetch";
+export { createFetchHandler, type FetchHandlerOptions, type PartialRequestBody, type PullRequestBody, type PushRequestBody } from "./fetch";
 export { baredbHandler, type BaredbHandlerOptions } from "./next";
 export { projectFor, type PullMessage, type PushResult } from "./engine";

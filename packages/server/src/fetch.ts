@@ -52,6 +52,11 @@ export interface PullRequestBody {
   readonly txs?: readonly WireTx[];
 }
 
+/** Body of `POST …/partial`: the coverages a client read in one tick. */
+export interface PartialRequestBody {
+  readonly loads: readonly { readonly model: string; readonly field: string | null; readonly key: string | null }[];
+}
+
 export interface PushRequestBody {
   readonly clientId: string;
   readonly txs: readonly WireTx[];
@@ -85,6 +90,7 @@ function ndjson(iterator: AsyncIterator<unknown>): Response {
  * - `POST …/pull`: NDJSON catch-up from `since` (optionally pushing `txs` first).
  * - `POST …/push`: apply transactions (idempotent), JSON results.
  * - `GET  …/partial?model=&field=&key=`: JSON upsert actions for a partial model.
+ * - `POST …/partial` with `{ loads: [{ model, field, key }] }`: the same for many coverages at once.
  * - `GET  …/token` (with `tokens`): a short-lived sync token for the signed-in viewer.
  */
 export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOptions): (request: Request) => Promise<Response> {
@@ -156,6 +162,11 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
         const field = url.searchParams.get("field");
         const actions = await engine.partial(ctx.tenantId, ctx.viewerId, url.searchParams.get("model") ?? "", field || null, url.searchParams.get("key"));
         return json(actions);
+      }
+      if (route === "partial" && request.method === "POST") {
+        const body = (await request.json()) as PartialRequestBody;
+        if (!Array.isArray(body?.loads) || body.loads.length > 1000) return json({ error: "loads (at most 1000) are required" }, 400);
+        return json(await engine.partialMany(ctx.tenantId, ctx.viewerId, body.loads.map((load) => ({ model: String(load.model), field: load.field ?? null, key: load.key }))));
       }
       return json({ error: "not found" }, 404);
     } catch (error) {

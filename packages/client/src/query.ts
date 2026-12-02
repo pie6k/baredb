@@ -11,6 +11,7 @@ export interface QueryHost {
   deactivate(query: Query<object>): void;
   coverageStatus(model: string, field: string | null, key: unknown): CollectionStatus;
   loadCoverage(model: string, field: string | null, key: unknown): Promise<void>;
+  requestCoverage(model: string, field: string | null, key: unknown): void;
 }
 
 export type RangeOp = "gt" | "gte" | "lt" | "lte";
@@ -215,7 +216,14 @@ export class Query<E> implements Collection<E> {
 
   /* ------------------------------------------------------------------------------------------ */
 
+  /** Reading a collection that isn't fully on the device fetches the rest (batched per tick, once). */
+  private ensureLoaded() {
+    const [field, key] = this.coverage();
+    this.host.requestCoverage(this.spec.model, field, key);
+  }
+
   get all(): readonly E[] {
+    this.ensureLoaded();
     const rows = this.rows();
     if (this.active && this.entities?.window === rows) return this.entities.list;
     const list = rows.map((row) => this.host.entityFor(row) as E);
@@ -224,20 +232,24 @@ export class Query<E> implements Collection<E> {
   }
 
   get first(): E | null {
+    this.ensureLoaded();
     const rows = this.rows();
     return rows.length ? (this.host.entityFor(rows[0]!) as E) : null;
   }
 
   get last(): E | null {
+    this.ensureLoaded();
     const rows = this.rows();
     return rows.length ? (this.host.entityFor(rows[rows.length - 1]!) as E) : null;
   }
 
   get count(): number {
+    this.ensureLoaded();
     return this.rows().length;
   }
 
   get isEmpty(): boolean {
+    this.ensureLoaded();
     return this.rows().length === 0;
   }
 
@@ -251,12 +263,17 @@ export class Query<E> implements Collection<E> {
     return this.host.coverageStatus(this.spec.model, field, key);
   }
 
-  load(): Promise<void> {
+  get isLoading(): boolean {
+    return this.status === "loading";
+  }
+
+  preload(): Promise<void> {
     const [field, key] = this.coverage();
     return this.host.loadCoverage(this.spec.model, field, key);
   }
 
   findById(id: string): E | null {
+    this.ensureLoaded();
     const row = this.rows().find((r) => r.id === id);
     return row ? (this.host.entityFor(row) as E) : null;
   }
@@ -344,8 +361,11 @@ class FilteredQuery<E> implements Collection<E> {
   get status(): CollectionStatus {
     return this.base.status;
   }
-  load(): Promise<void> {
-    return this.base.load();
+  get isLoading(): boolean {
+    return this.base.isLoading;
+  }
+  preload(): Promise<void> {
+    return this.base.preload();
   }
   findById(id: string): E | null {
     return this.all.find((e) => (e as { id: string }).id === id) ?? null;
