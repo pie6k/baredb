@@ -1,5 +1,5 @@
 // ShareKit's data model (the real app schema clientdb is integrated against), unchanged except for the
-// generator outputs, the clientdb generator and the clientdb engine models at the end.
+// generator outputs, the clientdb generator, Team's archive columns and the clientdb engine models at the end.
 
 // ShareKit data model.
 //
