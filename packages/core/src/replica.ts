@@ -195,7 +195,7 @@ export interface TrackedLoad {
   readonly keys: ReadonlySet<string>;
   /** Rows its answers delivered. */
   readonly rows: ReadonlySet<RowState>;
-  /** Higher is more recent (`touchLoad`, `touchCoverage`). */
+  /** Higher is more recent (`touchLoad`, `touchCoverage`, `touchRow`). */
   readonly lastUsed: number;
 }
 
@@ -232,8 +232,8 @@ export class Replica {
   private readonly loads = new Map<number, LoadRecord>();
   /** Coverage key → tracked loads that completed it. */
   private readonly keyHolders = new Map<string, Set<number>>();
-  /** Row → number of tracked loads that delivered it. */
-  private readonly rowHolders = new Map<RowState, number>();
+  /** Row → tracked loads that delivered it. */
+  private readonly rowHolders = new Map<RowState, Set<number>>();
   private nextLoadId = 1;
   private usage = 0;
   /** Upserts ignored while loads were in flight: a load's answer may cover them (§7). */
@@ -962,6 +962,16 @@ export class Replica {
     }
   }
 
+  /** Marks the tracked loads that hold the row (they delivered it, or completed a coverage that includes it) as just used. */
+  touchRow(row: RowState) {
+    if (this.loads.size === 0) return;
+    const usage = ++this.usage;
+    for (const id of this.rowHolders.get(row) ?? []) this.loads.get(id)!.lastUsed = usage;
+    for (const k of rowCoverageKeys(row.table, row.data)) {
+      for (const id of this.keyHolders.get(k) ?? []) this.loads.get(id)!.lastUsed = usage;
+    }
+  }
+
   /**
    * Drops least recently used loads, one at a time, until at most `maxRows` rows are held, skipping those `keep`
    * returns true for. A dropped load's coverage goes (unless another load or a bootstrap completed it too), and with
@@ -984,9 +994,9 @@ export class Replica {
     this.loads.delete(load.id);
     const candidates = new Set<RowState>();
     for (const row of load.rows) {
-      const count = (this.rowHolders.get(row) ?? 1) - 1;
-      if (count > 0) this.rowHolders.set(row, count);
-      else this.rowHolders.delete(row);
+      const holders = this.rowHolders.get(row);
+      holders?.delete(load.id);
+      if (!holders?.size) this.rowHolders.delete(row);
       candidates.add(row);
     }
     for (const k of load.keys) {
@@ -1028,7 +1038,9 @@ export class Replica {
   private holdRow(load: LoadRecord, row: RowState | undefined) {
     if (!row || load.rows.has(row)) return;
     load.rows.add(row);
-    this.rowHolders.set(row, (this.rowHolders.get(row) ?? 0) + 1);
+    let holders = this.rowHolders.get(row);
+    if (!holders) this.rowHolders.set(row, (holders = new Set()));
+    holders.add(load.id);
   }
 
   /** Whether a covered load includes this row (by whole model, or by the value of one of its load keys). */
@@ -1406,12 +1418,16 @@ export function coverageKey(model: string, field: string | null, key: unknown): 
   return field === null ? `${model}:*` : `${model}.${field}=${String(key)}`;
 }
 
-/** Whether `coverage` (coverage keys) includes the row: the whole model, or the value of one of its load keys. */
-function includesRow(coverage: { has(coverageKey: string): boolean }, table: Table, data: readonly unknown[]): boolean {
-  if (coverage.has(coverageKey(table.name, null, null))) return true;
+/** The coverage keys that include a row: its whole model, and the value of each of its load keys. */
+function* rowCoverageKeys(table: Table, data: readonly unknown[]): Generator<string> {
+  yield coverageKey(table.name, null, null);
   for (const field of table.meta.loadKeys) {
     const value = data[table.meta.fieldIndex[field]!];
-    if (value !== null && value !== undefined && coverage.has(coverageKey(table.name, field, value))) return true;
+    if (value !== null && value !== undefined) yield coverageKey(table.name, field, value);
   }
+}
+
+function includesRow(coverage: { has(coverageKey: string): boolean }, table: Table, data: readonly unknown[]): boolean {
+  for (const k of rowCoverageKeys(table, data)) if (coverage.has(k)) return true;
   return false;
 }

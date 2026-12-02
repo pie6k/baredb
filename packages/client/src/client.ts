@@ -381,7 +381,7 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
       return undefined;
     }
     if (this.options.eviction) {
-      this.replica.touchCoverage(model, "id", id);
+      this.replica.touchRow(row);
       if (this.reactivity.isTracking()) this.rowObserver(row).report();
     }
     return this.entityFor(row);

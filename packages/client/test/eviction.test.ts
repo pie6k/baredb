@@ -97,6 +97,17 @@ describe("eviction", () => {
     expect(has("order", "o1")).toBe(false);
   });
 
+  it("a read through get(id) marks the load that brought the row as used, whichever load it was", async () => {
+    const { db, has, open } = setup(5);
+    await open("c1");
+    await open("c2");
+    // o1 came with c1's load (its eager children): reading it makes c2 the least recently used.
+    expect(db.order.get("o1")!.total).toBe(1);
+    await open("c3");
+    expect(has("customer", "c1") && has("order", "o1")).toBe(true);
+    expect(has("customer", "c2")).toBe(false);
+  });
+
   it("discards answers to loads and query pages requested before the local data was cleared", async () => {
     const { db, server, has } = setup(100);
     const search = db.customer.query({ where: { email: { endsWith: "@acme.com" } }, limit: 2 });
