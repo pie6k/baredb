@@ -1,7 +1,7 @@
 import type { AnySchema, ModelNames } from "@clientdb/schema";
 import { createDatabaseClient, type ClientDb, type DatabaseClientOptions } from "../database";
 import type { RowData, SyncPacket, WireTransaction } from "../protocol";
-import type { ModelsOption } from "../types";
+import type { ModelsOption, RegisterCheck } from "../types";
 import { LoopbackServer, type LoopbackOptions } from "./loopback";
 
 export interface TestClientOptions<S extends AnySchema, M extends ModelsOption<S>> extends Omit<DatabaseClientOptions<S, M>, "schema" | "sync" | "transport" | "loader"> {
@@ -33,7 +33,7 @@ export interface TestClient<S extends AnySchema, M> {
  * const { db, server } = createTestClient(schema, { seed: { team: [{ id: "team-core", name: "Core" }] } });
  * ```
  */
-export function createTestClient<S extends AnySchema, const M extends ModelsOption<S> = {}>(schema: S, options: TestClientOptions<S, M> = {}): TestClient<S, M> {
+export function createTestClient<S extends AnySchema, const M extends ModelsOption<S> = {}>(schema: S, options: TestClientOptions<S, M> & RegisterCheck<S, M> = {} as never): TestClient<S, M> {
   const { seed, server: shared, latencyMs = 0, mode, online: initiallyOnline = true, viewer, ...clientOptions } = options;
   const server = shared ?? new LoopbackServer(schema, { mode });
   if (!shared && seed) for (const [model, rows] of Object.entries(seed as Record<string, readonly RowData[]>)) server.seed(model, [...rows]);
@@ -55,7 +55,7 @@ export function createTestClient<S extends AnySchema, const M extends ModelsOpti
         later(() => transport!.send(transactions));
       },
     },
-  });
+  } as DatabaseClientOptions<S, M> & RegisterCheck<S, M>);
   if (viewer !== undefined) db.$view.setViewer(viewer);
   const receive = (packet: SyncPacket) => {
     if (!online) return void waitingDown.push(packet);

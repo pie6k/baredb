@@ -16,6 +16,27 @@ export interface Register {}
 type RegisteredSchema = Register extends { schema: infer S } ? S : never;
 type RegisteredModels = Register extends { models: infer M } ? M : {};
 
+type InstanceOf<C> = C extends new () => infer I ? I : never;
+/** Model names whose class differs between `Register["models"]` and the `models` option of `createDatabaseClient`. */
+type RegisterMismatch<S, M> = [S] extends [RegisteredSchema]
+  ? {
+      [N in keyof RegisteredModels | keyof M]: N extends keyof M
+        ? N extends keyof RegisteredModels
+          ? [InstanceOf<M[N]>] extends [RegisteredModels[N]]
+            ? [RegisteredModels[N]] extends [InstanceOf<M[N]>]
+              ? never
+              : N
+            : N
+          : N
+        : N;
+    }[keyof RegisteredModels | keyof M]
+  : never;
+/**
+ * A type error naming the models whose classes differ between `Register` and the `models` option: relations
+ * return `Register`'s classes, `db.<model>` the option's, so both must list the same ones.
+ */
+export type RegisterCheck<S, M> = [RegisterMismatch<S, M>] extends [never] ? unknown : { readonly "list the same classes in Register and in models": RegisterMismatch<S, M> };
+
 export type EntityOf<S extends AnySchema, N extends string> = [S] extends [RegisteredSchema]
   ? N extends keyof RegisteredModels
     ? RegisteredModels[N]

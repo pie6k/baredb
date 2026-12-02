@@ -47,7 +47,7 @@ export async function connectClient<S extends AnySchema>(engine: SyncEngine<any>
       const actions = await current.partialMany(tenantId, viewerId, loads);
       db.$receive({ syncId: null, actions });
     },
-  }) as unknown as ClientDb<S>;
+  } as Parameters<typeof createDatabaseClient<S>>[0]) as unknown as ClientDb<S>;
   // What the server would report in `meta` for this session.
   db.$view.setViewer(engine.viewerOf(viewerId));
   const receive = (packet: SyncPacket) => {

@@ -3,7 +3,7 @@ import type { AnySchema, ModelNames, ViewerModel } from "@clientdb/schema";
 import { ClientView, sameViewer, type ClientOptions, type CoverageLoad } from "./client";
 import type { ReactiveAtom, Reactivity } from "./reactivity";
 import type { ClientStorage, StorageFactory } from "./storage";
-import type { EntityOf, ModelAccessors, ModelsOption, TransactionHandle, UndoResult } from "./types";
+import type { EntityOf, ModelAccessors, ModelsOption, RegisterCheck, TransactionHandle, UndoResult } from "./types";
 
 export type SyncStatus = "idle" | "loading" | "bootstrapping" | "connecting" | "online" | "offline" | "outdated" | "closed";
 
@@ -764,7 +764,7 @@ const autoStart = typeof window !== "undefined" && typeof document !== "undefine
  * const todos = db.todo.where({ projectId }).all;
  * ```
  */
-export function createDatabaseClient<S extends AnySchema, const M extends ModelsOption<S> = {}>(options: DatabaseClientOptions<S, M>): ClientDb<S, M> {
+export function createDatabaseClient<S extends AnySchema, const M extends ModelsOption<S> = {}>(options: DatabaseClientOptions<S, M> & RegisterCheck<S, M>): ClientDb<S, M> {
   if ((options as { sync?: unknown }).sync !== undefined) throw new Error("createDatabaseClient: `sync: false` was renamed to `network: false`");
   const networked = options.network !== false && !options.transport;
   if (networked && options.multiTab && !options.storage) throw new Error("multiTab needs storage: tabs share the outbox through it");

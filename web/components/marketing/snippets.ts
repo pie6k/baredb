@@ -442,7 +442,7 @@ export const db = createDatabaseClient({
   models: { todo: Todo, project: Project },
 });
 
-// Relations return your classes everywhere: project.todos holds Todo objects
+// Relations return your classes everywhere: project.todos holds Todo objects (same classes as in models)
 declare module "@clientdb/client" {
   interface Register {
     schema: typeof schema;

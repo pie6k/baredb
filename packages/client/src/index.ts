@@ -24,6 +24,7 @@ export type {
   ModelAccessor,
   ModelsOption,
   Register,
+  RegisterCheck,
   SortKey,
   TransactionHandle,
   UndoResult,

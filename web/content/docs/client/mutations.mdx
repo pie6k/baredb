@@ -103,7 +103,8 @@ class Issue extends Model(issuesSchema, "issue") {
 
 export const db = createDatabaseClient({ schema: issuesSchema, models: { issue: Issue } });
 
-// Optional: make relations return your classes everywhere (team.issues → Issue[])
+// Makes relations return your classes everywhere (team.issues → Issue[]). List the same classes here and in
+// `models`: a class in only one of them is a type error, since relations and db.issue would disagree.
 declare module "@clientdb/client" {
   interface Register {
     schema: typeof issuesSchema;
