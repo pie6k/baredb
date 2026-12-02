@@ -28,6 +28,10 @@ It has two web apps on one schema and one Postgres database, already managed wit
 
 ## Schema: models and relations
 
+There are two ways to write the schema, and both give the same `schema` value to the rest of the app: in TypeScript, or derived from `schema.prisma` with `fromPrisma`. Framecast already has Prisma, so it uses [the second](#with-prisma-fromprisma). The TypeScript form comes first because it spells everything out.
+
+### In TypeScript
+
 <ApiStatus kind="changed">relations are declared on the model that holds the key, with `t.belongsTo`; models are named by their key in `createSchema`</ApiStatus>
 
 A model file imports nothing but `@clientdb/schema`, and other models are named as strings, so files can refer to each other in cycles.
@@ -35,11 +39,14 @@ A model file imports nothing but `@clientdb/schema`, and other models are named 
 ```ts title="src/sync/schema/accounts.ts"
 import { model, t } from "@clientdb/schema";
 
-export const user = model({
-  email: t.string().unique(), // proposed: `.unique()`
-  name: t.string(),
-  avatarUrl: t.string().nullable(),
-});
+export const user = model(
+  {
+    email: t.string().unique(), // proposed: `.unique()`
+    name: t.string(),
+    avatarUrl: t.string().nullable(),
+  },
+  { load: "eager" },
+);
 
 export const team = model(
   {
@@ -54,7 +61,7 @@ export const team = model(
     watermark: t.boolean().default(false),
     updatedAt: t.timestamp().updatedAt(),
   },
-  { archivable: true },
+  { load: "eager", archivable: true },
 );
 
 export const teamMember = model(
@@ -63,65 +70,69 @@ export const teamMember = model(
     user: t.belongsTo("user", { inverse: "memberships", eager: true }), // proposed: `eager`
     role: t.enum(["owner", "admin", "member"]).default("member"),
   },
-  { indexes: [["teamId", "role"]] },
+  { load: "eager", indexes: [["teamId", "role"]] },
 );
 ```
 
 ```ts title="src/sync/schema/billing.ts"
 import { model, t } from "@clientdb/schema";
 
-export const subscription = model({
-  id: t.uuid({ prefix: "sub" }).id(), // proposed: ids such as sub_01932c…
-  customer: t.belongsTo("user", { inverse: "subscriptions", eager: true }),
-  team: t.belongsTo("team", { inverse: "subscriptions" }).nullable(),
-  plan: t.enum(["pro", "team", "education"]),
-  interval: t.enum(["month", "year"]),
-  status: t.enum(["trialing", "active", "canceling", "canceled", "pastDue"]),
-  seats: t.number().default(1),
-  renewsAt: t.timestamp().nullable(),
-});
-
-export const license = model({
-  subscription: t.belongsTo("subscription", { inverse: "licenses", owned: true, eager: true }),
-  assignee: t.belongsTo("user", { inverse: "licenses" }).nullable(),
-  /** The key people paste into the desktop app. */
-  key: t.string().unique(),
-  maxDevices: t.number().default(2),
-});
-
-export const device = model({
-  license: t.belongsTo("license", { inverse: "devices", owned: true, eager: true }),
-  user: t.belongsTo("user", { inverse: "devices" }),
-  name: t.string(),
-  platform: t.enum(["macos", "windows"]),
-  lastSeenAt: t.timestamp(),
-  details: t.json<{ appVersion: string; osVersion: string }>(),
-});
-
-export const payment = model(
+export const subscription = model(
   {
-    id: t.uuid({ prefix: "pay" }).id(), // proposed
-    subscription: t.belongsTo("subscription", { inverse: "payments", eager: true }),
-    invoiceNumber: t.number().generated(), // proposed: assigned by Postgres, read-only on clients
-    amount: t.decimal(), // proposed: Prisma's Decimal, a string such as "49.00" on clients
-    currency: t.enum(["usd", "eur"]),
-    status: t.enum(["paid", "partiallyRefunded", "refunded"]),
-    paidAt: t.timestamp(),
+    id: t.uuid({ prefix: "sub" }).id(), // proposed: ids such as sub_01932c…
+    customer: t.belongsTo("user", { inverse: "subscriptions", eager: true }),
+    team: t.belongsTo("team", { inverse: "subscriptions" }).nullable(),
+    plan: t.enum(["pro", "team", "education"]),
+    interval: t.enum(["month", "year"]),
+    status: t.enum(["trialing", "active", "canceling", "canceled", "pastDue"]),
+    seats: t.number().default(1),
+    renewsAt: t.timestamp().nullable(),
   },
-  { load: "lazy" },
+  { load: "eager" },
 );
 
-export const refund = model(
+export const license = model(
   {
-    id: t.uuid({ prefix: "ref" }).id(), // proposed
-    payment: t.belongsTo("payment", { inverse: "refunds", owned: true, eager: true }),
-    issuedBy: t.belongsTo("user", { inverse: "issuedRefunds" }),
-    amount: t.decimal(), // proposed
-    reason: t.string(),
-    createdAt: t.timestamp().defaultNow(),
+    subscription: t.belongsTo("subscription", { inverse: "licenses", owned: true, eager: true }),
+    assignee: t.belongsTo("user", { inverse: "licenses" }).nullable(),
+    /** The key people paste into the desktop app. */
+    key: t.string().unique(),
+    maxDevices: t.number().default(2),
   },
-  { load: "lazy" },
+  { load: "eager" },
 );
+
+export const device = model(
+  {
+    license: t.belongsTo("license", { inverse: "devices", owned: true, eager: true }),
+    user: t.belongsTo("user", { inverse: "devices" }),
+    name: t.string(),
+    platform: t.enum(["macos", "windows"]),
+    lastSeenAt: t.timestamp(),
+    details: t.json<{ appVersion: string; osVersion: string }>(),
+  },
+  { load: "eager" },
+);
+
+// lazy, the default: a customer's payments load with their subscription (eager: true), never on their own
+export const payment = model({
+  id: t.uuid({ prefix: "pay" }).id(), // proposed
+  subscription: t.belongsTo("subscription", { inverse: "payments", eager: true }),
+  invoiceNumber: t.number().generated(), // proposed: assigned by Postgres, read-only on clients
+  amount: t.decimal(), // proposed: Prisma's Decimal, a string such as "49.00" on clients
+  currency: t.enum(["usd", "eur"]),
+  status: t.enum(["paid", "partiallyRefunded", "refunded"]),
+  paidAt: t.timestamp(),
+});
+
+export const refund = model({
+  id: t.uuid({ prefix: "ref" }).id(), // proposed
+  payment: t.belongsTo("payment", { inverse: "refunds", owned: true, eager: true }),
+  issuedBy: t.belongsTo("user", { inverse: "issuedRefunds" }),
+  amount: t.decimal(), // proposed
+  reason: t.string(),
+  createdAt: t.timestamp().defaultNow(),
+});
 
 export const auditEntry = model(
   {
@@ -136,14 +147,10 @@ export const auditEntry = model(
 
 ```ts title="src/sync/schema/index.ts"
 import { createSchema, type InferSchema } from "@clientdb/schema";
-import { prismaModels } from "@/generated/clientdb";
 import { team, teamMember, user } from "./accounts";
 import { auditEntry, device, license, payment, refund, subscription } from "./billing";
 
-const builtSchema = createSchema(
-  { user, team, teamMember, subscription, license, device, payment, refund, auditEntry },
-  { prisma: prismaModels }, // proposed: every model and field is checked against schema.prisma
-);
+const builtSchema = createSchema({ user, team, teamMember, subscription, license, device, payment, refund, auditEntry });
 
 /** A named type, so editor hovers stay short. */
 export interface Schema extends InferSchema<typeof builtSchema> {}
@@ -169,42 +176,95 @@ export const schema: Schema = builtSchema;
 | `t.decimal()` | exact decimals (Prisma `Decimal`), sent and typed as strings; never a float |
 | `.generated()` | Postgres fills it in (a sequence, a default, a trigger); clients read it but never send it |
 
+### With Prisma: `fromPrisma`
+
+<ApiStatus kind="changed">per-model options under `models`; `load` and `owned` move there, and relations take `eager`</ApiStatus>
+
+Framecast's `schema.prisma` already describes every model, field and relation. `fromPrisma` reads it through the generator and takes only what Prisma can't say: which models load eagerly, which relations are owned or eager, and what stays on the server. Everything is checked against your Prisma model and field names:
+
+```ts title="src/sync/schema.ts"
+import { fromPrisma } from "@clientdb/prisma";
+import { prismaModels } from "@/generated/clientdb";
+
+export const schema = fromPrisma(prismaModels, {
+  serverOnly: ["AuditEntry"],
+  omit: { Payment: ["stripePaymentIntentId"] }, // never leaves the server
+  notSecret: { License: ["key"] }, // looks secret ("key"), but customers need it
+  models: {
+    User: { load: "eager" },
+    Team: { load: "eager" },
+    TeamMember: {
+      load: "eager",
+      relations: { team: { owned: true }, user: { eager: true } },
+    },
+    Subscription: {
+      load: "eager",
+      id: { prefix: "sub" }, // proposed
+      relations: { customer: { eager: true } },
+    },
+    License: {
+      load: "eager",
+      relations: { subscription: { owned: true, eager: true } },
+    },
+    Device: {
+      load: "eager",
+      relations: { license: { owned: true, eager: true } },
+    },
+    Payment: {
+      id: { prefix: "pay" },
+      relations: { subscription: { eager: true } },
+    },
+    Refund: {
+      id: { prefix: "ref" },
+      relations: { payment: { owned: true, eager: true } },
+    },
+  },
+});
+```
+
+- `models` is keyed by Prisma model name. A model you don't list syncs lazily, with no extra options.
+- `relations` takes the relation fields that hold the foreign key (`TeamMember.user`), with the same options as `t.belongsTo`. Putting one on the list side (`User.memberships`) is a type error, just as `belongsTo` only goes on the child.
+- Inverse names, `onDelete`, `@unique`, `Decimal` and `@default(autoincrement())` come from `schema.prisma`, so they aren't repeated here.
+- A column whose name looks secret must be in `omit` or `notSecret`, so a new `apiToken` column can't reach browsers by accident.
+
 ## Load modes
 
-<ApiStatus kind="changed">two modes, `"eager"` and `"lazy"`; `"eager:critical"` and `"partial"` go</ApiStatus>
+<ApiStatus kind="changed">two modes, `"lazy"` (the default) and `"eager"`; `"eager:critical"` and `"partial"` go</ApiStatus>
 
 | `load` | Rows arrive |
 |---|---|
-| `"eager"` (default) | when the client starts: every row of the model the session may read |
-| `"lazy"` | when something reads them: a query, a relation (`subscription.payments`), a unique field (`where({ email })`) |
+| `"lazy"` (default) | when something reads them: a query, a relation (`subscription.payments`), a unique field (`where({ email })`) |
+| `"eager"` | when the client starts: every row of the model the session may read |
 
-A lazy read returns what's on the device at once, and its `status` says whether more is on the way.
+A lazy read returns what's on the device at once, and its `status` says whether more is on the way. `DatabaseProvider` renders once the eager models have arrived.
+
+Eager is opt-in for models that stay small per user. If a session may read 100,000 rows of an eager model, all of them load at startup, so the engine warns:
+
+```text
+clientdb: a bootstrap for viewer 01932c… sent 48,210 eager rows (user: 47,996). Make large models lazy, or raise bootstrapRowWarning.
+```
+
+The default limit is 20,000 rows per bootstrap; `createEngine({ bootstrapRowWarning: 50_000 })` raises it, and `false` turns the warning off.
 
 ### Eager relations
 
 <ApiStatus kind="proposed">`eager: true` on a relation</ApiStatus>
 
-`eager: true` on a `belongsTo` means: whenever a parent row arrives on a device, its children come with it. So when the admin panel opens one user, it gets their memberships, subscriptions, licenses, devices, payments and refunds in the same response.
+`eager: true` on a `belongsTo` means: whenever a parent row arrives on a device, its children come with it, however the parent arrived. In the admin panel, a search that finds five customers brings each one's memberships, subscriptions, licenses, devices, payments and refunds in the same response. Opening one of them needs no further request.
 
-The cascade has fixed limits, so opening one user can't pull in a whole team:
+The cascade has fixed limits, so loading one user can't pull in a whole team:
 
 - It only goes down, from a parent to the children marked `eager: true`, and on from those.
 - The rows those children point at (a membership's team) come along as single rows, and nothing cascades from them.
 - It stops at a model it already passed through, and at 5,000 rows per load.
 
-In the customer dashboard, subscriptions are eager, so their payments arrive at startup too: a few dozen rows per customer. If billing history grew large, removing `eager: true` from `payment.subscription` makes the admin panel load payments in a second request instead.
-
-### Rows readable only through a claim are always lazy
-
-<ApiStatus kind="proposed" />
-
-Staff may read every customer, so "eager" would mean the whole database. Instead, a row the session can read only because of a [claim](#claims) never arrives eagerly, whatever its model's `load`. It loads when staff ask for it, and it stays up to date while it's on the device. The staff member's own rows still load eagerly, as for any customer.
+In the customer dashboard, subscriptions are eager, so their payments arrive at startup too: a few dozen rows per customer.
 
 ## Prisma: tables, triggers and your existing writes
 
-<ApiStatus kind="changed">the TypeScript schema above is the allowlist; `fromPrisma` with `omit` and `notSecret` is no longer needed</ApiStatus>
+<ApiStatus kind="existing">the generator, the triggers, `engine.changed`</ApiStatus>
 
-Prisma owns the tables. A column the clientdb schema doesn't declare never leaves the server, so a new secret column can't leak:
+Prisma owns the tables and their migrations:
 
 ```prisma title="prisma/schema.prisma"
 generator clientdb {
@@ -221,7 +281,7 @@ model Payment {
   currency              Currency
   status                PaymentStatus
   paidAt                DateTime
-  stripePaymentIntentId String        @unique // not in the clientdb schema: stays on the server
+  stripePaymentIntentId String        @unique
   refunds               Refund[]
 
   @@index([subscriptionId])
@@ -230,19 +290,18 @@ model Payment {
 
 ```bash
 npx clientdb-prisma models >> prisma/schema.prisma   # clientdb's bookkeeping tables, as Prisma models
-npx clientdb triggers src/sync/schema/index.ts > prisma/migrations/20261202_clientdb_triggers/migration.sql # changed: from the clientdb schema, only for synced tables
+npx clientdb-prisma triggers > prisma/migrations/20261202_clientdb_triggers/migration.sql
 npx prisma migrate dev
 ```
 
-<ApiStatus kind="existing">triggers, `engine.changed`</ApiStatus>
+With the triggers installed, **there is nothing to call**. Every write to a synced table reaches the devices that may see it: Prisma Client in your tRPC routes, server actions, webhooks, raw SQL, other services.
 
-From then on, every write to a synced table reaches the devices that may see it: Prisma Client in your tRPC routes, server actions, webhooks, raw SQL, other services. Your write code doesn't change.
-
-Without triggers, tell the engine which rows you wrote. Model names and ids are typed:
+Only if you can't or don't install the triggers, tell the engine which rows you wrote. Model names are typed:
 
 ```ts title="src/server/afterWrite.ts"
 import { engine } from "@/sync/engine";
 
+// only without the triggers
 export async function afterRefund(paymentId: string, refundId: string) {
   await engine.changed({ payment: [paymentId], refund: [refundId] });
 }
@@ -260,7 +319,7 @@ import { declareClaim } from "@clientdb/schema";
 export const $staff = declareClaim("staff");
 ```
 
-Your session callback grants it, rules check it, and the client can ask for it. All three use the same typed value, so a misspelled claim is a compile error.
+Your session callback grants it, rules check it, and the client can ask for it. All three use the same typed value, so a misspelled claim is a compile error. Claims are yes-or-no for now; claims with one of several values (a plan, a region) could come later.
 
 ## Permissions
 
@@ -452,12 +511,12 @@ import { auth } from "@/lib/auth";
 import { getStaffLogin } from "@/lib/staff";
 import { $staff } from "./claims";
 
-export async function getSyncSession(request: Request): Promise<SyncSession | null> {
+export async function getSyncSession(request: Request, options: { asStaff: boolean }): Promise<SyncSession | null> {
   const session = await auth.api.getSession({ headers: request.headers });
   if (!session) {
     return null;
   }
-  const staffLogin = await getStaffLogin(session.user.id); // a separate login that lasts two days
+  const staffLogin = options.asStaff ? await getStaffLogin(session.user.id) : null; // a separate two-day login
   return {
     viewer: session.user.id,
     claims: [$staff(staffLogin !== null)], // granted only when the argument is true (the default)
@@ -466,7 +525,9 @@ export async function getSyncSession(request: Request): Promise<SyncSession | nu
 }
 ```
 
-clientdb calls `getSyncSession` on every HTTP request, and every 5 minutes on a live WebSocket, when its sync token renews. So when the two-day staff login ends, the next check finds no `$staff`, and the server removes from that device every row it could read only as staff. Nothing else to set up: a claim lasts as long as your callback keeps granting it.
+Only the admin route asks for `$staff` (see [Server setup](#nextjs)). A staff member opening the customer dashboard is an ordinary customer there, so its eager models don't load every customer they could read as staff.
+
+clientdb calls the session callback on every HTTP request, and every 5 minutes on a live WebSocket, when its sync token renews. So when the two-day staff login ends, the next check finds no `$staff`, and the server removes from that device every row it could read only as staff. Nothing else to set up: a claim lasts as long as your callback keeps granting it.
 
 On the client, `db.$viewer` is the signed-in user's row, and `db.$session` holds what the server verified:
 
@@ -509,7 +570,9 @@ import { engine } from "@/sync/engine";
 import { getSyncSession } from "@/sync/session";
 
 export const { GET, POST } = clientdbHandler(engine, {
-  session: getSyncSession, // changed
+  session: (request) => {
+    return getSyncSession(request, { asStaff: false });
+  }, // changed: was `viewer`
   tokens: { secret: process.env.CLIENTDB_SECRET }, // short-lived tokens for the live server below
 });
 ```
@@ -520,7 +583,9 @@ import { engine } from "@/sync/engine";
 import { getSyncSession } from "@/sync/session";
 
 export const { GET, POST } = clientdbHandler(engine, {
-  session: getSyncSession,
+  session: (request) => {
+    return getSyncSession(request, { asStaff: true });
+  },
   readOnly: true, // proposed: every session on this route is read-only
 });
 ```
@@ -580,6 +645,7 @@ import { schema } from "./schema";
 export const adminDb = createDatabaseClient({
   schema,
   url: "/api/admin/sync",
+  load: "lazy", // proposed: no eager bootstrap; staff may read every customer, but only load what they open
   readOnly: true, // proposed: no create, update or delete in its types
   eviction: { maxRows: 50_000 }, // proposed: forgets the customers opened longest ago
   reactivity: mobxReactivity(),
@@ -976,11 +1042,7 @@ Until `clientdb migrate` has run for the current schema and rules, the sync rout
 
 ## Open questions
 
-- **Schema source with Prisma.** Is the TypeScript schema with `{ prisma: prismaModels }` the one way, or does `fromPrisma` stay as a "sync everything" shortcut?
-- **First paint.** Without `"eager:critical"`, `DatabaseProvider` waits for every eager model. Fine for Framecast; an app with one big eager model may want a `priority` option back.
-- **Claims and loading.** Rows readable only through a claim always load lazily. Does any claim need an opt-out, such as a small "beta tester" claim whose rows could load eagerly?
-- **`DB["License"]` or `DB.License`.** Dot access needs a TypeScript namespace, which one generic can't produce. Getting it would mean a generated file (`npx clientdb types`) or one line per model by hand.
-- **Cascades on search results.** Every search result brings its eager children: 50 customers could be a few thousand rows. Should `query` take `eager: false` and cascade only when a customer opens?
+- **Keeping staff sessions small.** With eager models, a session that may read every customer would load all of them at startup. This page avoids that twice: only the admin route grants `$staff`, and the admin client says `load: "lazy"`. Is a client-level `load` acceptable, or should that be a route option?
+- **The bootstrap warning.** Is 20,000 rows per bootstrap the right default for `bootstrapRowWarning`?
 - **Hidden fields on the client.** Is `license.key` typed `string | undefined` for everyone, or narrowed somehow?
-- **Claims with values.** Should a claim carry data (`declareClaim<{ plan: string }>`), or stay a yes/no fact?
-- **Names.** `declareClaim`, `eager: true`, `EntitiesOf`, `eviction`, `$action`'s `optimistic`, and `engine.changed` (or `markDirty`).
+- **Names.** `declareClaim`, `eager: true`, `fromPrisma`'s `models` and `relations`, `bootstrapRowWarning`, `EntitiesOf`, `eviction`, `$action`'s `optimistic`.
