@@ -286,6 +286,6 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
     }
     return edges as never;
   });
-  // Rows live in Prisma's tables: the engine reads this mapping (`createEngine({ schema })`).
+  // Rows live in Prisma's tables: the engine reads this mapping from the schema its permissions were made from.
   return withStorage(built, prismaMapping(datamodel, built)) as never;
 }

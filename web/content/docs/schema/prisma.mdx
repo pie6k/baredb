@@ -80,9 +80,8 @@ A schema built by `fromPrisma` knows each model's table, columns and native type
 ```ts
 import { createEngine } from "@clientdb/server";
 import { permissions } from "./permissions";
-import { schema } from "./schema";
 
-export const engine = createEngine({ schema, permissions, database: process.env.DATABASE_URL });
+export const engine = createEngine({ permissions });
 ```
 
 Client writes go straight into Prisma's tables, with typed parameter casts, `@updatedAt` and composite keys handled. Each synced row has a metadata row in `clientdb_row` (revision, routing groups, last synced value); your tables are never altered.

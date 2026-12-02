@@ -15,7 +15,7 @@ The engine needs no logical replication, no `LISTEN/NOTIFY` and no extensions: a
 - `engine.migrate()` takes a session advisory lock, so it runs on a **direct connection**: `DIRECT_URL` (or the `directUrl` option). A pooler URL is refused with a message saying so. Long-running WebSocket servers should use a direct connection too.
 
 ```ts title="sync/engine.ts"
-export const engine = createEngine({ schema, permissions, database: process.env.DATABASE_URL }); // pooled URL is fine here
+export const engine = createEngine({ permissions, database: process.env.DATABASE_URL }); // pooled URL is fine here
 ```
 
 ```bash
@@ -33,7 +33,7 @@ Prisma-managed tables use a single engine tenant, and you never pass one. Teams 
 With `rowLevelSecurity: true`, every engine transaction sets `clientdb.tenant`, and Postgres policies keep queries inside that tenant, as defense in depth.
 
 ```ts
-const engine = createEngine({ schema, permissions, database: process.env.DATABASE_URL, rowLevelSecurity: true });
+const engine = createEngine({ permissions, database: process.env.DATABASE_URL, rowLevelSecurity: true });
 
 // Your own queries with the same guard:
 await engine.withTenant(orgId, async (client) => {
@@ -52,7 +52,7 @@ Bootstrap can be served from an optional `snapshotStore`: `MemorySnapshotStore`,
 ```ts
 import { FsSnapshotStore } from "@clientdb/server";
 
-const engine = createEngine({ schema, permissions, database: process.env.DATABASE_URL, snapshotStore: new FsSnapshotStore("/var/cache/clientdb") });
+const engine = createEngine({ permissions, database: process.env.DATABASE_URL, snapshotStore: new FsSnapshotStore("/var/cache/clientdb") });
 ```
 
 In the benchmark, an admin's 25,000-row HTTP bootstrap took 196 ms cold and 92 ms from a warm cache.

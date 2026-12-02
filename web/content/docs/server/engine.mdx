@@ -8,9 +8,8 @@ The engine is the server: it compiles your permissions, checks and applies write
 ```ts title="sync/engine.ts"
 import { createEngine } from "@clientdb/server";
 import { permissions } from "./permissions";
-import { schema } from "./schema";
 
-export const engine = createEngine({ schema, permissions, database: process.env.DATABASE_URL });
+export const engine = createEngine({ permissions });
 ```
 
 The engine opens its connection pool on first use (5 connections on serverless hosts such as Vercel), so creating it at module scope costs nothing during a build. Without `database`, it reads `DATABASE_URL` and logs once that it did. In development (`next dev`), one engine per database survives hot reloads of the route module, so edits don't leak connections; when the schema or rules change, the old engine is closed and replaced.
@@ -26,7 +25,7 @@ Permissions are compiled when the engine is created; a rule the engine can't rou
 
 | Option | Meaning |
 |---|---|
-| `schema`, `permissions` | required |
+| `permissions` | required; the engine's schema is the one the rules were made from (`createRules(schema)`) |
 | `database` | a Postgres URL, or a `pg.Pool` to manage connections yourself (default: `DATABASE_URL`) |
 | `directUrl` | the direct, non-pooled connection `migrate()` uses for its session lock (default: `DIRECT_URL`) |
 | `snapshotStore` | optional bootstrap cache: `MemorySnapshotStore`, `FsSnapshotStore` or your own |
@@ -81,12 +80,9 @@ Mutators are optional, server-side, non-optimistic operations. They run in one t
 ```ts title="sync/engine.ts"
 import { createEngine } from "@clientdb/server";
 import { permissions } from "./permissions";
-import { schema } from "./schema";
 
 export const engine = createEngine({
-  schema,
   permissions,
-  database: process.env.DATABASE_URL,
   mutators: {
     archiveProject: {
       validate: (args) => {

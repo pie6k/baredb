@@ -63,9 +63,8 @@ import { createEngine, definePermissions } from "@clientdb/server";
 import { clientdbHandler } from "@clientdb/server/next";
 import { getSession } from "@/lib/auth"; // your auth, e.g. Better Auth
 import { todoRules } from "@/sync/permissions/todo";
-import { schema } from "@/sync/schema";
 
-const engine = createEngine({ schema, permissions: definePermissions([todoRules]), database: process.env.DATABASE_URL });
+const engine = createEngine({ permissions: definePermissions([todoRules]) });
 
 export const { GET, POST } = clientdbHandler(engine, {
   // Who is asking: the signed-in user's id, or null

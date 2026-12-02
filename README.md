@@ -124,9 +124,8 @@ import { createEngine } from "@clientdb/server";
 import { clientdbHandler } from "@clientdb/server/next";
 import { getSession } from "@/lib/auth"; // your auth, e.g. Better Auth
 import { permissions } from "@/sync/permissions";
-import { schema } from "@/sync/schema";
 
-const engine = createEngine({ schema, permissions, database: process.env.DATABASE_URL });
+const engine = createEngine({ permissions });
 
 export const { GET, POST } = clientdbHandler(engine, {
   // Who is asking: the signed-in user's id, or null

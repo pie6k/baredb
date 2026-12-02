@@ -1,6 +1,6 @@
 /**
  * Where a schema's rows live on the server when not in engine-owned tables. `fromPrisma` attaches the
- * mapping onto Prisma's tables here, so `createEngine({ schema })` finds it without another argument.
+ * mapping onto Prisma's tables here, so the engine finds it without another argument.
  * A symbol key keeps it out of the schema hash, JSON and the exported IR.
  */
 export const STORAGE: unique symbol = Symbol.for("clientdb.storage") as never;

@@ -53,10 +53,14 @@ describePg("migrations", () => {
     cleanups.push(env.close);
     await env.engine.migrate();
     const changed = schema({ ...issuesSchema.models, user: model("user", { id: t.id(), name: t.string(), avatar: t.string().nullable() }) }, () => issuesSchema.edges as never) as unknown as typeof issuesSchema;
-    const { createEngine } = await import("@clientdb/server");
-    const next = createEngine({ schema: changed, permissions: issuesPermissions, database: env.pool });
+    const { createEngine, createRules, definePermissions } = await import("@clientdb/server");
+    // A deploy rebuilds the rules from the new schema; the engine takes its schema from them.
+    const { $, rules } = createRules(changed);
+    const permissions = definePermissions([rules("user", { read: (user) => user.id.is($.viewer.id) })], { strict: false });
+    expect(() => createEngine({ schema: changed, permissions: issuesPermissions as never, database: env.pool })).toThrow(/isn't the schema the permissions were made from/);
+    const next = createEngine({ permissions, database: env.pool });
     await expect(next.migrate()).rejects.toThrow(/Schema changed without a migration: addField user.avatar/);
-    const withMigration = createEngine({ schema: changed, permissions: issuesPermissions, database: env.pool, migrations: [migration(1, { sql: `ALTER TABLE m_user ADD COLUMN IF NOT EXISTS avatar text` })] });
+    const withMigration = createEngine({ permissions, database: env.pool, migrations: [migration(1, { sql: `ALTER TABLE m_user ADD COLUMN IF NOT EXISTS avatar text` })] });
     await expect(withMigration.migrate()).resolves.toMatchObject({ applied: [1] });
   });
 

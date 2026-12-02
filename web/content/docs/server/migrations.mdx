@@ -31,9 +31,7 @@ Because every run reconciles, run it again after seeding a database without trig
 import { createEngine, migration } from "@clientdb/server";
 
 const engine = createEngine({
-  schema,
   permissions,
-  database: process.env.DATABASE_URL,
   migrations: [
     migration(1, {
       name: "issue priority",

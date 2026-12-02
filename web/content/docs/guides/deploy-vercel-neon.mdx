@@ -18,9 +18,8 @@ Request-time locks are transaction-scoped, so the pooled URL (PgBouncer in trans
 ```ts title="src/sync/engine.ts"
 import { createEngine } from "@clientdb/server";
 import { permissions } from "./permissions";
-import { schema } from "./schema";
 
-export const engine = createEngine({ schema, permissions, database: process.env.DATABASE_URL });
+export const engine = createEngine({ permissions, database: process.env.DATABASE_URL });
 ```
 
 On Vercel the engine keeps its pool small (5 connections), since each serverless instance has its own.

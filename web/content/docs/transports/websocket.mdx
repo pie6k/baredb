@@ -12,9 +12,8 @@ Live updates are off by default; `live: true` on the client turns on the WebSock
 import { createServer } from "node:http";
 import { createEngine, createSyncServer, verifyJwt } from "@clientdb/server";
 import { permissions } from "./permissions";
-import { schema } from "./schema";
 
-const engine = createEngine({ schema, permissions, database: process.env.DATABASE_URL });
+const engine = createEngine({ permissions });
 
 // Also starts the engine's background sequencer (start: false if you start it yourself)
 const syncServer = createSyncServer(engine, {

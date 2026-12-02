@@ -70,8 +70,10 @@ export interface MutatorApi {
 export type Mutators = Record<string, { readonly validate?: (args: unknown) => string | null; run(api: MutatorApi, args: unknown): Promise<void> }>;
 
 export interface EngineOptions<S extends AnySchema = AnySchema> {
-  readonly schema: S;
-  readonly permissions: Permissions<any>;
+  /** The rules, from `definePermissions`; the engine's schema is the one they were made from (`createRules(schema)`). */
+  readonly permissions: Permissions<S>;
+  /** Optional: when given, it must be the permissions' schema. */
+  readonly schema?: S;
   /**
    * The database: a Postgres URL or a `pg.Pool`. Default: `DATABASE_URL` (the engine logs once that it used
    * it). With a URL, the engine owns the pool (`close()` ends it) and, in development, reuses one engine
@@ -564,7 +566,7 @@ export type ChangedRows<S extends AnySchema> = { readonly [N in ModelNames<S>]?:
 export class SyncEngine<S extends AnySchema = AnySchema> {
   readonly plan: AccessPlan;
   readonly schema: S;
-  readonly permissions: Permissions<any>;
+  readonly permissions: Permissions<S>;
   readonly tables: Tables;
   private readonly connections = new Set<Connection>();
   private leaseClient: PoolClient | null = null;
@@ -577,11 +579,11 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   private lastPublished = 0;
 
   constructor(readonly options: EngineOptions<S>) {
-    this.schema = options.schema;
+    this.schema = engineSchema(options);
     this.permissions = options.permissions;
     this.plan = compileAccess(options.permissions);
-    const storage = storageOf(options.schema);
-    this.tables = options.tables ?? (storage ? new ExternalTables(options.schema, storage) : new NativeTables(options.schema));
+    const storage = storageOf(this.schema);
+    this.tables = options.tables ?? (storage ? new ExternalTables(this.schema, storage) : new NativeTables(this.schema));
     const dispose = (Symbol as { asyncDispose?: symbol }).asyncDispose;
     if (dispose) Object.defineProperty(this, dispose, { value: () => this.close() });
   }
@@ -1422,6 +1424,13 @@ function filterVisible(groups: readonly string[], viewer: ReadonlySet<string>) {
 
 const DEV_ENGINES = Symbol.for("clientdb.devEngines");
 
+function engineSchema<S extends AnySchema>(options: EngineOptions<S>): S {
+  if (options.schema && options.schema !== options.permissions.schema) {
+    throw new Error("createEngine: `schema` isn't the schema the permissions were made from (createRules(schema)); pass only `permissions`");
+  }
+  return options.permissions.schema;
+}
+
 /**
  * The sync engine. In development (`NODE_ENV=development`), an engine built from a URL (or `DATABASE_URL`) is kept on `globalThis`
  * so hot reloads of the route module reuse it instead of opening a new pool each time; when the schema, any
@@ -1436,7 +1445,7 @@ export function createEngine<S extends AnySchema>(options: EngineOptions<S>): Sy
   const source = (fn: unknown) => (typeof fn === "function" ? fn.toString() : null);
   const version = hashString(
     stableStringify({
-      schema: options.schema.hash,
+      schema: engineSchema(options).hash,
       permissions: options.permissions.fingerprint,
       mutators: Object.fromEntries(Object.entries(options.mutators ?? {}).map(([name, m]) => [name, [source(m.run), source(m.validate)]])),
       migrations: (options.migrations ?? []).map((m) => [m.version, m.name, m.sql, source(m.run), m.resync]),

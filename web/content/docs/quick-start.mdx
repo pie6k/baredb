@@ -205,9 +205,8 @@ In development a model without rules is an error that names it; list models that
 ```ts title="src/sync/engine.ts"
 import { createEngine } from "@clientdb/server";
 import { permissions } from "./permissions";
-import { schema } from "./schema";
 
-export const engine = createEngine({ schema, permissions, database: process.env.DATABASE_URL });
+export const engine = createEngine({ permissions });
 ```
 
 ```ts title="src/app/api/sync/[...path]/route.ts"

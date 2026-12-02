@@ -11,9 +11,8 @@ Every example below uses the same engine module and auth:
 ```ts title="src/sync/engine.ts"
 import { createEngine } from "@clientdb/server";
 import { permissions } from "./permissions";
-import { schema } from "./schema";
 
-export const engine = createEngine({ schema, permissions, database: process.env.DATABASE_URL });
+export const engine = createEngine({ permissions });
 ```
 
 `viewer` reads the session from the request headers, so it works on HTTP requests and on WebSocket upgrades alike. Express and Fastify middleware doesn't run for upgrades, so don't rely on what it adds to the request (`req.user`, `req.session`).
