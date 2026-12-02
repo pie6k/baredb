@@ -4,8 +4,8 @@ JSON everywhere; streams are NDJSON (one JSON value per line). Message shapes ar
 
 ## Encoding
 
-- **Rows down** (server → client) are arrays in schema field order (`baredb.schema.json`, `id` first): `upsert.row`. Bootstrap rows are wire rows `[...fields, rev, groups]`.
-- **Ops up** (client → server) are keyed by field name. The server validates every name, and a client built against another schema version can't silently write the wrong column.
+- **Rows down** (server → client) are arrays in schema field order (`baredb.schema.json`, `id` first): `upsert.row`. Bootstrap rows are wire rows `[...fields, revision, groups]`.
+- **Operations up** (client → server) are keyed by field name. The server validates every name, and a client built against another schema version can't silently write the wrong column.
 - Timestamps are epoch milliseconds; JSON fields carry any JSON value.
 
 ## Endpoints (base URL `…/sync`)
@@ -13,17 +13,17 @@ JSON everywhere; streams are NDJSON (one JSON value per line). Message shapes ar
 | Request | Response |
 |---|---|
 | `GET /bootstrap[?models=a,b]` | NDJSON: `meta`; then per model in priority order, `rows`* and `done`; then `end`. With `models`, only those models are sent (a client refetching models whose hash changed). |
-| `POST /pull`, body `PullRequest` | NDJSON: `meta`; `actions`* (group delta, snapshot of newly granted groups, the log range compacted to the latest action per row); `end` with `syncId`, `confirmed`, `rejected`. Or `reset` when the client's `since` is ahead of the server (start over with a bootstrap). Pushed `txs` are applied before pulling. |
-| `POST /push`, body `{ clientId, txs }` | `{ results: [{ clientTxId, ok, duplicate?, rejection? }] }` |
+| `POST /pull`, body `PullRequest` | NDJSON: `meta`; `actions`* (group delta, snapshot of newly granted groups, the log range compacted to the latest action per row); `end` with `syncId`, `confirmed`, `rejected`. Or `reset` when the client's `since` is ahead of the server (start over with a bootstrap). Pushed `transactions` are applied before pulling. |
+| `POST /push`, body `{ clientId, transactions }` | `{ results: [{ clientTransactionId, ok, duplicate?, rejection? }] }` |
 | `GET /partial?model=&field=&key=` | JSON array of `upsert` actions: visible rows of `(model, field = key)`, or the whole model without `field` |
-| `WS /live` | client sends `hello` (a `Hello`), then `txs`; server sends `hello` (the verified `viewer`) first, then `packet` and `error` |
+| `WS /live` | client sends `hello` (a `Hello`), then `transactions`; server sends `hello` (the verified `viewer`) first, then `packet` and `error` |
 
 **Auth:** HTTP requests send `Authorization: Bearer <token>`. WebSocket clients send `?token=` because browsers can't set WebSocket headers. Cookies work for same-origin HTTP. The server derives the viewer from these credentials only, and reports it back as `viewer` in every `meta` (and in the WebSocket `hello`): `{ model, id }` for a row of the viewer model, or `null` for anonymous sessions. Clients never send their viewer; stored local data belongs to the viewer it was stored for, and a client that sees another viewer deletes it.
 
 ## Semantics the client relies on
 
 - `syncId` values increase in commit order, and log entries are gap-free.
-- **Exactly once:** each transaction is applied once per `(clientId, clientTxId)`. Resends are confirmed without effect.
+- **Exactly once:** each transaction is applied once per `(clientId, clientTransactionId)`. Resends are confirmed without effect.
 - A client's own transactions come back in `confirmed` or `rejected`, in the packet that contains (or follows) their effects. The `pending` list in a pull lets the server confirm transactions it already applied.
 - **Upserts always carry the full row.** `groups` lists the viewer-visible routing groups of the row.
 - **Deletes:** `delete` with `moved: true` means the row left the viewer's groups. Without `moved`, the row was deleted on the server, and its owned children are deleted with it.

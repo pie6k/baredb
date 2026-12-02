@@ -1,40 +1,40 @@
 /**
  * Wire protocol v2, shared by every client implementation and the server (`spec/protocol.md`,
- * `spec/protocol.schema.json`). Rows travel as arrays in schema field order; ops are keyed by field
+ * `spec/protocol.schema.json`). Rows travel as arrays in schema field order; operations are keyed by field
  * name so the server can validate every name it writes.
  */
 export const PROTOCOL_VERSION = 2;
 
 export type RowData = Record<string, unknown>;
 
-export type Op =
-  | { readonly op: "create"; readonly model: string; readonly id: string; readonly data: RowData }
-  | { readonly op: "update"; readonly model: string; readonly id: string; readonly data: RowData }
-  | { readonly op: "delete"; readonly model: string; readonly id: string }
-  | { readonly op: "archive"; readonly model: string; readonly id: string; readonly archivedAt: number; readonly archivedBy: string | null }
-  | { readonly op: "unarchive"; readonly model: string; readonly id: string }
+export type Operation =
+  | { readonly type: "create"; readonly model: string; readonly id: string; readonly data: RowData }
+  | { readonly type: "update"; readonly model: string; readonly id: string; readonly data: RowData }
+  | { readonly type: "delete"; readonly model: string; readonly id: string }
+  | { readonly type: "archive"; readonly model: string; readonly id: string; readonly archivedAt: number; readonly archivedBy: string | null }
+  | { readonly type: "unarchive"; readonly model: string; readonly id: string }
   /** Re-creates hard-deleted rows (undo of a delete) with their original ids. */
-  | { readonly op: "restore"; readonly rows: readonly { readonly model: string; readonly data: RowData }[] }
+  | { readonly type: "restore"; readonly rows: readonly { readonly model: string; readonly data: RowData }[] }
   /** Custom server mutator call. */
-  | { readonly op: "call"; readonly name: string; readonly args: unknown };
+  | { readonly type: "call"; readonly name: string; readonly args: unknown };
 
 export interface WireTransaction {
   readonly clientId: string;
-  readonly clientTxId: string;
-  readonly ops: readonly Op[];
+  readonly clientTransactionId: string;
+  readonly operations: readonly Operation[];
 }
 
-/** A row as stored and bootstrapped: `[...fields, rev, groups]`. */
+/** A row as stored and bootstrapped: `[...fields, revision, groups]`. */
 export type WireRow = readonly unknown[];
 
 export type SyncAction =
   /** Full row (schema field order), its revision and the groups through which the viewer sees it. */
-  | { readonly type: "upsert"; readonly model: string; readonly id: string; readonly rev: number; readonly row: readonly unknown[]; readonly groups?: readonly string[] }
+  | { readonly type: "upsert"; readonly model: string; readonly id: string; readonly revision: number; readonly row: readonly unknown[]; readonly groups?: readonly string[] }
   /**
    * `moved`: the row still exists but left the viewer's groups (move-out); only that row is evicted.
    * Otherwise it was deleted on the server and owned children cascade.
    */
-  | { readonly type: "delete"; readonly model: string; readonly id: string; readonly rev: number; readonly moved?: boolean }
+  | { readonly type: "delete"; readonly model: string; readonly id: string; readonly revision: number; readonly moved?: boolean }
   /** Bulk change on the server: re-fetch every visible row of the model and drop rows no longer present. */
   | { readonly type: "invalidate"; readonly model: string }
   /** Group membership change for the viewer (permission deltas). */
@@ -43,7 +43,7 @@ export type SyncAction =
 export type RejectionCode = "Forbidden" | "AccessLost" | "Conflict" | "Validation" | "SchemaOutdated" | "NotFound";
 
 export interface TransactionRejection {
-  readonly clientTxId: string;
+  readonly clientTransactionId: string;
   readonly code: RejectionCode;
   readonly message: string;
 }
@@ -69,7 +69,7 @@ export interface Hello {
 export interface PullRequest extends Hello {
   readonly since: string;
   /** Pushed before pulling, in one round trip. */
-  readonly txs?: readonly WireTransaction[];
+  readonly transactions?: readonly WireTransaction[];
   /** Transaction ids the client awaits; the server confirms those already applied. */
   readonly pending?: readonly string[];
 }
@@ -88,7 +88,7 @@ export type StreamMessage =
   | { readonly t: "error"; readonly code: string; readonly message: string };
 
 /** WebSocket messages. */
-export type ClientMessage = ({ readonly t: "hello" } & Hello) | { readonly t: "txs"; readonly txs: readonly WireTransaction[] };
+export type ClientMessage = ({ readonly t: "hello" } & Hello) | { readonly t: "transactions"; readonly transactions: readonly WireTransaction[] };
 export type ServerMessage =
   /** First message on a WebSocket: who the server verified this connection as. */
   | { readonly t: "hello"; readonly viewer: SessionViewer }

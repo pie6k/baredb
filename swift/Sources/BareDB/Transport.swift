@@ -51,7 +51,7 @@ public struct CoverageLoad: Sendable, Hashable {
 public protocol SyncTransport: Sendable {
   func bootstrap(models: [String]?) async throws -> AsyncThrowingStream<StreamMessage, Error>
   func pull(_ request: PullRequest) async throws -> AsyncThrowingStream<StreamMessage, Error>
-  func push(clientId: String, txs: [WireTransaction]) async throws -> [PushResult]
+  func push(clientId: String, transactions: [WireTransaction]) async throws -> [PushResult]
   /// Rows of partially loaded models for every coverage in `loads`, in one request.
   func partial(_ loads: [CoverageLoad]) async throws -> [SyncAction]
   func connect(_ hello: Hello) async throws -> any LiveConnection
@@ -141,8 +141,8 @@ public struct HTTPTransport: SyncTransport {
     try await ndjson(request("pull", method: "POST", body: pull.json))
   }
 
-  public func push(clientId: String, txs: [WireTransaction]) async throws -> [PushResult] {
-    let body: JSONValue = ["clientId": .string(clientId), "txs": .array(txs.map(\.json))]
+  public func push(clientId: String, transactions: [WireTransaction]) async throws -> [PushResult] {
+    let body: JSONValue = ["clientId": .string(clientId), "transactions": .array(transactions.map(\.json))]
     let response = try await json(request("push", method: "POST", body: body))
     return try (response["results"]?.arrayValue ?? []).map(PushResult.init(json:))
   }

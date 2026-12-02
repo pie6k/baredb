@@ -20,7 +20,7 @@ public struct CoreError: Error, CustomStringConvertible, Sendable {
 }
 
 /// Clock and id source, injected so the core stays deterministic.
-public struct Env: Sendable {
+public struct ClientEnvironment: Sendable {
   public var now: @Sendable () -> Double
   public var newId: @Sendable () -> String
 
@@ -29,7 +29,7 @@ public struct Env: Sendable {
     self.newId = newId
   }
 
-  public static let live = Env(now: { (Date().timeIntervalSince1970 * 1000).rounded(.down) }, newId: { UUIDv7.generate() })
+  public static let live = ClientEnvironment(now: { (Date().timeIntervalSince1970 * 1000).rounded(.down) }, newId: { UUIDv7.generate() })
 }
 
 public func toRowArray(_ meta: ModelMeta, _ data: RowData) throws -> [JSONValue] {
@@ -50,12 +50,12 @@ public func toRowObject(_ meta: ModelMeta, _ row: [JSONValue]) -> RowData {
 
 /// Completes an insert (`spec/replica.md` §4.1): `@updatedAt` fields, IR defaults, nullable fields as
 /// null, and the id (the `idFrom` fields joined with `|`, else the given id, else a new UUIDv7).
-public func completeRow(_ meta: ModelMeta, _ input: RowData, env: Env) throws -> RowData {
+public func completeRow(_ meta: ModelMeta, _ input: RowData, environment: ClientEnvironment) throws -> RowData {
   for (name, _) in input where meta.fieldIndex[name] == nil {
     throw CoreError(.validation, "Unknown field \"\(name)\" on \(meta.name)")
   }
   var out = RowData()
-  let now = env.now()
+  let now = environment.now()
   for field in meta.fields where field.name != "id" {
     if let value = input[field.name] {
       out[field.name] = value
@@ -64,7 +64,7 @@ public func completeRow(_ meta: ModelMeta, _ input: RowData, env: Env) throws ->
     } else if let d = field.defaultValue, d != .computed, d != .viewer {
       switch d {
       case .now: out[field.name] = .number(now)
-      case .uuid: out[field.name] = .string(env.newId())
+      case .uuid: out[field.name] = .string(environment.newId())
       case .value(let v): out[field.name] = v
       case .computed, .viewer: break
       }
@@ -81,7 +81,7 @@ public func completeRow(_ meta: ModelMeta, _ input: RowData, env: Env) throws ->
   if let derived, let given = input["id"], given != .string(derived) {
     throw CoreError(.validation, "\(meta.name) id must be \(meta.idFrom!.joined(separator: " | "))")
   }
-  var result: RowData = ["id": .string(derived ?? input["id"]?.stringValue ?? env.newId())]
+  var result: RowData = ["id": .string(derived ?? input["id"]?.stringValue ?? environment.newId())]
   for (k, v) in out { result[k] = v }
   return result
 }

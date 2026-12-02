@@ -4,10 +4,10 @@ export const ENGINE_TABLES = [
   "baredb_log",
   "baredb_head",
   "baredb_group_touch",
-  "baredb_tx",
+  "baredb_transactions",
   "baredb_viewer_groups",
   "baredb_row",
-  "baredb_rev",
+  "baredb_revision",
   "baredb_migrations",
   "baredb_schema",
   "baredb_changes",
@@ -32,7 +32,7 @@ model BaredbOutbox {
   tenantId   String              @map("tenant_id")
   xid        Unsupported("xid8") @default(dbgenerated("pg_current_xact_id()"))
   clientId   String?             @map("client_id")
-  clientTxId String?             @map("client_tx_id")
+  clientTransactionId String?             @map("client_transaction_id")
   actions    Json
 
   @@map("baredb_outbox")
@@ -42,7 +42,7 @@ model BaredbLog {
   syncId     BigInt  @id @map("sync_id")
   tenantId   String  @map("tenant_id")
   clientId   String? @map("client_id")
-  clientTxId String? @map("client_tx_id")
+  clientTransactionId String? @map("client_transaction_id")
   actions    Json
 
   @@index([tenantId, syncId], map: "baredb_log_tenant")
@@ -65,14 +65,14 @@ model BaredbGroupTouch {
   @@map("baredb_group_touch")
 }
 
-model BaredbTx {
+model BaredbTransaction {
   tenantId   String   @map("tenant_id")
   clientId   String   @map("client_id")
-  clientTxId String   @map("client_tx_id")
+  clientTransactionId String   @map("client_transaction_id")
   createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
-  @@id([tenantId, clientId, clientTxId])
-  @@map("baredb_tx")
+  @@id([tenantId, clientId, clientTransactionId])
+  @@map("baredb_transactions")
 }
 
 model BaredbViewerGroups {
@@ -89,7 +89,7 @@ model BaredbRow {
   tenantId String   @map("tenant_id")
   model    String
   id       String
-  rev      BigInt
+  revision      BigInt
   groups   String[]
   data     Json
 
@@ -98,11 +98,11 @@ model BaredbRow {
   @@map("baredb_row")
 }
 
-/// Its id sequence (baredb_rev_id_seq) issues row revisions.
-model BaredbRev {
+/// Its id sequence (baredb_revision_id_seq) issues row revisions.
+model BaredbRevision {
   id BigInt @id @default(autoincrement())
 
-  @@map("baredb_rev")
+  @@map("baredb_revision")
 }
 
 model BaredbMigration {

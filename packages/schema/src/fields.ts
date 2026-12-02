@@ -70,7 +70,7 @@ export type FieldIsOptionalOnInsert<F> = F extends Field<any, infer N, infer D, 
       : false
   : false;
 
-const defaultEnv = { now: () => Date.now(), newId: () => generateId() };
+const defaultEnvironment = { now: () => Date.now(), newId: () => generateId() };
 
 function field<T>(kind: FieldKind, extra: Partial<FieldConfig> = {}): Field<T> {
   return new Field<T>({ kind, nullable: false, hasDefault: false, indexed: false, ...extra });
@@ -90,10 +90,10 @@ export const t = {
   json: <T>() => field<T>("json"),
 };
 
-export function resolveDefault(config: FieldConfig, env: { now(): number; newId(): string; viewer?(): string | null } = defaultEnv): unknown {
-  if (config.defaultKind === "now") return env.now();
-  if (config.defaultKind === "viewer") return env.viewer?.() ?? null;
-  if (config.defaultKind === "uuid") return env.newId();
+export function resolveDefault(config: FieldConfig, environment: { now(): number; newId(): string; viewer?(): string | null } = defaultEnvironment): unknown {
+  if (config.defaultKind === "now") return environment.now();
+  if (config.defaultKind === "viewer") return environment.viewer?.() ?? null;
+  if (config.defaultKind === "uuid") return environment.newId();
   const value = config.defaultValue;
   return typeof value === "function" ? (value as () => unknown)() : value;
 }

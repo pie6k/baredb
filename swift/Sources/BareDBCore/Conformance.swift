@@ -58,23 +58,23 @@ public enum Conformance {
       replica.ingest(model, (step["rows"]?.arrayValue ?? []).map { $0.arrayValue ?? [] })
     case "commit":
       let mode = step["mode"]?.stringValue.flatMap(TransactionMode.init(rawValue:)) ?? .normal
-      let ops = try (step["ops"]?.arrayValue ?? []).map(Op.init(json:))
-      try replica.begin(step["txId"]?.stringValue ?? "", mode: mode)
+      let operations = try (step["operations"]?.arrayValue ?? []).map(WriteOperation.init(json:))
+      try replica.begin(step["transactionId"]?.stringValue ?? "", mode: mode)
       var unloaded = 0
       do {
-        for op in ops { unloaded += try replica.apply(op) }
+        for op in operations { unloaded += try replica.apply(op) }
       } catch {
         replica.abort()
         throw error
       }
       try replica.seal()
-      if ops.contains(where: \.isDelete) { extra.unloaded = unloaded }
+      if operations.contains(where: \.isDelete) { extra.unloaded = unloaded }
     case "draft":
       try replica.setDraft(model, id, step["data"]?.objectValue ?? [:])
     case "revertDraft":
       replica.revertDraft(model, id)
     case "save":
-      try replica.begin(step["txId"]?.stringValue ?? "")
+      try replica.begin(step["transactionId"]?.stringValue ?? "")
       for pair in step["rows"]?.arrayValue ?? [] {
         try replica.includeDraft(pair.arrayValue?[0].stringValue ?? "", pair.arrayValue?[1].stringValue ?? "")
       }
@@ -82,8 +82,8 @@ public enum Conformance {
     case "receive":
       replica.receive(try SyncPacket(json: step["packet"] ?? [:]))
     case "undo", "redo":
-      let txId = step["txId"]?.stringValue ?? ""
-      let result = step["do"]?.stringValue == "undo" ? try replica.undo(txId) : try replica.redo(txId)
+      let transactionId = step["transactionId"]?.stringValue ?? ""
+      let result = step["do"]?.stringValue == "undo" ? try replica.undo(transactionId) : try replica.redo(transactionId)
       if let result { extra.skipped = result.skipped }
     case "undoGroup":
       let opened = replica.beginUndoGroup()
@@ -140,7 +140,7 @@ public enum Conformance {
       "archived": .array(archived.sorted { $0.jsLess($1) }.map(JSONValue.string)),
       "drafts": .object(drafts),
       "outbox": .array(replica.outbox().map(\.json)),
-      "settled": .array(changes.settled.map { ["txId": .string($0.transactionId), "rejection": $0.rejection?.json ?? .null] }),
+      "settled": .array(changes.settled.map { ["transactionId": .string($0.transactionId), "rejection": $0.rejection?.json ?? .null] }),
       "persist": .array(persist.map(\.json)),
       "syncId": replica.syncId.map(JSONValue.string) ?? .null,
       "groups": .array(replica.groups.elements.sorted { $0.jsLess($1) }.map(JSONValue.string)),
@@ -159,7 +159,7 @@ public enum Conformance {
 extension PersistRow {
   public var json: JSONValue {
     [
-      "model": .string(model), "id": .string(id), "row": row.map(JSONValue.array) ?? .null, "rev": .number(Double(rev)),
+      "model": .string(model), "id": .string(id), "row": row.map(JSONValue.array) ?? .null, "revision": .number(Double(revision)),
       "groups": groups.map { .array($0.map(JSONValue.string)) } ?? .null,
     ]
   }

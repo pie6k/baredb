@@ -10,30 +10,30 @@ public final class RowState: Hashable {
   public let id: String
   public internal(set) var data: [JSONValue]
   public internal(set) var base: [JSONValue]?
-  public internal(set) var rev: Int
+  public internal(set) var revision: Int
   public internal(set) var visible: Bool
   public internal(set) var groups: [String]?
   /// Effectively archived: its own `archivedAt` is set, or its owner (transitively) is archived.
   public internal(set) var archived = false
   /// Reserved for the shell. The core never reads it.
   public var slot: AnyObject?
-  var txs: [LocalTransaction]?
+  var transactions: [LocalTransaction]?
   var draft: OrderedDictionary<Int, JSONValue>?
   /// Generation of the last model reload that saw this row.
   var seen = 0
 
-  init(table: Table, id: String, data: [JSONValue], base: [JSONValue]?, rev: Int, visible: Bool) {
+  init(table: Table, id: String, data: [JSONValue], base: [JSONValue]?, revision: Int, visible: Bool) {
     self.table = table
     self.id = id
     self.data = data
     self.base = base
-    self.rev = rev
+    self.revision = revision
     self.visible = visible
   }
 
   public var model: String { table.meta.name }
   public var hasDraft: Bool { draft != nil }
-  public var hasPendingWrites: Bool { txs?.contains { $0.sealed } ?? false }
+  public var hasPendingWrites: Bool { transactions?.contains { $0.sealed } ?? false }
 
   public subscript(field: String) -> JSONValue? { table.meta.fieldIndex[field].map { data[$0] } }
 
@@ -111,7 +111,7 @@ public enum TransactionMode: String, Sendable {
 
 public final class LocalTransaction {
   public let id: String
-  public internal(set) var ops: [Op] = []
+  public internal(set) var operations: [WriteOperation] = []
   var effects = OrderedDictionary<RowState, [Effect]>()
   /// Inverse steps in application order (undo applies them from the last to the first).
   var undo: [UndoStep] = []
@@ -130,10 +130,10 @@ public final class LocalTransaction {
 }
 
 final class UndoEntry {
-  var txIds: Set<String>
+  var transactionIds: Set<String>
   var steps: [UndoStep]
-  init(txIds: Set<String>, steps: [UndoStep]) {
-    self.txIds = txIds
+  init(transactionIds: Set<String>, steps: [UndoStep]) {
+    self.transactionIds = transactionIds
     self.steps = steps
   }
 }
@@ -153,14 +153,14 @@ public struct PersistRow: Sendable, Hashable {
   public let id: String
   /// Server-confirmed row, or nil when the row is gone.
   public let row: [JSONValue]?
-  public let rev: Int
+  public let revision: Int
   public let groups: [String]?
 
-  public init(model: String, id: String, row: [JSONValue]?, rev: Int, groups: [String]?) {
+  public init(model: String, id: String, row: [JSONValue]?, revision: Int, groups: [String]?) {
     self.model = model
     self.id = id
     self.row = row
-    self.rev = rev
+    self.revision = revision
     self.groups = groups
   }
 }
@@ -290,7 +290,7 @@ public final class Replica {
     var persist: PersistDelta?
     if !persistRows.isEmpty || !persistDeleted.isEmpty || persistMeta {
       var out = persistDeleted
-      for row in persistRows { out.append(PersistRow(model: row.model, id: row.id, row: row.base, rev: row.rev, groups: row.groups)) }
+      for row in persistRows { out.append(PersistRow(model: row.model, id: row.id, row: row.base, revision: row.revision, groups: row.groups)) }
       persist = PersistDelta(rows: out, syncId: syncId, groups: groups.elements)
     }
     let result = ChangeSet(
@@ -312,8 +312,8 @@ public final class Replica {
   private func replay(_ row: RowState, withDraft: Bool) -> (exists: Bool, data: [JSONValue]) {
     var exists = row.base != nil
     var data = row.base ?? row.data
-    if let txs = row.txs {
-      for tx in txs {
+    if let transactions = row.transactions {
+      for tx in transactions {
         for effect in tx.effects[row] ?? [] {
           switch effect {
           case .create(let d):
@@ -332,7 +332,7 @@ public final class Replica {
   }
 
   private func recompute(_ row: RowState) {
-    if row.txs == nil, row.draft == nil {
+    if row.transactions == nil, row.draft == nil {
       if let base = row.base { setVisible(row, base, true) } else { drop(row) }
       return
     }
@@ -397,8 +397,8 @@ public final class Replica {
     table.rows[row.id] = nil
   }
 
-  private func newRow(_ table: Table, _ id: String, _ data: [JSONValue], base: [JSONValue]?, rev: Int) -> RowState {
-    let row = RowState(table: table, id: id, data: data, base: base, rev: rev, visible: false)
+  private func newRow(_ table: Table, _ id: String, _ data: [JSONValue], base: [JSONValue]?, revision: Int) -> RowState {
+    let row = RowState(table: table, id: id, data: data, base: base, revision: revision, visible: false)
     table.rows[id] = row
     for (field, index) in table.indexes { index.add(row, data[field]) }
     return row
@@ -451,8 +451,8 @@ public final class Replica {
   private func addEffect(_ tx: LocalTransaction, _ row: RowState, _ effect: Effect) {
     if tx.effects[row] == nil {
       tx.effects[row] = [effect]
-      if row.txs == nil { row.txs = [] }
-      row.txs!.append(tx)
+      if row.transactions == nil { row.transactions = [] }
+      row.transactions!.append(tx)
     } else {
       tx.effects[row]!.append(effect)
     }
@@ -460,17 +460,17 @@ public final class Replica {
 
   /// Expands and applies one op to the open transaction. Returns the number of unloaded partial descendants of a delete.
   @discardableResult
-  public func apply(_ op: Op) throws -> Int {
+  public func apply(_ op: WriteOperation) throws -> Int {
     guard let tx = open else { throw CoreError(.validation, "No open transaction") }
     var touched = OrderedSet<RowState>()
     let unloaded = try expand(tx, op, &touched)
-    tx.ops.append(op)
+    tx.operations.append(op)
     for row in touched { recompute(row) }
     return unloaded
   }
 
   /// `expand` (`spec/replica.md` §4): one op into row effects plus its undo steps.
-  private func expand(_ tx: LocalTransaction, _ op: Op, _ touched: inout OrderedSet<RowState>) throws -> Int {
+  private func expand(_ tx: LocalTransaction, _ op: WriteOperation, _ touched: inout OrderedSet<RowState>) throws -> Int {
     switch op {
     case .create(let model, let id, let input):
       let table = try self.table(model)
@@ -479,7 +479,7 @@ public final class Replica {
       let data = try toRowArray(table.meta, full)
       let existing = table.rows[id]
       if existing?.visible == true { throw CoreError(.conflict, "\(model) \(id) already exists") }
-      let row = existing ?? newRow(table, id, data, base: nil, rev: 0)
+      let row = existing ?? newRow(table, id, data, base: nil, revision: 0)
       addEffect(tx, row, .create(data))
       touched.insert(row)
       tx.undo.append(.delete(model: model, id: id))
@@ -489,7 +489,7 @@ public final class Replica {
         let table = try self.table(entry.model)
         let data = try toRowArray(table.meta, entry.data)
         let id = data[0].stringValue ?? data[0].jsString
-        let row = table.rows[id] ?? newRow(table, id, data, base: nil, rev: 0)
+        let row = table.rows[id] ?? newRow(table, id, data, base: nil, revision: 0)
         addEffect(tx, row, .create(data))
         touched.insert(row)
         tx.undo.append(.delete(model: entry.model, id: id))
@@ -599,8 +599,8 @@ public final class Replica {
     return unloaded
   }
 
-  /// Seals the open transaction: unsaved drafts of the rows it touched become update ops. Returns nil
-  /// when it has no ops (nothing to send), otherwise the transaction, now in the outbox.
+  /// Seals the open transaction: unsaved drafts of the rows it touched become update operations. Returns nil
+  /// when it has no operations (nothing to send), otherwise the transaction, now in the outbox.
   @discardableResult
   public func seal() throws -> LocalTransaction? {
     guard let tx = open else { throw CoreError(.validation, "No open transaction") }
@@ -614,7 +614,7 @@ public final class Replica {
       if !data.isEmpty { try apply(.update(model: row.model, id: row.id, data: data)) } else { recompute(row) }
     }
     open = nil
-    if tx.ops.isEmpty {
+    if tx.operations.isEmpty {
       remove(tx)
       return nil
     }
@@ -637,10 +637,10 @@ public final class Replica {
 
   /// begin + apply each op + seal.
   @discardableResult
-  public func commit(_ id: String, _ ops: [Op], mode: TransactionMode = .normal) throws -> LocalTransaction? {
+  public func commit(_ id: String, _ operations: [WriteOperation], mode: TransactionMode = .normal) throws -> LocalTransaction? {
     try begin(id, mode: mode)
     do {
-      for op in ops { try apply(op) }
+      for op in operations { try apply(op) }
     } catch {
       abort()
       throw error
@@ -651,9 +651,9 @@ public final class Replica {
   private func remove(_ tx: LocalTransaction) {
     if let i = pending.firstIndex(where: { $0 === tx }) { pending.remove(at: i) }
     for row in tx.effects.keys {
-      if row.txs != nil {
-        row.txs!.removeAll { $0 === tx }
-        if row.txs!.isEmpty { row.txs = nil }
+      if row.transactions != nil {
+        row.transactions!.removeAll { $0 === tx }
+        if row.transactions!.isEmpty { row.transactions = nil }
       }
       recompute(row)
     }
@@ -661,23 +661,23 @@ public final class Replica {
 
   /// Sealed transactions not yet confirmed or rejected, in commit order.
   public func outbox() -> [WireTransaction] {
-    pending.filter(\.sealed).map { WireTransaction(clientId: clientId, clientTxId: $0.id, ops: $0.ops) }
+    pending.filter(\.sealed).map { WireTransaction(clientId: clientId, clientTransactionId: $0.id, operations: $0.operations) }
   }
 
   public var pendingCount: Int { pending.lazy.filter(\.sealed).count }
 
-  public func isPending(_ txId: String) -> Bool { pending.contains { $0.id == txId && $0.sealed } }
+  public func isPending(_ transactionId: String) -> Bool { pending.contains { $0.id == transactionId && $0.sealed } }
 
   // MARK: Undo / redo
 
   private func recordUndo(_ tx: LocalTransaction) {
     if tx.mode == .replay || tx.undo.isEmpty || !tx.undoable { return }
     if tx.mode == .normal, let group = undoGroupEntry {
-      group.txIds.insert(tx.id)
+      group.transactionIds.insert(tx.id)
       group.steps.append(contentsOf: tx.undo)
       return
     }
-    let entry = UndoEntry(txIds: [tx.id], steps: tx.undo)
+    let entry = UndoEntry(transactionIds: [tx.id], steps: tx.undo)
     if tx.mode == .undo {
       redoStack.append(entry)
     } else {
@@ -690,7 +690,7 @@ public final class Replica {
   @discardableResult
   public func beginUndoGroup() -> Bool {
     if undoGroupEntry != nil { return false }
-    undoGroupEntry = UndoEntry(txIds: [], steps: [])
+    undoGroupEntry = UndoEntry(transactionIds: [], steps: [])
     return true
   }
 
@@ -706,20 +706,20 @@ public final class Replica {
   public var canUndo: Bool { !undoStack.isEmpty }
   public var canRedo: Bool { !redoStack.isEmpty }
 
-  /// Commits the inverse of the last undo entry as transaction `txId`. Nil when there is nothing to undo.
-  public func undo(_ txId: String) throws -> (transaction: LocalTransaction?, skipped: [SkippedField])? {
+  /// Commits the inverse of the last undo entry as transaction `transactionId`. Nil when there is nothing to undo.
+  public func undo(_ transactionId: String) throws -> (transaction: LocalTransaction?, skipped: [SkippedField])? {
     guard let entry = undoStack.popLast() else { return nil }
-    return try invert(entry, txId, .undo)
+    return try invert(entry, transactionId, .undo)
   }
 
-  public func redo(_ txId: String) throws -> (transaction: LocalTransaction?, skipped: [SkippedField])? {
+  public func redo(_ transactionId: String) throws -> (transaction: LocalTransaction?, skipped: [SkippedField])? {
     guard let entry = redoStack.popLast() else { return nil }
-    return try invert(entry, txId, .redo)
+    return try invert(entry, transactionId, .redo)
   }
 
-  private func invert(_ entry: UndoEntry, _ txId: String, _ mode: TransactionMode) throws -> (transaction: LocalTransaction?, skipped: [SkippedField]) {
+  private func invert(_ entry: UndoEntry, _ transactionId: String, _ mode: TransactionMode) throws -> (transaction: LocalTransaction?, skipped: [SkippedField]) {
     var skipped: [SkippedField] = []
-    var ops: [Op] = []
+    var operations: [WriteOperation] = []
     for step in entry.steps.reversed() {
       switch step {
       case .update(let model, let id, let before, let after, let silent):
@@ -735,26 +735,26 @@ public final class Replica {
             skipped.append(SkippedField(model: model, id: id, field: name))
           }
         }
-        if !data.isEmpty { ops.append(.update(model: model, id: id, data: data)) }
+        if !data.isEmpty { operations.append(.update(model: model, id: id, data: data)) }
       case .delete(let model, let id):
-        if get(model, id) != nil { ops.append(.delete(model: model, id: id)) }
+        if get(model, id) != nil { operations.append(.delete(model: model, id: id)) }
       case .restore(let rows):
         let missing = rows.filter { get($0.model, $0.data["id"]?.stringValue ?? "") == nil }
-        if !missing.isEmpty { ops.append(.restore(rows: missing)) }
+        if !missing.isEmpty { operations.append(.restore(rows: missing)) }
       case .unarchive(let model, let id):
         if get(model, id) != nil {
-          ops.append(.unarchive(model: model, id: id))
+          operations.append(.unarchive(model: model, id: id))
         } else {
           skipped.append(SkippedField(model: model, id: id, field: "archivedAt"))
         }
       case .archive(let model, let id, let at, let by):
-        if get(model, id) != nil { ops.append(.archive(model: model, id: id, archivedAt: at, archivedBy: by)) }
+        if get(model, id) != nil { operations.append(.archive(model: model, id: id, archivedAt: at, archivedBy: by)) }
       }
     }
     // Each op is applied against the state left by the previous ones, so a cascade that already removed a row is skipped.
-    try begin(txId, mode: mode)
+    try begin(transactionId, mode: mode)
     do {
-      for op in ops {
+      for op in operations {
         switch op {
         case .restore, .create, .call: break
         default: if get(op.model!, op.id!) == nil { continue }
@@ -768,9 +768,9 @@ public final class Replica {
     return (try seal(), skipped)
   }
 
-  private func dropUndo(for txId: String) {
-    undoStack.removeAll { $0.txIds.contains(txId) }
-    redoStack.removeAll { $0.txIds.contains(txId) }
+  private func dropUndo(for transactionId: String) {
+    undoStack.removeAll { $0.transactionIds.contains(transactionId) }
+    redoStack.removeAll { $0.transactionIds.contains(transactionId) }
   }
 
   // MARK: Coverage
@@ -793,30 +793,30 @@ public final class Replica {
 
   // MARK: Server input
 
-  /// Bulk rows from a bootstrap or local storage: `[...fields, rev, groups]`. Existing rows update only when `rev` is newer.
+  /// Bulk rows from a bootstrap or local storage: `[...fields, revision, groups]`. Existing rows update only when `revision` is newer.
   public func ingest(_ model: String, _ rows: [WireRow], persist shouldPersist: Bool = true) {
     guard let table = tableByName[model] else { return }
     let width = table.meta.fieldNames.count
     var added = false
     for wire in rows {
       let data = Array(wire.prefix(width))
-      let rev = wire.count > width ? wire[width].intValue ?? 1 : 1
+      let revision = wire.count > width ? wire[width].intValue ?? 1 : 1
       let groups: [String]? = wire.count > width + 1 ? wire[width + 1].arrayValue?.compactMap(\.stringValue) : nil
       let id = data[0].stringValue ?? data[0].jsString
       if let existing = table.rows[id] {
         existing.seen = table.generation
-        if applyServer(existing, data, rev) {
+        if applyServer(existing, data, revision) {
           existing.groups = groups
           if shouldPersist { persist(existing) }
           recompute(existing)
-        } else if rev == existing.rev, groups != nil {
+        } else if revision == existing.revision, groups != nil {
           existing.groups = groups
           if shouldPersist { persist(existing) }
         }
         continue
       }
-      if let tomb = tombstones["\(model):\(id)"], tomb >= rev { continue }
-      let row = newRow(table, id, data, base: data, rev: rev)
+      if let tomb = tombstones["\(model):\(id)"], tomb >= revision { continue }
+      let row = newRow(table, id, data, base: data, revision: revision)
       row.groups = groups
       row.seen = table.generation
       row.visible = true
@@ -837,9 +837,9 @@ public final class Replica {
     if row.archived { propagateArchived(row) }
   }
 
-  private func applyServer(_ row: RowState, _ data: [JSONValue]?, _ rev: Int) -> Bool {
-    if rev <= row.rev { return false }
-    row.rev = rev
+  private func applyServer(_ row: RowState, _ data: [JSONValue]?, _ revision: Int) -> Bool {
+    if revision <= row.revision { return false }
+    row.revision = revision
     row.base = data
     return true
   }
@@ -847,7 +847,7 @@ public final class Replica {
   public func receive(_ packet: SyncPacket) {
     for action in packet.actions { receiveAction(action) }
     for id in packet.confirmed { settle(id, nil) }
-    for rejection in packet.rejected { settle(rejection.clientTxId, rejection) }
+    for rejection in packet.rejected { settle(rejection.clientTransactionId, rejection) }
     if let id = packet.syncId, id != syncId {
       syncId = id
       persistMeta = true
@@ -865,11 +865,11 @@ public final class Replica {
       if !add.isEmpty || !remove.isEmpty { dropCoverage() }
     case .invalidate(let model):
       reloads.append(model)
-    case .upsert(let model, let id, let rev, let data, let actionGroups):
+    case .upsert(let model, let id, let revision, let data, let actionGroups):
       guard let table = tableByName[model] else { return }
-      if let tomb = tombstones["\(model):\(id)"], tomb >= rev { return }
+      if let tomb = tombstones["\(model):\(id)"], tomb >= revision { return }
       guard let row = table.rows[id] else {
-        let created = newRow(table, id, data, base: data, rev: rev)
+        let created = newRow(table, id, data, base: data, revision: revision)
         created.groups = actionGroups
         created.seen = table.generation
         persist(created)
@@ -878,47 +878,47 @@ public final class Replica {
         return
       }
       row.seen = table.generation
-      if applyServer(row, data, rev) {
+      if applyServer(row, data, revision) {
         if let actionGroups { row.groups = actionGroups }
         persist(row)
         recompute(row)
-      } else if rev == row.rev, let actionGroups {
+      } else if revision == row.revision, let actionGroups {
         // Same revision re-delivered through another group (e.g. a newly granted one).
         row.groups = actionGroups
         persist(row)
       }
-    case .delete(let model, let id, let rev, let moved):
+    case .delete(let model, let id, let revision, let moved):
       guard let table = tableByName[model] else { return }
       let row = table.rows[id]
       if moved {
-        if let row, rev > row.rev {
+        if let row, revision > row.revision {
           row.base = nil
-          row.rev = rev
+          row.revision = revision
           persist(row)
           recompute(row)
         }
         return
       }
       let key = "\(model):\(id)"
-      tombstones[key] = max(rev, tombstones[key] ?? 0)
+      tombstones[key] = max(revision, tombstones[key] ?? 0)
       if let row {
-        serverDelete(row, rev)
+        serverDelete(row, revision)
       } else {
-        persistDeleted.append(PersistRow(model: model, id: id, row: nil, rev: rev, groups: nil))
+        persistDeleted.append(PersistRow(model: model, id: id, row: nil, revision: revision, groups: nil))
       }
     }
   }
 
-  private func serverDelete(_ row: RowState, _ rev: Int) {
+  private func serverDelete(_ row: RowState, _ revision: Int) {
     row.base = nil
-    row.rev = max(row.rev, rev)
+    row.revision = max(row.revision, revision)
     persist(row)
     for child in row.table.meta.ownedChildren {
       let childTable = tableByName[child.child]!
       for c in childTable.bucket(childTable.meta.fieldIndex[child.fk]!, .string(row.id)) {
         let key = "\(child.child):\(c.id)"
-        tombstones[key] = max(rev, c.rev, tombstones[key] ?? 0)
-        serverDelete(c, rev)
+        tombstones[key] = max(revision, c.revision, tombstones[key] ?? 0)
+        serverDelete(c, revision)
       }
     }
     recompute(row)
@@ -932,21 +932,21 @@ public final class Replica {
         if rowGroups.contains(where: groups.contains) { continue }
         // Eviction is not a server delete: a later re-delivery with the same revision must apply.
         row.base = nil
-        row.rev = 0
+        row.revision = 0
         persist(row)
-        for tx in row.txs ?? [] where tx.sealed {
-          settle(tx.id, TransactionRejection(clientTxId: tx.id, code: "AccessLost", message: "Lost access to \(table.name) \(row.id)"))
+        for tx in row.transactions ?? [] where tx.sealed {
+          settle(tx.id, TransactionRejection(clientTransactionId: tx.id, code: "AccessLost", message: "Lost access to \(table.name) \(row.id)"))
         }
         recompute(row)
       }
     }
   }
 
-  private func settle(_ txId: String, _ rejection: TransactionRejection?) {
-    guard let tx = pending.first(where: { $0.id == txId && $0.sealed }) else { return }
+  private func settle(_ transactionId: String, _ rejection: TransactionRejection?) {
+    guard let tx = pending.first(where: { $0.id == transactionId && $0.sealed }) else { return }
     remove(tx)
-    if rejection != nil { dropUndo(for: txId) }
-    settled.append(Settled(transactionId: txId, rejection: rejection))
+    if rejection != nil { dropUndo(for: transactionId) }
+    settled.append(Settled(transactionId: transactionId, rejection: rejection))
   }
 
   /// Starts re-fetching a model after `invalidate`; rows the reload doesn't see are dropped by `finishReload`.
@@ -962,7 +962,7 @@ public final class Replica {
     for row in table.rows.values {
       if row.base == nil || row.seen == generation { continue }
       row.base = nil
-      row.rev = 0
+      row.revision = 0
       persist(row)
       recompute(row)
     }
@@ -980,12 +980,12 @@ public final class Replica {
     syncId = state.syncId
     for wire in state.outbox {
       do {
-        try commit(wire.clientTxId, wire.ops, mode: .replay)
+        try commit(wire.clientTransactionId, wire.operations, mode: .replay)
       } catch {
         // An op that no longer applies locally (e.g. its row is gone) is still sent; the server decides.
-        try? begin(wire.clientTxId, mode: .replay)
-        for op in wire.ops {
-          do { try apply(op) } catch { open!.ops.append(op) }
+        try? begin(wire.clientTransactionId, mode: .replay)
+        for op in wire.operations {
+          do { try apply(op) } catch { open!.operations.append(op) }
         }
         _ = try? seal()
       }
@@ -996,7 +996,7 @@ public final class Replica {
   public func snapshot() -> [PersistRow] {
     var out: [PersistRow] = []
     for table in tables {
-      for (_, row) in table.rows { if let base = row.base { out.append(PersistRow(model: table.name, id: row.id, row: base, rev: row.rev, groups: row.groups)) } }
+      for (_, row) in table.rows { if let base = row.base { out.append(PersistRow(model: table.name, id: row.id, row: base, revision: row.revision, groups: row.groups)) } }
     }
     return out
   }

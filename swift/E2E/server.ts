@@ -36,14 +36,14 @@ await engine.start();
 const tenant = "swift-e2e";
 const issue = (id: string, extra: Record<string, unknown> = {}) => ({ id, teamId: ids.team, title: id, hidden: false, assigneeId: null, updatedAt: 1, archivedAt: null, archivedBy: null, ...extra });
 await engine.systemWrite([
-  { op: "create", model: "user", id: ids.alice, data: { id: ids.alice, name: "Alice" } },
-  { op: "create", model: "user", id: ids.bob, data: { id: ids.bob, name: "Bob" } },
-  { op: "create", model: "team", id: ids.team, data: { id: ids.team, name: "Core" } },
-  { op: "create", model: "teamMember", id: "m-alice", data: { id: "m-alice", userId: ids.alice, teamId: ids.team, role: "admin" } },
-  { op: "create", model: "teamMember", id: "m-bob", data: { id: "m-bob", userId: ids.bob, teamId: ids.team, role: "member" } },
-  { op: "create", model: "issue", id: ids.issue1, data: issue(ids.issue1, { title: "Seeded" }) },
-  { op: "create", model: "issue", id: ids.hidden, data: issue(ids.hidden, { title: "Admins only", hidden: true }) },
-  { op: "create", model: "comment", id: "c1", data: { id: "c1", issueId: ids.issue1, body: "first comment" } },
+  { type: "create", model: "user", id: ids.alice, data: { id: ids.alice, name: "Alice" } },
+  { type: "create", model: "user", id: ids.bob, data: { id: ids.bob, name: "Bob" } },
+  { type: "create", model: "team", id: ids.team, data: { id: ids.team, name: "Core" } },
+  { type: "create", model: "teamMember", id: "m-alice", data: { id: "m-alice", userId: ids.alice, teamId: ids.team, role: "admin" } },
+  { type: "create", model: "teamMember", id: "m-bob", data: { id: "m-bob", userId: ids.bob, teamId: ids.team, role: "member" } },
+  { type: "create", model: "issue", id: ids.issue1, data: issue(ids.issue1, { title: "Seeded" }) },
+  { type: "create", model: "issue", id: ids.hidden, data: issue(ids.hidden, { title: "Admins only", hidden: true }) },
+  { type: "create", model: "comment", id: "c1", data: { id: "c1", issueId: ids.issue1, body: "first comment" } },
 ], { tenant });
 await engine.idle();
 

@@ -87,7 +87,7 @@ export function prismaMapping(datamodel: PrismaDatamodel, schema: AnySchema): Ex
       updatedAt: m.fields.filter((f) => f.isUpdatedAt && f.name in columns).map((f) => f.name),
     };
   }
-  return { kind: "external", models, revSequence: "baredb_rev_id_seq" };
+  return { kind: "external", models, revSequence: "baredb_revision_id_seq" };
 }
 
 /**

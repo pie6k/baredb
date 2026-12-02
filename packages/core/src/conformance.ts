@@ -1,5 +1,5 @@
 import type { AnySchema } from "@baredb/schema";
-import type { Op, SyncPacket, WireRow, WireTransaction } from "./protocol";
+import type { Operation, SyncPacket, WireRow, WireTransaction } from "./protocol";
 import { Replica, type PersistRow, type Settled, type TransactionMode } from "./replica";
 import { CoreError } from "./rows";
 
@@ -21,14 +21,14 @@ export type Step = StepInput & { readonly expect?: Observation };
 
 export type StepInput =
   | { readonly do: "ingest"; readonly model: string; readonly rows: readonly WireRow[] }
-  | { readonly do: "commit"; readonly txId: string; readonly ops: readonly Op[]; readonly mode?: TransactionMode }
+  | { readonly do: "commit"; readonly transactionId: string; readonly operations: readonly Operation[]; readonly mode?: TransactionMode }
   | { readonly do: "draft"; readonly model: string; readonly id: string; readonly data: Record<string, unknown> }
   | { readonly do: "revertDraft"; readonly model: string; readonly id: string }
-  /** Seals the drafts of these rows as transaction `txId`. */
-  | { readonly do: "save"; readonly txId: string; readonly rows: readonly (readonly [string, string])[] }
+  /** Seals the drafts of these rows as transaction `transactionId`. */
+  | { readonly do: "save"; readonly transactionId: string; readonly rows: readonly (readonly [string, string])[] }
   | { readonly do: "receive"; readonly packet: SyncPacket }
-  | { readonly do: "undo"; readonly txId: string }
-  | { readonly do: "redo"; readonly txId: string }
+  | { readonly do: "undo"; readonly transactionId: string }
+  | { readonly do: "redo"; readonly transactionId: string }
   | { readonly do: "undoGroup"; readonly steps: readonly StepInput[] }
   | { readonly do: "markCovered"; readonly model: string; readonly field: string | null; readonly key: unknown }
   | { readonly do: "reload"; readonly model: string; readonly packet: SyncPacket }
@@ -44,7 +44,7 @@ export interface Observation {
   /** Unsaved drafts: `model:id` → field → value. */
   readonly drafts: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
   readonly outbox: readonly WireTransaction[];
-  readonly settled: readonly { readonly txId: string; readonly rejection: Settled["rejection"] }[];
+  readonly settled: readonly { readonly transactionId: string; readonly rejection: Settled["rejection"] }[];
   /** Server-confirmed rows to persist, sorted by model and id. */
   readonly persist: readonly PersistRow[];
   readonly syncId: string | null;
@@ -83,16 +83,16 @@ function perform(replica: Replica, step: StepInput, extra: { skipped?: Observati
     case "ingest":
       return replica.ingest(step.model, step.rows);
     case "commit": {
-      replica.begin(step.txId, step.mode ?? "normal");
+      replica.begin(step.transactionId, step.mode ?? "normal");
       let unloaded = 0;
       try {
-        for (const op of step.ops) unloaded += replica.apply(op).unloaded;
+        for (const op of step.operations) unloaded += replica.apply(op).unloaded;
       } catch (e) {
         replica.abort();
         throw e;
       }
       replica.seal();
-      if (step.ops.some((op) => op.op === "delete")) extra.unloaded = unloaded;
+      if (step.operations.some((op) => op.type === "delete")) extra.unloaded = unloaded;
       return;
     }
     case "draft":
@@ -100,7 +100,7 @@ function perform(replica: Replica, step: StepInput, extra: { skipped?: Observati
     case "revertDraft":
       return replica.revertDraft(step.model, step.id);
     case "save":
-      replica.begin(step.txId);
+      replica.begin(step.transactionId);
       for (const [model, id] of step.rows) replica.includeDraft(model, id);
       replica.seal();
       return;
@@ -108,7 +108,7 @@ function perform(replica: Replica, step: StepInput, extra: { skipped?: Observati
       return replica.receive(step.packet);
     case "undo":
     case "redo": {
-      const result = step.do === "undo" ? replica.undo(step.txId) : replica.redo(step.txId);
+      const result = step.do === "undo" ? replica.undo(step.transactionId) : replica.redo(step.transactionId);
       if (result) extra.skipped = result.skipped;
       return;
     }
@@ -168,10 +168,10 @@ export function observe(
     visible,
     archived: archived.sort(),
     drafts,
-    outbox: replica.outbox().map((tx) => ({ clientId: tx.clientId, clientTxId: tx.clientTxId, ops: tx.ops })),
+    outbox: replica.outbox().map((tx) => ({ clientId: tx.clientId, clientTransactionId: tx.clientTransactionId, operations: tx.operations })),
     // The vector format keeps its wire-style key.
-    settled: settled.map((s) => ({ txId: s.transactionId, rejection: s.rejection })),
-    persist: [...persist].map((p) => ({ model: p.model, id: p.id, row: p.row ? [...p.row] : null, rev: p.rev, groups: p.groups ? [...p.groups] : null })).sort((a, b) => (a.model + a.id < b.model + b.id ? -1 : a.model + a.id > b.model + b.id ? 1 : 0)),
+    settled: settled.map((s) => ({ transactionId: s.transactionId, rejection: s.rejection })),
+    persist: [...persist].map((p) => ({ model: p.model, id: p.id, row: p.row ? [...p.row] : null, revision: p.revision, groups: p.groups ? [...p.groups] : null })).sort((a, b) => (a.model + a.id < b.model + b.id ? -1 : a.model + a.id > b.model + b.id ? 1 : 0)),
     syncId: replica.syncId,
     groups: [...replica.groups].sort(),
     canUndo: replica.canUndo,

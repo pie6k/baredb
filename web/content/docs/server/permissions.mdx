@@ -164,7 +164,7 @@ rules("model", {
   update: { when: (row) => { return condition; }, fields: ["title"] },     // or { title: true, hidden: (row) => { return condition; } }
   delete: { when: (row) => { return condition; } },
   archive: { when: (row) => { return condition; } },                       // archive and unarchive
-  validate: async ({ op, before, after, viewer, db }) => { return null; }, // or an error message
+  validate: async ({ operation, before, after, viewer, db }) => { return null; }, // or an error message
 });
 ```
 

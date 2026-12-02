@@ -84,7 +84,7 @@ The client fetches a token from `/api/sync/token` and refreshes it by itself, so
 
 1. The client sends `hello` with its protocol version, client id, last sync id and known groups.
 2. The server answers with a catch-up: the group delta, a snapshot of newly granted groups, then the log range since the client's sync id, compacted to the latest action per row, plus confirmations for transactions it already applied.
-3. From then on the server sends a `packet` per sequenced batch; the client sends `txs` as the user writes.
+3. From then on the server sends a `packet` per sequenced batch; the client sends `transactions` as the user writes.
 
 Writes made while disconnected are resent after reconnect and deduplicated by the server.
 

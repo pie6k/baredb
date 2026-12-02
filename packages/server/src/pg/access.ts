@@ -48,18 +48,18 @@ export class PgAccess implements DataAccess {
     return this.tables.get(this.client, this.tenantId, model, id, forUpdate ? "update" : null);
   }
 
-  async insert(model: string, row: RowObject, rev: number, groups: string[]) {
-    await this.tables.insert(this.client, this.tenantId, model, row, rev, groups);
+  async insert(model: string, row: RowObject, revision: number, groups: string[]) {
+    await this.tables.insert(this.client, this.tenantId, model, row, revision, groups);
     this.cache.set(`${model}:${row.id}`, { ...row });
   }
 
-  async update(model: string, id: string, data: RowObject, rev: number, after: RowObject) {
-    await this.tables.update(this.client, this.tenantId, model, id, data, rev, after);
+  async update(model: string, id: string, data: RowObject, revision: number, after: RowObject) {
+    await this.tables.update(this.client, this.tenantId, model, id, data, revision, after);
     this.cache.delete(`${model}:${id}`);
   }
 
-  async setGroups(model: string, id: string, groups: string[], rev: number, row: RowObject) {
-    await this.tables.setMeta(this.client, this.tenantId, model, id, row, rev, groups);
+  async setGroups(model: string, id: string, groups: string[], revision: number, row: RowObject) {
+    await this.tables.setMeta(this.client, this.tenantId, model, id, row, revision, groups);
   }
 
   async delete(model: string, id: string) {
@@ -67,8 +67,8 @@ export class PgAccess implements DataAccess {
     this.cache.set(`${model}:${id}`, null);
   }
 
-  nextRevs(count: number): Promise<number[]> {
-    return this.tables.nextRevs(this.client, count);
+  nextRevisions(count: number): Promise<number[]> {
+    return this.tables.nextRevisions(this.client, count);
   }
 }
 

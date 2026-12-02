@@ -1,5 +1,5 @@
 import { hashString, resolveDefault, stableStringify, storageOf, type AnySchema, type ModelNames } from "@baredb/schema";
-import { PROTOCOL_VERSION, type Op, type SessionViewer, type SyncAction, type SyncPacket, type TransactionRejection, type WireTransaction } from "@baredb/core";
+import { PROTOCOL_VERSION, type Operation, type SessionViewer, type SyncAction, type SyncPacket, type TransactionRejection, type WireTransaction } from "@baredb/core";
 import type { Pool, PoolClient } from "pg";
 import { compileAccess, type AccessPlan } from "./permissions/compile";
 import { RuleInterpreter, type RowObject } from "./permissions/interpret";
@@ -18,14 +18,14 @@ export type PullMessage =
   | { readonly t: "reset"; readonly reason: string };
 
 export interface PushResult {
-  readonly clientTxId: string;
+  readonly clientTransactionId: string;
   readonly status: "ok" | "duplicate" | "rejected";
   readonly rejection?: TransactionRejection;
 }
 
 export type BootstrapMessage =
   | { readonly t: "meta"; readonly protocol: number; readonly syncId: string; readonly groups: readonly string[]; readonly schemaHash: string; readonly viewer: SessionViewer }
-  /** Rows as arrays in schema field order, followed by `_rev` and the viewer-visible groups. */
+  /** Rows as arrays in schema field order, followed by `_revision` and the viewer-visible groups. */
   | { readonly t: "rows"; readonly model: string; readonly rows: readonly unknown[][] }
   | { readonly t: "done"; readonly model: string }
   | { readonly t: "end" };
@@ -39,8 +39,8 @@ export type LogAction =
       readonly kind: "row";
       readonly model: string;
       readonly id: string;
-      readonly rev: number;
-      readonly op: "upsert" | "delete";
+      readonly revision: number;
+      readonly type: "upsert" | "delete";
       readonly data: RowObject | null;
       readonly groups: readonly string[];
       readonly oldGroups: readonly string[];
@@ -53,16 +53,16 @@ export interface LogBatch {
   readonly syncId: number;
   readonly tenantId: string;
   readonly clientId: string | null;
-  readonly clientTxId: string | null;
+  readonly clientTransactionId: string | null;
   readonly actions: readonly LogAction[];
 }
 
 export interface MutatorApi {
   get(model: string, id: string): Promise<RowObject | null>;
   find(model: string, field: string, value: unknown): Promise<RowObject[]>;
-  apply(op: Op): Promise<void>;
-  /** Applies ops without permission checks (explicit escalation, e.g. audit rows). */
-  asSystem(): { apply(op: Op): Promise<void> };
+  apply(op: Operation): Promise<void>;
+  /** Applies operations without permission checks (explicit escalation, e.g. audit rows). */
+  asSystem(): { apply(op: Operation): Promise<void> };
   /** The verified viewer's id. */
   readonly viewer: string | null;
 }
@@ -166,10 +166,10 @@ class TxWriter {
     }
   }
 
-  private async validate(model: string, op: "create" | "update" | "delete" | "archive" | "unarchive", before: RowObject | null, after: RowObject | null) {
+  private async validate(model: string, type: "create" | "update" | "delete" | "archive" | "unarchive", before: RowObject | null, after: RowObject | null) {
     const validator = this.engine.permissions.validator(model);
     if (!validator || this.system) return;
-    const error = await validator({ op, before, after, viewer: this.viewerId, db: { find: (m, f, v) => this.db.find(m, f, v) } });
+    const error = await validator({ operation: type, before, after, viewer: this.viewerId, db: { find: (m, f, v) => this.db.find(m, f, v) } });
     if (error) throw new Rejection("Validation", error);
   }
 
@@ -183,8 +183,8 @@ class TxWriter {
     return meta;
   }
 
-  async apply(op: Op): Promise<void> {
-    switch (op.op) {
+  async apply(op: Operation): Promise<void> {
+    switch (op.type) {
       case "create":
         return this.create(op.model, { ...op.data, id: op.id });
       case "restore":
@@ -196,8 +196,8 @@ class TxWriter {
       case "unarchive": {
         const meta = this.assertModel(op.model);
         if (!meta.archivable) throw new Rejection("Validation", `${op.model} is not archivable`);
-        const patch = op.op === "archive" ? { archivedAt: op.archivedAt, archivedBy: this.system ? op.archivedBy : this.viewerId } : { archivedAt: null, archivedBy: null };
-        return this.update(op.model, op.id, patch, op.op);
+        const patch = op.type === "archive" ? { archivedAt: op.archivedAt, archivedBy: this.system ? op.archivedBy : this.viewerId } : { archivedAt: null, archivedBy: null };
+        return this.update(op.model, op.id, patch, op.type);
       }
       case "delete":
         return this.delete(op.model, op.id);
@@ -250,8 +250,8 @@ class TxWriter {
     if (await this.db.getStored(model, row.id as string, false)) throw new Rejection("Conflict", `${model} ${row.id} already exists`);
     await this.allow(model, "create", row);
     await this.validate(model, "create", null, row);
-    const [rev] = await this.db.nextRevs(1);
-    await this.db.insert(model, row, rev!, []);
+    const [revision] = await this.db.nextRevisions(1);
+    await this.db.insert(model, row, revision!, []);
     this.record(model, row.id as string, null, [], row);
   }
 
@@ -283,8 +283,8 @@ class TxWriter {
       await this.allow(model, "archive", before);
     }
     await this.validate(model, kind, before, after);
-    const [rev] = await this.db.nextRevs(1);
-    await this.db.update(model, id, patch, rev!, after);
+    const [revision] = await this.db.nextRevisions(1);
+    await this.db.update(model, id, patch, revision!, after);
     this.record(model, id, before, stored.groups, after);
   }
 
@@ -310,8 +310,8 @@ class TxWriter {
               // Nulling a reference is a consequence of the delete, not a separate user edit.
               const childStored = await this.db.getStored(childMeta.name, child.id as string, true);
               if (!childStored || childStored.row[relation.fk] === null) continue;
-              const [rev] = await this.db.nextRevs(1);
-              await this.db.update(childMeta.name, child.id as string, { [relation.fk]: null }, rev!, { ...childStored.row, [relation.fk]: null });
+              const [revision] = await this.db.nextRevisions(1);
+              await this.db.update(childMeta.name, child.id as string, { [relation.fk]: null }, revision!, { ...childStored.row, [relation.fk]: null });
               this.record(childMeta.name, child.id as string, childStored.row, childStored.groups, { ...childStored.row, [relation.fk]: null });
             } else {
               throw new Rejection("Conflict", `Cannot delete ${m} ${row.id}: referenced by ${childMeta.name}.${relation.fk}`);
@@ -369,7 +369,7 @@ class TxWriter {
       for (const record of changed) {
         const id = String(record.row.id);
         emitted.add(`${childModel}:${id}`);
-        actions.push({ kind: "row", model: childModel, id, rev: record.rev, op: "upsert", data: record.row, groups, oldGroups: record.oldGroups });
+        actions.push({ kind: "row", model: childModel, id, revision: record.revision, type: "upsert", data: record.row, groups, oldGroups: record.oldGroups });
       }
       await this.cascadeInherit(childModel, changed.map((r) => String(r.row.id)), groups, inherit, actions, emitted);
     }
@@ -410,8 +410,8 @@ class TxWriter {
     for (const entry of this.written.values()) {
       if (entry.after) continue;
       await this.db.tables.forget(this.db.client, this.db.tenantId, entry.model, entry.id);
-      const [rev] = await this.db.nextRevs(1);
-      actions.push({ kind: "row", model: entry.model, id: entry.id, rev: rev!, op: "delete", data: null, groups: [], oldGroups: entry.beforeGroups });
+      const [revision] = await this.db.nextRevisions(1);
+      actions.push({ kind: "row", model: entry.model, id: entry.id, revision: revision!, type: "delete", data: null, groups: [], oldGroups: entry.beforeGroups });
     }
     const emitted = new Set<string>();
     const sameGroups = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((g, i) => g === b[i]);
@@ -426,10 +426,10 @@ class TxWriter {
       const dataChanged = this.written.has(`${model}:${id}`);
       const groupsChanged = !sameGroups(groups, stored.groups);
       if (!dataChanged && !groupsChanged) return;
-      const [rev] = await this.db.nextRevs(1);
-      await this.db.setGroups(model, id, groups, rev!, stored.row);
+      const [revision] = await this.db.nextRevisions(1);
+      await this.db.setGroups(model, id, groups, revision!, stored.row);
       emitted.add(`${model}:${id}`);
-      actions.push({ kind: "row", model, id, rev: rev!, op: "upsert", data: stored.row, groups, oldGroups: stored.groups });
+      actions.push({ kind: "row", model, id, revision: revision!, type: "upsert", data: stored.row, groups, oldGroups: stored.groups });
       if (groupsChanged) await this.cascadeInherit(model, [id], groups, inherit, actions, emitted);
     };
     // Rows routed by their own rules first; pure-inherit rows then read their (already updated) owner.
@@ -508,16 +508,16 @@ export class Connection {
 
   /** Sends transactions from this client; rejections are answered directly, confirmations arrive via the log. */
   private mutations: Promise<void> = Promise.resolve();
-  mutate(txs: readonly WireTransaction[]): Promise<void> {
+  mutate(transactions: readonly WireTransaction[]): Promise<void> {
     this.mutations = this.mutations.then(async () => {
-      for (const tx of txs) {
+      for (const tx of transactions) {
         // Confirmations are routed by the transaction's own client id (a multi-tab leader relays others').
         const clientId = tx.clientId || this.options.clientId;
         this.clientIds.add(clientId);
         const result = await this.engine.mutate({ tenantId: this.tenantId, viewerId: this.viewerId, clientId }, tx);
         if (!result.ok) this.send({ syncId: null, actions: [], rejected: [result.rejection] });
         // Already applied earlier (resend after reconnect): its confirmation may have been missed.
-        else if (result.duplicate) this.send({ syncId: null, actions: [], confirmed: [tx.clientTxId] });
+        else if (result.duplicate) this.send({ syncId: null, actions: [], confirmed: [tx.clientTransactionId] });
       }
     });
     return this.mutations;
@@ -736,7 +736,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       await client.query("BEGIN");
       await client.query(`SELECT pg_advisory_xact_lock(hashtext('baredb_sequence_pass'))`);
       const taken = await client.query(
-        `DELETE FROM baredb_outbox WHERE id IN (SELECT id FROM baredb_outbox ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED) RETURNING id, tenant_id, client_id, client_tx_id, actions`,
+        `DELETE FROM baredb_outbox WHERE id IN (SELECT id FROM baredb_outbox ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED) RETURNING id, tenant_id, client_id, client_transaction_id, actions`,
         [this.options.batchSize ?? 500],
       );
       if (taken.rows.length === 0) {
@@ -746,13 +746,13 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       const rows = taken.rows.sort((a, b) => Number(a.id) - Number(b.id));
       const head = await client.query(`UPDATE baredb_head SET head = head + $1 WHERE id = 1 RETURNING head`, [rows.length]);
       const start = Number(head.rows[0].head) - rows.length + 1;
-      batches = rows.map((row, i) => ({ syncId: start + i, tenantId: row.tenant_id, clientId: row.client_id, clientTxId: row.client_tx_id, actions: row.actions }));
+      batches = rows.map((row, i) => ({ syncId: start + i, tenantId: row.tenant_id, clientId: row.client_id, clientTransactionId: row.client_transaction_id, actions: row.actions }));
       const values: unknown[] = [];
       const placeholders = batches.map((b, i) => {
-        values.push(b.syncId, b.tenantId, b.clientId, b.clientTxId, JSON.stringify(b.actions));
+        values.push(b.syncId, b.tenantId, b.clientId, b.clientTransactionId, JSON.stringify(b.actions));
         return `($${i * 5 + 1}, $${i * 5 + 2}, $${i * 5 + 3}, $${i * 5 + 4}, $${i * 5 + 5})`;
       });
-      await client.query(`INSERT INTO baredb_log (sync_id, tenant_id, client_id, client_tx_id, actions) VALUES ${placeholders.join(", ")}`, values);
+      await client.query(`INSERT INTO baredb_log (sync_id, tenant_id, client_id, client_transaction_id, actions) VALUES ${placeholders.join(", ")}`, values);
       // Record, per group, the last sync id that changed its contents (snapshot-cache validity).
       const touched = new Map<string, { tenant: string; group: string; syncId: number }>();
       for (const batch of batches) {
@@ -786,8 +786,8 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }
 
   private async followPass(): Promise<number> {
-    const result = await this.pool.query(`SELECT sync_id, tenant_id, client_id, client_tx_id, actions FROM baredb_log WHERE sync_id > $1 ORDER BY sync_id LIMIT 1000`, [this.lastPublished]);
-    this.publish(result.rows.map((r) => ({ syncId: Number(r.sync_id), tenantId: r.tenant_id, clientId: r.client_id, clientTxId: r.client_tx_id, actions: r.actions })));
+    const result = await this.pool.query(`SELECT sync_id, tenant_id, client_id, client_transaction_id, actions FROM baredb_log WHERE sync_id > $1 ORDER BY sync_id LIMIT 1000`, [this.lastPublished]);
+    this.publish(result.rows.map((r) => ({ syncId: Number(r.sync_id), tenantId: r.tenant_id, clientId: r.client_id, clientTransactionId: r.client_transaction_id, actions: r.actions })));
     return result.rows.length;
   }
 
@@ -821,8 +821,8 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       if (projected) out.push(projected);
     }
     if (added.length) out.push(...(await this.snapshot(connection.tenantId, added, connection.groups)));
-    const own = batch.clientId !== null && connection.clientIds.has(batch.clientId) && batch.clientTxId;
-    if (out.length || own) connection.send({ syncId: String(batch.syncId), actions: out, confirmed: own ? [batch.clientTxId!] : [] });
+    const own = batch.clientId !== null && connection.clientIds.has(batch.clientId) && batch.clientTransactionId;
+    if (out.length || own) connection.send({ syncId: String(batch.syncId), actions: out, confirmed: own ? [batch.clientTransactionId!] : [] });
   }
 
   /** Eagerly synced models, `eager:critical` first. */
@@ -843,7 +843,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   private wireRow(model: string, record: StoredRecord, visible: ReadonlySet<string> | null): unknown[] {
     const meta = this.schema.meta[model]!;
     const row: unknown[] = meta.fieldNames.map((f) => record.row[f] ?? null);
-    row.push(record.rev, visible ? visibleGroups(record.groups, visible) : record.groups);
+    row.push(record.revision, visible ? visibleGroups(record.groups, visible) : record.groups);
     return row;
   }
 
@@ -917,7 +917,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     for (const model of this.eagerModels()) {
       for (const record of await this.tables.selectByGroups(runner, tenantId, model, groups)) {
         if (!isVisible(record.groups, visibleGroups)) continue;
-        out.push({ type: "upsert", model, id: String(record.row.id), rev: record.rev, row: rowArray(this.schema, model, record.row), groups: filterVisible(record.groups, visibleGroups) });
+        out.push({ type: "upsert", model, id: String(record.row.id), revision: record.revision, row: rowArray(this.schema, model, record.row), groups: filterVisible(record.groups, visibleGroups) });
       }
     }
     return out;
@@ -976,17 +976,17 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     const remove = [...known].filter((g) => !current.has(g));
     const actions: SyncAction[] = [{ type: "groups", add, remove }];
     if (add.length) actions.push(...(await this.snapshot(input.tenantId, add, current, client)));
-    const log = await client.query(`SELECT sync_id, client_id, client_tx_id, actions FROM baredb_log WHERE tenant_id = $1 AND sync_id > $2 AND sync_id <= $3 ORDER BY sync_id`, [input.tenantId, input.since, input.head]);
+    const log = await client.query(`SELECT sync_id, client_id, client_transaction_id, actions FROM baredb_log WHERE tenant_id = $1 AND sync_id > $2 AND sync_id <= $3 ORDER BY sync_id`, [input.tenantId, input.since, input.head]);
     const confirmed = new Set<string>();
-    for (const row of log.rows) if (input.clientIds.has(row.client_id) && row.client_tx_id) confirmed.add(row.client_tx_id);
+    for (const row of log.rows) if (input.clientIds.has(row.client_id) && row.client_transaction_id) confirmed.add(row.client_transaction_id);
     if (input.pending.length) {
       // Committed and already sequenced (no longer in the outbox): its effects are at or below head.
       const done = await client.query(
-        `SELECT t.client_tx_id FROM baredb_tx t WHERE t.tenant_id = $1 AND t.client_id = ANY($2) AND t.client_tx_id = ANY($3)
-         AND NOT EXISTS (SELECT 1 FROM baredb_outbox o WHERE o.client_id = t.client_id AND o.client_tx_id = t.client_tx_id)`,
+        `SELECT t.client_transaction_id FROM baredb_transactions t WHERE t.tenant_id = $1 AND t.client_id = ANY($2) AND t.client_transaction_id = ANY($3)
+         AND NOT EXISTS (SELECT 1 FROM baredb_outbox o WHERE o.client_id = t.client_id AND o.client_transaction_id = t.client_transaction_id)`,
         [input.tenantId, [...input.clientIds], input.pending],
       );
-      for (const row of done.rows) confirmed.add(row.client_tx_id);
+      for (const row of done.rows) confirmed.add(row.client_transaction_id);
     }
     // Compact: only the latest action per row matters (each carries the full row and its groups), so a
     // client never receives superseded historical states; the compacted action keeps the range-start
@@ -1025,15 +1025,15 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     knownGroups: readonly string[];
     clientIds?: readonly string[];
     pending?: readonly string[];
-    txs?: readonly WireTransaction[];
+    transactions?: readonly WireTransaction[];
     sequenceInline?: boolean;
     chunkSize?: number;
   }): AsyncGenerator<PullMessage> {
     const rejected: TransactionRejection[] = [];
     const clientIds = new Set([input.clientId, ...(input.clientIds ?? [])]);
-    for (const tx of input.txs ?? []) {
+    for (const tx of input.transactions ?? []) {
       if (input.viewerId === null) {
-        rejected.push({ clientTxId: tx.clientTxId, code: "Forbidden", message: "anonymous sessions are read-only" });
+        rejected.push({ clientTransactionId: tx.clientTransactionId, code: "Forbidden", message: "anonymous sessions are read-only" });
         continue;
       }
       clientIds.add(tx.clientId);
@@ -1053,12 +1053,12 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       }
       const groups = await this.viewerGroups(input.tenantId, input.viewerId, client);
       yield { t: "meta", protocol: PROTOCOL_VERSION, syncId: String(head), groups, schemaHash: this.schema.hash, viewer: this.viewerOf(input.viewerId) };
-      const pending = [...(input.pending ?? []), ...(input.txs ?? []).map((tx) => tx.clientTxId)];
+      const pending = [...(input.pending ?? []), ...(input.transactions ?? []).map((tx) => tx.clientTransactionId)];
       const { actions, confirmed } = await this.catchUp(client, { tenantId: input.tenantId, since: input.since, head, groups, knownGroups: input.knownGroups, clientIds, pending });
       await client.query("COMMIT");
       const size = input.chunkSize ?? 1000;
       for (let i = 0; i < actions.length; i += size) yield { t: "actions", actions: actions.slice(i, i + size) };
-      yield { t: "end", syncId: String(head), confirmed: confirmed.filter((id) => !rejected.some((r) => r.clientTxId === id)), rejected };
+      yield { t: "end", syncId: String(head), confirmed: confirmed.filter((id) => !rejected.some((r) => r.clientTransactionId === id)), rejected };
     } catch (error) {
       await client.query("ROLLBACK").catch(() => {});
       throw error;
@@ -1068,15 +1068,15 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }
 
   /** HTTP push: applies transactions (idempotent per client and transaction id), then sequences inline. */
-  async push(input: { tenantId: string; viewerId: string | null; clientId: string; txs: readonly WireTransaction[]; sequenceInline?: boolean }): Promise<PushResult[]> {
+  async push(input: { tenantId: string; viewerId: string | null; clientId: string; transactions: readonly WireTransaction[]; sequenceInline?: boolean }): Promise<PushResult[]> {
     const results: PushResult[] = [];
-    for (const tx of input.txs) {
+    for (const tx of input.transactions) {
       if (input.viewerId === null) {
-        results.push({ clientTxId: tx.clientTxId, status: "rejected", rejection: { clientTxId: tx.clientTxId, code: "Forbidden", message: "anonymous sessions are read-only" } });
+        results.push({ clientTransactionId: tx.clientTransactionId, status: "rejected", rejection: { clientTransactionId: tx.clientTransactionId, code: "Forbidden", message: "anonymous sessions are read-only" } });
         continue;
       }
       const result = await this.mutate({ tenantId: input.tenantId, viewerId: input.viewerId, clientId: tx.clientId || input.clientId }, tx);
-      results.push(result.ok ? { clientTxId: tx.clientTxId, status: result.duplicate ? "duplicate" : "ok" } : { clientTxId: tx.clientTxId, status: "rejected", rejection: result.rejection });
+      results.push(result.ok ? { clientTransactionId: tx.clientTransactionId, status: result.duplicate ? "duplicate" : "ok" } : { clientTransactionId: tx.clientTransactionId, status: "rejected", rejection: result.rejection });
     }
     if (input.sequenceInline !== false) await this.sequenceNow();
     return results;
@@ -1118,7 +1118,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       const id = String(record.row.id);
       if (!isVisible(record.groups, visible) || seen.has(`${model}:${id}`)) continue;
       seen.add(`${model}:${id}`);
-      out.push({ type: "upsert", model, id, rev: record.rev, row: rowArray(this.schema, model, record.row), groups: visibleGroups(record.groups, visible) });
+      out.push({ type: "upsert", model, id, revision: record.revision, row: rowArray(this.schema, model, record.row), groups: visibleGroups(record.groups, visible) });
     }
     return out;
   }
@@ -1133,27 +1133,27 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         await client.query(`SELECT set_config('baredb.tenant', $1, true), set_config('baredb.writer', 'engine', true)`, [ctx.tenantId]);
         if (ctx.clientId && !system) {
           // Idempotency: a client resending after a reconnect must not apply a transaction twice.
-          const fresh = await client.query(`INSERT INTO baredb_tx (tenant_id, client_id, client_tx_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING 1`, [ctx.tenantId, ctx.clientId, tx.clientTxId]);
+          const fresh = await client.query(`INSERT INTO baredb_transactions (tenant_id, client_id, client_transaction_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING 1`, [ctx.tenantId, ctx.clientId, tx.clientTransactionId]);
           if (fresh.rowCount === 0) {
             await client.query("ROLLBACK");
             return { ok: true, duplicate: true };
           }
         }
         const writer = new TxWriter(this, new PgAccess(client, this.schema, ctx.tenantId, true, this.tables), ctx.viewerId, system);
-        for (const op of tx.ops) await writer.apply(op);
+        for (const op of tx.operations) await writer.apply(op);
         const actions = await writer.finish();
         if (actions.length || ctx.clientId) {
-          await client.query(`INSERT INTO baredb_outbox (tenant_id, client_id, client_tx_id, actions) VALUES ($1, $2, $3, $4)`, [ctx.tenantId, ctx.clientId, tx.clientTxId, JSON.stringify(actions)]);
+          await client.query(`INSERT INTO baredb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, $2, $3, $4)`, [ctx.tenantId, ctx.clientId, tx.clientTransactionId, JSON.stringify(actions)]);
         }
         await client.query("COMMIT");
         this.wake();
         return { ok: true };
       } catch (error) {
         await client.query("ROLLBACK").catch(() => {});
-        if (error instanceof Rejection) return { ok: false, rejection: { clientTxId: tx.clientTxId, code: error.code, message: error.message } };
+        if (error instanceof Rejection) return { ok: false, rejection: { clientTransactionId: tx.clientTransactionId, code: error.code, message: error.message } };
         const code = (error as { code?: string }).code;
         if (code && RETRYABLE.has(code) && attempt < 5) continue;
-        return { ok: false, rejection: { clientTxId: tx.clientTxId, code: "Validation", message: (error as Error).message } };
+        return { ok: false, rejection: { clientTransactionId: tx.clientTransactionId, code: "Validation", message: (error as Error).message } };
       } finally {
         client.release();
       }
@@ -1182,7 +1182,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       await writer.recordExternal(change.model, change.id, seen);
     }
     const actions = await writer.finish();
-    if (actions.length) await q.query(`INSERT INTO baredb_outbox (tenant_id, client_id, client_tx_id, actions) VALUES ($1, NULL, NULL, $2::jsonb)`, [tenantId, JSON.stringify(actions)]);
+    if (actions.length) await q.query(`INSERT INTO baredb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, NULL, NULL, $2::jsonb)`, [tenantId, JSON.stringify(actions)]);
     this.wake();
     return actions.length;
   }
@@ -1250,9 +1250,9 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     return Object.keys(this.plan.routes).filter((model) => !captured.has(tables.mapping.models[model]!.table));
   }
 
-  /** Applies ops without permission checks (seeding, migrations, server jobs). `tenant` defaults to `"default"`. */
-  async systemWrite(ops: readonly Op[], options: { tenant?: string } = {}): Promise<void> {
-    const result = await this.mutate({ tenantId: options.tenant ?? "default", viewerId: null, clientId: null }, { clientId: "system", clientTxId: `system-${Date.now()}`, ops }, true);
+  /** Applies operations without permission checks (seeding, migrations, server jobs). `tenant` defaults to `"default"`. */
+  async systemWrite(operations: readonly Operation[], options: { tenant?: string } = {}): Promise<void> {
+    const result = await this.mutate({ tenantId: options.tenant ?? "default", viewerId: null, clientId: null }, { clientId: "system", clientTransactionId: `system-${Date.now()}`, operations }, true);
     if (!result.ok) throw new Error(`${result.rejection.code}: ${result.rejection.message}`);
   }
 
@@ -1312,7 +1312,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
           await client.query(`SELECT set_config('baredb.tenant', $1, true)`, [tenantId]);
           const page = await this.tables.page(client, model, after, 1000, { tenantId, forUpdate: true });
           if (page.length === 0) {
-            if (invalidate) await client.query(`INSERT INTO baredb_outbox (tenant_id, client_id, client_tx_id, actions) VALUES ($1, NULL, NULL, $2)`, [tenantId, JSON.stringify([{ kind: "invalidate", model, groups: [...seenGroups] }])]);
+            if (invalidate) await client.query(`INSERT INTO baredb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, NULL, NULL, $2)`, [tenantId, JSON.stringify([{ kind: "invalidate", model, groups: [...seenGroups] }])]);
             await client.query("COMMIT");
             break;
           }
@@ -1323,11 +1323,11 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
             const row = record.row;
             const groups = this.plan.routes[model] ? await router.rowGroups(model, row) : [];
             for (const g of [...groups, ...record.groups]) seenGroups.add(g);
-            const [rev] = await access.nextRevs(1);
-            await access.setGroups(model, record.id, groups, rev!, row);
-            if (!invalidate) actions.push({ kind: "row", model, id: record.id, rev: rev!, op: "upsert", data: row, groups, oldGroups: record.groups });
+            const [revision] = await access.nextRevisions(1);
+            await access.setGroups(model, record.id, groups, revision!, row);
+            if (!invalidate) actions.push({ kind: "row", model, id: record.id, revision: revision!, type: "upsert", data: row, groups, oldGroups: record.groups });
           }
-          if (actions.length) await client.query(`INSERT INTO baredb_outbox (tenant_id, client_id, client_tx_id, actions) VALUES ($1, NULL, NULL, $2)`, [tenantId, JSON.stringify(actions)]);
+          if (actions.length) await client.query(`INSERT INTO baredb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, NULL, NULL, $2)`, [tenantId, JSON.stringify(actions)]);
           await client.query("COMMIT");
           const last = page[page.length - 1]!;
           after = { tenantId: last.tenantId, id: last.id };
@@ -1380,11 +1380,11 @@ export function rowArray(schema: AnySchema, model: string, row: RowObject): unkn
 export function projectFor(schema: AnySchema, action: LogAction, groups: ReadonlySet<string>): SyncAction | null {
   if (action.kind === "invalidate") return { type: "invalidate", model: action.model };
   if (action.kind !== "row") return null;
-  if (action.op === "upsert" && isVisible(action.groups, groups)) {
-    return { type: "upsert", model: action.model, id: action.id, rev: action.rev, row: rowArray(schema, action.model, action.data!), groups: visibleGroups(action.groups, groups) };
+  if (action.type === "upsert" && isVisible(action.groups, groups)) {
+    return { type: "upsert", model: action.model, id: action.id, revision: action.revision, row: rowArray(schema, action.model, action.data!), groups: visibleGroups(action.groups, groups) };
   }
   if (isVisible(action.oldGroups, groups)) {
-    return action.op === "upsert" ? { type: "delete", model: action.model, id: action.id, rev: action.rev, moved: true } : { type: "delete", model: action.model, id: action.id, rev: action.rev };
+    return action.type === "upsert" ? { type: "delete", model: action.model, id: action.id, revision: action.revision, moved: true } : { type: "delete", model: action.model, id: action.id, revision: action.revision };
   }
   return null;
 }

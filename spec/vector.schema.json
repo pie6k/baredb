@@ -21,7 +21,7 @@
         "do": { "enum": ["ingest", "commit", "draft", "revertDraft", "save", "receive", "undo", "redo", "undoGroup", "markCovered", "reload", "load"] },
         "expect": { "$ref": "#/$defs/Observation" },
         "packet": { "$ref": "protocol.schema.json#/$defs/SyncPacket" },
-        "ops": { "type": "array", "items": { "$ref": "protocol.schema.json#/$defs/Op" } },
+        "operations": { "type": "array", "items": { "$ref": "protocol.schema.json#/$defs/Operation" } },
         "outbox": { "type": "array", "items": { "$ref": "protocol.schema.json#/$defs/WireTransaction" } },
         "steps": { "type": "array", "items": { "$ref": "#/$defs/Step" } }
       }
@@ -37,7 +37,7 @@
         "outbox": { "type": "array", "items": { "$ref": "protocol.schema.json#/$defs/WireTransaction" } },
         "settled": {
           "type": "array",
-          "items": { "type": "object", "required": ["txId", "rejection"], "properties": { "txId": { "type": "string" }, "rejection": { "oneOf": [{ "type": "null" }, { "$ref": "protocol.schema.json#/$defs/TransactionRejection" }] } } }
+          "items": { "type": "object", "required": ["transactionId", "rejection"], "properties": { "transactionId": { "type": "string" }, "rejection": { "oneOf": [{ "type": "null" }, { "$ref": "protocol.schema.json#/$defs/TransactionRejection" }] } } }
         },
         "persist": { "type": "array" },
         "syncId": { "type": ["string", "null"] },

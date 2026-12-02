@@ -41,7 +41,7 @@ function untrackedWarning(untracked: readonly { model: string; rows: number }[])
   );
 }
 
-/** Body of `POST …/pull`. `txs` lets a client push and pull in one round trip. */
+/** Body of `POST …/pull`. `transactions` lets a client push and pull in one round trip. */
 export interface PullRequestBody {
   readonly protocol: number;
   readonly clientId: string;
@@ -49,7 +49,7 @@ export interface PullRequestBody {
   readonly knownGroups?: readonly string[];
   readonly clientIds?: readonly string[];
   readonly pending?: readonly string[];
-  readonly txs?: readonly WireTransaction[];
+  readonly transactions?: readonly WireTransaction[];
 }
 
 /** Body of `POST …/partial`: the coverages a client read in one tick. */
@@ -59,7 +59,7 @@ export interface PartialRequestBody {
 
 export interface PushRequestBody {
   readonly clientId: string;
-  readonly txs: readonly WireTransaction[];
+  readonly transactions: readonly WireTransaction[];
 }
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
@@ -87,7 +87,7 @@ function ndjson(iterator: AsyncIterator<unknown>): Response {
  * Fetch-standard (`Request` → `Response`) sync endpoints, usable from any runtime that speaks the Fetch
  * API (Next.js route handlers, Node, Bun, Deno with a Postgres driver). Routes by the last path segment:
  * - `GET  …/bootstrap`: NDJSON full bootstrap.
- * - `POST …/pull`: NDJSON catch-up from `since` (optionally pushing `txs` first).
+ * - `POST …/pull`: NDJSON catch-up from `since` (optionally pushing `transactions` first).
  * - `POST …/push`: apply transactions (idempotent), JSON results.
  * - `GET  …/partial?model=&field=&key=`: JSON upsert actions for a partial model.
  * - `POST …/partial` with `{ loads: [{ model, field, key }] }`: the same for many coverages at once.
@@ -146,7 +146,7 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
               knownGroups: body.knownGroups ?? [],
               clientIds: body.clientIds,
               pending: body.pending,
-              txs: body.txs,
+              transactions: body.transactions,
               sequenceInline: inline,
             })
             [Symbol.asyncIterator](),
@@ -154,8 +154,8 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
       }
       if (route === "push" && request.method === "POST") {
         const body = (await request.json()) as PushRequestBody;
-        if (!body?.clientId || !Array.isArray(body.txs)) return json({ error: "clientId and txs are required" }, 400);
-        const results = await engine.push({ tenantId: ctx.tenantId, viewerId: ctx.viewerId, clientId: body.clientId, txs: body.txs, sequenceInline: inline });
+        if (!body?.clientId || !Array.isArray(body.transactions)) return json({ error: "clientId and transactions are required" }, 400);
+        const results = await engine.push({ tenantId: ctx.tenantId, viewerId: ctx.viewerId, clientId: body.clientId, transactions: body.transactions, sequenceInline: inline });
         return json({ results });
       }
       if (route === "partial" && request.method === "GET") {

@@ -24,12 +24,12 @@ const until = async (predicate: () => boolean, timeoutMs = 5000) => {
 async function seed(engine: SyncEngine) {
   const ids = { alice: generateId(), bob: generateId(), team: generateId(), i1: generateId() };
   await engine.systemWrite([
-    { op: "create", model: "user", id: ids.alice, data: { id: ids.alice, name: "Alice" } },
-    { op: "create", model: "user", id: ids.bob, data: { id: ids.bob, name: "Bob" } },
-    { op: "create", model: "team", id: ids.team, data: { id: ids.team, name: "T" } },
-    { op: "create", model: "teamMember", id: generateId(), data: { id: generateId(), userId: ids.alice, teamId: ids.team, role: "admin" } },
-    { op: "create", model: "teamMember", id: generateId(), data: { id: generateId(), userId: ids.bob, teamId: ids.team, role: "member" } },
-    { op: "create", model: "issue", id: ids.i1, data: { id: ids.i1, teamId: ids.team, title: "First", hidden: false, assigneeId: null, updatedAt: 0, archivedAt: null, archivedBy: null } },
+    { type: "create", model: "user", id: ids.alice, data: { id: ids.alice, name: "Alice" } },
+    { type: "create", model: "user", id: ids.bob, data: { id: ids.bob, name: "Bob" } },
+    { type: "create", model: "team", id: ids.team, data: { id: ids.team, name: "T" } },
+    { type: "create", model: "teamMember", id: generateId(), data: { id: generateId(), userId: ids.alice, teamId: ids.team, role: "admin" } },
+    { type: "create", model: "teamMember", id: generateId(), data: { id: generateId(), userId: ids.bob, teamId: ids.team, role: "member" } },
+    { type: "create", model: "issue", id: ids.i1, data: { id: ids.i1, teamId: ids.team, title: "First", hidden: false, assigneeId: null, updatedAt: 0, archivedAt: null, archivedBy: null } },
   ], { tenant });
   await engine.sequenceNow();
   return ids;
@@ -71,7 +71,7 @@ async function serverless() {
   return { env, engine, ids, route, client, focus, pulls, setOnline: (value: boolean) => (online = value) };
 }
 
-const tx = (clientId: string, ops: WireTransaction["ops"]): WireTransaction => ({ clientId, clientTxId: generateId(), ops });
+const tx = (clientId: string, operations: WireTransaction["operations"]): WireTransaction => ({ clientId, clientTransactionId: generateId(), operations });
 
 describePg("socket-free sync (HTTP pull/push, Next.js route handlers)", () => {
   it("Next.js route handlers: auth, NDJSON bootstrap, idempotent push, pull with confirmations", async () => {
@@ -87,20 +87,20 @@ describePg("socket-free sync (HTTP pull/push, Next.js route handlers)", () => {
     expect(lines.at(-1).t).toBe("end");
     const since = lines[0].syncId as string;
 
-    const update = tx("next-client", [{ op: "update", model: "issue", id: ids.i1, data: { title: "From a route handler" } }]);
-    const push = await route.POST(req("push", { method: "POST", body: JSON.stringify({ clientId: "next-client", txs: [update] }) }));
-    expect((await push.json()).results).toEqual([{ clientTxId: update.clientTxId, status: "ok" }]);
-    const again = await route.POST(req("push", { method: "POST", body: JSON.stringify({ clientId: "next-client", txs: [update] }) }));
+    const update = tx("next-client", [{ type: "update", model: "issue", id: ids.i1, data: { title: "From a route handler" } }]);
+    const push = await route.POST(req("push", { method: "POST", body: JSON.stringify({ clientId: "next-client", transactions: [update] }) }));
+    expect((await push.json()).results).toEqual([{ clientTransactionId: update.clientTransactionId, status: "ok" }]);
+    const again = await route.POST(req("push", { method: "POST", body: JSON.stringify({ clientId: "next-client", transactions: [update] }) }));
     expect((await again.json()).results[0].status).toBe("duplicate");
-    const forbidden = tx("next-client", [{ op: "update", model: "issue", id: ids.i1, data: { hidden: true } }]);
-    const bobPush = await route.POST(req("push", { method: "POST", token: ids.bob, body: JSON.stringify({ clientId: "bob-client", txs: [forbidden] }) }));
+    const forbidden = tx("next-client", [{ type: "update", model: "issue", id: ids.i1, data: { hidden: true } }]);
+    const bobPush = await route.POST(req("push", { method: "POST", token: ids.bob, body: JSON.stringify({ clientId: "bob-client", transactions: [forbidden] }) }));
     expect((await bobPush.json()).results[0]).toMatchObject({ status: "rejected", rejection: { code: "Forbidden" } });
 
-    const pull = await route.POST(req("pull", { method: "POST", body: JSON.stringify({ protocol: 2, clientId: "next-client", since, knownGroups: lines[0].groups, pending: [update.clientTxId] }) }));
+    const pull = await route.POST(req("pull", { method: "POST", body: JSON.stringify({ protocol: 2, clientId: "next-client", since, knownGroups: lines[0].groups, pending: [update.clientTransactionId] }) }));
     const messages = (await pull.text()).trim().split("\n").map((l) => JSON.parse(l));
     expect(messages.map((m) => m.t)).toEqual(["meta", "actions", "end"]);
     expect(messages[1].actions.some((a: { type: string; row?: unknown[] }) => a.type === "upsert" && a.row?.[issuesSchema.meta.issue.fieldIndex.title!] === "From a route handler")).toBe(true);
-    expect(messages[2].confirmed).toEqual([update.clientTxId]);
+    expect(messages[2].confirmed).toEqual([update.clientTransactionId]);
     expect((await route.GET(req("nope"))).status).toBe(404);
   });
 
@@ -144,7 +144,7 @@ describePg("socket-free sync (HTTP pull/push, Next.js route handlers)", () => {
 
     const many = Array.from({ length: 2500 }, (_, i) => {
       const id = generateId();
-      return { op: "create" as const, model: "issue", id, data: { id, teamId: ids.team, title: `bulk ${i}`, hidden: false, assigneeId: null, updatedAt: i, archivedAt: null, archivedBy: null } };
+      return { type: "create" as const, model: "issue", id, data: { id, teamId: ids.team, title: `bulk ${i}`, hidden: false, assigneeId: null, updatedAt: i, archivedAt: null, archivedBy: null } };
     });
     await engine.systemWrite(many, { tenant });
     pulls.length = 0;
@@ -156,16 +156,16 @@ describePg("socket-free sync (HTTP pull/push, Next.js route handlers)", () => {
   it("concurrent serverless invocations sequence safely: contiguous ids, each transaction once", async () => {
     const { env, ids } = await serverless();
     const instances = Array.from({ length: 4 }, () => env.another(issuesPermissions));
-    const txs = Array.from({ length: 200 }, (_, i) => tx(`client-${i % 7}`, [{ op: "update", model: "issue", id: ids.i1, data: { title: `concurrent ${i}`, updatedAt: i } }]));
-    await Promise.all(txs.map((t, i) => instances[i % instances.length]!.push({ tenantId: tenant, viewerId: ids.alice, clientId: t.clientId, txs: [t] })));
+    const transactions = Array.from({ length: 200 }, (_, i) => tx(`client-${i % 7}`, [{ type: "update", model: "issue", id: ids.i1, data: { title: `concurrent ${i}`, updatedAt: i } }]));
+    await Promise.all(transactions.map((t, i) => instances[i % instances.length]!.push({ tenantId: tenant, viewerId: ids.alice, clientId: t.clientId, transactions: [t] })));
     await Promise.all(instances.map((e) => e.sequenceNow()));
     expect((await env.pool.query(`SELECT count(*)::int AS n FROM baredb_outbox`)).rows[0].n).toBe(0);
-    const log = await env.pool.query(`SELECT sync_id, client_id, client_tx_id FROM baredb_log ORDER BY sync_id`);
+    const log = await env.pool.query(`SELECT sync_id, client_id, client_transaction_id FROM baredb_log ORDER BY sync_id`);
     const syncIds = log.rows.map((r) => Number(r.sync_id));
     expect(syncIds).toEqual(Array.from({ length: syncIds.length }, (_, i) => syncIds[0]! + i));
-    const logged = log.rows.filter((r) => r.client_id).map((r) => r.client_tx_id);
+    const logged = log.rows.filter((r) => r.client_id).map((r) => r.client_transaction_id);
     expect(new Set(logged).size).toBe(logged.length);
-    expect(logged.sort()).toEqual(txs.map((t) => t.clientTxId).sort());
+    expect(logged.sort()).toEqual(transactions.map((t) => t.clientTransactionId).sort());
     // The final title is the last committed write, and a pull agrees with the table.
     const row = await env.pool.query(`SELECT title FROM m_issue WHERE id = $1`, [ids.i1]);
     const pulled = [];
@@ -181,7 +181,7 @@ describePg("socket-free sync (HTTP pull/push, Next.js route handlers)", () => {
     await env.engine.idle();
     const live = await connectClient(env.engine, { schema: issuesSchema, tenant: tenant, viewer: ids.bob });
     const lambda = env.another(issuesPermissions);
-    await lambda.push({ tenantId: tenant, viewerId: ids.alice, clientId: "lambda", txs: [tx("lambda", [{ op: "update", model: "issue", id: ids.i1, data: { title: "From a lambda" } }])] });
+    await lambda.push({ tenantId: tenant, viewerId: ids.alice, clientId: "lambda", transactions: [tx("lambda", [{ type: "update", model: "issue", id: ids.i1, data: { title: "From a lambda" } }])] });
     await until(() => live.db.issue.get(ids.i1)?.title === "From a lambda");
   });
 });

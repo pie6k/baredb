@@ -87,4 +87,4 @@ Render it inside `DatabaseProvider`. Outside React, `const stop = db.$onTransact
 
 ## Exactly once
 
-Unconfirmed transactions are kept and resent after reconnects, and across reloads when [storage](/docs/storage) is enabled. The server deduplicates them by `(clientId, clientTxId)`, so each applies exactly once.
+Unconfirmed transactions are kept and resent after reconnects, and across reloads when [storage](/docs/storage) is enabled. The server deduplicates them by `(clientId, clientTransactionId)`, so each applies exactly once.

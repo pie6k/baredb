@@ -34,14 +34,14 @@ struct StorageTests {
     let issue = db!.issues["i1"]!
     #expect(issue.title == "Server")
     try issue.update { $0.title = "Offline edit" }
-    let txId = db!.replica.outbox()[0].clientTxId
+    let transactionId = db!.replica.outbox()[0].clientTransactionId
     await db!.close()
     db = nil
 
     // 3. Back online: the outbox is restored (re-expanded against the stored rows) and pushed.
     let storage = try SQLiteStorage(path: path)
     let stored = try await storage.load()
-    #expect(stored?.snapshot.outbox.map(\.clientTxId) == [txId])
+    #expect(stored?.snapshot.outbox.map(\.clientTransactionId) == [transactionId])
     let online = try await BareDB.open(schema: .generated, storage: storage, sync: SyncOptions(transport: server, pollInterval: nil))
     #expect(online.issues["i1"]?.title == "Offline edit")
     await eventually { online.pendingCount == 0 && online.syncStatus == .online }

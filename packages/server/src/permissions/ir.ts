@@ -170,7 +170,7 @@ export interface ModelPermissions<S extends AnySchema, N extends ModelNames<S>> 
 }
 
 export interface ValidateInput {
-  readonly op: "create" | "update" | "delete" | "archive" | "unarchive";
+  readonly operation: "create" | "update" | "delete" | "archive" | "unarchive";
   readonly before: Record<string, unknown> | null;
   readonly after: Record<string, unknown> | null;
   /** The verified viewer's id (null for system writes). */

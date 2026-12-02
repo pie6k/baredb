@@ -13,50 +13,50 @@
     },
     "RowData": { "type": "object", "description": "Field name → value." },
     "Row": { "type": "array", "description": "Field values in schema field order (id first)." },
-    "WireRow": { "type": "array", "description": "[...fields, rev, groups]: a row with its revision and routing groups (null when unknown)." },
+    "WireRow": { "type": "array", "description": "[...fields, revision, groups]: a row with its revision and routing groups (null when unknown)." },
     "Groups": { "type": "array", "items": { "type": "string" } },
-    "Op": {
+    "Operation": {
       "oneOf": [
-        { "type": "object", "required": ["op", "model", "id", "data"], "properties": { "op": { "const": "create" }, "model": { "type": "string" }, "id": { "type": "string" }, "data": { "$ref": "#/$defs/RowData" } }, "additionalProperties": false },
-        { "type": "object", "required": ["op", "model", "id", "data"], "properties": { "op": { "const": "update" }, "model": { "type": "string" }, "id": { "type": "string" }, "data": { "$ref": "#/$defs/RowData" } }, "additionalProperties": false },
-        { "type": "object", "required": ["op", "model", "id"], "properties": { "op": { "const": "delete" }, "model": { "type": "string" }, "id": { "type": "string" } }, "additionalProperties": false },
+        { "type": "object", "required": ["type", "model", "id", "data"], "properties": { "type": { "const": "create" }, "model": { "type": "string" }, "id": { "type": "string" }, "data": { "$ref": "#/$defs/RowData" } }, "additionalProperties": false },
+        { "type": "object", "required": ["type", "model", "id", "data"], "properties": { "type": { "const": "update" }, "model": { "type": "string" }, "id": { "type": "string" }, "data": { "$ref": "#/$defs/RowData" } }, "additionalProperties": false },
+        { "type": "object", "required": ["type", "model", "id"], "properties": { "type": { "const": "delete" }, "model": { "type": "string" }, "id": { "type": "string" } }, "additionalProperties": false },
         {
           "type": "object",
-          "required": ["op", "model", "id", "archivedAt", "archivedBy"],
-          "properties": { "op": { "const": "archive" }, "model": { "type": "string" }, "id": { "type": "string" }, "archivedAt": { "type": "number" }, "archivedBy": { "type": ["string", "null"] } },
+          "required": ["type", "model", "id", "archivedAt", "archivedBy"],
+          "properties": { "type": { "const": "archive" }, "model": { "type": "string" }, "id": { "type": "string" }, "archivedAt": { "type": "number" }, "archivedBy": { "type": ["string", "null"] } },
           "additionalProperties": false
         },
-        { "type": "object", "required": ["op", "model", "id"], "properties": { "op": { "const": "unarchive" }, "model": { "type": "string" }, "id": { "type": "string" } }, "additionalProperties": false },
+        { "type": "object", "required": ["type", "model", "id"], "properties": { "type": { "const": "unarchive" }, "model": { "type": "string" }, "id": { "type": "string" } }, "additionalProperties": false },
         {
           "type": "object",
-          "required": ["op", "rows"],
+          "required": ["type", "rows"],
           "properties": {
-            "op": { "const": "restore" },
+            "type": { "const": "restore" },
             "rows": { "type": "array", "items": { "type": "object", "required": ["model", "data"], "properties": { "model": { "type": "string" }, "data": { "$ref": "#/$defs/RowData" } }, "additionalProperties": false } }
           },
           "additionalProperties": false
         },
-        { "type": "object", "required": ["op", "name", "args"], "properties": { "op": { "const": "call" }, "name": { "type": "string" }, "args": {} }, "additionalProperties": false }
+        { "type": "object", "required": ["type", "name", "args"], "properties": { "type": { "const": "call" }, "name": { "type": "string" }, "args": {} }, "additionalProperties": false }
       ]
     },
     "WireTransaction": {
       "type": "object",
-      "required": ["clientId", "clientTxId", "ops"],
-      "properties": { "clientId": { "type": "string" }, "clientTxId": { "type": "string" }, "ops": { "type": "array", "items": { "$ref": "#/$defs/Op" } } },
+      "required": ["clientId", "clientTransactionId", "operations"],
+      "properties": { "clientId": { "type": "string" }, "clientTransactionId": { "type": "string" }, "operations": { "type": "array", "items": { "$ref": "#/$defs/Operation" } } },
       "additionalProperties": false
     },
     "SyncAction": {
       "oneOf": [
         {
           "type": "object",
-          "required": ["type", "model", "id", "rev", "row"],
-          "properties": { "type": { "const": "upsert" }, "model": { "type": "string" }, "id": { "type": "string" }, "rev": { "type": "number" }, "row": { "$ref": "#/$defs/Row" }, "groups": { "$ref": "#/$defs/Groups" } },
+          "required": ["type", "model", "id", "revision", "row"],
+          "properties": { "type": { "const": "upsert" }, "model": { "type": "string" }, "id": { "type": "string" }, "revision": { "type": "number" }, "row": { "$ref": "#/$defs/Row" }, "groups": { "$ref": "#/$defs/Groups" } },
           "additionalProperties": false
         },
         {
           "type": "object",
-          "required": ["type", "model", "id", "rev"],
-          "properties": { "type": { "const": "delete" }, "model": { "type": "string" }, "id": { "type": "string" }, "rev": { "type": "number" }, "moved": { "type": "boolean" } },
+          "required": ["type", "model", "id", "revision"],
+          "properties": { "type": { "const": "delete" }, "model": { "type": "string" }, "id": { "type": "string" }, "revision": { "type": "number" }, "moved": { "type": "boolean" } },
           "additionalProperties": false
         },
         { "type": "object", "required": ["type", "model"], "properties": { "type": { "const": "invalidate" }, "model": { "type": "string" } }, "additionalProperties": false },
@@ -65,9 +65,9 @@
     },
     "TransactionRejection": {
       "type": "object",
-      "required": ["clientTxId", "code", "message"],
+      "required": ["clientTransactionId", "code", "message"],
       "properties": {
-        "clientTxId": { "type": "string" },
+        "clientTransactionId": { "type": "string" },
         "code": { "enum": ["Forbidden", "AccessLost", "Conflict", "Validation", "SchemaOutdated", "NotFound"] },
         "message": { "type": "string" }
       },
@@ -101,7 +101,7 @@
         {
           "type": "object",
           "required": ["since"],
-          "properties": { "since": { "type": "string" }, "txs": { "type": "array", "items": { "$ref": "#/$defs/WireTransaction" } }, "pending": { "type": "array", "items": { "type": "string" } } }
+          "properties": { "since": { "type": "string" }, "transactions": { "type": "array", "items": { "$ref": "#/$defs/WireTransaction" } }, "pending": { "type": "array", "items": { "type": "string" } } }
         }
       ]
     },
@@ -136,7 +136,7 @@
       "description": "WebSocket client → server.",
       "oneOf": [
         { "allOf": [{ "type": "object", "required": ["t"], "properties": { "t": { "const": "hello" } } }, { "$ref": "#/$defs/Hello" }] },
-        { "type": "object", "required": ["t", "txs"], "properties": { "t": { "const": "txs" }, "txs": { "type": "array", "items": { "$ref": "#/$defs/WireTransaction" } } }, "additionalProperties": false }
+        { "type": "object", "required": ["t", "transactions"], "properties": { "t": { "const": "transactions" }, "transactions": { "type": "array", "items": { "$ref": "#/$defs/WireTransaction" } } }, "additionalProperties": false }
       ]
     },
     "ServerMessage": {

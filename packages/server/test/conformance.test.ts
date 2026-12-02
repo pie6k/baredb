@@ -1,12 +1,12 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { issuesSchema } from "@baredb/fixtures";
-import { toRowObject, type Op, type Vector } from "@baredb/core";
+import { toRowObject, type Operation, type Vector } from "@baredb/core";
 import { createRules, definePermissions } from "@baredb/server";
 import { describePg, freshEngine } from "./pg";
 
 /**
- * The server applies ops with the same `expand` rules as the client core (`spec/replica.md` §4):
+ * The server applies operations with the same `expand` rules as the client core (`spec/replica.md` §4):
  * every local write in the conformance vectors, replayed as a system transaction on Postgres, must
  * leave exactly the rows the core shows (or fail with the corresponding rejection).
  */
@@ -34,23 +34,23 @@ describePg("server conformance with spec/vectors (expand rules)", () => {
           const before = vector.steps[i - 1]!.expect!;
           const after = step.expect!;
           if (step.do === "ingest" || step.do === "markCovered") continue;
-          const known = new Set(before.outbox.map((tx) => tx.clientTxId));
-          const added = after.outbox.filter((tx) => !known.has(tx.clientTxId));
-          const ops: Op[] = after.error ? (step.do === "commit" ? [...step.ops] : []) : added.flatMap((tx) => tx.ops);
-          if (ops.length === 0) continue;
+          const known = new Set(before.outbox.map((tx) => tx.clientTransactionId));
+          const added = after.outbox.filter((tx) => !known.has(tx.clientTransactionId));
+          const operations: Operation[] = after.error ? (step.do === "commit" ? [...step.operations] : []) : added.flatMap((tx) => tx.operations);
+          if (operations.length === 0) continue;
           cases++;
           const tenant = `${vector.name}-${i}`;
-          const seed: Op[] = [];
+          const seed: Operation[] = [];
           for (const model of ORDER) {
             for (const row of before.visible[model] ?? []) {
               const data = toRowObject(issuesSchema.meta[model], row);
-              seed.push({ op: "create", model, id: data.id as string, data });
+              seed.push({ type: "create", model, id: data.id as string, data });
             }
           }
           if (seed.length) await env.engine.systemWrite(seed, { tenant });
           let error: string | null = null;
           try {
-            await env.engine.systemWrite(ops, { tenant });
+            await env.engine.systemWrite(operations, { tenant });
           } catch (e) {
             error = (e as Error).message.split(":")[0]!;
           }

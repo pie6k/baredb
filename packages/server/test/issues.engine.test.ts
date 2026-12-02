@@ -10,15 +10,15 @@ const ids = { alice: generateId(), bob: generateId(), teamT: generateId(), teamU
 
 async function seed(engine: SyncEngine) {
   await engine.systemWrite([
-    { op: "create", model: "user", id: ids.alice, data: { id: ids.alice, name: "Alice" } },
-    { op: "create", model: "user", id: ids.bob, data: { id: ids.bob, name: "Bob" } },
-    { op: "create", model: "team", id: ids.teamT, data: { id: ids.teamT, name: "T" } },
-    { op: "create", model: "team", id: ids.teamU, data: { id: ids.teamU, name: "U" } },
-    { op: "create", model: "teamMember", id: ids.mAlice, data: { id: ids.mAlice, userId: ids.alice, teamId: ids.teamT, role: "admin" } },
-    { op: "create", model: "teamMember", id: ids.mBob, data: { id: ids.mBob, userId: ids.bob, teamId: ids.teamT, role: "member" } },
-    { op: "create", model: "teamMember", id: generateId(), data: { userId: ids.alice, teamId: ids.teamU, role: "admin", id: generateId() } },
-    { op: "create", model: "issue", id: ids.i1, data: { id: ids.i1, teamId: ids.teamT, title: "Visible", hidden: false, assigneeId: null, updatedAt: 1, archivedAt: null, archivedBy: null } },
-    { op: "create", model: "issue", id: ids.i2, data: { id: ids.i2, teamId: ids.teamT, title: "Hidden", hidden: true, assigneeId: null, updatedAt: 2, archivedAt: null, archivedBy: null } },
+    { type: "create", model: "user", id: ids.alice, data: { id: ids.alice, name: "Alice" } },
+    { type: "create", model: "user", id: ids.bob, data: { id: ids.bob, name: "Bob" } },
+    { type: "create", model: "team", id: ids.teamT, data: { id: ids.teamT, name: "T" } },
+    { type: "create", model: "team", id: ids.teamU, data: { id: ids.teamU, name: "U" } },
+    { type: "create", model: "teamMember", id: ids.mAlice, data: { id: ids.mAlice, userId: ids.alice, teamId: ids.teamT, role: "admin" } },
+    { type: "create", model: "teamMember", id: ids.mBob, data: { id: ids.mBob, userId: ids.bob, teamId: ids.teamT, role: "member" } },
+    { type: "create", model: "teamMember", id: generateId(), data: { userId: ids.alice, teamId: ids.teamU, role: "admin", id: generateId() } },
+    { type: "create", model: "issue", id: ids.i1, data: { id: ids.i1, teamId: ids.teamT, title: "Visible", hidden: false, assigneeId: null, updatedAt: 1, archivedAt: null, archivedBy: null } },
+    { type: "create", model: "issue", id: ids.i2, data: { id: ids.i2, teamId: ids.teamT, title: "Hidden", hidden: true, assigneeId: null, updatedAt: 2, archivedAt: null, archivedBy: null } },
   ], { tenant });
 }
 

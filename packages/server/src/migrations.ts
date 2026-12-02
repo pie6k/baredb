@@ -72,7 +72,7 @@ export async function migrationProblem(engine: SyncEngine): Promise<string | nul
 
 async function emit(client: PoolClient, engine: SyncEngine, tenantId: string, actions: LogAction[]) {
   if (actions.length === 0) return;
-  await client.query(`INSERT INTO baredb_outbox (tenant_id, client_id, client_tx_id, actions) VALUES ($1, NULL, NULL, $2)`, [tenantId, JSON.stringify(actions)]);
+  await client.query(`INSERT INTO baredb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, NULL, NULL, $2)`, [tenantId, JSON.stringify(actions)]);
 }
 
 /**
@@ -179,17 +179,17 @@ export async function reroute(engine: SyncEngine, model: string, batchSize = 500
           const groups = engine.plan.routes[model] ? await router.rowGroups(model, record.row) : [];
           const old = record.groups;
           // Rows without metadata (adopted from existing tables) always get it written.
-          if (record.rev > 0 && groups.length === old.length && groups.every((g, i) => g === old[i])) continue;
+          if (record.revision > 0 && groups.length === old.length && groups.every((g, i) => g === old[i])) continue;
           changes.push({ record, groups });
         }
-        const revs = await access.nextRevs(changes.length);
-        await engine.tables.setMetaMany(client, tenantId, model, changes.map(({ record, groups }, i) => ({ id: record.id, row: record.row, rev: revs[i]!, groups })));
+        const revisions = await access.nextRevisions(changes.length);
+        await engine.tables.setMetaMany(client, tenantId, model, changes.map(({ record, groups }, i) => ({ id: record.id, row: record.row, revision: revisions[i]!, groups })));
         const actions: LogAction[] = changes.map(({ record, groups }, i) => ({
           kind: "row",
           model,
           id: record.id,
-          rev: revs[i]!,
-          op: "upsert",
+          revision: revisions[i]!,
+          type: "upsert",
           data: record.row,
           groups,
           oldGroups: record.groups,

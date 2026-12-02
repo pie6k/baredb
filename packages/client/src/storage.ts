@@ -3,7 +3,7 @@ import type { AnySchema } from "@baredb/schema";
 
 /** What a client restores at startup. */
 export interface StoredState {
-  /** Wire rows (`[...fields, rev, groups]`) per model whose stored shape is still current. */
+  /** Wire rows (`[...fields, revision, groups]`) per model whose stored shape is still current. */
   readonly rows: Readonly<Record<string, readonly WireRow[]>>;
   readonly groups: readonly string[];
   readonly syncId: string | null;
@@ -27,8 +27,8 @@ export interface ClientStorage {
   /** Replaces everything stored with a full snapshot (a tab taking over as leader). */
   writeAll(rows: readonly PersistRow[], meta: { readonly syncId: string | null; readonly groups: readonly string[] }): Promise<void>;
   outbox(): Promise<WireTransaction[]>;
-  outboxPut(txs: readonly WireTransaction[]): Promise<void>;
-  outboxDelete(txIds: readonly string[]): Promise<void>;
+  outboxPut(transactions: readonly WireTransaction[]): Promise<void>;
+  outboxDelete(transactionIds: readonly string[]): Promise<void>;
   /** Records which viewer the stored data belongs to. */
   setViewer(viewer: SessionViewer): Promise<void>;
   /** Deletes every stored row, the outbox and the sync position (sign-out, or another viewer signed in). */

@@ -59,10 +59,10 @@ export default { fetch: (request: Request) => handler(request) };
 |---|---|
 | `GET /bootstrap[?models=a,b]` | NDJSON: `meta`, then rows per model in priority order, then `end` |
 | `POST /pull` | NDJSON: `meta`, `actions`, `end` with `syncId`, `confirmed`, `rejected`; or `reset` if the client is ahead |
-| `POST /push` | `{ results: [{ clientTxId, ok, duplicate?, rejection? }] }` |
+| `POST /push` | `{ results: [{ clientTransactionId, ok, duplicate?, rejection? }] }` |
 | `GET /partial?model=&field=&key=` | JSON array of upserts for a partial model |
 
-The pull body is `{ protocol: 2, clientId, since, knownGroups, txs? }`. Message shapes are in [the protocol](/docs/reference/protocol).
+The pull body is `{ protocol: 2, clientId, since, knownGroups, transactions? }`. Message shapes are in [the protocol](/docs/reference/protocol).
 
 ## The client in socket-free mode
 

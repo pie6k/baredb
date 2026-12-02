@@ -30,12 +30,12 @@ describePg("IndexedDB persistence and multi-tab", () => {
     cleanups.push(env.close);
     const tenant = "offline";
     await env.engine.systemWrite([
-      { op: "create", model: "user", id: ids.alice, data: { id: ids.alice, name: "Alice" } },
-      { op: "create", model: "user", id: ids.bob, data: { id: ids.bob, name: "Bob" } },
-      { op: "create", model: "team", id: ids.team, data: { id: ids.team, name: "T" } },
-      { op: "create", model: "teamMember", id: generateId(), data: { id: generateId(), userId: ids.alice, teamId: ids.team, role: "admin" } },
-      { op: "create", model: "teamMember", id: generateId(), data: { id: generateId(), userId: ids.bob, teamId: ids.team, role: "member" } },
-      { op: "create", model: "issue", id: ids.i1, data: { id: ids.i1, teamId: ids.team, title: "First", hidden: false, assigneeId: null, updatedAt: 1, archivedAt: null, archivedBy: null } },
+      { type: "create", model: "user", id: ids.alice, data: { id: ids.alice, name: "Alice" } },
+      { type: "create", model: "user", id: ids.bob, data: { id: ids.bob, name: "Bob" } },
+      { type: "create", model: "team", id: ids.team, data: { id: ids.team, name: "T" } },
+      { type: "create", model: "teamMember", id: generateId(), data: { id: generateId(), userId: ids.alice, teamId: ids.team, role: "admin" } },
+      { type: "create", model: "teamMember", id: generateId(), data: { id: generateId(), userId: ids.bob, teamId: ids.team, role: "member" } },
+      { type: "create", model: "issue", id: ids.i1, data: { id: ids.i1, teamId: ids.team, title: "First", hidden: false, assigneeId: null, updatedAt: 1, archivedAt: null, archivedBy: null } },
     ], { tenant });
     await env.engine.idle();
     const sync = createSyncServer(env.engine, { viewer: (request) => ({ viewer: requestToken(request), tenant }) });

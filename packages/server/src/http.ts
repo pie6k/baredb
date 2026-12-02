@@ -148,16 +148,16 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
           clientIds: message.clientIds,
           send: (packet) => send({ t: "packet", packet }),
         });
-        for (const queued of pending.splice(0)) if (queued.t === "txs") void connection.mutate(queued.txs);
+        for (const queued of pending.splice(0)) if (queued.t === "transactions") void connection.mutate(queued.transactions);
         return;
       }
-      if (message.t === "txs") {
+      if (message.t === "transactions") {
         if (ctx.viewerId === null) {
           send({ t: "error", code: "Forbidden", message: "anonymous sessions are read-only" });
           return;
         }
         if (!connection) pending.push(message);
-        else void connection.mutate(message.txs);
+        else void connection.mutate(message.transactions);
       }
     });
     ws.on("close", () => {

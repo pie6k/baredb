@@ -1,5 +1,5 @@
-export type { Op, RowData, SyncAction, SyncPacket, TransactionRejection, WireTransaction } from "@baredb/core";
+export type { Operation, RowData, SyncAction, SyncPacket, TransactionRejection, WireTransaction } from "@baredb/core";
 
 export interface Transport {
-  send(txs: readonly import("@baredb/core").WireTransaction[]): void;
+  send(transactions: readonly import("@baredb/core").WireTransaction[]): void;
 }
