@@ -46,6 +46,11 @@ export interface PrismaModelOptions<Fields extends string = string, Relations ex
   readonly restricted?: readonly Fields[];
   /** Options of the relation fields that hold a foreign key (`TeamMember.team`), by relation field name. */
   readonly relations?: { readonly [R in Relations]?: PrismaRelationOptions };
+  /**
+   * Enables `archive()` / `unarchive()`: archived rows are hidden on devices and kept in the database until
+   * `retention.archived` deletes them. Needs nullable `archivedAt DateTime?` and `archivedBy String?` columns.
+   */
+  readonly archivable?: boolean;
 }
 
 type ModelOptionsFor<D extends PrismaDatamodel, N> = PrismaModelOptions<ScalarFieldName<D, N>, ForeignKeyRelations<ModelNamed<D, N>>["name"]>;
@@ -70,7 +75,7 @@ export interface FromPrismaOptions<D extends PrismaDatamodel> {
   /** The model whose rows are the signed-in users (`db.$viewer`, `$.viewer`). Default: `User`, when there is one. */
   readonly viewer?: PrismaModelName<D>;
   /**
-   * Per-model options, keyed by Prisma model name: load mode, id prefix, restricted fields and relation options.
+   * Per-model options, keyed by Prisma model name: load mode, id prefix, restricted fields, archiving and relation options.
    * A model not listed syncs lazily, with no extra options.
    */
   readonly models?: { readonly [N in PrismaModelName<D>]?: ModelOptionsFor<D, N> } & { readonly [name: string]: PrismaModelOptions };
@@ -149,6 +154,24 @@ type ForeignKeyRelationCheck<D extends PrismaDatamodel, N extends string, R exte
         : `${N}.${R} is required, so it can't use onDelete "setNull"`
       : Options;
 
+type ArchiveColumn<M extends PrismaModel, Name extends string, Type extends string> = Extract<
+  M["fields"][number],
+  { readonly name: Name; readonly kind: "scalar"; readonly type: Type; readonly isRequired: false; readonly isList: false }
+>;
+/** The archive columns model M lacks, as schema.prisma would declare them. */
+type MissingArchiveColumns<M extends PrismaModel> =
+  | ([ArchiveColumn<M, "archivedAt", "DateTime">] extends [never] ? "archivedAt DateTime?" : never)
+  | ([ArchiveColumn<M, "archivedBy", "String">] extends [never] ? "archivedBy String?" : never);
+
+/** An object, not a message string: `true & "…"` would be `never`, and the error would name nothing. */
+type ArchivableCheck<D extends PrismaDatamodel, N extends string, Option> = Option extends true
+  ? [MissingArchiveColumns<ModelNamed<D, N>>] extends [infer Missing extends string]
+    ? [Missing] extends [never]
+      ? Option
+      : { readonly [Column in Missing as `archivable needs ${Column} in schema.prisma`]: true }
+    : Option
+  : Option;
+
 type ModelOptionsCheck<D extends PrismaDatamodel, O, N extends string, Options> = {
   readonly [K in keyof Options]: K extends "id"
     ? PrefixableId<ModelNamed<D, N>> extends true
@@ -156,9 +179,11 @@ type ModelOptionsCheck<D extends PrismaDatamodel, O, N extends string, Options> 
       : `${N}'s id can't take a prefix: it needs a single String id column without @db.Uuid`
     : K extends "relations"
       ? { readonly [R in keyof Options[K]]: RelationCheck<D, O, N, R & string, Options[K][R]> }
-      : K extends "load" | "restricted"
-        ? Options[K]
-        : `unknown option "${K & string}" (models take load, id, restricted and relations)`;
+      : K extends "archivable"
+        ? ArchivableCheck<D, N, Options[K]>
+        : K extends "load" | "restricted"
+          ? Options[K]
+          : `unknown option "${K & string}" (models take load, id, restricted, archivable and relations)`;
 };
 
 type ModelsCheck<D extends PrismaDatamodel, O, Models> = {
@@ -255,7 +280,11 @@ type PrismaDefault = { readonly kind: "now" } | { readonly kind: "uuid" } | { re
 
 const GENERATED_DEFAULTS: readonly string[] = ["autoincrement", "sequence", "dbgenerated"] satisfies readonly GeneratedDefault[];
 const TOP_LEVEL_OPTIONS = new Set(["exclude", "include", "serverOnly", "omit", "notSecret", "viewer", "models"]);
-const MODEL_OPTIONS = new Set(["load", "id", "restricted", "relations"]);
+const MODEL_OPTIONS = new Set(["load", "id", "restricted", "relations", "archivable"]);
+const ARCHIVE_COLUMNS = [
+  ["archivedAt", "DateTime"],
+  ["archivedBy", "String"],
+] as const;
 const RELATION_OPTIONS = new Set(["owned", "eager", "onDelete"]);
 
 /** The name of a `@default(fn())`, or null for literal defaults. */
@@ -360,7 +389,7 @@ type Listing = Readonly<Record<string, readonly string[] | undefined>>;
  * The clientdb schema of a Prisma datamodel: models (camelCase keys, like Prisma Client), fields with their
  * nullability, defaults, `@unique` and database-generated values, ids (composite keys become a virtual `id`), and
  * relations from foreign keys with their back-relations as inverses and Prisma's referential actions as `onDelete`.
- * `models` adds what schema.prisma can't say: load modes, id prefixes, restricted fields and relation options.
+ * `models` adds what schema.prisma can't say: load modes, id prefixes, restricted fields, archiving and relation options.
  */
 export function fromPrisma<const D extends PrismaDatamodel, const O extends FromPrismaOptions<D> = {}>(
   datamodel: D,
@@ -389,7 +418,9 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
   for (const name of Object.keys(modelOptions)) {
     if (!known(name)) throw new Error(`models: "${name}" is not a Prisma model`);
     if (excluded.has(name)) throw new Error(`models: ${name} is excluded, so it takes no options`);
-    for (const key of Object.keys(modelOptions[name] ?? {})) if (!MODEL_OPTIONS.has(key)) throw new Error(`models.${name}: unknown option "${key}" (models take load, id, restricted and relations)`);
+    for (const key of Object.keys(modelOptions[name] ?? {})) {
+      if (!MODEL_OPTIONS.has(key)) throw new Error(`models.${name}: unknown option "${key}" (models take load, id, restricted, archivable and relations)`);
+    }
   }
   const kept = datamodel.models.filter((candidate) => !isEngineModel(candidate) && !excluded.has(candidate.name));
 
@@ -401,11 +432,15 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
     const idFrom = idFromOf(prismaModel);
     for (const key of idFrom ?? []) if (omitted.has(key)) throw new Error(`omit: ${prismaModel.name}.${key} is part of the primary key`);
     const restricted = restrictedFields(prismaModel, settings.restricted ?? [], omitted, idFrom);
+    const archivable = settings.archivable === true;
+    if (archivable) checkArchiveColumns(prismaModel, omitted, restricted);
     const relationsByKey = relationsOf(prismaModel, kept, settings.relations ?? {});
     const declared: Record<string, AnyField | BelongsTo<string, string, string, boolean, boolean, OnDelete | undefined>> = {};
     if (settings.id) declared.id = prefixedId(prismaModel, idFrom, settings.id.prefix);
     for (const field of prismaModel.fields) {
       if ((field.kind !== "scalar" && field.kind !== "enum") || field.name === "id" || omitted.has(field.name)) continue;
+      // model() adds the archive fields of an archivable model itself.
+      if (archivable && (field.name === "archivedAt" || field.name === "archivedBy")) continue;
       const relation = relationsByKey.get(field.name);
       if (!relation) {
         const scalar = scalarField(datamodel, prismaModel, field);
@@ -425,6 +460,7 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
     models[modelKey(prismaModel.name)] = model(declared as never, {
       ...(settings.load !== undefined ? { load: settings.load } : {}),
       ...(serverOnly.has(prismaModel.name) ? { serverOnly: true } : {}),
+      ...(archivable ? { archivable: true } : {}),
       ...(idFrom ? { idFrom } : {}),
     } as never);
   }
@@ -449,6 +485,22 @@ function restrictedFields(prismaModel: PrismaModel, listed: readonly string[], o
     if (omitted.has(name)) throw new Error(`${option}: ${prismaModel.name}.${name} is also omitted; pick one (omit keeps it on the server, restricted sends it to some viewers)`);
   }
   return new Set(listed);
+}
+
+/** An archivable model stores `archive()` in nullable `archivedAt DateTime?` and `archivedBy String?` columns, synced to every reader. */
+function checkArchiveColumns(prismaModel: PrismaModel, omitted: ReadonlySet<string>, restricted: ReadonlySet<string>) {
+  const option = `models.${prismaModel.name}.archivable`;
+  const missing = ARCHIVE_COLUMNS.filter(([name, type]) => {
+    const field = prismaModel.fields.find((candidate) => candidate.name === name);
+    return !field || field.kind !== "scalar" || field.type !== type || field.isRequired || field.isList;
+  }).map(([name, type]) => `${name} ${type}?`);
+  if (missing.length) {
+    throw new Error(`${option}: ${prismaModel.name} can't be archivable without the column${missing.length > 1 ? "s" : ""} ${missing.join(" and ")}: add ${missing.length > 1 ? "them" : "it"} to schema.prisma`);
+  }
+  for (const [name] of ARCHIVE_COLUMNS) {
+    if (omitted.has(name)) throw new Error(`${option}: ${prismaModel.name}.${name} is omitted, but every reader needs it to hide archived rows`);
+    if (restricted.has(name)) throw new Error(`${option}: ${prismaModel.name}.${name} is restricted, but every reader needs it to hide archived rows`);
+  }
 }
 
 /** `id: t.uuid({ prefix }).id()`, for a single String `id` column that can hold `<prefix>_<UUIDv7>`. */

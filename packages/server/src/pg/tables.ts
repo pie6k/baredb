@@ -643,9 +643,17 @@ export class ExternalTables implements Tables {
     return Number(result.rows[0].n);
   }
 
-  /** Archivable models live in engine-owned tables (`fromPrisma` maps none), so there is nothing to purge here. */
-  async archivedBefore() {
-    return [];
+  async archivedBefore(q: Queryable, model: string, before: number, after: { tenantId: string; id: string } | null, limit: number) {
+    const mapped = this.model(model);
+    const keyColumns = mapped.key.map((k) => this.col(model, k)).join(", ");
+    const params: unknown[] = [this.param(model, "archivedAt", before), limit];
+    let where = `${this.col(model, "archivedAt")} < $1${this.cast(model, "archivedAt")}`;
+    if (after) {
+      const parts = mapped.key.length === 1 ? [after.id] : after.id.split("|");
+      where += ` AND (${keyColumns}) > (${mapped.key.map((k, i) => `$${params.push(parts[i])}${this.cast(model, k)}`).join(", ")})`;
+    }
+    const result = await q.query(`SELECT ${this.idExpr(model)} AS id FROM ${quote(mapped.table)} t WHERE ${where} ORDER BY ${keyColumns} LIMIT $2`, params);
+    return result.rows.map((r) => ({ tenantId: this.tenantId, id: String(r.id) }));
   }
 
   async ids(q: Queryable, _tenantId: string, model: string) {

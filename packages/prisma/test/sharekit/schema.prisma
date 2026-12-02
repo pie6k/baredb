@@ -122,6 +122,9 @@ model Team {
   storageUsedBytes BigInt    @default(0)
   /// Kill switch: a disabled team's upload pages and links stop accepting files.
   disabledAt       DateTime? @db.Timestamptz(3)
+  /// Archived teams are hidden on devices and kept until retention deletes them.
+  archivedAt       DateTime? @db.Timestamptz(3)
+  archivedBy       String?
   createdAt        DateTime  @default(now()) @db.Timestamptz(3)
   updatedAt        DateTime  @updatedAt @db.Timestamptz(3)
 
