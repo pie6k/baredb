@@ -45,7 +45,7 @@ console.log(compileAccess(permissions).explain());
 Every group kind has an id, and every row and viewer is tagged with keys built from it, such as `team.member|<teamId>`.
 
 - **Without a name**, the compiler derives the id from the condition's shape, for example `team.members{role∈["admin"]}`. Identical conditions get the same id, so they are shared, wherever you wrote them.
-- **With a name**, `rules.fn("team", (team) => { … }, { name: "team.admin" })` uses `team.admin` as the id. It is readable in `explain()`, in errors and in the client's `db.$groups`, and it doesn't show rule details such as role names to the client.
+- **With a name**, `defineRule(schema, "team", (team, $) => { … }, { name: "team.admin" })` uses `team.admin` as the id. It is readable in `explain()`, in errors and in the client's `db.$groups`, and it doesn't show rule details such as role names to the client.
 - **Ids are stored**: in `clientdb_row`, in viewer memberships, in the snapshot cache and in each client's IndexedDB. Renaming a name, or changing the shape of an unnamed condition, counts as a new group kind on the next `engine.migrate()`, which recomputes every viewer's groups and re-routes the affected models. That runs online, but it isn't free. A fixed name protects you from this when you only refactor how a rule is written.
 
 Names are optional. Set one for conditions that many models share, like team membership and admin roles.
@@ -60,7 +60,7 @@ Names are optional. Set one for conditions that many models share, like team mem
 ## Deny groups
 
 ```ts
-read: (document) => {
+read: (document, $) => {
   const blocked = document.blocks.some((block) => {
     return block.userId.is($.viewer.id);
   });
@@ -72,14 +72,16 @@ This compiles to a per-user deny tag: the row is withheld from blocked users eve
 
 ## Explicit groups
 
-For logic outside the routable language, declare a group with your own membership function:
+For logic outside the routable language, declare a group with your own membership function, in the `groups` option of `definePermissions`:
 
-```ts title="sync/permissions/base.ts"
-import { createRules } from "@clientdb/server";
+```ts title="sync/permissions/index.ts"
+import { definePermissions } from "@clientdb/server";
 import { schema } from "../schema";
+import { docRules } from "./doc";
+import { projectRules } from "./project";
+import { userRules } from "./user";
 
-export const { $, rules } = createRules(schema, {
-  viewer: "user",
+export const permissions = definePermissions(schema, [userRules, docRules, projectRules], {
   groups: {
     auditors: {
       members: async (viewer, db) => {
@@ -93,25 +95,37 @@ export const { $, rules } = createRules(schema, {
         },
       },
     },
+    projectGuests: {
+      members: async (viewer, db) => {
+        const guests = await db.find("projectGuest", "userId", viewer);
+        return guests.map((guest) => {
+          return guest.projectId as string;
+        });
+      },
+    },
   },
 });
 ```
 
-```ts title="sync/permissions/doc.ts"
-import { $, rules } from "./base";
+Rules refer to a group by name, with `$.group`. `definePermissions` fails on a name it doesn't define:
 
-export const docRules = rules("doc", {
-  read: (doc) => {
+```ts title="sync/permissions/doc.ts"
+import { defineModelRules } from "@clientdb/server";
+import { schema } from "../schema";
+
+export const docRules = defineModelRules(schema, "doc", {
+  read: (doc, $) => {
     return $.and(doc.audited, $.group("auditors"));
   },
 });
 ```
 
 ```ts title="sync/permissions/project.ts"
-import { $, rules } from "./base";
+import { defineModelRules } from "@clientdb/server";
+import { schema } from "../schema";
 
-export const projectRules = rules("project", {
-  read: (project) => {
+export const projectRules = defineModelRules(schema, "project", {
+  read: (project, $) => {
     return $.group("projectGuests", project.id); // anchored at a field of the row
   },
 });

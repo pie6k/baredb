@@ -64,73 +64,32 @@ Everything is typed against your Prisma models: a misspelled model or field is a
 
 ## 3. Permissions, server only
 
-Start with a base file. `createRules` gives you `$`, the permission helpers (such as `$.viewer.id`, the signed-in user), and `rules`, typed against your schema. Conditions you use in several models go here as rule functions:
+Permissions live in one file per model. Each rule receives the row and `$`, the permission helpers: `$.viewer.id` is the signed-in user, and `$.anyOf`, `$.and` and the others combine conditions. Everything is typed against your schema.
 
-```ts title="src/sync/permissions/base.ts"
-import { createRules } from "@clientdb/server";
+Start with the project. Conditions you use in several models, such as "the viewer is a member of this project", are defined once with `defineRule` and imported where they're needed:
+
+```ts title="src/sync/permissions/project.ts"
+import { defineModelRules, defineRule } from "@clientdb/server";
 import { schema } from "../schema";
 
-export const { $, rules } = createRules(schema);
-
-export const isMember = rules.fn("project", (project) => {
+export const isMember = defineRule(schema, "project", (project, $) => {
   return project.members.some((member) => {
     return member.userId.is($.viewer.id);
   });
 });
 
-export const isAdmin = rules.fn(
+export const isAdmin = defineRule(
+  schema,
   "project",
-  (project) => {
+  (project, $) => {
     return project.members.some((member) => {
       return $.and(member.userId.is($.viewer.id), member.role.is("admin"));
     });
   },
   { name: "project.admin" }, // optional: a stable, readable id for a widely shared condition
 );
-```
 
-Then one file per model:
-
-```ts title="src/sync/permissions/todo.ts"
-import { $, rules, isAdmin, isMember } from "./base";
-
-export const todoRules = rules("todo", {
-  read: (todo) => {
-    return $.anyOf({
-      shared: [todo.isPrivate.is(false), isMember(todo.project)],
-      author: todo.authorId.is($.viewer.id),
-      admin: isAdmin(todo.project),
-    });
-  },
-  create: {
-    when: (todo) => {
-      return isMember(todo.project);
-    },
-    enforce: { authorId: $.viewer.id },
-  },
-  update: {
-    when: (todo) => {
-      return isMember(todo.project);
-    },
-    fields: ["title", "done"],
-  },
-  delete: {
-    when: (todo) => {
-      return $.anyOf({
-        author: todo.authorId.is($.viewer.id),
-        admin: isAdmin(todo.project),
-      });
-    },
-  },
-});
-```
-
-`$.anyOf` passes when any one of its branches does. Each key is a short label for a branch, and an array means every condition in it must hold. The labels show up in errors, for example `Forbidden: todo.delete (author: no, admin: no)`. `enforce` lists fields that must equal a value. Here every todo this user creates must have their own id as `authorId`, so nobody can create a todo in someone else's name. The browser sends `authorId: db.$viewerId` itself; a write with any other value is rejected with `Forbidden: todo.authorId must equal the viewer's id`. Rules only check, they never change data.
-
-```ts title="src/sync/permissions/project.ts"
-import { rules, isAdmin, isMember } from "./base";
-
-export const projectRules = rules("project", {
+export const projectRules = defineModelRules(schema, "project", {
   read: (project) => {
     return isMember(project);
   },
@@ -143,10 +102,52 @@ export const projectRules = rules("project", {
 });
 ```
 
-```ts title="src/sync/permissions/member.ts"
-import { $, rules, isAdmin, isMember } from "./base";
+Then the todos:
 
-export const memberRules = rules("member", {
+```ts title="src/sync/permissions/todo.ts"
+import { defineModelRules } from "@clientdb/server";
+import { schema } from "../schema";
+import { isAdmin, isMember } from "./project";
+
+export const todoRules = defineModelRules(schema, "todo", {
+  read: (todo, $) => {
+    return $.anyOf({
+      shared: [todo.isPrivate.is(false), isMember(todo.project)],
+      author: todo.authorId.is($.viewer.id),
+      admin: isAdmin(todo.project),
+    });
+  },
+  create: {
+    when: (todo) => {
+      return isMember(todo.project);
+    },
+    enforce: ($) => ({ authorId: $.viewer.id }),
+  },
+  update: {
+    when: (todo) => {
+      return isMember(todo.project);
+    },
+    fields: ["title", "done"],
+  },
+  delete: {
+    when: (todo, $) => {
+      return $.anyOf({
+        author: todo.authorId.is($.viewer.id),
+        admin: isAdmin(todo.project),
+      });
+    },
+  },
+});
+```
+
+`$.anyOf` passes when any one of its branches does. Each key is a short label for a branch, and an array means every condition in it must hold. The labels show up in errors, for example `Forbidden: todo.delete (author: no, admin: no)`. `enforce` lists fields that must equal a value. Here every todo this user creates must have their own id as `authorId`, so nobody can create a todo in someone else's name. The browser sends `authorId: db.$viewerId` itself; a write with any other value is rejected with `Forbidden: todo.authorId must equal the viewer's id`. Rules only check, they never change data.
+
+```ts title="src/sync/permissions/member.ts"
+import { defineModelRules } from "@clientdb/server";
+import { schema } from "../schema";
+import { isAdmin, isMember } from "./project";
+
+export const memberRules = defineModelRules(schema, "member", {
   read: (member) => {
     return isMember(member.project);
   },
@@ -157,7 +158,7 @@ export const memberRules = rules("member", {
     fields: ["role"], // promotion and demotion sync automatically
   },
   delete: {
-    when: (member) => {
+    when: (member, $) => {
       return $.anyOf({
         admin: isAdmin(member.project),
         leaving: member.userId.is($.viewer.id),
@@ -168,10 +169,12 @@ export const memberRules = rules("member", {
 ```
 
 ```ts title="src/sync/permissions/user.ts"
-import { $, rules, isMember } from "./base";
+import { defineModelRules } from "@clientdb/server";
+import { schema } from "../schema";
+import { isMember } from "./project";
 
-export const userRules = rules("user", {
-  read: (user) => {
+export const userRules = defineModelRules(schema, "user", {
+  read: (user, $) => {
     return $.anyOf({
       self: user.id.is($.viewer.id),
       teammate: user.memberships.some((membership) => {
@@ -182,20 +185,17 @@ export const userRules = rules("user", {
 });
 ```
 
-Finally, merge the files. `models.ts` re-exports each model file, and `definePermissions` takes every rule set it finds there:
-
-```ts title="src/sync/permissions/models.ts"
-export * from "./member";
-export * from "./project";
-export * from "./todo";
-export * from "./user";
-```
+Finally, combine the files with `definePermissions`:
 
 ```ts title="src/sync/permissions/index.ts"
 import { definePermissions } from "@clientdb/server";
-import * as modelRules from "./models";
+import { schema } from "../schema";
+import { memberRules } from "./member";
+import { projectRules } from "./project";
+import { todoRules } from "./todo";
+import { userRules } from "./user";
 
-export const permissions = definePermissions(modelRules);
+export const permissions = definePermissions(schema, [userRules, projectRules, memberRules, todoRules]);
 ```
 
 In development a model without rules is an error that names it; list models that should never reach devices in `fromPrisma`'s `serverOnly` (or `exclude`). A missing write rule refuses that operation, and defining the same model in two files is an error. See [Permissions](/docs/server/permissions).

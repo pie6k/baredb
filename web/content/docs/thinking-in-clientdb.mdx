@@ -110,10 +110,12 @@ With Prisma, [`fromPrisma`](/docs/schema/prisma) builds the same schema from you
 The browser can run any code it likes, so it is never trusted. The rules live on the server, next to the schema, and they come in two kinds:
 
 ```ts title="src/sync/permissions/todo.ts"
-import { $, rules, isAdmin, isMember } from "./base";
+import { defineModelRules } from "@clientdb/server";
+import { schema } from "../schema";
+import { isAdmin, isMember } from "./project";
 
-export const todoRules = rules("todo", {
-  read: (todo) => {
+export const todoRules = defineModelRules(schema, "todo", {
+  read: (todo, $) => {
     return $.anyOf({
       shared: [todo.isPrivate.is(false), isMember(todo.project)],
       author: todo.authorId.is($.viewer.id),
@@ -124,7 +126,7 @@ export const todoRules = rules("todo", {
     when: (todo) => {
       return isMember(todo.project);
     },
-    enforce: { authorId: $.viewer.id },
+    enforce: ($) => ({ authorId: $.viewer.id }),
   },
 });
 ```

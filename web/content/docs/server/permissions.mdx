@@ -12,17 +12,18 @@ It answers two questions for each model:
 
 Rules are written in TypeScript, typed against your models and relations, so `issue.team.members` autocompletes and a typo is a compile error.
 
-Start with a small file that creates the helpers once. `rules.fn` defines a condition you reuse across models; the parameter type comes from the model name.
+Each model gets its own file. A rule receives the row and `$`, the permission helpers: `$.viewer` is the signed-in user, and `$.anyOf`, `$.and` and the others combine conditions. Nothing is shared between files except what you import yourself.
 
-```ts title="sync/permissions/base.ts"
-import { createRules } from "@clientdb/server";
+Conditions you reuse across models are defined with `defineRule`, next to the model they are about. The parameter type comes from the model name:
+
+```ts title="sync/permissions/team.ts"
+import { defineModelRules, defineRule } from "@clientdb/server";
 import { schema } from "../schema";
 
-export const { $, rules } = createRules(schema);
-
-export const isMember = rules.fn(
+export const isMember = defineRule(
+  schema,
   "team",
-  (team) => {
+  (team, $) => {
     return team.members.some((member) => {
       return member.userId.is($.viewer.id);
     });
@@ -30,24 +31,33 @@ export const isMember = rules.fn(
   { name: "team.member" },
 );
 
-export const isAdmin = rules.fn(
+export const isAdmin = defineRule(
+  schema,
   "team",
-  (team) => {
+  (team, $) => {
     return team.members.some((member) => {
       return $.and(member.userId.is($.viewer.id), member.role.is("admin"));
     });
   },
   { name: "team.admin" },
 );
+
+export const teamRules = defineModelRules(schema, "team", {
+  read: (team) => {
+    return isMember(team);
+  },
+});
 ```
 
-Then each model gets its own file:
+Other models import the conditions they need:
 
 ```ts title="sync/permissions/issue.ts"
-import { $, rules, isAdmin, isMember } from "./base";
+import { defineModelRules } from "@clientdb/server";
+import { schema } from "../schema";
+import { isAdmin, isMember } from "./team";
 
-export const issueRules = rules("issue", {
-  read: (issue) => {
+export const issueRules = defineModelRules(schema, "issue", {
+  read: (issue, $) => {
     return $.anyOf({
       visible: [issue.hidden.is(false), isMember(issue.team)],
       hidden: [issue.hidden, isAdmin(issue.team)],
@@ -85,9 +95,11 @@ export const issueRules = rules("issue", {
 ```
 
 ```ts title="sync/permissions/team-member.ts"
-import { $, rules, isAdmin, isMember } from "./base";
+import { defineModelRules } from "@clientdb/server";
+import { schema } from "../schema";
+import { isAdmin, isMember } from "./team";
 
-export const teamMemberRules = rules("teamMember", {
+export const teamMemberRules = defineModelRules(schema, "teamMember", {
   read: (member) => {
     return isMember(member.team);
   },
@@ -103,7 +115,7 @@ export const teamMemberRules = rules("teamMember", {
     fields: ["role"],
   },
   delete: {
-    when: (member) => {
+    when: (member, $) => {
       return $.anyOf({
         admin: isAdmin(member.team),
         self: member.userId.is($.viewer.id),
@@ -114,10 +126,11 @@ export const teamMemberRules = rules("teamMember", {
 ```
 
 ```ts title="sync/permissions/comment.ts"
-import { rules } from "./base";
+import { defineModelRules } from "@clientdb/server";
+import { schema } from "../schema";
 
 // comment is owned by issue, so it needs no read rule: it is readable exactly when its issue is
-export const commentRules = rules("comment", {
+export const commentRules = defineModelRules(schema, "comment", {
   create: {
     when: (comment) => {
       return comment.issue.canRead();
@@ -131,36 +144,33 @@ export const commentRules = rules("comment", {
 });
 ```
 
-`user` and `team` follow the same pattern (`user` reads itself or teammates, `team` reads `isMember(team)`). Finally, one file merges them:
-
-```ts title="sync/permissions/models.ts"
-export * from "./comment";
-export * from "./issue";
-export * from "./team";
-export * from "./team-member";
-export * from "./user";
-```
+`user` follows the same pattern (a user reads itself or teammates). Finally, one file combines them:
 
 ```ts title="sync/permissions/index.ts"
 import { definePermissions } from "@clientdb/server";
-import * as modelRules from "./models";
+import { schema } from "../schema";
+import { commentRules } from "./comment";
+import { issueRules } from "./issue";
+import { teamRules } from "./team";
+import { teamMemberRules } from "./team-member";
+import { userRules } from "./user";
 
-export const permissions = definePermissions(modelRules);
+export const permissions = definePermissions(schema, [userRules, teamRules, teamMemberRules, issueRules, commentRules]);
 ```
 
-`definePermissions` takes every rule set in the module (other exports are ignored) and the schema from them; a list (`definePermissions([userRules, …])`) works too. Viewers are rows of the schema's viewer model: the `user` model, unless the schema names another (`schema(models, relations, { viewer: "member" })`, or `viewer: "Member"` in `fromPrisma`); `$.viewer.id` is the id your `viewer(request)` callback returns.
+A module works too: `definePermissions(schema, modelRules)`, after `import * as modelRules from "./models"`, takes every rule set it exports and ignores the rest (conditions such as `isMember`). Viewers are rows of the schema's viewer model: the `user` model, unless the schema names another (`schema(models, relations, { viewer: "member" })`, or `viewer: "Member"` in `fromPrisma`); `$.viewer.id` is the id your `viewer(request)` callback returns.
 
-`definePermissions` fails if two files define rules for the same model. Outside production it is also strict: a model with no rules is an error that names it, so a new model can't silently stay off devices. Say so on purpose by marking the model `serverOnly: true` in the schema (`serverOnly: ["AuditLog"]` in `fromPrisma`), or pass `{ strict: false }` to let models without rules simply not sync.
+`definePermissions` fails if two files define rules for the same model, or if a rule set or condition was built from another schema. Outside production it is also strict: a model with no rules is an error that names it, so a new model can't silently stay off devices. Say so on purpose by marking the model `serverOnly: true` in the schema (`serverOnly: ["AuditLog"]` in `fromPrisma`), or pass `{ strict: false }` to let models without rules simply not sync.
 
 ## Rule shapes
 
 ```ts
-rules("model", {
-  read: (row) => { return condition; },                                    // which viewers receive the row
-  create: { when: (row) => { return condition; }, enforce: { authorId: $.viewer.id } },
-  update: { when: (row) => { return condition; }, fields: ["title"] },     // or { title: true, hidden: (row) => { return condition; } }
-  delete: { when: (row) => { return condition; } },
-  archive: { when: (row) => { return condition; } },                       // archive and unarchive
+defineModelRules(schema, "model", {
+  read: (row, $) => { return condition; },                                    // which viewers receive the row
+  create: { when: (row, $) => { return condition; }, enforce: ($) => ({ authorId: $.viewer.id }) },
+  update: { when: (row, $) => { return condition; }, fields: ["title"] },     // or { title: true, hidden: (row, $) => { return condition; } }
+  delete: { when: (row, $) => { return condition; } },
+  archive: { when: (row, $) => { return condition; } },                       // archive and unarchive
   validate: async ({ operation, before, after, viewer, db }) => { return null; }, // or an error message
 });
 ```
@@ -168,7 +178,7 @@ rules("model", {
 - **Models without a `read` rule never sync**, and a missing write rule means that operation is refused.
 - **`update.when` must hold before and after the change**, so nobody can move a row out of their own reach or into someone else's.
 - **`fields`** restricts which fields may change; a function value adds a rule for that field.
-- **`enforce`** lists fields that must equal a value: `$.viewer.id` or a literal, such as `enforce: { authorId: $.viewer.id, status: "open" }`. It applies to every row the viewer creates and to updates that change those fields. Undoing a delete recreates rows, so restored rows are checked the same way. A write with another value is rejected with `Forbidden` naming the field, for example `todo.authorId must equal the viewer's id`. Rules only check; they never fill in or overwrite data, so the client passes every field itself (`authorId: db.$viewerId`) and shows the right value at once. For a condition with alternatives, such as "the author, or an admin", use `when` with `todo.authorId.is($.viewer.id)` instead.
+- **`enforce`** lists fields that must equal a value: `$.viewer.id` or a literal, such as `enforce: ($) => ({ authorId: $.viewer.id, status: "open" })`. Without `$`, a plain object works too: `enforce: { status: "open" }`. It applies to every row the viewer creates and to updates that change those fields. Undoing a delete recreates rows, so restored rows are checked the same way. A write with another value is rejected with `Forbidden` naming the field, for example `todo.authorId must equal the viewer's id`. Rules only check; they never fill in or overwrite data, so the client passes every field itself (`authorId: db.$viewerId`) and shows the right value at once. For a condition with alternatives, such as "the author, or an admin", use `when` with `todo.authorId.is($.viewer.id)` instead.
 - **`validate`** runs arbitrary async checks (aggregates, uniqueness) inside the write transaction. `viewer` is the viewer's id.
 
 ## The rule language
@@ -190,7 +200,7 @@ Fully typed through your relations:
 | `$.authenticated` | every signed-in viewer (one global group) |
 | `row.relation.canRead()` | reuse another model's read rule |
 | `canRead({ except: ["label"] })` | reuse it without some labeled branches or named rule functions |
-| `rules.fn("team", (team) => { … }, { name })` | a reusable condition; `name` (optional) gives it a readable, stable group id |
+| `defineRule(schema, "team", (team, $) => { … }, { name })` | a reusable condition, called as `isMember(issue.team)`; `name` (optional) gives it a readable, stable group id |
 | `$.viewer.row.field` | compare the viewer's own fields with literals, e.g. `$.viewer.row.role.in(["staff"])` |
 | `$.group("auditors")`, `$.group("guests", project.id)` | an [explicit group](/docs/server/groups#explicit-groups) |
 
@@ -213,10 +223,11 @@ The full list of rejected shapes, and how clientdb turns rules into deliveries, 
 Every read branch needs a viewer condition. A rule like `read: (issue) => { return issue.hidden.is(false); }` would let every signed-in user read the row (on Prisma tables, every user of the app), so it is a compile error. Say so explicitly when that is what you mean:
 
 ```ts title="sync/permissions/announcement.ts"
-import { $, rules } from "./base";
+import { defineModelRules } from "@clientdb/server";
+import { schema } from "../schema";
 
-export const announcementRules = rules("announcement", {
-  read: (announcement) => {
+export const announcementRules = defineModelRules(schema, "announcement", {
+  read: (announcement, $) => {
     return $.and($.authenticated, announcement.draft.is(false)); // any signed-in user, never anonymous
   },
 });
@@ -227,11 +238,13 @@ export const announcementRules = rules("announcement", {
 ## Public data and anonymous sessions
 
 ```ts title="sync/permissions/post.ts"
-import { $, rules, isMember } from "./base";
+import { defineModelRules } from "@clientdb/server";
+import { schema } from "../schema";
+import { isMember } from "./team";
 
-export const postRules = rules("post", {
+export const postRules = defineModelRules(schema, "post", {
   // Published posts are readable by everyone, signed in or not; drafts only by the team.
-  read: (post) => {
+  read: (post, $) => {
     return $.anyOf({
       published: [post.published, $.public],
       team: isMember(post.team),

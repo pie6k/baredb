@@ -11,7 +11,7 @@ Models with `archivable` get `archivedAt` and `archivedBy` fields and an `archiv
 const issue = model("issue", { /* … */ }, { archivable: true });
 
 // permissions
-export const issueRules = rules("issue", {
+export const issueRules = defineModelRules(schema, "issue", {
   archive: {
     when: (issue) => {
       return isMember(issue.team);

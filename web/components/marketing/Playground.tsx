@@ -34,7 +34,7 @@ export function Playground() {
           <span>
             The rule in this demo: <strong>private todos are only visible to their author and to admins.</strong>
           </span>
-          <RuleCode>read: (todo) =&gt; $.anyOf(&#123; shared: [todo.isPrivate.is(false), isMember(todo.project)], author: todo.authorId.is($.viewer.id), admin: isAdmin(todo.project) &#125;)</RuleCode>
+          <RuleCode>read: (todo, $) =&gt; $.anyOf(&#123; shared: [todo.isPrivate.is(false), isMember(todo.project)], author: todo.authorId.is($.viewer.id), admin: isAdmin(todo.project) &#125;)</RuleCode>
         </Rule>
         <Board>
           <Panel role="region" aria-label="Admin">

@@ -113,35 +113,41 @@ export const schema = createSchema({ user, project, member, todo, comment }, (re
 export type Schema = typeof schema;`,
   },
   permissionsBase: {
-    title: "src/sync/permissions/base.ts",
+    title: "src/sync/permissions/project.ts",
     lang: "ts",
     code: `
-import { createRules } from "@clientdb/server";
+import { defineModelRules, defineRule } from "@clientdb/server";
 import { schema } from "../schema";
 
-export const { $, rules } = createRules(schema); // the viewer is a row of your user model
-
-// Permission helpers: typed conditions, reused by the rules of every model
-export const isMember = rules.fn("project", (project) => {
+// Typed conditions, reused by the rules of other models. $.viewer is the signed-in user.
+export const isMember = defineRule(schema, "project", (project, $) => {
   return project.members.some((member) => {
     return member.userId.is($.viewer.id);
   });
 });
 
-export const isAdmin = rules.fn("project", (project) => {
+export const isAdmin = defineRule(schema, "project", (project, $) => {
   return project.members.some((member) => {
     return $.and(member.userId.is($.viewer.id), member.role.is("admin"));
   });
+});
+
+export const projectRules = defineModelRules(schema, "project", {
+  read: (project) => {
+    return isMember(project);
+  },
 });`,
   },
   permissionsTodo: {
     title: "src/sync/permissions/todo.ts",
     lang: "ts",
     code: `
-import { $, isAdmin, isMember, rules } from "./base";
+import { defineModelRules } from "@clientdb/server";
+import { schema } from "../schema";
+import { isAdmin, isMember } from "./project";
 
-export const todoRules = rules("todo", {
-  read: (todo) => {
+export const todoRules = defineModelRules(schema, "todo", {
+  read: (todo, $) => {
     // Members see todos that aren't private; a private todo is seen by its author and by admins
     return $.anyOf({
       shared: [todo.isPrivate.is(false), isMember(todo.project)],
@@ -153,7 +159,7 @@ export const todoRules = rules("todo", {
     when: (todo) => {
       return isMember(todo.project);
     },
-    enforce: { authorId: $.viewer.id }, // must equal the signed-in user, or the write is rejected
+    enforce: ($) => ({ authorId: $.viewer.id }), // must equal the signed-in user, or the write is rejected
   },
   update: {
     when: (todo) => {
@@ -168,10 +174,14 @@ export const todoRules = rules("todo", {
     lang: "ts",
     code: `
 import { definePermissions } from "@clientdb/server";
-import * as modelRules from "./models"; // models.ts re-exports todo.ts and the files like it
+import { schema } from "../schema";
+import { memberRules } from "./member";
+import { projectRules } from "./project";
+import { todoRules } from "./todo";
+import { userRules } from "./user";
 
 // A model without rules is an error in development; mark models devices never see \`serverOnly\` in the schema
-export const permissions = definePermissions(modelRules);`,
+export const permissions = definePermissions(schema, [userRules, projectRules, memberRules, todoRules]);`,
   },
   route: {
     title: "src/app/api/sync/[...path]/route.ts",

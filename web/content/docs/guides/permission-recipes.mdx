@@ -3,19 +3,18 @@ title: "Permission recipes"
 description: "Copy-paste read and write rules for the common shapes: team membership, roles, owner-only, inherited access, public and signed-in data, staff, and deny lists."
 ---
 
-Each recipe is a `rules("model", { … })` call that lives in that model's file and is merged with `definePermissions(modelRules)` (see [Permissions](/docs/server/permissions)). Read rules describe access through who the user is related to (see [why some read rules are rejected](/docs/server/permissions#why-some-read-rules-are-rejected)); write rules can check anything.
+Each recipe is a `defineModelRules(schema, "model", { … })` call that lives in that model's file and is combined with the others by `definePermissions(schema, [...])` (see [Permissions](/docs/server/permissions)). Read rules describe access through who the user is related to (see [why some read rules are rejected](/docs/server/permissions#why-some-read-rules-are-rejected)); write rules can check anything.
 
-The helpers used below:
+The conditions used below live in the team's file:
 
-```ts title="sync/permissions/base.ts"
-import { createRules } from "@clientdb/server";
+```ts title="sync/permissions/team.ts"
+import { defineRule } from "@clientdb/server";
 import { schema } from "../schema";
 
-export const { $, rules } = createRules(schema);
-
-export const isMember = rules.fn(
+export const isMember = defineRule(
+  schema,
   "team",
-  (team) => {
+  (team, $) => {
     return team.members.some((member) => {
       return member.userId.is($.viewer.id);
     });
@@ -23,9 +22,10 @@ export const isMember = rules.fn(
   { name: "team.member" },
 );
 
-export const isAdmin = rules.fn(
+export const isAdmin = defineRule(
+  schema,
   "team",
-  (team) => {
+  (team, $) => {
     return team.members.some((member) => {
       return $.and(member.userId.is($.viewer.id), member.role.in(["OWNER", "ADMIN"]));
     });
@@ -37,7 +37,11 @@ export const isAdmin = rules.fn(
 ## Team membership
 
 ```ts
-export const projectRules = rules("project", {
+import { defineModelRules } from "@clientdb/server";
+import { schema } from "../schema";
+import { isMember } from "./team";
+
+export const projectRules = defineModelRules(schema, "project", {
   read: (project) => {
     return isMember(project.team);
   },
@@ -59,14 +63,18 @@ Adding someone to a team (a new `teamMember` row) sends them the team's data; re
 ## Roles
 
 ```ts
-export const teamInviteRules = rules("teamInvite", {
+import { defineModelRules } from "@clientdb/server";
+import { schema } from "../schema";
+import { isAdmin, isMember } from "./team";
+
+export const teamInviteRules = defineModelRules(schema, "teamInvite", {
   read: (invite) => {
     return isAdmin(invite.team);
   },
 });
 
-export const issueRules = rules("issue", {
-  read: (issue) => {
+export const issueRules = defineModelRules(schema, "issue", {
+  read: (issue, $) => {
     return $.anyOf({
       visible: [issue.hidden.is(false), isMember(issue.team)],
       hidden: [issue.hidden, isAdmin(issue.team)],
@@ -91,30 +99,33 @@ When someone is promoted or demoted, admin-only rows appear on or disappear from
 ## Owner only
 
 ```ts
-export const draftRules = rules("draft", {
-  read: (draft) => {
+import { defineModelRules } from "@clientdb/server";
+import { schema } from "../schema";
+
+export const draftRules = defineModelRules(schema, "draft", {
+  read: (draft, $) => {
     return draft.authorId.is($.viewer.id);
   },
   create: {
-    when: () => {
+    when: (_draft, $) => {
       return $.authenticated;
     },
-    enforce: { authorId: $.viewer.id },
+    enforce: ($) => ({ authorId: $.viewer.id }),
   },
   update: {
-    when: (draft) => {
+    when: (draft, $) => {
       return draft.authorId.is($.viewer.id);
     },
   },
   delete: {
-    when: (draft) => {
+    when: (draft, $) => {
       return draft.authorId.is($.viewer.id);
     },
   },
 });
 
-export const notificationRules = rules("notification", {
-  read: (notification) => {
+export const notificationRules = defineModelRules(schema, "notification", {
+  read: (notification, $) => {
     return notification.userId.is($.viewer.id);
   },
 });
@@ -127,8 +138,11 @@ export const notificationRules = rules("notification", {
 Children of an [owned relation](/docs/schema#owned-relations) are readable exactly when their parent is, with no read rule. Only their writes need rules:
 
 ```ts
+import { defineModelRules } from "@clientdb/server";
+import { schema } from "../schema";
+
 // comment is owned by issue: readable whenever its issue is
-export const commentRules = rules("comment", {
+export const commentRules = defineModelRules(schema, "comment", {
   create: {
     when: (comment) => {
       return comment.issue.canRead();
@@ -142,7 +156,10 @@ export const commentRules = rules("comment", {
 For a child that isn't owned, such as an issue in a team, say it yourself:
 
 ```ts
-export const issueRules = rules("issue", {
+import { defineModelRules } from "@clientdb/server";
+import { schema } from "../schema";
+
+export const issueRules = defineModelRules(schema, "issue", {
   read: (issue) => {
     return issue.team.canRead();
   },
@@ -154,8 +171,12 @@ When the parent is hidden or moved, its children follow it, re-tagged in bulk. U
 ## Users who share a team
 
 ```ts
-export const userRules = rules("user", {
-  read: (user) => {
+import { defineModelRules } from "@clientdb/server";
+import { schema } from "../schema";
+import { isMember } from "./team";
+
+export const userRules = defineModelRules(schema, "user", {
+  read: (user, $) => {
     return $.anyOf({
       self: user.id.is($.viewer.id),
       teammate: user.memberships.some((membership) => {
@@ -169,8 +190,11 @@ export const userRules = rules("user", {
 ## Every signed-in user
 
 ```ts
-export const announcementRules = rules("announcement", {
-  read: (announcement) => {
+import { defineModelRules } from "@clientdb/server";
+import { schema } from "../schema";
+
+export const announcementRules = defineModelRules(schema, "announcement", {
+  read: (announcement, $) => {
     return $.and($.authenticated, announcement.draft.is(false));
   },
 });
@@ -181,8 +205,12 @@ A branch with no viewer condition, like `announcement.draft.is(false)` alone, is
 ## Public, including anonymous visitors
 
 ```ts
-export const postRules = rules("post", {
-  read: (post) => {
+import { defineModelRules } from "@clientdb/server";
+import { schema } from "../schema";
+import { isMember } from "./team";
+
+export const postRules = defineModelRules(schema, "post", {
+  read: (post, $) => {
     return $.anyOf({
       published: [post.published, $.public],
       team: isMember(post.team),
@@ -196,8 +224,12 @@ Anonymous sessions (your `viewer(request)` callback returns `null` and the handl
 ## Staff and other viewer attributes
 
 ```ts
-export const ticketRules = rules("ticket", {
-  read: (ticket) => {
+import { defineModelRules } from "@clientdb/server";
+import { schema } from "../schema";
+import { isMember } from "./team";
+
+export const ticketRules = defineModelRules(schema, "ticket", {
+  read: (ticket, $) => {
     return $.anyOf({
       team: isMember(ticket.team),
       staff: $.viewer.row.role.in(["staff"]),
@@ -211,8 +243,12 @@ Rules on the user's own row compare their fields with fixed values; changing the
 ## Deny lists
 
 ```ts
-export const documentRules = rules("document", {
-  read: (document) => {
+import { defineModelRules } from "@clientdb/server";
+import { schema } from "../schema";
+import { isMember } from "./team";
+
+export const documentRules = defineModelRules(schema, "document", {
+  read: (document, $) => {
     const blocked = document.blocks.some((block) => {
       return block.userId.is($.viewer.id);
     });
@@ -228,7 +264,11 @@ A whole-rule deny withholds the row from blocked users even when another branch 
 Use an [explicit group](/docs/server/groups#explicit-groups) with your own membership function, or a `validate` function for write-side checks such as uniqueness or quotas:
 
 ```ts
-export const uploadLinkRules = rules("uploadLink", {
+import { defineModelRules } from "@clientdb/server";
+import { schema } from "../schema";
+import { isMember } from "./team";
+
+export const uploadLinkRules = defineModelRules(schema, "uploadLink", {
   create: {
     when: (link) => {
       return isMember(link.team);

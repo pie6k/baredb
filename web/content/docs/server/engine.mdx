@@ -25,7 +25,7 @@ Permissions are compiled when the engine is created; a rule the engine can't rou
 
 | Option | Meaning |
 |---|---|
-| `permissions` | required; the engine's schema is the one the rules were made from (`createRules(schema)`) |
+| `permissions` | required; the engine's schema is the one passed to `definePermissions(schema, …)` |
 | `database` | a Postgres URL, or a `pg.Pool` to manage connections yourself (default: `DATABASE_URL`) |
 | `directUrl` | the direct, non-pooled connection `migrate()` uses for its session lock (default: `DIRECT_URL`) |
 | `snapshotStore` | optional bootstrap cache: `MemorySnapshotStore`, `FsSnapshotStore` or your own |
