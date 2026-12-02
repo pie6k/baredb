@@ -198,7 +198,7 @@ export interface ModelPermissions<S extends AnySchema, N extends ModelNames<S>> 
    * Who may read rows: a rule, or `{ when, fields }` when the model has restricted fields. A viewer receives a
    * row when `when` holds, and a restricted field of it only when its rule in `fields` holds too.
    */
-  readonly read?: Rule<S, N> | ReadRule<S, N>;
+  readonly read?: Rule<S, N> | ([RestrictedField<S, N>] extends [never] ? never : ReadRule<S, N>);
   /**
    * `enforce`: fields that must equal the given value (`$.viewer.id` or a literal) on every row the viewer
    * creates, and on updates that change them: `enforce: ($) => ({ authorId: $.viewer.id })`. A write with

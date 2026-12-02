@@ -280,6 +280,12 @@ describe("restricted field rules", () => {
     expect(() => definePermissions(restrictedOnly, rules)).toThrow(`defineModelRules(schema, "license", { read }): "maxDevices" isn't restricted; only fields declared with .restricted() take a field rule`);
   });
 
+  it("takes no field rules on a model without restricted fields", () => {
+    // @ts-expect-error subscription has no restricted fields
+    const rules = [defineModelRules(restrictedOnly, "subscription", { read: { when: (row, $) => row.customerId.is($.viewer.id), fields: { plan: (row, $) => row.customerId.is($.viewer.id) } } })];
+    expect(() => definePermissions(restrictedOnly, rules, { strict: false })).toThrow(`defineModelRules(schema, "subscription", { read }): "plan" isn't restricted; only fields declared with .restricted() take a field rule`);
+  });
+
   it("keeps restricted fields out of query rules", () => {
     const rules = [
       ...base,
