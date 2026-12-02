@@ -1,7 +1,7 @@
 import Foundation
 
-/// The schema IR (`clientdb.schema.json`, `spec/schema-ir.schema.json`) with the derived metadata
-/// the replica needs: field order, indexes, relations, owners.
+/// The schema IR v2 (`clientdb.schema.json`, `spec/schema-ir.schema.json`) with the derived metadata
+/// the replica needs: field order, indexes, relations, owners, load keys.
 public final class Schema: Sendable {
   public let hash: String
   public let models: [ModelMeta]
@@ -14,21 +14,19 @@ public final class Schema: Sendable {
   public convenience init(data: Data) throws { try self.init(ir: JSONValue.parse(data)) }
 
   public init(ir: JSONValue) throws {
-    guard ir["format"]?.stringValue == "clientdb.schema", ir["version"]?.intValue == 1 else {
-      throw SchemaError("Not a clientdb.schema v1 document")
+    guard ir["format"]?.stringValue == "clientdb.schema", ir["version"]?.intValue == 2 else {
+      throw SchemaError("Not a clientdb.schema v2 document; export it again with exportSchema from @clientdb/schema")
     }
     hash = ir["hash"]?.stringValue ?? ""
     let relations = try (ir["relations"]?.arrayValue ?? []).map(RelationIR.init(json:))
     self.relations = relations
-    let modelIRs = ir["models"]?.arrayValue ?? []
-    var models: [ModelMeta] = []
-    for m in modelIRs { models.append(try ModelMeta(json: m, relations: relations)) }
+    let models = try (ir["models"]?.arrayValue ?? []).map { try ModelMeta(json: $0, relations: relations) }
     self.models = models
     var byName: [String: ModelMeta] = [:]
-    for m in models { byName[m.name] = m }
+    for model in models { byName[model.name] = model }
     self.byName = byName
-    for r in relations where byName[r.child] == nil || byName[r.parent] == nil {
-      throw SchemaError("Relation \(r.child).\(r.as) references a model outside this schema")
+    for relation in relations where byName[relation.child] == nil || byName[relation.parent] == nil {
+      throw SchemaError("Relation \(relation.child).\(relation.as) references a model outside this schema")
     }
   }
 }
@@ -39,12 +37,22 @@ public struct SchemaError: Error, CustomStringConvertible {
 }
 
 public enum FieldKind: String, Sendable {
-  case id, string, uuid, number, boolean, timestamp, `enum`, json
+  /// `decimal`: an exact decimal, a string such as `"49.00"` on the wire.
+  case id, string, uuid, number, boolean, timestamp, `enum`, json, decimal
+
+  /// Text kinds take the text operators of `where` (`contains`, `startsWith`, `endsWith`).
+  public var isText: Bool {
+    switch self {
+    case .id, .string, .uuid, .enum: true
+    default: false
+    }
+  }
 }
 
 public enum FieldDefault: Sendable, Hashable {
   case now
   case uuid
+  /// A function default on the server: clients can't compute it and must pass the value.
   case computed
   case value(JSONValue)
 }
@@ -56,6 +64,14 @@ public struct FieldMeta: Sendable {
   public let defaultValue: FieldDefault?
   public let values: [String]?
   public let indexed: Bool
+  /// The field identifies one row: a load key of a lazy model.
+  public let unique: Bool
+  /// Filled in by the database: clients never write it, and it is null until the insert is confirmed.
+  public let generated: Bool
+  /// Generated uuids (the id, `uuid` defaults) are `<prefix>_<UUIDv7>`.
+  public let prefix: String?
+  /// Only viewers its field read rule allows receive its value; for others it is hidden.
+  public let restricted: Bool
   public let hash: String
 
   init(json: JSONValue) throws {
@@ -74,25 +90,17 @@ public struct FieldMeta: Sendable {
     }
     values = json["values"]?.arrayValue?.compactMap(\.stringValue)
     indexed = json["indexed"]?.boolValue ?? false
+    unique = json["unique"]?.boolValue ?? false
+    generated = json["generated"]?.boolValue ?? false
+    prefix = json["prefix"]?.stringValue
+    restricted = json["restricted"]?.boolValue ?? false
     hash = json["hash"]?.stringValue ?? ""
   }
 }
 
-public enum LoadStrategy: Sendable, Hashable {
-  /// `partial`: rows load per parent; every relation's foreign key is a load key (`ModelMeta.loadKeys`).
-  case eagerCritical, eager, lazy, partial
-
-  init(json: JSONValue?) throws {
-    switch json {
-    case .string("eager:critical"): self = .eagerCritical
-    // Older schema files may say "onDemand", which always behaved like "lazy".
-    case .string("lazy"), .string("onDemand"): self = .lazy
-    case .string("local"): throw SchemaError("load: \"local\" was removed; server-only models are marked serverOnly; regenerate clientdb.schema.json")
-    case .string("partial"): self = .partial
-    case .object: throw SchemaError("load: { partial: [...] } was replaced by load: \"partial\"; regenerate clientdb.schema.json")
-    default: self = .eager
-    }
-  }
+/// `eager`: every row the session may read arrives with the bootstrap. `lazy`: rows load when read.
+public enum LoadMode: String, Sendable, Hashable {
+  case eager, lazy
 }
 
 public enum OnDelete: String, Sendable {
@@ -108,6 +116,8 @@ public struct RelationIR: Sendable {
   public let nullable: Bool
   public let owned: Bool
   public let onDelete: OnDelete
+  /// Children come along whenever their parent row arrives on a device.
+  public let eager: Bool
 
   init(json: JSONValue) throws {
     guard let child = json["child"]?.stringValue, let fk = json["fk"]?.stringValue, let parent = json["parent"]?.stringValue else {
@@ -121,6 +131,7 @@ public struct RelationIR: Sendable {
     nullable = json["nullable"]?.boolValue ?? false
     owned = json["owned"]?.boolValue ?? false
     onDelete = json["onDelete"]?.stringValue.flatMap(OnDelete.init(rawValue:)) ?? .restrict
+    eager = json["eager"]?.boolValue ?? false
   }
 }
 
@@ -138,17 +149,21 @@ public struct ModelMeta: Sendable {
   /// The owning relation, if this model is owned by a parent.
   public let owner: RelationIR?
   public let ownedChildren: [RelationIR]
-  /// Index key lists; every foreign key is indexed.
+  /// Index key lists: every foreign key, every unique field, then the declared and indexed fields.
   public let indexes: [[String]]
   public let declaredIndexes: [[String]]
-  public let load: LoadStrategy
-  /// `load: partial`: the foreign keys rows load by (one per relation to a parent); otherwise empty.
+  public let load: LoadMode
+  /// Fields a lazy load can name: `id`, every unique field, then the foreign key of every relation to a parent.
   public let loadKeys: [String]
   public let archivable: Bool
   /// Never synced (`serverOnly: true`): no rows, no generated API, and relations to or from it are skipped.
   public let serverOnly: Bool
   public let idFrom: [String]?
   public let updatedAtFields: [String]
+  /// Fields only some viewers read (hidden for the others).
+  public let restrictedFields: [String]
+  /// Fields the database fills in (never written by clients).
+  public let generatedFields: [String]
 
   init(json: JSONValue, relations: [RelationIR]) throws {
     guard let name = json["name"]?.stringValue else { throw SchemaError("Model without name") }
@@ -159,7 +174,7 @@ public struct ModelMeta: Sendable {
     self.fields = fields
     fieldNames = fields.map(\.name)
     var fieldIndex: [String: Int] = [:]
-    for (i, f) in fields.enumerated() { fieldIndex[f.name] = i }
+    for (index, field) in fields.enumerated() { fieldIndex[field.name] = index }
     self.fieldIndex = fieldIndex
     forward = relations.filter { $0.child == name }
     inverse = relations.filter { $0.parent == name }
@@ -170,39 +185,26 @@ public struct ModelMeta: Sendable {
     declaredIndexes = (json["indexes"]?.arrayValue ?? []).map { $0.arrayValue?.compactMap(\.stringValue) ?? [] }
     var indexes: [[String]] = []
     var seen = Set<[String]>()
-    for index in forward.map({ [$0.fk] }) + declaredIndexes + fields.filter({ $0.indexed && $0.name != "id" }).map({ [$0.name] }) {
-      if seen.insert(index).inserted { indexes.append(index) }
+    let uniqueFields = fields.filter { $0.unique && $0.name != "id" }.map { [$0.name] }
+    let indexedFields = fields.filter { $0.indexed && $0.name != "id" }.map { [$0.name] }
+    for index in forward.map({ [$0.fk] }) + uniqueFields + declaredIndexes + indexedFields where seen.insert(index).inserted {
+      indexes.append(index)
     }
     self.indexes = indexes
-    load = try LoadStrategy(json: json["load"])
-    if load == .partial {
-      var keys: [String] = []
-      for r in forward where !keys.contains(r.fk) { keys.append(r.fk) }
-      if keys.isEmpty { throw SchemaError("Model \(name) is load: \"partial\" but has no relation to a parent to load by") }
-      loadKeys = keys
-    } else {
-      loadKeys = []
+    switch json["load"]?.stringValue {
+    case "eager": load = .eager
+    case "lazy": load = .lazy
+    default: throw SchemaError("Model \(name): load must be \"eager\" or \"lazy\"")
     }
-    switch json["archivable"] ?? .null {
-    case .bool(let value): archivable = value
-    // Older schema files wrote `{ "retain": "forever" }`.
-    case .object: archivable = true
-    default: archivable = false
-    }
-    // Older schema files wrote `"sync": false` for server-only models.
-    serverOnly = json["serverOnly"]?.boolValue ?? (json["sync"]?.boolValue == false)
+    loadKeys = json["loadKeys"]?.arrayValue?.compactMap(\.stringValue) ?? ["id"]
+    for key in loadKeys where fieldIndex[key] == nil { throw SchemaError("Model \(name): load key \"\(key)\" is not a field") }
+    archivable = json["archivable"]?.boolValue ?? false
+    serverOnly = json["serverOnly"]?.boolValue ?? false
     idFrom = json["idFrom"]?.arrayValue?.compactMap(\.stringValue)
     updatedAtFields = json["updatedAt"]?.arrayValue?.compactMap(\.stringValue) ?? []
+    restrictedFields = fields.filter(\.restricted).map(\.name)
+    generatedFields = fields.filter(\.generated).map(\.name)
   }
 
   public func field(_ name: String) -> FieldMeta? { fieldIndex[name].map { fields[$0] } }
-
-  /// Whether `(model, field)` is loaded on demand (`field == nil`: the whole model).
-  public func isPartialSource(_ field: String?) -> Bool {
-    switch load {
-    case .partial: field.map(loadKeys.contains) ?? false
-    case .lazy: true
-    default: false
-    }
-  }
 }

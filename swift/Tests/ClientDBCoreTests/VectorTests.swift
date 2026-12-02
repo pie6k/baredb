@@ -28,7 +28,7 @@ final class SchemaCache: @unchecked Sendable {
 @Suite("Conformance vectors (spec/vectors)")
 struct VectorTests {
   @Test func hasVectors() {
-    #expect(vectorFiles.count >= 53)
+    #expect(vectorFiles.count >= 60)
   }
 
   @Test func detectsMismatches() throws {
@@ -53,24 +53,52 @@ struct VectorTests {
   }
 }
 
-@Suite("Partial models")
-struct PartialModelTests {
-  @Test func everyRelationForeignKeyIsALoadKey() throws {
-    let comment = try schemaCache.schema("agency.json")["comment"]!
-    #expect(comment.load == .partial)
-    #expect(comment.loadKeys == ["taskId", "authorId"])
-    #expect(comment.isPartialSource("authorId"))
-    #expect(!comment.isPartialSource("body"))
-    #expect(!comment.isPartialSource(nil))
-    #expect(try schemaCache.schema("agency.json")["task"]!.loadKeys == [])
+@Suite("Lazy models")
+struct LazyModelTests {
+  @Test func loadKeysComeFromTheSchema() throws {
+    let schema = try schemaCache.schema("agency.json")
+    let comment = schema["comment"]!
+    #expect(comment.load == .lazy)
+    #expect(comment.loadKeys == ["id", "taskId", "authorId"])
+    #expect(schema["task"]!.load == .eager)
   }
 
-  @Test func rejectsTheOldShapeAndPartialModelsWithoutRelations() {
-    let model = { (load: String) in
-      #"{"format":"clientdb.schema","version":1,"hash":"h","models":[{"name":"a","hash":"m","load":\#(load),"sync":true,"archivable":null,"idFrom":null,"updatedAt":[],"indexes":[],"fields":[{"name":"id","kind":"id","nullable":false,"default":null,"indexed":false,"hash":"x"}]}],"relations":[]}"#
+  @Test func readsByALoadKeyLoadThatKeyAndOtherReadsLoadTheWholeModel() throws {
+    let schema = try schemaCache.schema("agency.json")
+    let replica = Replica(schema: schema, clientId: "client")
+    let comment = schema["comment"]!
+    #expect(replica.coverage(of: comment, field: "authorId", key: "m1") == LoadKey(model: "comment", field: "authorId", key: "m1"))
+    #expect(replica.coverage(of: comment, field: "body", key: "hi") == .model("comment"))
+    #expect(replica.coverage(of: schema["task"]!, field: "projectId", key: "p1") == nil)
+    #expect(Replica(schema: schema, clientId: "client", allLazy: true).coverage(of: schema["task"]!, field: "projectId", key: "p1") != nil)
+    replica.markCovered("comment", nil, .null)
+    #expect(replica.isCovered("comment", "taskId", "t1"))
+  }
+
+  @Test func rejectsOtherSchemaVersionsAndLoadModes() {
+    let document = { (version: Int, load: String) in
+      #"{"format":"clientdb.schema","version":\#(version),"hash":"h","models":[{"name":"a","hash":"m","load":\#(load),"loadKeys":["id"],"serverOnly":false,"archivable":false,"idFrom":null,"updatedAt":[],"indexes":[],"fields":[{"name":"id","kind":"id","nullable":false,"default":null,"indexed":false,"unique":false,"generated":false,"hash":"x"}]}],"relations":[]}"#
     }
-    #expect(throws: SchemaError.self) { try Schema(json: model(#"{"partial":["bId"]}"#)) }
-    #expect(throws: SchemaError.self) { try Schema(json: model(#""partial""#)) }
-    #expect(throws: Never.self) { try Schema(json: model(#""lazy""#)) }
+    #expect(throws: SchemaError.self) { try Schema(json: document(1, #""lazy""#)) }
+    #expect(throws: SchemaError.self) { try Schema(json: document(2, #""partial""#)) }
+    #expect(throws: SchemaError.self) { try Schema(json: document(2, #""eager:critical""#)) }
+    #expect(throws: Never.self) { try Schema(json: document(2, #""lazy""#)) }
+  }
+}
+
+@Suite("Restricted fields")
+struct RestrictedFieldTests {
+  @Test func fieldsTheViewerDoesNotReadAreHidden() throws {
+    let replica = Replica(schema: try schemaCache.schema("license.json"), clientId: "client")
+    replica.receive(SyncPacket(syncId: "1", actions: [
+      .groups(add: ["g1"], remove: []),
+      .upsert(model: "license", id: "l1", revision: 1, row: ["l1", "t1", "pro", "secret"], groups: ["g1"], fieldGroups: ["key": ["g1"]]),
+      .upsert(model: "license", id: "l2", revision: 1, row: ["l2", "t1", "pro", "leaked"], groups: ["g1"], fieldGroups: [:]),
+    ]))
+    let readable = try #require(replica.get("license", "l1"))
+    let hidden = try #require(replica.get("license", "l2"))
+    #expect(readable["key"] == "secret" && !readable.isHidden("key"))
+    #expect(hidden["key"] == .null && hidden.isHidden("key"))
+    #expect(!hidden.isHidden("plan"))
   }
 }

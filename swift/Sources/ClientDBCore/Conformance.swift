@@ -10,23 +10,31 @@ public enum Conformance {
     public let actual: JSONValue
 
     public var description: String {
-      var diff: [String] = []
-      if case .object(let e) = expected, case .object(let a) = actual {
-        for key in Set(e.keys).union(a.keys).sorted() where e[key] != a[key] {
-          diff.append("  \(key):\n    expected \((e[key] ?? .null).serialized(sortedKeys: true))\n    actual   \((a[key] ?? .null).serialized(sortedKeys: true))")
+      var difference: [String] = []
+      if case .object(let expected) = expected, case .object(let actual) = actual {
+        for key in Set(expected.keys).union(actual.keys).sorted() where expected[key] != actual[key] {
+          difference.append(
+            "  \(key):\n    expected \((expected[key] ?? .null).serialized(sortedKeys: true))\n    actual   \((actual[key] ?? .null).serialized(sortedKeys: true))")
         }
       }
-      return "step \(step) (\(kind)):\n" + diff.joined(separator: "\n")
+      return "step \(step) (\(kind)):\n" + difference.joined(separator: "\n")
     }
+  }
+
+  /// The replica a vector runs against (its client id, undo limit and load mode).
+  public static func replica(for vector: JSONValue, schema: Schema) -> Replica {
+    Replica(
+      schema: schema, clientId: vector["clientId"]?.stringValue ?? "client", undoLimit: vector["undoLimit"]?.intValue ?? 100,
+      allLazy: vector["load"]?.stringValue == "lazy")
   }
 
   /// Replays a vector; returns the first mismatch, or nil when the implementation conforms.
   public static func check(vector: JSONValue, schema: Schema) throws -> Mismatch? {
-    let replica = Replica(schema: schema, clientId: vector["clientId"]?.stringValue ?? "client", undoLimit: vector["undoLimit"]?.intValue ?? 100)
-    for (i, step) in (vector["steps"]?.arrayValue ?? []).enumerated() {
+    let replica = replica(for: vector, schema: schema)
+    for (index, step) in (vector["steps"]?.arrayValue ?? []).enumerated() {
       let actual = try runStep(replica, step)
       if let expected = step["expect"], expected != actual {
-        return Mismatch(step: i, kind: step["do"]?.stringValue ?? "?", expected: expected, actual: actual)
+        return Mismatch(step: index, kind: step["do"]?.stringValue ?? "?", expected: expected, actual: actual)
       }
     }
     return nil
@@ -38,8 +46,8 @@ public enum Conformance {
     var extra = Extra()
     do {
       try perform(replica, step, &extra)
-    } catch let e as CoreError {
-      error = .string(e.code.rawValue)
+    } catch let coreError as CoreError {
+      error = .string(coreError.code.rawValue)
     }
     let changes = replica.take()
     return observe(replica, error: error, changes: changes, extra: extra)
@@ -53,16 +61,17 @@ public enum Conformance {
   static func perform(_ replica: Replica, _ step: JSONValue, _ extra: inout Extra) throws {
     let model = step["model"]?.stringValue ?? ""
     let id = step["id"]?.stringValue ?? ""
+    let transactionId = step["transactionId"]?.stringValue ?? ""
     switch step["do"]?.stringValue {
     case "ingest":
       replica.ingest(model, (step["rows"]?.arrayValue ?? []).map { $0.arrayValue ?? [] })
     case "commit":
       let mode = step["mode"]?.stringValue.flatMap(TransactionMode.init(rawValue:)) ?? .normal
       let operations = try (step["operations"]?.arrayValue ?? []).map(WriteOperation.init(json:))
-      try replica.begin(step["transactionId"]?.stringValue ?? "", mode: mode)
+      try replica.begin(transactionId, mode: mode)
       var unloaded = 0
       do {
-        for op in operations { unloaded += try replica.apply(op) }
+        for operation in operations { unloaded += try replica.apply(operation) }
       } catch {
         replica.abort()
         throw error
@@ -73,8 +82,10 @@ public enum Conformance {
       try replica.setDraft(model, id, step["data"]?.objectValue ?? [:])
     case "revertDraft":
       replica.revertDraft(model, id)
+    case "discardPreview":
+      replica.discardPreview(transactionId)
     case "save":
-      try replica.begin(step["transactionId"]?.stringValue ?? "")
+      try replica.begin(transactionId)
       for pair in step["rows"]?.arrayValue ?? [] {
         try replica.includeDraft(pair.arrayValue?[0].stringValue ?? "", pair.arrayValue?[1].stringValue ?? "")
       }
@@ -82,7 +93,6 @@ public enum Conformance {
     case "receive":
       replica.receive(try SyncPacket(json: step["packet"] ?? [:]))
     case "undo", "redo":
-      let transactionId = step["transactionId"]?.stringValue ?? ""
       let result = step["do"]?.stringValue == "undo" ? try replica.undo(transactionId) : try replica.redo(transactionId)
       if let result { extra.skipped = result.skipped }
     case "undoGroup":
@@ -91,15 +101,20 @@ public enum Conformance {
       var ignored = Extra()
       for inner in step["steps"]?.arrayValue ?? [] { try perform(replica, inner, &ignored) }
     case "markCovered":
-      let field = step["field"]?.stringValue
-      replica.markCovered(model, field, step["key"] ?? .null)
+      replica.markCovered(model, step["field"]?.stringValue, step["key"] ?? .null)
+    case "beginLoad":
+      replica.beginLoad()
+    case "finishLoad":
+      let result = step["result"] ?? .null
+      replica.finishLoad(result.isNull ? nil : try LoadResult(json: result))
     case "reload":
       let generation = try replica.startReload(model)
-      replica.receive(try SyncPacket(json: step["packet"] ?? [:]))
+      replica.beginLoad()
+      replica.finishLoad(LoadResult(actions: try SyncPacket(json: step["packet"] ?? [:]).actions, covered: []))
       try replica.finishReload(model, generation)
     case "load":
       var rows: [String: [WireRow]] = [:]
-      for (m, list) in step["rows"]?.objectValue ?? [:] { rows[m] = (list.arrayValue ?? []).map { $0.arrayValue ?? [] } }
+      for (name, list) in step["rows"]?.objectValue ?? [:] { rows[name] = (list.arrayValue ?? []).map { $0.arrayValue ?? [] } }
       replica.load(
         ReplicaSnapshot(
           rows: rows, groups: step["groups"]?.arrayValue?.compactMap(\.stringValue) ?? [], syncId: step["syncId"]?.stringValue,
@@ -123,18 +138,18 @@ public enum Conformance {
         }
         if let draft = row.draft {
           var fields = JSONObject()
-          for (f, v) in draft.sorted(by: { $0.key < $1.key }) { fields[table.meta.fieldNames[f]] = v }
+          for (field, value) in draft.sorted(by: { $0.key < $1.key }) { fields[table.meta.fieldNames[field]] = value }
           drafts["\(table.name):\(row.id)"] = .object(fields)
         }
       }
       if !out.isEmpty { visible[table.name] = .array(out) }
     }
-    let persist = (changes.persist?.rows ?? []).enumerated().sorted { a, b in
-      let ka = a.element.model + a.element.id
-      let kb = b.element.model + b.element.id
-      return ka == kb ? a.offset < b.offset : ka.jsLess(kb)
-    }.map { $0.element }
-    var o: JSONObject = [
+    let persist = (changes.persist?.rows ?? []).enumerated().sorted { left, right in
+      let leftKey = left.element.model + left.element.id
+      let rightKey = right.element.model + right.element.id
+      return leftKey == rightKey ? left.offset < right.offset : leftKey.jsLess(rightKey)
+    }.map(\.element)
+    var observation: JSONObject = [
       "error": error,
       "visible": .object(visible),
       "archived": .array(archived.sorted { $0.jsLess($1) }.map(JSONValue.string)),
@@ -149,18 +164,20 @@ public enum Conformance {
       "reload": .array(changes.reload.map(JSONValue.string)),
     ]
     if let skipped = extra.skipped {
-      o["skipped"] = .array(skipped.map { ["model": .string($0.model), "id": .string($0.id), "field": .string($0.field)] })
+      observation["skipped"] = .array(skipped.map { ["model": .string($0.model), "id": .string($0.id), "field": .string($0.field)] })
     }
-    if let unloaded = extra.unloaded { o["unloaded"] = .number(Double(unloaded)) }
-    return .object(o)
+    if let unloaded = extra.unloaded { observation["unloaded"] = .number(Double(unloaded)) }
+    return .object(observation)
   }
 }
 
 extension PersistRow {
   public var json: JSONValue {
-    [
+    var object: JSONObject = [
       "model": .string(model), "id": .string(id), "row": row.map(JSONValue.array) ?? .null, "revision": .number(Double(revision)),
       "groups": groups.map { .array($0.map(JSONValue.string)) } ?? .null,
     ]
+    if let fieldGroups { object["fieldGroups"] = fieldGroupsJSON(fieldGroups) }
+    return .object(object)
   }
 }

@@ -13,6 +13,8 @@ public final class RowState: Hashable {
   public internal(set) var revision: Int
   public internal(set) var visible: Bool
   public internal(set) var groups: [String]?
+  /// The restricted fields the viewer reads, with their groups (rows of models with restricted fields).
+  public internal(set) var fieldGroups: FieldGroups?
   /// Effectively archived: its own `archivedAt` is set, or its owner (transitively) is archived.
   public internal(set) var archived = false
   /// Reserved for the shell. The core never reads it.
@@ -33,11 +35,17 @@ public final class RowState: Hashable {
 
   public var model: String { table.meta.name }
   public var hasDraft: Bool { draft != nil }
-  public var hasPendingWrites: Bool { transactions?.contains { $0.sealed } ?? false }
+  public var hasPendingWrites: Bool { transactions?.contains { $0.sealed && $0.mode != .preview } ?? false }
 
   public subscript(field: String) -> JSONValue? { table.meta.fieldIndex[field].map { data[$0] } }
 
-  public static func == (a: RowState, b: RowState) -> Bool { a === b }
+  /// A restricted field the viewer doesn't read: its value is not on the device (it reads as null).
+  public func isHidden(_ field: String) -> Bool {
+    guard let fieldGroups, table.meta.field(field)?.restricted == true else { return false }
+    return fieldGroups[field]?.isEmpty ?? true
+  }
+
+  public static func == (left: RowState, right: RowState) -> Bool { left === right }
   public func hash(into hasher: inout Hasher) { hasher.combine(ObjectIdentifier(self)) }
 }
 
@@ -83,8 +91,8 @@ public final class Table {
   public func bucket(_ field: Int, _ key: JSONValue) -> [RowState] { ensureIndex(field).buckets[key]?.elements ?? [] }
 
   public func bucket(_ field: String, _ key: JSONValue) -> [RowState] {
-    guard let i = meta.fieldIndex[field] else { return [] }
-    return bucket(i, key)
+    guard let index = meta.fieldIndex[field] else { return [] }
+    return bucket(index, key)
   }
 
   public var visibleRows: [RowState] { rows.values.filter(\.visible) }
@@ -105,12 +113,17 @@ enum UndoStep {
   case unarchive(model: String, id: String)
 }
 
+/// `preview`: a local-only transaction (an action's optimistic preview, `spec/replica.md` §4.3). It changes
+/// visible rows like any other, but is never in the outbox, never persisted, never undoable and never settled;
+/// `discardPreview` removes it.
 public enum TransactionMode: String, Sendable {
-  case normal, undo, redo, replay
+  case normal, undo, redo, replay, preview
 }
 
 public final class LocalTransaction {
   public let id: String
+  /// The client that created it (another session's id for transactions restored from storage).
+  public let clientId: String
   public internal(set) var operations: [WriteOperation] = []
   var effects = OrderedDictionary<RowState, [Effect]>()
   /// Inverse steps in application order (undo applies them from the last to the first).
@@ -120,8 +133,9 @@ public final class LocalTransaction {
   public internal(set) var undoable = true
   public internal(set) var sealed = false
 
-  init(id: String, mode: TransactionMode) {
+  init(id: String, clientId: String, mode: TransactionMode) {
     self.id = id
+    self.clientId = clientId
     self.mode = mode
   }
 
@@ -143,9 +157,9 @@ final class UndoEntry {
 public struct RowChange {
   public let row: RowState
   /// State before this change set; the current state is on `row`.
-  public let prevData: [JSONValue]
-  public let prevVisible: Bool
-  public let prevArchived: Bool
+  public let previousData: [JSONValue]
+  public let previousVisible: Bool
+  public let previousArchived: Bool
 }
 
 public struct PersistRow: Sendable, Hashable {
@@ -155,13 +169,24 @@ public struct PersistRow: Sendable, Hashable {
   public let row: [JSONValue]?
   public let revision: Int
   public let groups: [String]?
+  /// Set for rows of models with restricted fields.
+  public let fieldGroups: FieldGroups?
 
-  public init(model: String, id: String, row: [JSONValue]?, revision: Int, groups: [String]?) {
+  public init(model: String, id: String, row: [JSONValue]?, revision: Int, groups: [String]?, fieldGroups: FieldGroups? = nil) {
     self.model = model
     self.id = id
     self.row = row
     self.revision = revision
     self.groups = groups
+    self.fieldGroups = fieldGroups
+  }
+
+  /// The row as stored: `[...fields, revision, groups]`, then its field groups when it has them.
+  public var wireRow: WireRow? {
+    guard let row else { return nil }
+    var wire = row + [.number(Double(revision)), groups.map { .array($0.map(JSONValue.string)) } ?? .null]
+    if let fieldGroups { wire.append(fieldGroupsJSON(fieldGroups)) }
+    return wire
   }
 }
 
@@ -169,6 +194,12 @@ public struct PersistDelta: Sendable {
   public let rows: [PersistRow]
   public let syncId: String?
   public let groups: [String]
+
+  public init(rows: [PersistRow], syncId: String?, groups: [String]) {
+    self.rows = rows
+    self.syncId = syncId
+    self.groups = groups
+  }
 }
 
 public struct Settled: Sendable, Hashable {
@@ -189,12 +220,17 @@ public struct ChangeSet {
   public let settled: [Settled]
   /// Rows whose unsaved draft changed.
   public let drafts: [RowState]
+  /// Coverage keys that were added or removed.
   public let coverage: [String]
+  /// The viewer's groups changed: what the server answered under the old ones (server queries) may be stale.
+  public let groups: Bool
   /// Models the server invalidated: re-fetch them (`startReload` … `finishReload`).
   public let reload: [String]
   public let persist: PersistDelta?
 
-  public var isEmpty: Bool { rows.isEmpty && resets.isEmpty && settled.isEmpty && drafts.isEmpty && coverage.isEmpty && reload.isEmpty && persist == nil }
+  public var isEmpty: Bool {
+    rows.isEmpty && resets.isEmpty && settled.isEmpty && drafts.isEmpty && coverage.isEmpty && !groups && reload.isEmpty && persist == nil
+  }
 }
 
 /// What a storage load restores.
@@ -212,7 +248,7 @@ public struct ReplicaSnapshot: Sendable {
   }
 }
 
-private struct Prev {
+private struct Previous {
   let data: [JSONValue]
   let visible: Bool
   let archived: Bool
@@ -227,35 +263,46 @@ public final class Replica {
   public let schema: Schema
   public let clientId: String
   public let tables: [Table]
+  /// Every model is treated as lazy (a client that bootstraps no rows).
+  public let allLazy: Bool
   private let tableByName: [String: Table]
   public private(set) var groups = OrderedSet<String>()
   public private(set) var syncId: String?
   private var pending: [LocalTransaction] = []
   private var open: LocalTransaction?
+  /// `model:id` → revision of the server delete.
   private var tombstones: [String: Int] = [:]
-  private var covered = Set<String>()
+  /// Coverage key → the load it stands for.
+  private var covered = OrderedDictionary<String, LoadKey>()
+  /// Loads requested and not answered yet.
+  private var loadsInFlight = 0
+  /// Upserts ignored while loads were in flight: a load's answer may cover them (§7).
+  private var ignoredUpserts: [SyncAction] = []
   private var undoStack: [UndoEntry] = []
   private var redoStack: [UndoEntry] = []
   private var undoGroupEntry: UndoEntry?
   private let undoLimit: Int
 
-  private var changed = OrderedDictionary<RowState, Prev>()
+  private var changed = OrderedDictionary<RowState, Previous>()
   private var resets = OrderedSet<String>()
   private var settled: [Settled] = []
   private var drafts = OrderedSet<RowState>()
   private var coverageChanged = OrderedSet<String>()
+  private var groupsChanged = false
   private var reloads: [String] = []
   private var persistRows = OrderedSet<RowState>()
   private var persistDeleted: [PersistRow] = []
   private var persistMeta = false
 
-  public init(schema: Schema, clientId: String, undoLimit: Int = 100) {
+  /// `allLazy`: every model is treated as lazy (a client created with `load: .lazy`).
+  public init(schema: Schema, clientId: String, undoLimit: Int = 100, allLazy: Bool = false) {
     self.schema = schema
     self.clientId = clientId
     self.undoLimit = undoLimit
+    self.allLazy = allLazy
     tables = schema.models.map(Table.init(meta:))
     var byName: [String: Table] = [:]
-    for t in tables { byName[t.name] = t }
+    for table in tables { byName[table.name] = table }
     tableByName = byName
   }
 
@@ -275,31 +322,37 @@ public final class Replica {
   // MARK: Change collection
 
   private func touch(_ row: RowState) {
-    if changed[row] == nil { changed[row] = Prev(data: row.data, visible: row.visible, archived: row.archived) }
+    if changed[row] == nil { changed[row] = Previous(data: row.data, visible: row.visible, archived: row.archived) }
   }
 
   private func persist(_ row: RowState) { persistRows.insert(row) }
 
+  private func persistRow(_ row: RowState) -> PersistRow {
+    PersistRow(model: row.model, id: row.id, row: row.base, revision: row.revision, groups: row.groups, fieldGroups: row.fieldGroups)
+  }
+
   /// Returns everything that changed since the last call.
   public func take() -> ChangeSet {
     var rows: [RowChange] = []
-    for (row, prev) in changed {
-      if prev.visible == row.visible, prev.archived == row.archived, prev.data == row.data { continue }
-      rows.append(RowChange(row: row, prevData: prev.data, prevVisible: prev.visible, prevArchived: prev.archived))
+    for (row, previous) in changed {
+      if previous.visible == row.visible, previous.archived == row.archived, previous.data == row.data { continue }
+      rows.append(RowChange(row: row, previousData: previous.data, previousVisible: previous.visible, previousArchived: previous.archived))
     }
     var persist: PersistDelta?
     if !persistRows.isEmpty || !persistDeleted.isEmpty || persistMeta {
       var out = persistDeleted
-      for row in persistRows { out.append(PersistRow(model: row.model, id: row.id, row: row.base, revision: row.revision, groups: row.groups)) }
+      for row in persistRows { out.append(persistRow(row)) }
       persist = PersistDelta(rows: out, syncId: syncId, groups: groups.elements)
     }
     let result = ChangeSet(
-      rows: rows, resets: resets.elements, settled: settled, drafts: drafts.elements, coverage: coverageChanged.elements, reload: reloads, persist: persist)
+      rows: rows, resets: resets.elements, settled: settled, drafts: drafts.elements, coverage: coverageChanged.elements, groups: groupsChanged,
+      reload: reloads, persist: persist)
     changed = OrderedDictionary()
     resets.removeAll()
     settled = []
     drafts.removeAll()
     coverageChanged.removeAll()
+    groupsChanged = false
     reloads = []
     persistRows.removeAll()
     persistDeleted = []
@@ -312,22 +365,20 @@ public final class Replica {
   private func replay(_ row: RowState, withDraft: Bool) -> (exists: Bool, data: [JSONValue]) {
     var exists = row.base != nil
     var data = row.base ?? row.data
-    if let transactions = row.transactions {
-      for tx in transactions {
-        for effect in tx.effects[row] ?? [] {
-          switch effect {
-          case .create(let d):
-            exists = true
-            data = d
-          case .delete:
-            exists = false
-          case .set(let fields):
-            if exists { for (f, v) in fields { data[f] = v } }
-          }
+    for transaction in row.transactions ?? [] {
+      for effect in transaction.effects[row] ?? [] {
+        switch effect {
+        case .create(let created):
+          exists = true
+          data = created
+        case .delete:
+          exists = false
+        case .set(let fields):
+          if exists { for (field, value) in fields { data[field] = value } }
         }
       }
     }
-    if withDraft, exists, let draft = row.draft { for (f, v) in draft { data[f] = v } }
+    if withDraft, exists, let draft = row.draft { for (field, value) in draft { data[field] = value } }
     return (exists, data)
   }
 
@@ -337,7 +388,7 @@ public final class Replica {
       return
     }
     let (exists, data) = replay(row, withDraft: true)
-    if !exists, row.draft != nil {
+    if !exists, row.draft != nil, !(row.transactions?.contains { $0.mode == .preview } ?? false) {
       row.draft = nil
       drafts.insert(row)
     }
@@ -386,7 +437,7 @@ public final class Replica {
   private func propagateArchived(_ row: RowState) {
     for child in row.table.meta.ownedChildren {
       let childTable = tableByName[child.child]!
-      for c in childTable.bucket(childTable.meta.fieldIndex[child.fk]!, .string(row.id)) { updateArchived(c) }
+      for childRow in childTable.bucket(childTable.meta.fieldIndex[child.fk]!, .string(row.id)) { updateArchived(childRow) }
     }
   }
 
@@ -406,16 +457,23 @@ public final class Replica {
 
   // MARK: Drafts
 
-  /// Records unsaved field values. Inside an open transaction they are saved when it seals.
+  /// Records unsaved field values. Inside an open transaction they are saved when it seals; inside a preview they
+  /// apply at once as an update, so the row's own unsaved draft stays out of the preview.
   public func setDraft(_ model: String, _ id: String, _ data: RowData) throws {
     guard let row = get(model, id) else { throw CoreError(.notFound, "Cannot modify deleted \(model) \(id)") }
+    if open?.mode == .preview {
+      try apply(.update(model: model, id: id, data: data))
+      return
+    }
     let meta = row.table.meta
-    if row.draft == nil { row.draft = OrderedDictionary() }
+    var draft = row.draft ?? OrderedDictionary()
     for (name, value) in data {
       guard let field = meta.fieldIndex[name] else { throw CoreError(.validation, "Unknown field \"\(name)\" on \(meta.name)") }
       if field == 0 { throw CoreError(.validation, "Cannot change the id of \(meta.name)") }
-      row.draft![field] = value
+      try assertNotGenerated(meta, name)
+      draft[field] = value
     }
+    row.draft = draft
     drafts.insert(row)
     open?.draftRows.insert(row)
     recompute(row)
@@ -434,44 +492,44 @@ public final class Replica {
   /// Includes a row's draft in the open transaction (saved when it seals).
   public func includeDraft(_ model: String, _ id: String) throws {
     guard let open else { throw CoreError(.validation, "No open transaction") }
-    if let row = tableByName[model]?.rows[id], row.draft != nil { open.draftRows.insert(row) }
+    if let row = tableByName[model]?.rows[id], row.draft != nil, open.mode != .preview { open.draftRows.insert(row) }
   }
 
   // MARK: Local transactions
 
   public var inTransaction: Bool { open != nil }
 
-  public func begin(_ id: String, mode: TransactionMode = .normal) throws {
+  public func begin(_ id: String, mode: TransactionMode = .normal, clientId: String? = nil) throws {
     if open != nil { throw CoreError(.validation, "A transaction is already open") }
-    let tx = LocalTransaction(id: id, mode: mode)
-    open = tx
-    pending.append(tx)
+    let transaction = LocalTransaction(id: id, clientId: clientId ?? self.clientId, mode: mode)
+    open = transaction
+    pending.append(transaction)
   }
 
-  private func addEffect(_ tx: LocalTransaction, _ row: RowState, _ effect: Effect) {
-    if tx.effects[row] == nil {
-      tx.effects[row] = [effect]
+  private func addEffect(_ transaction: LocalTransaction, _ row: RowState, _ effect: Effect) {
+    if transaction.effects[row] == nil {
+      transaction.effects[row] = [effect]
       if row.transactions == nil { row.transactions = [] }
-      row.transactions!.append(tx)
+      row.transactions!.append(transaction)
     } else {
-      tx.effects[row]!.append(effect)
+      transaction.effects[row]!.append(effect)
     }
   }
 
-  /// Expands and applies one op to the open transaction. Returns the number of unloaded partial descendants of a delete.
+  /// Expands and applies one op to the open transaction. Returns the number of unloaded descendants of a delete.
   @discardableResult
-  public func apply(_ op: WriteOperation) throws -> Int {
-    guard let tx = open else { throw CoreError(.validation, "No open transaction") }
+  public func apply(_ operation: WriteOperation) throws -> Int {
+    guard let transaction = open else { throw CoreError(.validation, "No open transaction") }
     var touched = OrderedSet<RowState>()
-    let unloaded = try expand(tx, op, &touched)
-    tx.operations.append(op)
+    let unloaded = try expand(transaction, operation, &touched)
+    transaction.operations.append(operation)
     for row in touched { recompute(row) }
     return unloaded
   }
 
   /// `expand` (`spec/replica.md` §4): one op into row effects plus its undo steps.
-  private func expand(_ tx: LocalTransaction, _ op: WriteOperation, _ touched: inout OrderedSet<RowState>) throws -> Int {
-    switch op {
+  private func expand(_ transaction: LocalTransaction, _ operation: WriteOperation, _ touched: inout OrderedSet<RowState>) throws -> Int {
+    switch operation {
     case .create(let model, let id, let input):
       let table = try self.table(model)
       var full = input
@@ -480,9 +538,9 @@ public final class Replica {
       let existing = table.rows[id]
       if existing?.visible == true { throw CoreError(.conflict, "\(model) \(id) already exists") }
       let row = existing ?? newRow(table, id, data, base: nil, revision: 0)
-      addEffect(tx, row, .create(data))
+      addEffect(transaction, row, .create(data))
       touched.insert(row)
-      tx.undo.append(.delete(model: model, id: id))
+      transaction.undo.append(.delete(model: model, id: id))
       return 0
     case .restore(let rows):
       for entry in rows {
@@ -490,9 +548,9 @@ public final class Replica {
         let data = try toRowArray(table.meta, entry.data)
         let id = data[0].stringValue ?? data[0].jsString
         let row = table.rows[id] ?? newRow(table, id, data, base: nil, revision: 0)
-        addEffect(tx, row, .create(data))
+        addEffect(transaction, row, .create(data))
         touched.insert(row)
-        tx.undo.append(.delete(model: entry.model, id: id))
+        transaction.undo.append(.delete(model: entry.model, id: id))
       }
       return 0
     case .update(let model, let id, let input):
@@ -505,13 +563,14 @@ public final class Replica {
       for (name, value) in input {
         guard let field = meta.fieldIndex[name] else { throw CoreError(.validation, "Unknown field \"\(name)\" on \(meta.name)") }
         if field == 0 || meta.idFrom?.contains(name) == true { throw CoreError(.validation, "Cannot change key field \"\(name)\" of \(meta.name)") }
+        try assertNotGenerated(meta, name)
         fields.append((field, value))
         before[name] = current[field]
         after[name] = value
       }
-      addEffect(tx, row, .set(fields))
+      addEffect(transaction, row, .set(fields))
       touched.insert(row)
-      tx.undo.append(.update(model: model, id: id, before: before, after: after, silent: false))
+      transaction.undo.append(.update(model: model, id: id, before: before, after: after, silent: false))
       return 0
     case .archive(let model, let id, _, _), .unarchive(let model, let id):
       let row = try visibleRow(model, id)
@@ -519,22 +578,20 @@ public final class Replica {
       guard table.meta.archivable else { throw CoreError(.validation, "\(model) is not archivable") }
       let byField = table.meta.fieldIndex["archivedBy"]!
       let current = replay(row, withDraft: false).data
-      if case .archive(_, _, let at, let by) = op {
-        addEffect(tx, row, .set([(table.archivedAt, .number(at)), (byField, by.map(JSONValue.string) ?? .null)]))
+      if case .archive(_, _, let archivedAt, let archivedBy) = operation {
+        addEffect(transaction, row, .set([(table.archivedAt, .number(archivedAt)), (byField, archivedBy.map(JSONValue.string) ?? .null)]))
       } else {
-        addEffect(tx, row, .set([(table.archivedAt, .null), (byField, .null)]))
+        addEffect(transaction, row, .set([(table.archivedAt, .null), (byField, .null)]))
       }
       touched.insert(row)
       if case .number(let previous) = current[table.archivedAt] {
-        tx.undo.append(.archive(model: model, id: id, archivedAt: previous, archivedBy: current[byField].stringValue))
-      } else if case .archive = op {
-        tx.undo.append(.unarchive(model: model, id: id))
+        transaction.undo.append(.archive(model: model, id: id, archivedAt: previous, archivedBy: current[byField].stringValue))
+      } else if case .archive = operation {
+        transaction.undo.append(.unarchive(model: model, id: id))
       }
       return 0
     case .delete(let model, let id):
-      return try expandDelete(tx, try visibleRow(model, id), &touched)
-    case .call:
-      return 0
+      return try expandDelete(transaction, try visibleRow(model, id), &touched)
     }
   }
 
@@ -543,7 +600,7 @@ public final class Replica {
     return row
   }
 
-  private func expandDelete(_ tx: LocalTransaction, _ root: RowState, _ touched: inout OrderedSet<RowState>) throws -> Int {
+  private func expandDelete(_ transaction: LocalTransaction, _ root: RowState, _ touched: inout OrderedSet<RowState>) throws -> Int {
     var deleted: [RowState] = []
     var seen = Set<RowState>()
     var nulled: [(row: RowState, field: Int, value: String)] = []
@@ -551,19 +608,16 @@ public final class Replica {
     func visit(_ target: RowState) throws {
       deleted.append(target)
       seen.insert(target)
-      for child in target.table.meta.ownedChildren {
-        let childTable = try table(child.child)
-        if childTable.meta.isPartialSource(child.fk), !covered.contains(coverageKey(child.child, child.fk, .string(target.id))) { unloaded += 1 }
-      }
+      for child in target.table.meta.ownedChildren where !isCovered(child.child, child.fk, .string(target.id)) { unloaded += 1 }
       for childTable in tables {
         for relation in childTable.meta.forward where relation.parent == target.table.name {
           let field = childTable.meta.fieldIndex[relation.fk]!
-          for ref in childTable.bucket(field, .string(target.id)) {
-            if !ref.visible || seen.contains(ref) { continue }
+          for reference in childTable.bucket(field, .string(target.id)) {
+            if !reference.visible || seen.contains(reference) { continue }
             if relation.owned || relation.onDelete == .cascade {
-              try visit(ref)
+              try visit(reference)
             } else if relation.onDelete == .setNull {
-              nulled.append((ref, field, target.id))
+              nulled.append((reference, field, target.id))
             } else {
               throw CoreError(
                 .restrict, "Cannot delete \(target.table.name) \(target.id): referenced by \(childTable.name).\(relation.fk) (onDelete: restrict)")
@@ -573,28 +627,31 @@ public final class Replica {
       }
     }
     try visit(root)
-    let snapshots = deleted.map { RestoreRow(model: $0.model, data: toRowObject($0.table.meta, replay($0, withDraft: false).data)) }
+    // A restore is a create: the database fills generated fields in again.
+    let snapshots = deleted.map {
+      RestoreRow(model: $0.model, data: withoutGenerated($0.table.meta, toRowObject($0.table.meta, replay($0, withDraft: false).data)))
+    }
     for row in deleted {
-      if row.draft != nil {
+      if row.draft != nil, transaction.mode != .preview {
         row.draft = nil
         drafts.insert(row)
       }
-      addEffect(tx, row, .delete)
+      addEffect(transaction, row, .delete)
       touched.insert(row)
     }
-    for n in nulled {
-      addEffect(tx, n.row, .set([(n.field, .null)]))
-      touched.insert(n.row)
+    for entry in nulled {
+      addEffect(transaction, entry.row, .set([(entry.field, .null)]))
+      touched.insert(entry.row)
     }
     if unloaded == 0 {
       // Undo runs steps last-first: rows come back before references to them are restored.
-      for n in nulled {
-        let name = n.row.table.meta.fieldNames[n.field]
-        tx.undo.append(.update(model: n.row.model, id: n.row.id, before: [name: .string(n.value)], after: [name: .null], silent: true))
+      for entry in nulled {
+        let name = entry.row.table.meta.fieldNames[entry.field]
+        transaction.undo.append(.update(model: entry.row.model, id: entry.row.id, before: [name: .string(entry.value)], after: [name: .null], silent: true))
       }
-      tx.undo.append(.restore(rows: snapshots))
+      transaction.undo.append(.restore(rows: snapshots))
     } else {
-      tx.undoable = false
+      transaction.undoable = false
     }
     return unloaded
   }
@@ -603,8 +660,8 @@ public final class Replica {
   /// when it has no operations (nothing to send), otherwise the transaction, now in the outbox.
   @discardableResult
   public func seal() throws -> LocalTransaction? {
-    guard let tx = open else { throw CoreError(.validation, "No open transaction") }
-    for row in tx.draftRows {
+    guard let transaction = open else { throw CoreError(.validation, "No open transaction") }
+    for row in transaction.draftRows {
       guard let draft = row.draft, row.visible else { continue }
       row.draft = nil
       drafts.insert(row)
@@ -614,33 +671,33 @@ public final class Replica {
       if !data.isEmpty { try apply(.update(model: row.model, id: row.id, data: data)) } else { recompute(row) }
     }
     open = nil
-    if tx.operations.isEmpty {
-      remove(tx)
+    if transaction.operations.isEmpty {
+      remove(transaction)
       return nil
     }
-    tx.sealed = true
-    recordUndo(tx)
-    return tx
+    transaction.sealed = true
+    recordUndo(transaction)
+    return transaction
   }
 
   /// Discards the open transaction and reverts its effects (and the drafts of rows it touched).
   public func abort() {
-    guard let tx = open else { return }
+    guard let transaction = open else { return }
     open = nil
-    for row in tx.draftRows where row.draft != nil {
+    for row in transaction.draftRows where row.draft != nil {
       row.draft = nil
       drafts.insert(row)
     }
-    remove(tx)
-    for row in tx.draftRows { recompute(row) }
+    remove(transaction)
+    for row in transaction.draftRows { recompute(row) }
   }
 
   /// begin + apply each op + seal.
   @discardableResult
-  public func commit(_ id: String, _ operations: [WriteOperation], mode: TransactionMode = .normal) throws -> LocalTransaction? {
-    try begin(id, mode: mode)
+  public func commit(_ id: String, _ operations: [WriteOperation], mode: TransactionMode = .normal, clientId: String? = nil) throws -> LocalTransaction? {
+    try begin(id, mode: mode, clientId: clientId)
     do {
-      for op in operations { try apply(op) }
+      for operation in operations { try apply(operation) }
     } catch {
       abort()
       throw error
@@ -648,42 +705,50 @@ public final class Replica {
     return try seal()
   }
 
-  private func remove(_ tx: LocalTransaction) {
-    if let i = pending.firstIndex(where: { $0 === tx }) { pending.remove(at: i) }
-    for row in tx.effects.keys {
+  private func remove(_ transaction: LocalTransaction) {
+    if let index = pending.firstIndex(where: { $0 === transaction }) { pending.remove(at: index) }
+    for row in transaction.effects.keys {
       if row.transactions != nil {
-        row.transactions!.removeAll { $0 === tx }
+        row.transactions!.removeAll { $0 === transaction }
         if row.transactions!.isEmpty { row.transactions = nil }
       }
       recompute(row)
     }
   }
 
+  /// Sealed transactions for the server: everything sealed except previews.
+  private var unsettled: [LocalTransaction] { pending.filter { $0.sealed && $0.mode != .preview } }
+
   /// Sealed transactions not yet confirmed or rejected, in commit order.
   public func outbox() -> [WireTransaction] {
-    pending.filter(\.sealed).map { WireTransaction(clientId: clientId, clientTransactionId: $0.id, operations: $0.operations) }
+    unsettled.map { WireTransaction(clientId: $0.clientId, clientTransactionId: $0.id, operations: $0.operations) }
   }
 
-  public var pendingCount: Int { pending.lazy.filter(\.sealed).count }
+  public var pendingCount: Int { unsettled.count }
 
-  public func isPending(_ transactionId: String) -> Bool { pending.contains { $0.id == transactionId && $0.sealed } }
+  public func isPending(_ transactionId: String) -> Bool { unsettled.contains { $0.id == transactionId } }
+
+  /// Removes a sealed preview and its effects; rows only it created are gone, the others show their server state again.
+  public func discardPreview(_ transactionId: String) {
+    if let transaction = pending.first(where: { $0.id == transactionId && $0.mode == .preview }) { remove(transaction) }
+  }
 
   // MARK: Undo / redo
 
-  private func recordUndo(_ tx: LocalTransaction) {
-    if tx.mode == .replay || tx.undo.isEmpty || !tx.undoable { return }
-    if tx.mode == .normal, let group = undoGroupEntry {
-      group.transactionIds.insert(tx.id)
-      group.steps.append(contentsOf: tx.undo)
+  private func recordUndo(_ transaction: LocalTransaction) {
+    if transaction.mode == .replay || transaction.mode == .preview || transaction.undo.isEmpty || !transaction.undoable { return }
+    if transaction.mode == .normal, let group = undoGroupEntry {
+      group.transactionIds.insert(transaction.id)
+      group.steps.append(contentsOf: transaction.undo)
       return
     }
-    let entry = UndoEntry(transactionIds: [tx.id], steps: tx.undo)
-    if tx.mode == .undo {
+    let entry = UndoEntry(transactionIds: [transaction.id], steps: transaction.undo)
+    if transaction.mode == .undo {
       redoStack.append(entry)
     } else {
       undoStack.append(entry)
       if undoStack.count > undoLimit { undoStack.removeFirst() }
-      if tx.mode == .normal { redoStack.removeAll() }
+      if transaction.mode == .normal { redoStack.removeAll() }
     }
   }
 
@@ -747,19 +812,18 @@ public final class Replica {
         } else {
           skipped.append(SkippedField(model: model, id: id, field: "archivedAt"))
         }
-      case .archive(let model, let id, let at, let by):
-        if get(model, id) != nil { operations.append(.archive(model: model, id: id, archivedAt: at, archivedBy: by)) }
+      case .archive(let model, let id, let archivedAt, let archivedBy):
+        if get(model, id) != nil { operations.append(.archive(model: model, id: id, archivedAt: archivedAt, archivedBy: archivedBy)) }
       }
     }
     // Each op is applied against the state left by the previous ones, so a cascade that already removed a row is skipped.
     try begin(transactionId, mode: mode)
     do {
-      for op in operations {
-        switch op {
-        case .restore, .create, .call: break
-        default: if get(op.model!, op.id!) == nil { continue }
+      for operation in operations {
+        if let model = operation.model, let id = operation.id, get(model, id) == nil {
+          if case .create = operation {} else { continue }
         }
-        try apply(op)
+        try apply(operation)
       }
     } catch {
       abort()
@@ -773,51 +837,105 @@ public final class Replica {
     redoStack.removeAll { $0.transactionIds.contains(transactionId) }
   }
 
-  // MARK: Coverage
+  // MARK: Coverage (lazy models)
+
+  /// Whether rows of the model arrive only through loads: a lazy model, or any model of a lazy replica.
+  public func isLazy(_ meta: ModelMeta) -> Bool { allLazy || meta.load == .lazy }
+
+  /// What a read of `(model, field = key)` loads: itself when `field` is a load key of a lazy model, else the
+  /// whole model (`field` nil). Nil for eager models: their rows are all on the device.
+  public func coverage(of meta: ModelMeta, field: String?, key: JSONValue) -> LoadKey? {
+    guard isLazy(meta) else { return nil }
+    if let field, meta.loadKeys.contains(field) { return LoadKey(model: meta.name, field: field, key: key) }
+    return .model(meta.name)
+  }
 
   public func isCovered(_ model: String, _ field: String?, _ key: JSONValue) -> Bool {
-    guard let table = tableByName[model] else { return false }
-    return !table.meta.isPartialSource(field) || covered.contains(coverageKey(model, field, key))
+    guard let meta = tableByName[model]?.meta, let coverage = coverage(of: meta, field: field, key: key) else { return true }
+    return covered[LoadKey.model(model).coverageKey] != nil || covered[coverage.coverageKey] != nil
   }
 
   /// Records that every row of `(model, field = key)` the viewer may see is present locally.
   public func markCovered(_ model: String, _ field: String?, _ key: JSONValue) {
-    let k = coverageKey(model, field, key)
-    if covered.insert(k).inserted { coverageChanged.insert(k) }
+    let load = LoadKey(model: model, field: field, key: key)
+    let coverageKey = load.coverageKey
+    if covered[coverageKey] == nil {
+      covered[coverageKey] = load
+      coverageChanged.insert(coverageKey)
+    }
   }
 
+  /// The loads that are complete for a model (what a reload of a lazy model fetches again).
+  public func coveredLoads(_ model: String) -> [LoadKey] { covered.values.filter { $0.model == model } }
+
   private func dropCoverage() {
-    for k in covered { coverageChanged.insert(k) }
-    covered.removeAll()
+    for key in covered.keys { coverageChanged.insert(key) }
+    covered = OrderedDictionary()
+  }
+
+  /// Whether a covered load includes this row (by whole model, or by the value of one of its load keys).
+  private func coversRow(_ table: Table, _ data: [JSONValue]) -> Bool {
+    if covered.isEmpty { return false }
+    if covered[LoadKey.model(table.name).coverageKey] != nil { return true }
+    for field in table.meta.loadKeys {
+      let value = data[table.meta.fieldIndex[field]!]
+      if !value.isNull, covered[LoadKey(model: table.name, field: field, key: value).coverageKey] != nil { return true }
+    }
+    return false
+  }
+
+  /// A load was requested; upserts of rows it may cover are kept aside until `finishLoad`.
+  public func beginLoad() { loadsInFlight += 1 }
+
+  /// The answer to a load (`result`, with the requested load keys in its `covered`), or nil when it failed. Marks its
+  /// load keys covered, applies its rows (a load's rows are always kept), then applies again the upserts ignored
+  /// meanwhile, which the new coverage may include.
+  public func finishLoad(_ result: LoadResult?) {
+    if let result {
+      for load in result.covered { markCovered(load.model, load.field, load.key) }
+      for action in result.actions { receiveAction(action, filter: false) }
+      let ignored = ignoredUpserts
+      ignoredUpserts = []
+      for action in ignored { receiveAction(action, filter: true) }
+    }
+    loadsInFlight = max(0, loadsInFlight - 1)
+    if loadsInFlight == 0 { ignoredUpserts = [] }
   }
 
   // MARK: Server input
 
-  /// Bulk rows from a bootstrap or local storage: `[...fields, revision, groups]`. Existing rows update only when `revision` is newer.
+  /// Bulk rows from a bootstrap or local storage: `[...fields, revision, groups]`, then `fieldGroups` for models
+  /// with restricted fields. Existing rows update only when `revision` is newer, or with the same revision when
+  /// the restricted fields they reveal changed.
   public func ingest(_ model: String, _ rows: [WireRow], persist shouldPersist: Bool = true) {
     guard let table = tableByName[model] else { return }
     let width = table.meta.fieldNames.count
     var added = false
     for wire in rows {
-      let data = Array(wire.prefix(width))
+      var data = Array(wire.prefix(width))
       let revision = wire.count > width ? wire[width].intValue ?? 1 : 1
       let groups: [String]? = wire.count > width + 1 ? wire[width + 1].arrayValue?.compactMap(\.stringValue) : nil
+      let rowFieldGroups = wire.count > width + 2 ? fieldGroups(wire[width + 2]) : nil
+      hideRestricted(table.meta, &data, rowFieldGroups)
       let id = data[0].stringValue ?? data[0].jsString
       if let existing = table.rows[id] {
         existing.seen = table.generation
         if applyServer(existing, data, revision) {
           existing.groups = groups
+          existing.fieldGroups = rowFieldGroups
           if shouldPersist { persist(existing) }
           recompute(existing)
         } else if revision == existing.revision, groups != nil {
           existing.groups = groups
+          redeliver(existing, data, rowFieldGroups)
           if shouldPersist { persist(existing) }
         }
         continue
       }
-      if let tomb = tombstones["\(model):\(id)"], tomb >= revision { continue }
+      if let tombstone = tombstones["\(model):\(id)"], tombstone >= revision { continue }
       let row = newRow(table, id, data, base: data, revision: revision)
       row.groups = groups
+      row.fieldGroups = rowFieldGroups
       row.seen = table.generation
       row.visible = true
       table.visibleCount += 1
@@ -837,6 +955,16 @@ public final class Replica {
     if row.archived { propagateArchived(row) }
   }
 
+  /// A row re-delivered with its revision: the restricted fields it reveals may have changed.
+  private func redeliver(_ row: RowState, _ data: [JSONValue], _ rowFieldGroups: FieldGroups?) {
+    guard let rowFieldGroups, row.base != nil else { return }
+    let changed = Set(rowFieldGroups.keys) != Set((row.fieldGroups ?? [:]).keys)
+    row.fieldGroups = rowFieldGroups
+    if !changed { return }
+    row.base = data
+    recompute(row)
+  }
+
   private func applyServer(_ row: RowState, _ data: [JSONValue]?, _ revision: Int) -> Bool {
     if revision <= row.revision { return false }
     row.revision = revision
@@ -845,7 +973,15 @@ public final class Replica {
   }
 
   public func receive(_ packet: SyncPacket) {
-    for action in packet.actions { receiveAction(action) }
+    var covered = packet.covered.isEmpty
+    for action in packet.actions {
+      if !covered, !action.isGroups {
+        covered = true
+        for load in packet.covered { markCovered(load.model, load.field, load.key) }
+      }
+      receiveAction(action, filter: true)
+    }
+    if !covered { for load in packet.covered { markCovered(load.model, load.field, load.key) } }
     for id in packet.confirmed { settle(id, nil) }
     for rejection in packet.rejected { settle(rejection.clientTransactionId, rejection) }
     if let id = packet.syncId, id != syncId {
@@ -854,38 +990,54 @@ public final class Replica {
     }
   }
 
-  private func receiveAction(_ action: SyncAction) {
+  /// `filter`: an upsert of a lazy model's row this replica doesn't hold is kept only when a covered load includes it.
+  private func receiveAction(_ action: SyncAction, filter: Bool) {
     switch action {
     case .groups(let add, let remove):
-      for g in add { groups.insert(g) }
-      for g in remove { groups.remove(g) }
+      for group in add { groups.insert(group) }
+      for group in remove { groups.remove(group) }
       persistMeta = true
-      if !remove.isEmpty { evictUnreachable() }
-      // New groups can add rows to partially loaded collections, so their coverage is no longer complete.
-      if !add.isEmpty || !remove.isEmpty { dropCoverage() }
+      if !remove.isEmpty {
+        evictUnreachable()
+        hideUnreachableFields()
+      }
+      // New groups can add rows to lazily loaded collections, so their coverage is no longer complete.
+      if !add.isEmpty || !remove.isEmpty {
+        dropCoverage()
+        groupsChanged = true
+      }
     case .invalidate(let model):
       reloads.append(model)
-    case .upsert(let model, let id, let revision, let data, let actionGroups):
+    case .upsert(let model, let id, let revision, let row, let actionGroups, let actionFieldGroups):
       guard let table = tableByName[model] else { return }
-      if let tomb = tombstones["\(model):\(id)"], tomb >= revision { return }
-      guard let row = table.rows[id] else {
+      if let tombstone = tombstones["\(model):\(id)"], tombstone >= revision { return }
+      var data = row
+      hideRestricted(table.meta, &data, actionFieldGroups)
+      guard let existing = table.rows[id] else {
+        if filter, isLazy(table.meta), !coversRow(table, data) {
+          if loadsInFlight > 0 { ignoredUpserts.append(action) }
+          return
+        }
         let created = newRow(table, id, data, base: data, revision: revision)
         created.groups = actionGroups
+        created.fieldGroups = actionFieldGroups
         created.seen = table.generation
         persist(created)
         setVisible(created, data, true)
         archiveChildren(created)
         return
       }
-      row.seen = table.generation
-      if applyServer(row, data, revision) {
-        if let actionGroups { row.groups = actionGroups }
-        persist(row)
-        recompute(row)
-      } else if revision == row.revision, let actionGroups {
+      existing.seen = table.generation
+      if applyServer(existing, data, revision) {
+        if let actionGroups { existing.groups = actionGroups }
+        existing.fieldGroups = actionFieldGroups
+        persist(existing)
+        recompute(existing)
+      } else if revision == existing.revision, let actionGroups {
         // Same revision re-delivered through another group (e.g. a newly granted one).
-        row.groups = actionGroups
-        persist(row)
+        existing.groups = actionGroups
+        redeliver(existing, data, actionFieldGroups)
+        persist(existing)
       }
     case .delete(let model, let id, let revision, let moved):
       guard let table = tableByName[model] else { return }
@@ -915,10 +1067,10 @@ public final class Replica {
     persist(row)
     for child in row.table.meta.ownedChildren {
       let childTable = tableByName[child.child]!
-      for c in childTable.bucket(childTable.meta.fieldIndex[child.fk]!, .string(row.id)) {
-        let key = "\(child.child):\(c.id)"
-        tombstones[key] = max(revision, c.revision, tombstones[key] ?? 0)
-        serverDelete(c, revision)
+      for childRow in childTable.bucket(childTable.meta.fieldIndex[child.fk]!, .string(row.id)) {
+        let key = "\(child.child):\(childRow.id)"
+        tombstones[key] = max(revision, childRow.revision, tombstones[key] ?? 0)
+        serverDelete(childRow, revision)
       }
     }
     recompute(row)
@@ -934,17 +1086,39 @@ public final class Replica {
         row.base = nil
         row.revision = 0
         persist(row)
-        for tx in row.transactions ?? [] where tx.sealed {
-          settle(tx.id, TransactionRejection(clientTransactionId: tx.id, code: "AccessLost", message: "Lost access to \(table.name) \(row.id)"))
+        for transaction in row.transactions ?? [] where transaction.sealed && transaction.mode != .preview {
+          settle(
+            transaction.id, TransactionRejection(clientTransactionId: transaction.id, code: "AccessLost", message: "Lost access to \(table.name) \(row.id)"))
         }
         recompute(row)
       }
     }
   }
 
+  /// Hides restricted fields the viewer read only through groups it lost.
+  private func hideUnreachableFields() {
+    for table in tables where !table.meta.restrictedFields.isEmpty {
+      for row in table.rows.values {
+        guard let rowFieldGroups = row.fieldGroups, var base = row.base else { continue }
+        var kept = FieldGroups()
+        var hidden = false
+        for (field, fieldGroups) in rowFieldGroups {
+          let held = fieldGroups.filter(groups.contains)
+          if held.isEmpty { hidden = true } else { kept[field] = held }
+        }
+        if !hidden { continue }
+        row.fieldGroups = kept
+        hideRestricted(table.meta, &base, kept)
+        row.base = base
+        persist(row)
+        recompute(row)
+      }
+    }
+  }
+
   private func settle(_ transactionId: String, _ rejection: TransactionRejection?) {
-    guard let tx = pending.first(where: { $0.id == transactionId && $0.sealed }) else { return }
-    remove(tx)
+    guard let transaction = unsettled.first(where: { $0.id == transactionId }) else { return }
+    remove(transaction)
     if rejection != nil { dropUndo(for: transactionId) }
     settled.append(Settled(transactionId: transactionId, rejection: rejection))
   }
@@ -972,31 +1146,58 @@ public final class Replica {
 
   /// Restores persisted state: rows, groups, sync id, then the outbox (re-expanded against the loaded rows).
   public func load(_ state: ReplicaSnapshot) {
-    let order = tables.filter { $0.meta.load == .eagerCritical } + tables.filter { $0.meta.load != .eagerCritical }
-    for table in order {
+    for table in tables {
       if let rows = state.rows[table.name], !rows.isEmpty { ingest(table.name, rows, persist: false) }
     }
-    for g in state.groups { groups.insert(g) }
+    for group in state.groups { groups.insert(group) }
     syncId = state.syncId
     for wire in state.outbox {
       do {
-        try commit(wire.clientTransactionId, wire.operations, mode: .replay)
+        try commit(wire.clientTransactionId, wire.operations, mode: .replay, clientId: wire.clientId)
       } catch {
         // An op that no longer applies locally (e.g. its row is gone) is still sent; the server decides.
-        try? begin(wire.clientTransactionId, mode: .replay)
-        for op in wire.operations {
-          do { try apply(op) } catch { open!.operations.append(op) }
+        try? begin(wire.clientTransactionId, mode: .replay, clientId: wire.clientId)
+        for operation in wire.operations {
+          do { try apply(operation) } catch { open!.operations.append(operation) }
         }
         _ = try? seal()
       }
     }
   }
 
+  /// Forgets everything (sign-out, or the server reports another viewer): rows, pending transactions (settled as
+  /// `AccessLost`), drafts, undo history, groups, sync id, tombstones and coverage. Emits the removals.
+  public func clear() {
+    if open != nil { abort() }
+    for table in tables {
+      for row in table.rows.values { drop(row) }
+    }
+    let cleared = pending
+    pending = []
+    for transaction in cleared where transaction.mode != .preview {
+      settled.append(
+        Settled(
+          transactionId: transaction.id,
+          rejection: TransactionRejection(clientTransactionId: transaction.id, code: "AccessLost", message: "local data was cleared")))
+    }
+    undoStack = []
+    redoStack = []
+    undoGroupEntry = nil
+    groups.removeAll()
+    syncId = nil
+    tombstones = [:]
+    dropCoverage()
+    ignoredUpserts = []
+    persistRows.removeAll()
+    persistDeleted = []
+    persistMeta = false
+  }
+
   /// Every server-confirmed row (a full storage dump).
   public func snapshot() -> [PersistRow] {
     var out: [PersistRow] = []
     for table in tables {
-      for (_, row) in table.rows { if let base = row.base { out.append(PersistRow(model: table.name, id: row.id, row: base, revision: row.revision, groups: row.groups)) } }
+      for (_, row) in table.rows where row.base != nil { out.append(persistRow(row)) }
     }
     return out
   }
@@ -1005,12 +1206,21 @@ public final class Replica {
   public func draft(of row: RowState) -> RowData? {
     guard let draft = row.draft else { return nil }
     var out = RowData()
-    for (f, v) in draft { out[row.table.meta.fieldNames[f]] = v }
+    for (field, value) in draft { out[row.table.meta.fieldNames[field]] = value }
     return out
   }
 }
 
+extension SyncAction {
+  var isGroups: Bool { if case .groups = self { true } else { false } }
+}
+
+/// Hides (null) the restricted fields `fieldGroups` doesn't list; without `fieldGroups` the row is as sent.
+private func hideRestricted(_ meta: ModelMeta, _ data: inout [JSONValue], _ fieldGroups: FieldGroups?) {
+  guard let fieldGroups else { return }
+  for field in meta.restrictedFields where fieldGroups[field]?.isEmpty ?? true { data[meta.fieldIndex[field]!] = .null }
+}
+
 public func coverageKey(_ model: String, _ field: String?, _ key: JSONValue) -> String {
-  guard let field else { return "\(model):*" }
-  return "\(model).\(field)=\(key.jsString)"
+  LoadKey(model: model, field: field, key: key).coverageKey
 }

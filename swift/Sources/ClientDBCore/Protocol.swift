@@ -5,8 +5,12 @@ import Foundation
 public let protocolVersion = 2
 
 public typealias RowData = JSONObject
-/// A row as stored and bootstrapped: `[...fields, revision, groups]`.
+/// A row as stored and bootstrapped: `[...fields, revision, groups]`, followed by its `FieldGroups` when
+/// the model has restricted fields.
 public typealias WireRow = [JSONValue]
+/// The restricted fields of a row the viewer reads, each with the groups through which it does. A restricted
+/// field missing here is hidden: null on the wire, and nil (with `RowState.isHidden`) on the client.
+public typealias FieldGroups = [String: [String]]
 
 public struct ProtocolError: Error, CustomStringConvertible {
   public let description: String
@@ -14,11 +18,25 @@ public struct ProtocolError: Error, CustomStringConvertible {
 }
 
 private func string(_ json: JSONValue, _ key: String) throws -> String {
-  guard let s = json[key]?.stringValue else { throw ProtocolError("Missing \"\(key)\" in \(json.serialized())") }
-  return s
+  guard let value = json[key]?.stringValue else { throw ProtocolError("Missing \"\(key)\" in \(json.serialized())") }
+  return value
 }
 
 private func strings(_ json: JSONValue?) -> [String] { json?.arrayValue?.compactMap(\.stringValue) ?? [] }
+
+private func stringList(_ values: [String]) -> JSONValue { .array(values.map(JSONValue.string)) }
+
+public func fieldGroups(_ json: JSONValue?) -> FieldGroups? {
+  guard let object = json?.objectValue else { return nil }
+  var out = FieldGroups()
+  for (field, groups) in object { out[field] = strings(groups) }
+  return out
+}
+
+/// Field groups as JSON, keys sorted.
+public func fieldGroupsJSON(_ groups: FieldGroups) -> JSONValue {
+  .object(JSONObject(groups.keys.sorted().map { ($0, stringList(groups[$0]!)) }))
+}
 
 public struct RestoreRow: Sendable, Hashable {
   public let model: String
@@ -37,20 +55,18 @@ public enum WriteOperation: Sendable, Hashable {
   case unarchive(model: String, id: String)
   /// Re-creates hard-deleted rows (undo of a delete) with their original ids.
   case restore(rows: [RestoreRow])
-  /// Custom server mutator call.
-  case call(name: String, args: JSONValue)
 
   public var model: String? {
     switch self {
-    case .create(let m, _, _), .update(let m, _, _), .delete(let m, _), .archive(let m, _, _, _), .unarchive(let m, _): m
-    case .restore, .call: nil
+    case .create(let model, _, _), .update(let model, _, _), .delete(let model, _), .archive(let model, _, _, _), .unarchive(let model, _): model
+    case .restore: nil
     }
   }
 
   public var id: String? {
     switch self {
     case .create(_, let id, _), .update(_, let id, _), .delete(_, let id), .archive(_, let id, _, _), .unarchive(_, let id): id
-    case .restore, .call: nil
+    case .restore: nil
     }
   }
 
@@ -62,11 +78,11 @@ public enum WriteOperation: Sendable, Hashable {
     case "update": self = .update(model: try string(json, "model"), id: try string(json, "id"), data: json["data"]?.objectValue ?? [:])
     case "delete": self = .delete(model: try string(json, "model"), id: try string(json, "id"))
     case "archive":
-      self = .archive(model: try string(json, "model"), id: try string(json, "id"), archivedAt: json["archivedAt"]?.doubleValue ?? 0, archivedBy: json["archivedBy"]?.stringValue)
+      self = .archive(
+        model: try string(json, "model"), id: try string(json, "id"), archivedAt: json["archivedAt"]?.doubleValue ?? 0, archivedBy: json["archivedBy"]?.stringValue)
     case "unarchive": self = .unarchive(model: try string(json, "model"), id: try string(json, "id"))
     case "restore":
       self = .restore(rows: try (json["rows"]?.arrayValue ?? []).map { RestoreRow(model: try string($0, "model"), data: $0["data"]?.objectValue ?? [:]) })
-    case "call": self = .call(name: try string(json, "name"), args: json["args"] ?? .null)
     default: throw ProtocolError("Unknown operation \(json.serialized())")
     }
   }
@@ -76,16 +92,19 @@ public enum WriteOperation: Sendable, Hashable {
     case .create(let model, let id, let data): ["type": "create", "model": .string(model), "id": .string(id), "data": .object(data)]
     case .update(let model, let id, let data): ["type": "update", "model": .string(model), "id": .string(id), "data": .object(data)]
     case .delete(let model, let id): ["type": "delete", "model": .string(model), "id": .string(id)]
-    case .archive(let model, let id, let at, let by):
-      ["type": "archive", "model": .string(model), "id": .string(id), "archivedAt": .number(at), "archivedBy": by.map(JSONValue.string) ?? .null]
+    case .archive(let model, let id, let archivedAt, let archivedBy):
+      [
+        "type": "archive", "model": .string(model), "id": .string(id), "archivedAt": .number(archivedAt),
+        "archivedBy": archivedBy.map(JSONValue.string) ?? .null,
+      ]
     case .unarchive(let model, let id): ["type": "unarchive", "model": .string(model), "id": .string(id)]
     case .restore(let rows): ["type": "restore", "rows": .array(rows.map { ["model": .string($0.model), "data": .object($0.data)] })]
-    case .call(let name, let args): ["type": "call", "name": .string(name), "args": args]
     }
   }
 }
 
 public struct WireTransaction: Sendable, Hashable {
+  /// The client that created it (another session's id for transactions restored from storage).
   public let clientId: String
   public let clientTransactionId: String
   public let operations: [WriteOperation]
@@ -107,7 +126,8 @@ public struct WireTransaction: Sendable, Hashable {
 
 public enum SyncAction: Sendable, Hashable {
   /// Full row (schema field order), its revision and the groups through which the viewer sees it.
-  case upsert(model: String, id: String, revision: Int, row: [JSONValue], groups: [String]?)
+  /// `fieldGroups` comes with every row of a model with restricted fields.
+  case upsert(model: String, id: String, revision: Int, row: [JSONValue], groups: [String]?, fieldGroups: FieldGroups?)
   /// `moved`: the row left the viewer's groups; otherwise it was deleted and owned children cascade.
   case delete(model: String, id: String, revision: Int, moved: Bool)
   /// Re-fetch every visible row of the model and drop rows no longer present.
@@ -120,9 +140,10 @@ public enum SyncAction: Sendable, Hashable {
     case "upsert":
       self = .upsert(
         model: try string(json, "model"), id: try string(json, "id"), revision: json["revision"]?.intValue ?? 0, row: json["row"]?.arrayValue ?? [],
-        groups: json["groups"]?.arrayValue.map { $0.compactMap(\.stringValue) })
+        groups: json["groups"]?.arrayValue.map { $0.compactMap(\.stringValue) }, fieldGroups: fieldGroups(json["fieldGroups"]))
     case "delete":
-      self = .delete(model: try string(json, "model"), id: try string(json, "id"), revision: json["revision"]?.intValue ?? 0, moved: json["moved"]?.boolValue ?? false)
+      self = .delete(
+        model: try string(json, "model"), id: try string(json, "id"), revision: json["revision"]?.intValue ?? 0, moved: json["moved"]?.boolValue ?? false)
     case "invalidate": self = .invalidate(model: try string(json, "model"))
     case "groups": self = .groups(add: strings(json["add"]), remove: strings(json["remove"]))
     default: throw ProtocolError("Unknown action \(json.serialized())")
@@ -131,23 +152,24 @@ public enum SyncAction: Sendable, Hashable {
 
   public var json: JSONValue {
     switch self {
-    case .upsert(let model, let id, let revision, let row, let groups):
-      var o: JSONObject = ["type": "upsert", "model": .string(model), "id": .string(id), "revision": .number(Double(revision)), "row": .array(row)]
-      if let groups { o["groups"] = .array(groups.map(JSONValue.string)) }
-      return .object(o)
+    case .upsert(let model, let id, let revision, let row, let groups, let fieldGroups):
+      var object: JSONObject = ["type": "upsert", "model": .string(model), "id": .string(id), "revision": .number(Double(revision)), "row": .array(row)]
+      if let groups { object["groups"] = stringList(groups) }
+      if let fieldGroups { object["fieldGroups"] = fieldGroupsJSON(fieldGroups) }
+      return .object(object)
     case .delete(let model, let id, let revision, let moved):
-      var o: JSONObject = ["type": "delete", "model": .string(model), "id": .string(id), "revision": .number(Double(revision))]
-      if moved { o["moved"] = true }
-      return .object(o)
+      var object: JSONObject = ["type": "delete", "model": .string(model), "id": .string(id), "revision": .number(Double(revision))]
+      if moved { object["moved"] = true }
+      return .object(object)
     case .invalidate(let model): return ["type": "invalidate", "model": .string(model)]
-    case .groups(let add, let remove): return ["type": "groups", "add": .array(add.map(JSONValue.string)), "remove": .array(remove.map(JSONValue.string))]
+    case .groups(let add, let remove): return ["type": "groups", "add": stringList(add), "remove": stringList(remove)]
     }
   }
 }
 
 public struct TransactionRejection: Sendable, Hashable, Error {
   public let clientTransactionId: String
-  /// `Forbidden`, `AccessLost`, `Conflict`, `Validation`, `SchemaOutdated` or `NotFound`.
+  /// `Forbidden`, `AccessLost`, `Conflict`, `Validation`, `SchemaOutdated`, `NotFound` or `ReadOnly`.
   public let code: String
   public let message: String
 
@@ -166,15 +188,66 @@ public struct TransactionRejection: Sendable, Hashable, Error {
   public var json: JSONValue { ["clientTransactionId": .string(clientTransactionId), "code": .string(code), "message": .string(message)] }
 }
 
+/// A unit of loading: every row of `model` with `field == key` the viewer may read, or every row of the model
+/// when `field` is nil (`key` is then null). `field` is one of the model's load keys.
+public struct LoadKey: Sendable, Hashable {
+  public let model: String
+  public let field: String?
+  public let key: JSONValue
+
+  public init(model: String, field: String?, key: JSONValue) {
+    self.model = model
+    self.field = field
+    self.key = field == nil ? .null : key
+  }
+
+  /// The whole model.
+  public static func model(_ model: String) -> LoadKey { LoadKey(model: model, field: nil, key: .null) }
+
+  public init(json: JSONValue) throws {
+    self.init(model: try string(json, "model"), field: json["field"]?.stringValue, key: json["key"] ?? .null)
+  }
+
+  public var json: JSONValue { ["model": .string(model), "field": field.map(JSONValue.string) ?? .null, "key": key] }
+
+  /// The key coverage is recorded under (`spec/replica.md` §7).
+  public var coverageKey: String {
+    guard let field else { return "\(model):*" }
+    return "\(model).\(field)=\(key.jsString)"
+  }
+}
+
+private func loadKeys(_ json: JSONValue?) throws -> [LoadKey] { try (json?.arrayValue ?? []).map(LoadKey.init(json:)) }
+
+/// Answer to `…/partial`: the loaded rows (with their eager-relation cascade) and every load key they complete.
+public struct LoadResult: Sendable, Hashable {
+  public var actions: [SyncAction]
+  public var covered: [LoadKey]
+
+  public init(actions: [SyncAction], covered: [LoadKey]) {
+    self.actions = actions
+    self.covered = covered
+  }
+
+  public init(json: JSONValue) throws {
+    actions = try (json["actions"]?.arrayValue ?? []).map(SyncAction.init(json:))
+    covered = try loadKeys(json["covered"])
+  }
+}
+
 public struct SyncPacket: Sendable, Hashable {
   public var syncId: String?
   public var actions: [SyncAction]
+  /// Load keys the packet delivers completely (the eager-relation cascade under the rows of newly granted
+  /// groups); marked covered after the packet's leading `groups` actions, before its other actions.
+  public var covered: [LoadKey]
   public var confirmed: [String]
   public var rejected: [TransactionRejection]
 
-  public init(syncId: String?, actions: [SyncAction] = [], confirmed: [String] = [], rejected: [TransactionRejection] = []) {
+  public init(syncId: String?, actions: [SyncAction] = [], covered: [LoadKey] = [], confirmed: [String] = [], rejected: [TransactionRejection] = []) {
     self.syncId = syncId
     self.actions = actions
+    self.covered = covered
     self.confirmed = confirmed
     self.rejected = rejected
   }
@@ -182,6 +255,7 @@ public struct SyncPacket: Sendable, Hashable {
   public init(json: JSONValue) throws {
     syncId = json["syncId"]?.stringValue
     actions = try (json["actions"]?.arrayValue ?? []).map(SyncAction.init(json:))
+    covered = try loadKeys(json["covered"])
     confirmed = strings(json["confirmed"])
     rejected = try (json["rejected"]?.arrayValue ?? []).map(TransactionRejection.init(json:))
   }
@@ -193,15 +267,23 @@ public struct Hello: Sendable, Hashable {
   /// Last applied sync id; nil for a client that needs a bootstrap.
   public var since: String?
   public var knownGroups: [String]
+  /// Other client ids whose transactions this connection carries (transactions restored from another session).
+  public var clientIds: [String]
 
-  public init(clientId: String, since: String?, knownGroups: [String]) {
+  public init(clientId: String, since: String?, knownGroups: [String], clientIds: [String] = []) {
     self.clientId = clientId
     self.since = since
     self.knownGroups = knownGroups
+    self.clientIds = clientIds
   }
 
   public var json: JSONObject {
-    ["protocol": .number(Double(protocolVersion)), "clientId": .string(clientId), "since": since.map(JSONValue.string) ?? .null, "knownGroups": .array(knownGroups.map(JSONValue.string))]
+    var object: JSONObject = [
+      "protocol": .number(Double(protocolVersion)), "clientId": .string(clientId), "since": since.map(JSONValue.string) ?? .null,
+      "knownGroups": stringList(knownGroups),
+    ]
+    if !clientIds.isEmpty { object["clientIds"] = stringList(clientIds) }
+    return object
   }
 }
 
@@ -219,10 +301,10 @@ public struct PullRequest: Sendable, Hashable {
   }
 
   public var json: JSONValue {
-    var o = hello.json
-    if !transactions.isEmpty { o["transactions"] = .array(transactions.map(\.json)) }
-    if !pending.isEmpty { o["pending"] = .array(pending.map(JSONValue.string)) }
-    return .object(o)
+    var object = hello.json
+    if !transactions.isEmpty { object["transactions"] = .array(transactions.map(\.json)) }
+    if !pending.isEmpty { object["pending"] = stringList(pending) }
+    return .object(object)
   }
 }
 
@@ -255,16 +337,155 @@ public struct SessionViewer: Sendable, Hashable {
     guard let json, let model = json["model"]?.stringValue, let id = json["id"]?.stringValue else { return nil }
     return SessionViewer(model: model, id: id)
   }
+
+  public var json: JSONValue { ["model": .string(model), "id": .string(id)] }
 }
+
+/// The session the server verified (`meta`, the WebSocket `hello` and `session`).
+public struct SessionState: Sendable, Hashable {
+  /// Nil for anonymous sessions.
+  public var viewer: SessionViewer?
+  /// Names of the claims granted to the session, sorted.
+  public var claims: [String]
+  /// The server refuses the session's writes (`ReadOnly`); anonymous sessions are always read-only.
+  public var readOnly: Bool
+
+  public init(viewer: SessionViewer?, claims: [String] = [], readOnly: Bool = false) {
+    self.viewer = viewer
+    self.claims = claims
+    self.readOnly = readOnly
+  }
+
+  public init(json: JSONValue) {
+    viewer = SessionViewer.from(json["viewer"])
+    claims = strings(json["claims"])
+    readOnly = json["readOnly"]?.boolValue ?? false
+  }
+
+  public var json: JSONValue { ["viewer": viewer?.json ?? .null, "claims": stringList(claims), "readOnly": .bool(readOnly)] }
+}
+
+// MARK: - Server queries
+
+/// Operators of a `where` condition (`spec/replica.md` §9).
+public enum WhereOperator: String, Sendable, Hashable, CaseIterable {
+  case `is`, `in`, gt, gte, lt, lte, contains, startsWith, endsWith
+
+  public var isRange: Bool { self == .gt || self == .gte || self == .lt || self == .lte }
+  public var isText: Bool { self == .contains || self == .startsWith || self == .endsWith }
+}
+
+/// One condition of a `where`: `field op value`. `caseInsensitive` (`mode: "insensitive"`) goes with the text operators only.
+public struct QueryCondition: Sendable, Hashable {
+  public let field: String
+  public let op: WhereOperator
+  public let value: JSONValue
+  public let caseInsensitive: Bool
+
+  public init(field: String, op: WhereOperator, value: JSONValue, caseInsensitive: Bool = false) {
+    self.field = field
+    self.op = op
+    self.value = value
+    self.caseInsensitive = caseInsensitive
+  }
+
+  public var json: JSONValue {
+    var object: JSONObject = ["field": .string(field), "op": .string(op.rawValue), "value": value]
+    if caseInsensitive { object["mode"] = "insensitive" }
+    return .object(object)
+  }
+}
+
+/// A query's order: one field, then the id.
+public struct QueryOrder: Sendable, Hashable {
+  public let field: String
+  public let descending: Bool
+
+  public init(field: String, descending: Bool = false) {
+    self.field = field
+    self.descending = descending
+  }
+
+  public var json: JSONValue { [.string(field), .string(descending ? "desc" : "asc")] }
+}
+
+/// A position in a query's order: the order field's value (the id without an order) and the id of a page's last row.
+public struct QueryCursor: Sendable, Hashable {
+  public let value: JSONValue
+  public let id: String
+
+  public init(value: JSONValue, id: String) {
+    self.value = value
+    self.id = id
+  }
+
+  public init(json: JSONValue) throws {
+    value = json["value"] ?? .null
+    id = try string(json, "id")
+  }
+
+  public var json: JSONValue { ["value": value, "id": .string(id)] }
+}
+
+/// Body of `POST …/query`: one page of the rows of `model` matching every condition, in order.
+public struct QueryRequest: Sendable, Hashable {
+  public var model: String
+  public var conditions: [QueryCondition]
+  /// Ties, and queries without an order, are ordered by id.
+  public var order: QueryOrder?
+  public var limit: Int
+  /// The page after this position (the previous page's `cursor`), or nil for the first page.
+  public var after: QueryCursor?
+
+  public init(model: String, conditions: [QueryCondition], order: QueryOrder?, limit: Int, after: QueryCursor? = nil) {
+    self.model = model
+    self.conditions = conditions
+    self.order = order
+    self.limit = limit
+    self.after = after
+  }
+
+  public var json: JSONValue {
+    [
+      "model": .string(model), "where": .array(conditions.map(\.json)), "orderBy": order?.json ?? .null, "limit": .number(Double(limit)),
+      "after": after?.json ?? .null,
+    ]
+  }
+}
+
+/// Answer to `POST …/query`: the page's rows (with their eager-relation cascade), their ids in order, and the
+/// next page's cursor (nil on the last page).
+public struct QueryResult: Sendable, Hashable {
+  public var load: LoadResult
+  public var ids: [String]
+  public var cursor: QueryCursor?
+
+  public init(load: LoadResult, ids: [String], cursor: QueryCursor?) {
+    self.load = load
+    self.ids = ids
+    self.cursor = cursor
+  }
+
+  public init(json: JSONValue) throws {
+    load = try LoadResult(json: json)
+    ids = strings(json["ids"])
+    cursor = try json["cursor"].flatMap { $0.isNull ? nil : try QueryCursor(json: $0) }
+  }
+}
+
+// MARK: - Streams and WebSocket messages
 
 /// NDJSON lines of `GET …/bootstrap` and `POST …/pull`.
 public enum StreamMessage: Sendable, Hashable {
-  /// `viewer`: who the server verified this session as (nil for anonymous sessions).
-  case meta(protocol: Int, syncId: String, groups: [String], schemaHash: String, viewer: SessionViewer?)
+  case meta(protocol: Int, syncId: String, groups: [String], schemaHash: String, session: SessionState)
   case rows(model: String, rows: [WireRow])
   case done(model: String)
-  case actions([SyncAction])
+  /// Load keys the bootstrap's eager-relation cascade delivered completely.
+  case covered([LoadKey])
+  /// A pull's actions; the first line carries the `covered` of the granted groups' cascade.
+  case actions([SyncAction], covered: [LoadKey])
   case end(syncId: String?, confirmed: [String], rejected: [TransactionRejection])
+  /// The server can't catch the client up from its `since`: start over with a bootstrap.
   case reset(reason: String)
   case error(code: String, message: String)
 
@@ -272,13 +493,16 @@ public enum StreamMessage: Sendable, Hashable {
     switch json["t"]?.stringValue {
     case "meta":
       self = .meta(
-        protocol: json["protocol"]?.intValue ?? 0, syncId: json["syncId"]?.stringValue ?? "0", groups: strings(json["groups"]), schemaHash: json["schemaHash"]?.stringValue ?? "",
-        viewer: SessionViewer.from(json["viewer"]))
+        protocol: json["protocol"]?.intValue ?? 0, syncId: json["syncId"]?.stringValue ?? "0", groups: strings(json["groups"]),
+        schemaHash: json["schemaHash"]?.stringValue ?? "", session: SessionState(json: json))
     case "rows": self = .rows(model: try string(json, "model"), rows: (json["rows"]?.arrayValue ?? []).map { $0.arrayValue ?? [] })
     case "done": self = .done(model: try string(json, "model"))
-    case "actions": self = .actions(try (json["actions"]?.arrayValue ?? []).map(SyncAction.init(json:)))
+    case "covered": self = .covered(try loadKeys(json["covered"]))
+    case "actions": self = .actions(try (json["actions"]?.arrayValue ?? []).map(SyncAction.init(json:)), covered: try loadKeys(json["covered"]))
     case "end":
-      self = .end(syncId: json["syncId"]?.stringValue, confirmed: strings(json["confirmed"]), rejected: try (json["rejected"]?.arrayValue ?? []).map(TransactionRejection.init(json:)))
+      self = .end(
+        syncId: json["syncId"]?.stringValue, confirmed: strings(json["confirmed"]),
+        rejected: try (json["rejected"]?.arrayValue ?? []).map(TransactionRejection.init(json:)))
     case "reset": self = .reset(reason: json["reason"]?.stringValue ?? "")
     case "error": self = .error(code: json["code"]?.stringValue ?? "Error", message: json["message"]?.stringValue ?? "")
     default: throw ProtocolError("Unknown stream message \(json.serialized())")
@@ -286,34 +510,50 @@ public enum StreamMessage: Sendable, Hashable {
   }
 }
 
-/// WebSocket messages.
+/// WebSocket messages from the server.
 public enum ServerMessage: Sendable, Hashable {
-  /// First message on a connection: who the server verified it as (nil for anonymous sessions).
-  case hello(viewer: SessionViewer?)
+  /// First message on a connection: the session the server verified it as.
+  case hello(SessionState)
+  /// The session changed on a periodic check or a token renewal (claims, read-only).
+  case session(SessionState)
   case packet(SyncPacket)
+  /// Answers the client's `sync` barrier: every packet it needed came before this message.
+  case synced(id: String)
+  /// Instead of the catch-up: the server can't resume from the hello's `since` and closes the socket.
+  case reset(reason: String)
   case error(code: String, message: String)
 
   public init(json: JSONValue) throws {
     switch json["t"]?.stringValue {
-    case "hello": self = .hello(viewer: SessionViewer.from(json["viewer"]))
+    case "hello": self = .hello(SessionState(json: json))
+    case "session": self = .session(SessionState(json: json))
     case "packet": self = .packet(try SyncPacket(json: json["packet"] ?? [:]))
+    case "synced": self = .synced(id: try string(json, "id"))
+    case "reset": self = .reset(reason: json["reason"]?.stringValue ?? "")
     case "error": self = .error(code: json["code"]?.stringValue ?? "Error", message: json["message"]?.stringValue ?? "")
     default: throw ProtocolError("Unknown server message \(json.serialized())")
     }
   }
 }
 
+/// WebSocket messages to the server.
 public enum ClientMessage: Sendable, Hashable {
   case hello(Hello)
   case transactions([WireTransaction])
+  /// A renewed sync token, sent before the one the socket opened with expires.
+  case token(String)
+  /// A barrier: the server answers `synced` with the same id once everything committed before it is delivered.
+  case sync(id: String)
 
   public var json: JSONValue {
     switch self {
     case .hello(let hello):
-      var o: JSONObject = ["t": "hello"]
-      for (k, v) in hello.json { o[k] = v }
-      return .object(o)
+      var object: JSONObject = ["t": "hello"]
+      for (key, value) in hello.json { object[key] = value }
+      return .object(object)
     case .transactions(let transactions): return ["t": "transactions", "transactions": .array(transactions.map(\.json))]
+    case .token(let token): return ["t": "token", "token": .string(token)]
+    case .sync(let id): return ["t": "sync", "id": .string(id)]
     }
   }
 }
