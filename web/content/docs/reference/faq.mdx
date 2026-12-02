@@ -22,13 +22,17 @@ That works without any clientdb calls in your write code. Install the triggers m
 
 As a safety net, `await engine.reconcile()` compares your tables with clientdb's last synced copies and syncs the differences; it also runs inside `engine.migrate()`, and you can run it from a cron. If you'd rather not use triggers, pass the changed ids yourself with `await engine.changed({ project: [project.id] })`, inside the write's transaction to make it atomic. See [Untracked rows](/docs/guides/untracked-rows).
 
+## Where does server-side business logic go?
+
+In your own server actions, tRPC procedures or API routes, writing with Prisma as usual. On the device, wrap the call in `db.$action(…)`: it resolves once what the action wrote has synced to this device. See [Server logic with `$action`](/docs/client/mutations#server-logic-with-action).
+
 ## How is this different from caching API responses?
 
 There are no per-endpoint queries to keep fresh. Each client holds a replica of exactly the rows it may read, and the server pushes precise deltas, including when access changes. Reads never wait on the network.
 
 ## Can a client see data it shouldn't, even briefly?
 
-The engine never sends a payload to a viewer whose groups don't include the row. Move-outs are id-only deletes. This is checked by property tests against an oracle of the rules after every simulated step.
+The engine never sends a row to a user whose groups don't include it, and a [restricted field](/docs/server/permissions#restricted-fields) only to users its field rule allows. Rows that leave a device go as id-only deletes. Property tests check this against a reference implementation of the rules after every simulated step.
 
 ## What happens when two people edit the same field?
 
@@ -44,7 +48,7 @@ They reload. A schema hash mismatch puts the client in `outdated` state. There a
 
 ## My read rule fails with AccessCompileError
 
-Every read branch needs a viewer condition. For data every signed-in user may read, write `$.and($.authenticated, …)`; for anonymous access, `$.public`. See [Permissions](/docs/server/permissions#every-signed-in-user-authenticated).
+Every read branch needs a viewer condition. For data every signed-in user may read, write `$.and($.authenticated, …)`; for anonymous access, `$.public`. See [Permissions](/docs/server/permissions#every-signed-in-user-and-anonymous-visitors).
 
 ## Can I use it without React?
 
@@ -54,10 +58,7 @@ Yes. Reads and writes are plain synchronous calls, and `computed` and `effect` f
 
 - **Writes made outside clientdb need the triggers migration.** Without it, they sync only after `engine.reconcile()` or `engine.changed()` (the handlers warn about them in development).
 - **One tenant on Prisma tables.** Tenancy inside the app comes from your rules. Row-level security applies to engine-owned tables only.
-- **`fromPrisma` rejects** non-String ids, composite foreign keys, `@map` on enum values, `Bytes` and other unsupported types, and database-computed defaults (`autoincrement()`, `dbgenerated()`) on fields clients create.
-- **No `archivable` option with Prisma.** Model soft deletes as normal fields.
+- **`fromPrisma` rejects** ids that aren't `String`, composite foreign keys, `@map` on enum values, `Bytes` and other unsupported types, and `@default` functions it doesn't know, with an error that names the field.
 - **BigInt** values beyond 2^53 lose precision on clients.
-- **No field-level read permissions.** Read rules are per row; split sensitive fields into their own model, or `omit` them with Prisma.
-- **Mutators are server-side only**, with no optimistic client preview.
-- **Not built yet:** automatic purging of archived rows; truncation of the sync log; scale-out infrastructure (cells, tenant directory, posting-list delta index); a TC39 Signals adapter.
+- **Not built yet:** scale-out infrastructure (cells, tenant directory, posting-list delta index); a TC39 Signals adapter.
 - **Collaborative text editing** is out of scope; the design leaves room for it.
