@@ -26,7 +26,7 @@ No route segment config is needed: route handlers run on Node.js by default (Pos
 Options:
 
 - `viewer(request)` checks who is signed in (session cookie, bearer token) and returns the id of their row in the viewer model, or `null`. It's the only source of identity: the server never trusts the client to say who it is. `null` answers 401. With engine-owned tables split by tenant, return `{ viewer: id, tenant: orgId }`.
-- `anonymous` (default `false`): when `true`, `null` from `viewer` gives an anonymous read-only session that sees only `$.public` rows instead of a 401.
+- `anonymous` (default `false`): when `true`, `null` from `viewer` gives an anonymous read-only session that sees only `$.public` rows instead of a 401. In development the handler warns when this and the rules disagree: rules that use `$.public` without `anonymous`, or `anonymous` with no `$.public` rule.
 - `tokens: { secret }`: adds `GET …/token`, which hands out short-lived sync tokens for live updates running on another host. See [WebSocket](/docs/transports/websocket).
 - `inlineSequencing` (default `true`): sequence after pushes and before pulls. Set `false` only if a background `engine.start()` runs elsewhere.
 - `warnUntracked` (default on unless `NODE_ENV` is `production`): on the first request, warn about rows written outside clientdb that clients never receive. With the [Prisma triggers](/docs/schema/prisma#syncing-writes-your-app-makes) installed there are none. See [Untracked rows](/docs/guides/untracked-rows).

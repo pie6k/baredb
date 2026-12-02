@@ -97,6 +97,17 @@ async function readJson(request: Request, limit: number): Promise<unknown> {
 
 const isProduction = () => (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NODE_ENV === "production";
 
+/** Why `anonymous` and the rules disagree (public rows nobody signed out can reach, or anonymous sessions that see nothing), or null. */
+export function anonymousMismatch(usesPublic: boolean, anonymous: boolean): string | null {
+  if (usesPublic && !anonymous) {
+    return "clientdb: some read rules use $.public, but this handler answers signed-out requests with 401, so nobody signed out sees those rows. Pass `anonymous: true` to serve them.";
+  }
+  if (!usesPublic && anonymous) {
+    return "clientdb: `anonymous: true` serves signed-out requests, but no read rule uses $.public, so they see nothing. Add $.public to the rules of public rows, or drop `anonymous`.";
+  }
+  return null;
+}
+
 /** One-line warning per model with untracked rows, or null when everything is tracked. */
 function untrackedWarning(untracked: readonly { model: string; rows: number }[]): string | null {
   if (untracked.length === 0) return null;
@@ -162,6 +173,8 @@ function ndjson(iterator: AsyncIterator<unknown>): Response {
 export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOptions): (request: Request) => Promise<Response> {
   const inline = options.inlineSequencing !== false;
   const anonymous = options.anonymous === true;
+  const mismatch = isProduction() ? null : anonymousMismatch(engine.plan.usesPublic, anonymous);
+  if (mismatch) console.warn(mismatch);
   const resolveViewer = async (request: Request, route: string): Promise<AuthContext | null> => {
     const token = options.tokens && route !== "token" ? requestToken(request) : null;
     if (token && options.tokens) {
