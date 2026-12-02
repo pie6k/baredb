@@ -1,15 +1,21 @@
 import { PROTOCOL_VERSION, type WireTx } from "@baredb/core";
+import { authContext, mintSyncToken, requestToken, verifyJwtToken, type AuthContext, type SyncTokenOptions, type ViewerFn } from "./auth";
 import type { SyncEngine } from "./engine";
 
-export interface AuthContext {
-  readonly tenantId: string;
-  /** Member id; `null` for anonymous (public, read-only) sessions. */
-  readonly viewerId: string | null;
-}
-
 export interface FetchHandlerOptions {
-  /** Verifies the request (cookie, `Authorization` header, `token` query parameter…). Return null to refuse. */
-  readonly authenticate: (request: Request) => Promise<AuthContext | null> | AuthContext | null;
+  /**
+   * Who is making the request: the id of a row of the viewer model, or null when nobody is signed in.
+   * Read it from your auth library's session (cookie) or a verified token, never from the request body.
+   * Return `{ viewer, tenant }` to pick a tenant of engine-owned tables.
+   */
+  readonly viewer: ViewerFn<Request>;
+  /** Serve requests whose viewer is null as anonymous, read-only sessions that see only `public` rows (default: 401). */
+  readonly anonymous?: boolean;
+  /**
+   * Short-lived sync tokens: adds `GET …/token`, which answers the signed-in viewer's token, and accepts
+   * those tokens as `Authorization: Bearer …`. Needed when realtime runs on another host.
+   */
+  readonly tokens?: SyncTokenOptions;
   /**
    * Sequence inline (after pushes, before pulls) so no long-running process is needed. Defaults to true;
    * set false when a background sequencer (`engine.start()`) runs elsewhere.
@@ -78,9 +84,19 @@ function ndjson(iterator: AsyncIterator<unknown>): Response {
  * - `POST …/pull`: NDJSON catch-up from `since` (optionally pushing `txs` first).
  * - `POST …/push`: apply transactions (idempotent), JSON results.
  * - `GET  …/partial?model=&field=&key=`: JSON upsert actions for a partial model.
+ * - `GET  …/token` (with `tokens`): a short-lived sync token for the signed-in viewer.
  */
 export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOptions): (request: Request) => Promise<Response> {
   const inline = options.inlineSequencing !== false;
+  const anonymous = options.anonymous === true;
+  const resolveViewer = async (request: Request, route: string): Promise<AuthContext | null> => {
+    const token = options.tokens && route !== "token" ? requestToken(request) : null;
+    if (token && options.tokens) {
+      const claims = await verifyJwtToken(token, { secret: options.tokens.secret });
+      if (claims) return authContext({ viewer: typeof claims.sub === "string" ? claims.sub : null, tenant: typeof claims.tid === "string" ? claims.tid : null }, anonymous);
+    }
+    return authContext(await options.viewer(request), anonymous);
+  };
   let untrackedCheck: Promise<void> | null = (options.warnUntracked ?? !isProduction()) ? null : Promise.resolve();
   return async (request) => {
     untrackedCheck ??= engine.untracked().then(
@@ -91,11 +107,14 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
       () => {},
     );
     await untrackedCheck;
+    const problem = await engine.servingProblem();
+    if (problem) return json({ t: "error", code: "NotMigrated", message: problem }, 503);
     const url = new URL(request.url);
     const route = url.pathname.split("/").filter(Boolean).pop() ?? "";
-    const ctx = await options.authenticate(request);
-    if (!ctx) return json({ error: "unauthorized" }, 401);
+    const ctx = await resolveViewer(request, route);
+    if (!ctx) return json({ t: "error", code: "Unauthorized", message: "no signed-in viewer" }, 401);
     try {
+      if (route === "token" && request.method === "GET" && options.tokens) return json(await mintSyncToken(ctx, options.tokens));
       if (route === "bootstrap" && request.method === "GET") {
         const models = url.searchParams.get("models");
         return ndjson(engine.bootstrap(ctx.tenantId, ctx.viewerId, undefined, models ? models.split(",") : undefined)[Symbol.asyncIterator]());

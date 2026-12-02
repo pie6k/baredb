@@ -2,7 +2,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { IDBFactory } from "fake-indexeddb";
 import { afterEach, expect, it } from "vitest";
-import { createMemoryLocks, createSyncClient, indexedDbStorage, type TabLocks } from "@baredb/client";
+import { createDatabaseClient, createMemoryLocks, indexedDb, type TabLocks } from "@baredb/client";
 import { issuesSchema } from "@baredb/fixtures";
 import { generateId, model, schema, t } from "@baredb/schema";
 import { createSyncServer, requestToken, type SyncEngine } from "@baredb/server";
@@ -38,7 +38,7 @@ describePg("IndexedDB persistence and multi-tab", () => {
       { op: "create", model: "issue", id: ids.i1, data: { id: ids.i1, teamId: ids.team, title: "First", hidden: false, assigneeId: null, updatedAt: 1, archivedAt: null, archivedBy: null } },
     ]);
     await env.engine.idle();
-    const sync = createSyncServer(env.engine, { authenticate: (request) => ({ tenantId: tenant, viewerId: requestToken(request) }) });
+    const sync = createSyncServer(env.engine, { viewer: (request) => ({ viewer: requestToken(request), tenant }) });
     const server: Server = createServer();
     sync.attach(server);
     await new Promise<void>((resolve) => server.listen(0, resolve));
@@ -53,18 +53,17 @@ describePg("IndexedDB persistence and multi-tab", () => {
       return fetch(input, init);
     };
     const client = (viewerId: string, extra: { multiTab?: { name: string; locks: TabLocks }; schema?: typeof issuesSchema; realtime?: boolean } = {}) => {
-      const c = createSyncClient({
+      const c = createDatabaseClient({
         schema: extra.schema ?? issuesSchema,
         url,
-        auth: () => viewerId,
-        viewerId,
+        token: () => viewerId,
         fetch: countingFetch,
         reconnect: { minDelayMs: 20, maxDelayMs: 100 },
-        storage: indexedDbStorage({ name: `baredb:${tenant}:${viewerId}`, schema: extra.schema ?? issuesSchema, indexedDB: idb }),
-        multiTab: extra.multiTab,
-        realtime: extra.realtime,
+        storage: indexedDb({ name: `baredb:${tenant}:${viewerId}`, indexedDB: idb }),
+        multiTab: extra.multiTab ?? false,
+        live: extra.realtime !== false,
       });
-      cleanups.push(() => c.close());
+      cleanups.push(() => c.$close());
       return c;
     };
     return { engine: env.engine, client, idb, bootstrapUrls, bootstraps: () => fetchCount };
@@ -73,47 +72,47 @@ describePg("IndexedDB persistence and multi-tab", () => {
   it("persists data and the outbox, loads offline-first and resumes with catch-up", async () => {
     const { client, engine, bootstraps } = await boot();
     const first = client(ids.bob);
-    await first.ready();
+    await first.$ready();
     expect(bootstraps()).toBe(1);
-    first.goOffline();
-    await until(() => first.status === "offline");
-    const offlineIssue = first.db.issue.create({ teamId: ids.team, title: "Written offline" });
+    first.$goOffline();
+    await until(() => first.$status === "offline");
+    const offlineIssue = first.issue.create({ teamId: ids.team, title: "Written offline" });
     await new Promise((r) => setTimeout(r, 20));
-    await first.close();
+    await first.$close();
 
     // Someone else changes data while the app is closed.
     const alice = client(ids.alice);
-    await alice.ready();
-    await alice.db.issue.get(ids.i1)!.update({ title: "Changed while closed" }).confirmed;
+    await alice.$ready();
+    await alice.issue.get(ids.i1)!.update({ title: "Changed while closed" }).confirmed;
     await engine.idle();
 
     // Reopen: data and the pending write come from IndexedDB (no new bootstrap), then catch up and send.
     const second = client(ids.bob);
-    await second.ready("critical");
+    await second.$ready("critical");
     expect(bootstraps()).toBe(2); // the second bootstrap was Alice's first run
-    expect(second.db.issue.get(offlineIssue.id)?.title).toBe("Written offline");
-    await until(() => second.db.issue.get(ids.i1)?.title === "Changed while closed" && second.db.pendingCount === 0);
-    await until(() => alice.db.issue.get(offlineIssue.id) !== undefined);
+    expect(second.issue.get(offlineIssue.id)?.title).toBe("Written offline");
+    await until(() => second.issue.get(ids.i1)?.title === "Changed while closed" && second.$pendingCount === 0);
+    await until(() => alice.issue.get(offlineIssue.id) !== undefined);
   });
 
   it("drops stored data when the schema changes", async () => {
     const { client, bootstraps } = await boot();
     const first = client(ids.bob);
-    await first.ready();
-    await first.close();
+    await first.$ready();
+    await first.$close();
     const changed = schema({ ...issuesSchema.models, user: model("user", { id: t.id(), name: t.string(), avatar: t.string().nullable() }) }, () => issuesSchema.edges as never) as unknown as typeof issuesSchema;
     const second = client(ids.bob, { schema: changed });
-    await second.ready().catch(() => {});
+    await second.$ready().catch(() => {});
     expect(bootstraps()).toBe(2);
   });
 
   it("refetches only models whose stored shape changed", async () => {
     const { client, idb, bootstrapUrls } = await boot();
     const first = client(ids.bob);
-    await first.ready();
-    await first.close();
+    await first.$ready();
+    await first.$close();
     // Pretend the stored `user` rows were written by an app version with another shape of `user`.
-    const database = await indexedDbStorage({ name: `baredb:offline:${ids.bob}`, schema: issuesSchema, indexedDB: idb }).database();
+    const database = await indexedDb({ name: `baredb:offline:${ids.bob}`, indexedDB: idb })(issuesSchema).database();
     const tx = database.transaction("meta", "readwrite");
     const store = tx.objectStore("meta");
     const meta = await new Promise<{ modelHashes: Record<string, string> }>((resolve) => (store.get("meta").onsuccess = (e) => resolve((e.target as IDBRequest).result)));
@@ -122,10 +121,10 @@ describePg("IndexedDB persistence and multi-tab", () => {
     database.close();
 
     const second = client(ids.bob);
-    await second.ready();
+    await second.$ready();
     expect(bootstrapUrls.slice(1)).toEqual([expect.stringContaining("models=user")]);
-    expect(second.db.user.get(ids.bob)?.name).toBe("Bob");
-    expect(second.db.issue.get(ids.i1)?.title).toBe("First");
+    expect(second.user.get(ids.bob)?.name).toBe("Bob");
+    expect(second.issue.get(ids.i1)?.title).toBe("First");
   });
 
   it("shares one connection between tabs and hands over leadership", async () => {
@@ -133,29 +132,29 @@ describePg("IndexedDB persistence and multi-tab", () => {
     const locks = createMemoryLocks();
     const multiTab = { name: `tabs-${generateId()}`, locks };
     const tabA = client(ids.bob, { multiTab });
-    await tabA.ready();
+    await tabA.$ready();
     const tabB = client(ids.bob, { multiTab });
-    await tabB.ready("critical");
-    await until(() => tabA.role === "leader");
-    expect(tabB.role).toBe("follower");
+    await tabB.$ready("critical");
+    await until(() => tabA.$role === "leader");
+    expect(tabB.$role).toBe("follower");
 
     // Follower writes go through the leader; server changes reach the follower through the leader.
-    const fromB = tabB.db.issue.create({ teamId: ids.team, title: "From follower tab" });
-    await until(() => tabB.db.pendingCount === 0);
+    const fromB = tabB.issue.create({ teamId: ids.team, title: "From follower tab" });
+    await until(() => tabB.$pendingCount === 0);
     const alice = client(ids.alice);
-    await alice.ready();
-    await until(() => alice.db.issue.get(fromB.id) !== undefined);
-    await alice.db.issue.get(ids.i1)!.update({ title: "Seen by both tabs" }).confirmed;
-    await until(() => tabB.db.issue.get(ids.i1)?.title === "Seen by both tabs" && tabA.db.issue.get(ids.i1)?.title === "Seen by both tabs");
+    await alice.$ready();
+    await until(() => alice.issue.get(fromB.id) !== undefined);
+    await alice.issue.get(ids.i1)!.update({ title: "Seen by both tabs" }).confirmed;
+    await until(() => tabB.issue.get(ids.i1)?.title === "Seen by both tabs" && tabA.issue.get(ids.i1)?.title === "Seen by both tabs");
 
     // Closing the leader promotes the follower, which connects and keeps syncing.
-    await tabA.close();
-    await until(() => tabB.role === "leader" && tabB.status === "online");
-    const afterHandover = tabB.db.issue.create({ teamId: ids.team, title: "After handover" });
-    await until(() => tabB.db.pendingCount === 0);
-    await until(() => alice.db.issue.get(afterHandover.id) !== undefined);
-    await alice.db.issue.get(ids.i1)!.update({ title: "After handover too" }).confirmed;
-    await until(() => tabB.db.issue.get(ids.i1)?.title === "After handover too");
+    await tabA.$close();
+    await until(() => tabB.$role === "leader" && tabB.$status === "online");
+    const afterHandover = tabB.issue.create({ teamId: ids.team, title: "After handover" });
+    await until(() => tabB.$pendingCount === 0);
+    await until(() => alice.issue.get(afterHandover.id) !== undefined);
+    await alice.issue.get(ids.i1)!.update({ title: "After handover too" }).confirmed;
+    await until(() => tabB.issue.get(ids.i1)?.title === "After handover too");
     await engine.idle();
   });
 
@@ -163,17 +162,17 @@ describePg("IndexedDB persistence and multi-tab", () => {
     const { client, engine } = await boot();
     const multiTab = { name: `tabs-${generateId()}`, locks: createMemoryLocks() };
     const leader = client(ids.bob, { multiTab, realtime: false });
-    await leader.ready();
+    await leader.$ready();
     const follower = client(ids.bob, { multiTab, realtime: false });
-    await follower.ready("critical");
-    await until(() => leader.role === "leader");
-    const written = follower.db.issue.create({ teamId: ids.team, title: "From a socket-free follower" });
-    await until(() => follower.db.pendingCount === 0);
+    await follower.$ready("critical");
+    await until(() => leader.$role === "leader");
+    const written = follower.issue.create({ teamId: ids.team, title: "From a socket-free follower" });
+    await until(() => follower.$pendingCount === 0);
     expect((await engine.pool.query(`SELECT count(*)::int AS n FROM m_issue WHERE id = $1`, [written.id])).rows[0].n).toBe(1);
     const alice = client(ids.alice, { realtime: false });
-    await alice.ready();
-    await alice.db.issue.get(ids.i1)!.update({ title: "Pulled via the leader" }).confirmed;
-    await follower.sync();
-    expect(follower.db.issue.get(ids.i1)?.title).toBe("Pulled via the leader");
+    await alice.$ready();
+    await alice.issue.get(ids.i1)!.update({ title: "Pulled via the leader" }).confirmed;
+    await follower.$sync();
+    expect(follower.issue.get(ids.i1)?.title).toBe("Pulled via the leader");
   });
 });

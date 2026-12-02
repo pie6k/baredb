@@ -156,7 +156,7 @@ export interface Viewer {
 }
 
 export function localRows(db: BareDb<AgencySchema>, model: string): Map<string, RowObject> {
-  const store = db.view.replica.tables[model]!;
+  const store = db.$view.replica.tables[model]!;
   const out = new Map<string, RowObject>();
   for (const row of store.rows.values()) if (row.visible) out.set(row.id, toRowObject(store.meta, row.data));
   return out;

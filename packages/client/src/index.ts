@@ -1,7 +1,19 @@
-export { createClient, ClientView, TxError, EntityBase, Model, type ClientApi, type BareDb, type ClientOptions } from "./client";
+export { ClientView, TxError, EntityBase, Model, type ClientOptions } from "./client";
+export {
+  createDatabaseClient,
+  createMemoryLocks,
+  SchemaOutdatedError,
+  type BareDb,
+  type DatabaseApi,
+  type DatabaseClientOptions,
+  type MultiTabOptions,
+  type SyncStatus,
+  type TabLocks,
+} from "./database";
 export { onUntrackedRead, type ModelClass } from "./entity";
-export { signals, type AtomHooks, type ReactiveAtom, type ReactiveComputed, type Reactivity } from "./reactivity";
+export { computed, effect, signals, type AtomHooks, type ReactiveAtom, type ReactiveComputed, type Reactivity } from "./reactivity";
 export type { Op, RowData, SyncAction, SyncPacket, Transport, TxRejection, WireTx } from "./protocol";
+export type { SessionViewer } from "@baredb/core";
 export type {
   BaseEntity,
   Collection,
@@ -16,7 +28,6 @@ export type {
   TxHandle,
   UndoResult,
 } from "./types";
-export { createMemoryLocks, createSyncClient, SchemaOutdatedError, type MultiTabOptions, type SyncClient, type SyncClientOptions, type SyncStatus, type TabLocks } from "./sync";
-export type { ClientStorage, StoredState } from "./storage";
-export { indexedDbStorage, type IndexedDbStorageOptions } from "./indexeddb";
+export type { ClientStorage, StorageFactory, StoredState } from "./storage";
+export { indexedDb, type IndexedDbOptions, type IndexedDbStorage } from "./indexeddb";
 export type { PersistDelta, PersistRow } from "@baredb/core";

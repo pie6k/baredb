@@ -40,14 +40,14 @@ describe("incremental collections", () => {
         const results = new Map<string, string[]>();
         let runs = 0;
         const disposers = Object.entries(observed).map(([key, collection]) =>
-          db.reactivity.effect(() => {
+          db.$reactivity.effect(() => {
             runs++;
             results.set(key, collection.all.map((e) => e.id));
           }),
         );
 
         const reference = () => {
-          const store = db.view.replica.tables.issue!;
+          const store = db.$view.replica.tables.issue!;
           const rows = [...store.rows.values()].filter((r) => r.visible).map((r) => toRowObject(store.meta, r.data));
           const cmp = (field: string, desc: boolean) => (a: Record<string, unknown>, b: Record<string, unknown>) => {
             const x = a[field] as number;
@@ -92,11 +92,11 @@ describe("incremental collections", () => {
             case "comment":
               if (!target) break;
               db.comment.create({ issueId: target.id, body: "c" });
-              db.markCovered("comment", "issueId", target.id);
+              db.$markCovered("comment", "issueId", target.id);
               if (!commentsCollection) {
                 commentsParent = target.id;
                 commentsCollection = target.comments.where({ body: "c" });
-                disposers.push(db.reactivity.effect(() => results.set("comments", commentsCollection!.all.map((c) => c.id))));
+                disposers.push(db.$reactivity.effect(() => results.set("comments", commentsCollection!.all.map((c) => c.id))));
               }
               break;
             case "server":
@@ -112,9 +112,9 @@ describe("incremental collections", () => {
             expect(observed[key]!.all.map((e) => e.id)).toEqual(actual);
           }
           if (commentsCollection && commentsParent) {
-            const parent = db.view.replica.tables.issue!.rows.get(commentsParent);
-            const parentArchived = parent?.visible && parent.data[db.view.replica.tables.issue!.archivedAt] != null;
-            const store = db.view.replica.tables.comment!;
+            const parent = db.$view.replica.tables.issue!.rows.get(commentsParent);
+            const parentArchived = parent?.visible && parent.data[db.$view.replica.tables.issue!.archivedAt] != null;
+            const store = db.$view.replica.tables.comment!;
             const exp = parentArchived ? [] : [...store.rows.values()].filter((r) => r.visible && r.data[store.meta.fieldIndex.issueId!] === commentsParent).map((r) => r.id);
             expect(byId(results.get("comments")!)).toEqual(byId(exp));
           }
@@ -130,7 +130,7 @@ describe("incremental collections", () => {
     const { db } = setup({ issueCount: 2000 });
     const visible = db.team.get(ids.teamA)!.issues.where({ hidden: false }).orderBy("updatedAt");
     let runs = 0;
-    const dispose = db.reactivity.effect(() => {
+    const dispose = db.$reactivity.effect(() => {
       void visible.all;
       runs++;
     });

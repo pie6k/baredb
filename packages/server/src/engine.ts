@@ -1,5 +1,5 @@
 import { resolveDefault, type AnySchema } from "@baredb/schema";
-import { PROTOCOL_VERSION, type Op, type SyncAction, type SyncPacket, type TxRejection, type WireTx } from "@baredb/core";
+import { PROTOCOL_VERSION, type Op, type SessionViewer, type SyncAction, type SyncPacket, type TxRejection, type WireTx } from "@baredb/core";
 import type { Pool, PoolClient } from "pg";
 import { compileAccess, type AccessPlan } from "./permissions/compile";
 import { RuleInterpreter, type RowObject } from "./permissions/interpret";
@@ -10,7 +10,7 @@ import { NativeTables, type Queryable, type StoredRecord, type Tables } from "./
 import type { SnapshotStore } from "./snapshots";
 
 export type PullMessage =
-  | { readonly t: "meta"; readonly protocol: number; readonly syncId: string; readonly groups: readonly string[]; readonly schemaHash: string }
+  | { readonly t: "meta"; readonly protocol: number; readonly syncId: string; readonly groups: readonly string[]; readonly schemaHash: string; readonly viewer: SessionViewer }
   | { readonly t: "actions"; readonly actions: readonly SyncAction[] }
   | { readonly t: "end"; readonly syncId: string; readonly confirmed: readonly string[]; readonly rejected: readonly TxRejection[] }
   | { readonly t: "reset"; readonly reason: string };
@@ -22,7 +22,7 @@ export interface PushResult {
 }
 
 export type BootstrapMessage =
-  | { readonly t: "meta"; readonly protocol: number; readonly syncId: string; readonly groups: readonly string[]; readonly schemaHash: string }
+  | { readonly t: "meta"; readonly protocol: number; readonly syncId: string; readonly groups: readonly string[]; readonly schemaHash: string; readonly viewer: SessionViewer }
   /** Rows as arrays in schema field order, followed by `_rev` and the viewer-visible groups. */
   | { readonly t: "rows"; readonly model: string; readonly rows: readonly unknown[][] }
   | { readonly t: "done"; readonly model: string }
@@ -550,6 +550,33 @@ export class SyncEngine {
     await this.tables.install(this.pool, { rowLevelSecurity: this.options.rowLevelSecurity });
   }
 
+  private migrationCheck: Promise<string | null> | null = null;
+  private readonly reportedProblems = new Set<string>();
+
+  /** Called by `migrate()`: the database now matches this engine's schema and access plan. */
+  markMigrated() {
+    this.migrationCheck = Promise.resolve(null);
+  }
+
+  /**
+   * Null when this engine may serve clients; otherwise why not (e.g. `engine.migrate()` hasn't run for the
+   * current permission rules). A passing check is cached; a failing one is re-checked on the next call, so
+   * a migration run by another process (a deploy step) takes effect without a restart.
+   */
+  async servingProblem(): Promise<string | null> {
+    this.migrationCheck ??= import("./migrations").then(({ migrationProblem }) => migrationProblem(this));
+    const check = this.migrationCheck;
+    const problem = await check.catch((error: Error) => `cannot read the migration state: ${error.message}`);
+    if (problem === null) return null;
+    if (this.migrationCheck === check) this.migrationCheck = null;
+    const message = `baredb: refusing to serve clients: ${problem}. Run \`await engine.migrate()\` (e.g. in your deploy step) and retry.`;
+    if (!this.reportedProblems.has(message)) {
+      this.reportedProblems.add(message);
+      console.error(message);
+    }
+    return message;
+  }
+
   /** Runs `fn` in a transaction scoped to `tenantId` (`"*"` for system jobs across tenants). */
   async withTenant<T>(tenantId: string, fn: (client: PoolClient) => Promise<T>, begin = "BEGIN"): Promise<T> {
     const client = await this.pool.connect();
@@ -569,6 +596,7 @@ export class SyncEngine {
 
   /** Starts the sequencer (if this instance wins the lease) or follows the log otherwise. */
   async start() {
+    await this.servingProblem();
     this.running = true;
     this.leaseClient = await this.pool.connect();
     const lease = await this.leaseClient.query(`SELECT pg_try_advisory_lock(hashtext('baredb_sequencer')) AS ok`);
@@ -735,6 +763,11 @@ export class SyncEngine {
 
   readonly stats = { snapshotHits: 0, snapshotMisses: 0 };
 
+  /** The session viewer reported to clients (`meta.viewer`, WebSocket `hello`). */
+  viewerOf(viewerId: string | null): SessionViewer {
+    return viewerId === null ? null : { model: this.permissions.viewerModel, id: viewerId };
+  }
+
   private wireRow(model: string, record: StoredRecord, visible: ReadonlySet<string> | null): unknown[] {
     const meta = this.schema.meta[model]!;
     const row: unknown[] = meta.fieldNames.map((f) => record.row[f] ?? null);
@@ -755,7 +788,7 @@ export class SyncEngine {
       const head = Number((await client.query(`SELECT head FROM baredb_head WHERE id = 1`)).rows[0].head);
       const groups = await this.viewerGroups(tenantId, viewerId, client);
       const visible = new Set(groups);
-      yield { t: "meta", protocol: PROTOCOL_VERSION, syncId: String(head), groups, schemaHash: this.schema.hash };
+      yield { t: "meta", protocol: PROTOCOL_VERSION, syncId: String(head), groups, schemaHash: this.schema.hash, viewer: this.viewerOf(viewerId) };
       const store = this.options.snapshotStore;
       for (const model of this.eagerModels()) {
         if (models && !models.includes(model)) continue;
@@ -947,7 +980,7 @@ export class SyncEngine {
         return;
       }
       const groups = await this.viewerGroups(input.tenantId, input.viewerId, client);
-      yield { t: "meta", protocol: PROTOCOL_VERSION, syncId: String(head), groups, schemaHash: this.schema.hash };
+      yield { t: "meta", protocol: PROTOCOL_VERSION, syncId: String(head), groups, schemaHash: this.schema.hash, viewer: this.viewerOf(input.viewerId) };
       const pending = [...(input.pending ?? []), ...(input.txs ?? []).map((tx) => tx.clientTxId)];
       const { actions, confirmed } = await this.catchUp(client, { tenantId: input.tenantId, since: input.since, head, groups, knownGroups: input.knownGroups, clientIds, pending });
       await client.query("COMMIT");

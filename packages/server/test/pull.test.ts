@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { afterEach, expect, it } from "vitest";
-import { createSyncClient, type WireTx } from "@baredb/client";
+import { createDatabaseClient, type WireTx } from "@baredb/client";
 import { issuesSchema } from "@baredb/fixtures";
 import { generateId } from "@baredb/schema";
 import { baredbHandler, connectClient, type SyncEngine } from "@baredb/server";
@@ -42,11 +42,11 @@ async function serverless() {
   await env.engine.stop();
   const engine = env.another(issuesPermissions);
   const ids = await seed(engine);
-  // The route module: `export const { GET, POST } = baredbHandler(engine, { auth })`.
+  // The route module: `export const { GET, POST } = baredbHandler(engine, { viewer })`.
   const route = baredbHandler(engine, {
-    auth: (request) => {
+    viewer: (request) => {
       const token = request.headers.get("authorization")?.replace("Bearer ", "") ?? new URL(request.url).searchParams.get("token");
-      return token ? { tenantId: tenant, viewerId: token } : null;
+      return token ? { viewer: token, tenant } : null;
     },
   });
   let online = true;
@@ -64,8 +64,8 @@ async function serverless() {
   };
   const focus = new EventTarget();
   const client = (viewerId: string) => {
-    const c = createSyncClient({ schema: issuesSchema, url: "http://app.test/api/sync", auth: () => viewerId, viewerId, realtime: false, fetch: fetchVia, focusTarget: focus });
-    cleanups.push(() => c.close());
+    const c = createDatabaseClient({ schema: issuesSchema, url: "http://app.test/api/sync", token: () => viewerId, fetch: fetchVia, focusTarget: focus });
+    cleanups.push(() => c.$close());
     return c;
   };
   return { env, engine, ids, route, client, focus, pulls, setOnline: (value: boolean) => (online = value) };
@@ -108,37 +108,37 @@ describePg("socket-free sync (HTTP pull/push, Next.js route handlers)", () => {
     const { client, ids, focus } = await serverless();
     const alice = client(ids.alice);
     const bob = client(ids.bob);
-    await Promise.all([alice.ready(), bob.ready()]);
-    expect(bob.status).toBe("online");
-    expect(bob.db.issue.all.map((i) => i.title)).toEqual(["First"]);
+    await Promise.all([alice.$ready(), bob.$ready()]);
+    expect(bob.$status).toBe("online");
+    expect(bob.issue.all.map((i) => i.title)).toEqual(["First"]);
 
-    await alice.db.issue.get(ids.i1)!.update({ title: "Pushed on write" }).confirmed;
-    expect(bob.db.issue.get(ids.i1)!.title).toBe("First");
+    await alice.issue.get(ids.i1)!.update({ title: "Pushed on write" }).confirmed;
+    expect(bob.issue.get(ids.i1)!.title).toBe("First");
     focus.dispatchEvent(new Event("focus"));
-    await until(() => bob.db.issue.get(ids.i1)!.title === "Pushed on write");
+    await until(() => bob.issue.get(ids.i1)!.title === "Pushed on write");
 
-    const created = alice.db.issue.create({ teamId: ids.team, title: "Second" });
-    await until(() => alice.db.pendingCount === 0);
-    await bob.sync();
-    expect(bob.db.issue.get(created.id)?.title).toBe("Second");
+    const created = alice.issue.create({ teamId: ids.team, title: "Second" });
+    await until(() => alice.$pendingCount === 0);
+    await bob.$sync();
+    expect(bob.issue.get(created.id)?.title).toBe("Second");
 
-    await expect(bob.db.issue.get(ids.i1)!.update({ hidden: true }).confirmed).rejects.toMatchObject({ rejection: { code: "Forbidden" } });
-    expect(bob.db.issue.get(ids.i1)!.hidden).toBe(false);
+    await expect(bob.issue.get(ids.i1)!.update({ hidden: true }).confirmed).rejects.toMatchObject({ rejection: { code: "Forbidden" } });
+    expect(bob.issue.get(ids.i1)!.hidden).toBe(false);
   });
 
   it("works offline, then delivers queued writes exactly once; large catch-ups stream in chunks", async () => {
     const { client, ids, engine, setOnline, pulls } = await serverless();
     const bob = client(ids.bob);
-    await bob.ready();
+    await bob.$ready();
     setOnline(false);
-    const offline = bob.db.issue.create({ teamId: ids.team, title: "Written offline" });
+    const offline = bob.issue.create({ teamId: ids.team, title: "Written offline" });
     await new Promise((r) => setTimeout(r, 20));
-    expect(bob.status).toBe("offline");
-    expect(bob.db.pendingCount).toBe(1);
+    expect(bob.$status).toBe("offline");
+    expect(bob.$pendingCount).toBe(1);
     setOnline(true);
-    await bob.sync();
-    await bob.sync();
-    expect(bob.db.pendingCount).toBe(0);
+    await bob.$sync();
+    await bob.$sync();
+    expect(bob.$pendingCount).toBe(0);
     const count = await engine.pool.query(`SELECT count(*)::int AS n FROM m_issue WHERE id = $1`, [offline.id]);
     expect(count.rows[0].n).toBe(1);
 
@@ -148,8 +148,8 @@ describePg("socket-free sync (HTTP pull/push, Next.js route handlers)", () => {
     });
     await engine.systemWrite(tenant, many);
     pulls.length = 0;
-    await bob.sync();
-    expect(bob.db.issue.count).toBe(2502);
+    await bob.$sync();
+    expect(bob.issue.count).toBe(2502);
     expect(pulls[0]!.filter((t) => t === "actions").length).toBeGreaterThan(1);
   });
 

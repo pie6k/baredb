@@ -116,7 +116,7 @@ describePg("agency scenarios (design doc §3.13)", () => {
   const idle = () => engine.idle();
   const tasks = (who: keyof typeof c) => c[who].db.task.includeArchived().all.map((t) => t.title).sort();
   const has = (who: keyof typeof c, model: "task" | "project" | "team" | "member" | "comment" | "timeRate" | "timeEntry", rowId: string) =>
-    c[who].db.view.replica.tables[model]!.rows.get(rowId)?.visible === true;
+    c[who].db.$view.replica.tables[model]!.rows.get(rowId)?.visible === true;
 
   it("bootstrap matches the rules for every role", () => {
     expect(tasks("olivia")).toHaveLength(7);
@@ -244,11 +244,11 @@ describePg("agency scenarios (design doc §3.13)", () => {
 
   it("13. converting a guest to staff swaps their groups in one packet", async () => {
     const packets: string[][] = [];
-    const original = c.gina.db.view.receive.bind(c.gina.db.view);
-    c.gina.db.view.receive = ((packet: SyncPacket) => {
+    const original = c.gina.db.$view.receive.bind(c.gina.db.$view);
+    c.gina.db.$view.receive = ((packet: SyncPacket) => {
       for (const action of packet.actions) if (action.type === "groups") packets.push([...action.add.map((g) => `+${g}`), ...action.remove.map((g) => `-${g}`)]);
       original(packet);
-    }) as typeof c.gina.db.view.receive;
+    }) as typeof c.gina.db.$view.receive;
     await c.olivia.db.member.get(w.m.gina)!.update({ role: "staff", orgId: null }).confirmed;
     await idle();
     expect(packets.some((p) => p.some((g) => g.startsWith("+ws.staff")) && p.some((g) => g.startsWith("-org.guest")))).toBe(true);
@@ -259,7 +259,7 @@ describePg("agency scenarios (design doc §3.13)", () => {
     await c.sam.db.task.get(w.tR2)!.archive().confirmed;
     await c.adam.db.teamMembership.get(w.samEng)!.update({ role: "member" }).confirmed;
     await idle();
-    const result = c.sam.db.undo()!;
+    const result = c.sam.db.$undo()!;
     expect(result.skipped).toEqual([{ model: "task", id: w.tR2, field: "archivedAt" }]);
     await idle();
     expect(c.adam.db.task.get(w.tR2)!.isArchived).toBe(true);
@@ -274,7 +274,7 @@ describePg("agency scenarios (design doc §3.13)", () => {
     await idle();
     expect(has("gina", "task", w.tN)).toBe(false);
     expect(has("gina", "comment", w.cPub)).toBe(false);
-    await c.adam.db.undo()!.handle.confirmed;
+    await c.adam.db.$undo()!.handle.confirmed;
     await idle();
     expect(c.gina.db.task.get(w.tN)?.title).toBe("Normal visible");
     await c.gina.db.task.get(w.tN)!.comments.load();

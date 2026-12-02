@@ -1041,6 +1041,26 @@ export class Replica {
     }
   }
 
+  /**
+   * Forgets everything (sign-out, or the server reports another viewer): rows, pending transactions (settled
+   * as `AccessLost`), drafts, undo history, groups, sync id, tombstones and coverage. Emits the removals.
+   */
+  clear() {
+    if (this.open) this.abort();
+    for (const table of Object.values(this.tables)) for (const row of [...table.rows.values()]) this.drop(row);
+    for (const tx of this.pending.splice(0)) this.settled.push({ txId: tx.id, rejection: { clientTxId: tx.id, code: "AccessLost", message: "local data was cleared" } });
+    this.undoStack.length = 0;
+    this.redoStack.length = 0;
+    this.undoGroupEntry = null;
+    this.groups.clear();
+    this.syncId = null;
+    this.tombstones.clear();
+    this.dropCoverage();
+    this.persistRows.clear();
+    this.persistDeleted = [];
+    this.persistMeta = false;
+  }
+
   /** Every server-confirmed row (a full storage dump). */
   snapshot(): PersistRow[] {
     const out: PersistRow[] = [];

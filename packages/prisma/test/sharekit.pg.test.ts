@@ -228,7 +228,7 @@ describePg("ShareKit on Prisma-managed tables", () => {
     expect(fresh.db.uploadLink.get(first)).toBeUndefined();
 
     // The Next.js handler warns once, on its first request.
-    const route = baredbHandler(engine, { auth: () => ({ tenantId: "default", viewerId: ids.alice }), warnUntracked: true });
+    const route = baredbHandler(engine, { viewer: () => ids.alice, warnUntracked: true });
     const warnings: string[] = [];
     const warn = console.warn;
     console.warn = (message: unknown) => void warnings.push(String(message));

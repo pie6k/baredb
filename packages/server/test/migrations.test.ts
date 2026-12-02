@@ -1,7 +1,7 @@
 import { afterEach, expect, it } from "vitest";
 import { agencySchema, issuesSchema } from "@baredb/fixtures";
 import { generateId, model, schema, t } from "@baredb/schema";
-import { connectClient, MemoryData, migration, RuleInterpreter, type SyncEngine } from "@baredb/server";
+import { connectClient, createFetchHandler, createRules, definePermissions, MemoryData, migration, RuleInterpreter, type SyncEngine } from "@baredb/server";
 import { makeAgencyPermissions } from "./agency";
 import { issuesPermissions } from "./issuesPermissions";
 import { describePg, freshEngine } from "./pg";
@@ -129,6 +129,8 @@ describePg("migrations", () => {
     const next = env.another(v2);
     const result = await next.migrate();
     expect(result.rerouted).toContain("task");
+    // Only models whose routes (or the group kinds they use) changed are re-routed.
+    for (const untouched of ["member", "team", "teamMembership", "project", "clientOrg"]) expect(result.rerouted).not.toContain(untouched);
     await next.start();
     await next.idle();
     for (const c of clients) await c.reconnect(next);
@@ -149,5 +151,34 @@ describePg("migrations", () => {
       for (const row of data.all("task")) if (await oracle.canRead("task", row, { id: viewerId })) expected.push(row.id);
       expect(clients[i]!.db.task.includeArchived().all.map((x) => x.id).sort()).toEqual(expected.sort());
     }
+  });
+  it("refuses to serve until engine.migrate() has run for the current schema and rules", async () => {
+    const env = await freshEngine(issuesSchema, issuesPermissions);
+    cleanups.push(env.close);
+    const ids = await seedIssues(env.engine, "default");
+    const bootstrap = async (engine: SyncEngine) => {
+      const response = await createFetchHandler(engine, { viewer: () => ids.alice })(new Request("http://app/api/sync/bootstrap"));
+      // Drain the stream: an unread bootstrap keeps its read transaction open.
+      return { status: response.status, body: await response.text() };
+    };
+    expect((await bootstrap(env.engine)).status).toBe(200);
+
+    // A deploy with changed rules: the new engine refuses until it is migrated.
+    const { $, rules } = createRules(issuesSchema, { viewer: "user" });
+    const changed = definePermissions(issuesSchema, [rules("user", { read: (user) => user.id.is($.viewer.id) })]);
+    const next = env.another(changed);
+    const errors: unknown[] = [];
+    const original = console.error;
+    console.error = (message: unknown) => void errors.push(message);
+    try {
+      const refused = await bootstrap(next);
+      expect(refused.status).toBe(503);
+      expect(JSON.parse(refused.body)).toMatchObject({ code: "NotMigrated", message: expect.stringMatching(/permission rules changed .*engine\.migrate\(\)/) });
+      expect(String(errors[0])).toMatch(/refusing to serve clients/);
+    } finally {
+      console.error = original;
+    }
+    await next.migrate();
+    expect((await bootstrap(next)).status).toBe(200);
   });
 });

@@ -1,4 +1,5 @@
-import type { Reactivity } from "@baredb/client";
+import { autorun, computed as mobxComputed } from "mobx";
+import type { ReactiveComputed, Reactivity } from "@baredb/client";
 
 /** The subset of the `mobx` module the adapter needs; pass the module itself: `mobxReactivity(mobx)`. */
 export interface MobxModule {
@@ -35,4 +36,21 @@ export function mobxReactivity(mobx: MobxModule): Reactivity {
     isTracking: globalState ? () => globalState.trackingDerivation != null : () => true,
     effect: (fn) => mobx.autorun(fn),
   };
+}
+
+/**
+ * A derived value over baredb data for clients using MobX reactivity (the same as MobX's `computed`).
+ *
+ * ```ts
+ * const openCount = computed(() => db.todo.where({ done: false }).count);
+ * ```
+ */
+export function computed<T>(fn: () => T, equals?: (a: T, b: T) => boolean): ReactiveComputed<T> {
+  const value = mobxComputed(fn, equals ? { equals } : undefined);
+  return { get: () => value.get(), dispose() {} };
+}
+
+/** Runs `fn` now and whenever MobX-observable baredb data it read changes (MobX's `autorun`). Returns a disposer. */
+export function effect(fn: () => void): () => void {
+  return autorun(fn);
 }

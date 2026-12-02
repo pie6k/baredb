@@ -241,3 +241,24 @@ export const signals: Reactivity = {
     return () => node.dispose();
   },
 };
+
+/**
+ * A derived value over baredb data (built-in signals), recomputed lazily when what it read changes.
+ * With MobX reactivity, import `computed` from `@baredb/mobx` instead.
+ *
+ * ```ts
+ * const openCount = computed(() => db.todo.where({ done: false }).count);
+ * openCount.get();
+ * ```
+ */
+export function computed<T>(fn: () => T, equals?: (a: T, b: T) => boolean): ReactiveComputed<T> {
+  return signals.computed(fn, equals);
+}
+
+/**
+ * Runs `fn` now and again whenever baredb data it read changes (built-in signals). Returns a disposer.
+ * With MobX reactivity, import `effect` from `@baredb/mobx` instead.
+ */
+export function effect(fn: () => void): () => void {
+  return signals.effect(fn);
+}
