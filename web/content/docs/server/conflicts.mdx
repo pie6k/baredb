@@ -43,7 +43,7 @@ Unconfirmed transactions are kept and resent after reconnects, and across reload
 
 ## Rejections
 
-If the server refuses a transaction, the whole transaction is dropped from the pending stack, so its optimistic changes disappear. Then `handle.confirmed` rejects with a `TxError`, `onTxError` is called, and its undo entry is removed.
+If the server refuses a transaction, the whole transaction is dropped from the pending stack, so its optimistic changes disappear. Then `handle.confirmed` rejects with a `TransactionError`, `onTransactionError` is called, and its undo entry is removed.
 
 | Code | Meaning |
 |---|---|

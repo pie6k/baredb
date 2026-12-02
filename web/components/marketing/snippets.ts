@@ -363,7 +363,7 @@ const todo = db.todo.get(todoId)!;        // an object, not a promise
 todo.update({ done: true });              // on screen now, saved in the background
 todo.project.todos.where({ done: false }).count; // already counts the change
 
-db.$tx(() => {                            // several changes, saved together
+db.$transaction(() => {                            // several changes, saved together
   db.todo.create({ projectId: todo.projectId, title: "Write release notes" });
   todo.update({ title: "Ship v2" });
 });

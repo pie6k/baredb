@@ -11,7 +11,7 @@ actor FakeServer: SyncTransport {
   var syncId = 0
   var applied = Set<String>()
   var groups = ["g1"]
-  var reject: @Sendable (WireTx) -> String? = { _ in nil }
+  var reject: @Sendable (WireTransaction) -> String? = { _ in nil }
   var pulls: [PullRequest] = []
   /// One entry per partial request: the coverage keys it asked for.
   var partialRequests: [[String]] = []
@@ -25,7 +25,7 @@ actor FakeServer: SyncTransport {
 
   func field(_ model: String, _ id: String, _ index: Int) -> JSONValue? { rows[model]?[id]?.row[index] }
 
-  func setReject(_ f: @escaping @Sendable (WireTx) -> String?) { reject = f }
+  func setReject(_ f: @escaping @Sendable (WireTransaction) -> String?) { reject = f }
   func setSchemaHash(_ hash: String) { schemaHash = hash }
 
   func seed(_ model: String, _ data: [String: JSONValue]) {
@@ -50,8 +50,8 @@ actor FakeServer: SyncTransport {
     log.append((syncId, .delete(model: model, id: id, rev: existing.rev + 1, moved: false)))
   }
 
-  private func apply(_ tx: WireTx) -> TxRejection? {
-    if let message = reject(tx) { return TxRejection(clientTxId: tx.clientTxId, code: "Forbidden", message: message) }
+  private func apply(_ tx: WireTransaction) -> TransactionRejection? {
+    if let message = reject(tx) { return TransactionRejection(clientTxId: tx.clientTxId, code: "Forbidden", message: message) }
     for op in tx.ops {
       switch op {
       case .create(let model, let id, let data):
@@ -111,7 +111,7 @@ actor FakeServer: SyncTransport {
   private func pullMessages(_ request: PullRequest) -> AsyncThrowingStream<StreamMessage, Error> {
     pulls.append(request)
     var confirmed: [String] = []
-    var rejected: [TxRejection] = []
+    var rejected: [TransactionRejection] = []
     for tx in request.txs {
       if applied.contains(tx.clientTxId) {
         confirmed.append(tx.clientTxId)
@@ -129,7 +129,7 @@ actor FakeServer: SyncTransport {
     ])
   }
 
-  nonisolated func push(clientId: String, txs: [WireTx]) async throws -> [PushResult] { [] }
+  nonisolated func push(clientId: String, txs: [WireTransaction]) async throws -> [PushResult] { [] }
 
   nonisolated func partial(_ loads: [CoverageLoad]) async throws -> [SyncAction] { await partialActions(loads) }
 
@@ -160,9 +160,9 @@ actor FakeServer: SyncTransport {
     return live
   }
 
-  func received(_ txs: [WireTx], from live: FakeLive) {
+  func received(_ txs: [WireTransaction], from live: FakeLive) {
     var confirmed: [String] = []
-    var rejected: [TxRejection] = []
+    var rejected: [TransactionRejection] = []
     for tx in txs {
       if applied.insert(tx.clientTxId).inserted, let r = apply(tx) { rejected.append(r) } else { confirmed.append(tx.clientTxId) }
     }
@@ -170,7 +170,7 @@ actor FakeServer: SyncTransport {
   }
 
   /// Sends every live connection the actions it hasn't seen (and `live` its settlements).
-  private func broadcast(to target: FakeLive? = nil, confirmed: [String] = [], rejected: [TxRejection] = []) {
+  private func broadcast(to target: FakeLive? = nil, confirmed: [String] = [], rejected: [TransactionRejection] = []) {
     for i in lives.indices {
       let (live, since) = lives[i]
       let actions = log.filter { $0.syncId > since }.map(\.action)

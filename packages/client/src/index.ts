@@ -1,4 +1,4 @@
-export { ClientView, TxError, EntityBase, Model, type ClientOptions, type CoverageLoad } from "./client";
+export { ClientView, TransactionError, EntityBase, Model, type ClientOptions, type CoverageLoad } from "./client";
 export {
   createDatabaseClient,
   createMemoryLocks,
@@ -12,7 +12,7 @@ export {
 } from "./database";
 export { onUntrackedRead, type ModelClass } from "./entity";
 export { computed, effect, signals, type AtomHooks, type ReactiveAtom, type ReactiveComputed, type Reactivity } from "./reactivity";
-export type { Op, RowData, SyncAction, SyncPacket, Transport, TxRejection, WireTx } from "./protocol";
+export type { Op, RowData, SyncAction, SyncPacket, Transport, TransactionRejection, WireTransaction } from "./protocol";
 export type { SessionViewer } from "@baredb/core";
 export type {
   BaseEntity,
@@ -25,7 +25,7 @@ export type {
   ModelsOption,
   Register,
   SortKey,
-  TxHandle,
+  TransactionHandle,
   UndoResult,
 } from "./types";
 export type { ClientStorage, StorageFactory, StoredState } from "./storage";

@@ -103,7 +103,7 @@ describePg("engine: users / teams / hidden issues (design doc §3.5)", () => {
     expect(bob.db.issue.count).toBe(0);
     expect(bob.db.team.count).toBe(0);
 
-    await alice.db.$tx(() => void alice.db.teamMember.create({ userId: ids.bob, teamId: ids.teamT, role: "member" })).confirmed;
+    await alice.db.$transaction(() => void alice.db.teamMember.create({ userId: ids.bob, teamId: ids.teamT, role: "member" })).confirmed;
     await engine.idle();
     expect(bob.db.issue.all.map((i) => i.title).sort()).toEqual(["Created while away", "Renamed while Bob was away"]);
     expect(bob.db.issue.get(newIssue.id)).toBeDefined();

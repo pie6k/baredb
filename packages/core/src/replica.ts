@@ -1,5 +1,5 @@
 import type { AnySchema, ModelMeta } from "@baredb/schema";
-import type { Op, RowData, SyncAction, SyncPacket, TxRejection, WireRow, WireTx } from "./protocol";
+import type { Op, RowData, SyncAction, SyncPacket, TransactionRejection, WireRow, WireTransaction } from "./protocol";
 import { CoreError, toRowArray, toRowObject } from "./rows";
 
 /* ------------------------------------------------------------------------------------------------
@@ -14,7 +14,7 @@ import { CoreError, toRowArray, toRowObject } from "./rows";
 export class RowState {
   /** Reserved for the shell (entity instance, reactive atoms). The core never reads it. */
   slot: unknown = undefined;
-  txs: Tx[] | undefined = undefined;
+  txs: LocalTransaction[] | undefined = undefined;
   draft: Map<number, unknown> | undefined = undefined;
   groups: readonly string[] | null = null;
   /** Effectively archived: its own `archivedAt` is set, or its owner (transitively) is archived. */
@@ -97,9 +97,9 @@ export type UndoStep =
   | { readonly kind: "archive"; readonly model: string; readonly id: string; readonly archivedAt: number; readonly archivedBy: string | null }
   | { readonly kind: "unarchive"; readonly model: string; readonly id: string };
 
-export type TxMode = "normal" | "undo" | "redo" | "replay";
+export type TransactionMode = "normal" | "undo" | "redo" | "replay";
 
-export interface Tx {
+export interface LocalTransaction {
   readonly id: string;
   /** The client that created it (another session's id for transactions restored from storage). */
   readonly clientId: string;
@@ -108,13 +108,13 @@ export interface Tx {
   /** Inverse steps in application order (undo applies them from the last to the first). */
   readonly undo: UndoStep[];
   readonly draftRows: Set<RowState>;
-  readonly mode: TxMode;
+  readonly mode: TransactionMode;
   undoable: boolean;
   sealed: boolean;
 }
 
 export interface UndoEntry {
-  readonly txIds: Set<string>;
+  readonly transactionIds: Set<string>;
   readonly steps: UndoStep[];
 }
 
@@ -146,8 +146,8 @@ export interface PersistDelta {
 }
 
 export interface Settled {
-  readonly txId: string;
-  readonly rejection: TxRejection | null;
+  readonly transactionId: string;
+  readonly rejection: TransactionRejection | null;
 }
 
 export interface ChangeSet {
@@ -187,8 +187,8 @@ export class Replica {
   readonly clientId: string;
   readonly groups = new Set<string>();
   syncId: string | null = null;
-  private readonly pending: Tx[] = [];
-  private open: Tx | null = null;
+  private readonly pending: LocalTransaction[] = [];
+  private open: LocalTransaction | null = null;
   /** model → id → revision of the server delete. */
   private readonly tombstones = new Map<string, Map<string, number>>();
   private readonly covered = new Set<string>();
@@ -436,14 +436,14 @@ export class Replica {
     return this.open !== null;
   }
 
-  begin(id: string, mode: TxMode = "normal", clientId = this.clientId) {
+  begin(id: string, mode: TransactionMode = "normal", clientId = this.clientId) {
     if (this.open) throw new CoreError("Validation", "A transaction is already open");
-    const tx: Tx = { id, clientId, ops: [], effects: new Map(), undo: [], draftRows: new Set(), mode, undoable: true, sealed: false };
+    const tx: LocalTransaction = { id, clientId, ops: [], effects: new Map(), undo: [], draftRows: new Set(), mode, undoable: true, sealed: false };
     this.open = tx;
     this.pending.push(tx);
   }
 
-  private addEffect(tx: Tx, row: RowState, effect: Effect) {
+  private addEffect(tx: LocalTransaction, row: RowState, effect: Effect) {
     let list = tx.effects.get(row);
     if (!list) {
       tx.effects.set(row, (list = []));
@@ -467,7 +467,7 @@ export class Replica {
    * `expand` (`spec/replica.md` §4): turns one op into row effects plus its undo steps. The server
    * implements the same rules in SQL and is checked against the same vectors.
    */
-  private expand(tx: Tx, op: Op, touched: Set<RowState>): { unloaded: number } {
+  private expand(tx: LocalTransaction, op: Op, touched: Set<RowState>): { unloaded: number } {
     switch (op.op) {
       case "create": {
         const table = this.table(op.model);
@@ -551,7 +551,7 @@ export class Replica {
     return row;
   }
 
-  private expandDelete(tx: Tx, root: RowState, touched: Set<RowState>): { unloaded: number } {
+  private expandDelete(tx: LocalTransaction, root: RowState, touched: Set<RowState>): { unloaded: number } {
     const deleted: RowState[] = [];
     const seen = new Set<RowState>();
     const nulled: { row: RowState; field: number; value: string }[] = [];
@@ -605,7 +605,7 @@ export class Replica {
    * Seals the open transaction: unsaved drafts of the rows it touched become update ops. Returns null
    * when it has no ops (nothing to send), otherwise the transaction, now in the outbox.
    */
-  seal(): Tx | null {
+  seal(): LocalTransaction | null {
     const tx = this.open;
     if (!tx) throw new CoreError("Validation", "No open transaction");
     for (const row of tx.draftRows) {
@@ -644,7 +644,7 @@ export class Replica {
   }
 
   /** begin + apply each op + seal. */
-  commit(id: string, ops: readonly Op[], mode: TxMode = "normal", clientId = this.clientId): Tx | null {
+  commit(id: string, ops: readonly Op[], mode: TransactionMode = "normal", clientId = this.clientId): LocalTransaction | null {
     this.begin(id, mode, clientId);
     try {
       for (const op of ops) this.apply(op);
@@ -655,7 +655,7 @@ export class Replica {
     return this.seal();
   }
 
-  private remove(tx: Tx) {
+  private remove(tx: LocalTransaction) {
     const index = this.pending.indexOf(tx);
     if (index >= 0) this.pending.splice(index, 1);
     for (const row of tx.effects.keys()) {
@@ -668,7 +668,7 @@ export class Replica {
   }
 
   /** Sealed transactions not yet confirmed or rejected, in commit order. */
-  outbox(): WireTx[] {
+  outbox(): WireTransaction[] {
     return this.pending.filter((tx) => tx.sealed).map((tx) => ({ clientId: tx.clientId, clientTxId: tx.id, ops: tx.ops }));
   }
 
@@ -684,14 +684,14 @@ export class Replica {
    * Undo / redo
    * ------------------------------------------------------------------------------------------ */
 
-  private recordUndo(tx: Tx) {
+  private recordUndo(tx: LocalTransaction) {
     if (tx.mode === "replay" || tx.undo.length === 0 || !tx.undoable) return;
     if (tx.mode === "normal" && this.undoGroupEntry) {
-      this.undoGroupEntry.txIds.add(tx.id);
+      this.undoGroupEntry.transactionIds.add(tx.id);
       this.undoGroupEntry.steps.push(...tx.undo);
       return;
     }
-    const entry: UndoEntry = { txIds: new Set([tx.id]), steps: [...tx.undo] };
+    const entry: UndoEntry = { transactionIds: new Set([tx.id]), steps: [...tx.undo] };
     if (tx.mode === "undo") this.redoStack.push(entry);
     else {
       this.undoStack.push(entry);
@@ -702,7 +702,7 @@ export class Replica {
 
   beginUndoGroup(): boolean {
     if (this.undoGroupEntry) return false;
-    this.undoGroupEntry = { txIds: new Set(), steps: [] };
+    this.undoGroupEntry = { transactionIds: new Set(), steps: [] };
     return true;
   }
 
@@ -723,18 +723,18 @@ export class Replica {
     return this.redoStack.length > 0;
   }
 
-  /** Commits the inverse of the last undo entry as transaction `txId`. Null when there is nothing to undo. */
-  undo(txId: string): { tx: Tx | null; skipped: { model: string; id: string; field: string }[] } | null {
+  /** Commits the inverse of the last undo entry as transaction `transactionId`. Null when there is nothing to undo. */
+  undo(transactionId: string): { transaction: LocalTransaction | null; skipped: { model: string; id: string; field: string }[] } | null {
     const entry = this.undoStack.pop();
-    return entry ? this.invert(entry, txId, "undo") : null;
+    return entry ? this.invert(entry, transactionId, "undo") : null;
   }
 
-  redo(txId: string): { tx: Tx | null; skipped: { model: string; id: string; field: string }[] } | null {
+  redo(transactionId: string): { transaction: LocalTransaction | null; skipped: { model: string; id: string; field: string }[] } | null {
     const entry = this.redoStack.pop();
-    return entry ? this.invert(entry, txId, "redo") : null;
+    return entry ? this.invert(entry, transactionId, "redo") : null;
   }
 
-  private invert(entry: UndoEntry, txId: string, mode: TxMode) {
+  private invert(entry: UndoEntry, txId: string, mode: TransactionMode) {
     const skipped: { model: string; id: string; field: string }[] = [];
     const ops: Op[] = [];
     for (const step of [...entry.steps].reverse()) {
@@ -781,12 +781,12 @@ export class Replica {
       this.abort();
       throw error;
     }
-    return { tx: this.seal(), skipped };
+    return { transaction: this.seal(), skipped };
   }
 
   private dropUndoFor(txId: string) {
     for (const stack of [this.undoStack, this.redoStack]) {
-      for (let i = stack.length - 1; i >= 0; i--) if (stack[i]!.txIds.has(txId)) stack.splice(i, 1);
+      for (let i = stack.length - 1; i >= 0; i--) if (stack[i]!.transactionIds.has(txId)) stack.splice(i, 1);
     }
   }
 
@@ -985,12 +985,12 @@ export class Replica {
     }
   }
 
-  private settle(txId: string, rejection: TxRejection | null) {
+  private settle(txId: string, rejection: TransactionRejection | null) {
     const tx = this.pending.find((t) => t.id === txId && t.sealed);
     if (!tx) return;
     this.remove(tx);
     if (rejection) this.dropUndoFor(txId);
-    this.settled.push({ txId, rejection });
+    this.settled.push({ transactionId: txId, rejection });
   }
 
   /** Starts re-fetching a model after `invalidate`; rows the reload doesn't see are dropped by `finishReload`. */
@@ -1015,7 +1015,7 @@ export class Replica {
    * ------------------------------------------------------------------------------------------ */
 
   /** Restores persisted state: rows, groups, sync id, then the outbox (re-expanded against the loaded rows). */
-  load(state: { readonly rows: Readonly<Record<string, readonly WireRow[]>>; readonly groups: readonly string[]; readonly syncId: string | null; readonly outbox: readonly WireTx[] }) {
+  load(state: { readonly rows: Readonly<Record<string, readonly WireRow[]>>; readonly groups: readonly string[]; readonly syncId: string | null; readonly outbox: readonly WireTransaction[] }) {
     const order = Object.values(this.tables).sort((a, b) => Number(b.meta.load === "eager:critical") - Number(a.meta.load === "eager:critical"));
     for (const table of order) {
       const rows = state.rows[table.name];
@@ -1048,7 +1048,7 @@ export class Replica {
   clear() {
     if (this.open) this.abort();
     for (const table of Object.values(this.tables)) for (const row of [...table.rows.values()]) this.drop(row);
-    for (const tx of this.pending.splice(0)) this.settled.push({ txId: tx.id, rejection: { clientTxId: tx.id, code: "AccessLost", message: "local data was cleared" } });
+    for (const tx of this.pending.splice(0)) this.settled.push({ transactionId: tx.id, rejection: { clientTxId: tx.id, code: "AccessLost", message: "local data was cleared" } });
     this.undoStack.length = 0;
     this.redoStack.length = 0;
     this.undoGroupEntry = null;

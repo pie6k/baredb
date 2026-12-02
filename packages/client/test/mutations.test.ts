@@ -1,6 +1,6 @@
 import { toRowArray } from "@baredb/core";
 import { describe, expect, it } from "vitest";
-import { createDatabaseClient, TxError } from "@baredb/client";
+import { createDatabaseClient, TransactionError } from "@baredb/client";
 import { issuesSchema } from "@baredb/fixtures";
 import { ids, setup, tick } from "./helpers";
 
@@ -49,10 +49,10 @@ describe("mutation API", () => {
     expect(server.rows.issue!.has(issue.id)).toBe(true);
   });
 
-  it("db.$tx is atomic, collects assignments and rolls back on throw", async () => {
+  it("db.$transaction is atomic, collects assignments and rolls back on throw", async () => {
     const { db, seeded, server } = setup();
     const [a, b] = seeded.issueRows.map((r) => db.issue.get(r.id)!);
-    const handle = db.$tx(() => {
+    const handle = db.$transaction(() => {
       a!.title = "A2";
       b!.title = "B2";
       db.issue.create({ teamId: ids.teamB, title: "C" });
@@ -62,7 +62,7 @@ describe("mutation API", () => {
     expect(server.received[0]!.ops.map((o) => o.op)).toEqual(["create", "update", "update"]);
 
     expect(() =>
-      db.$tx(() => {
+      db.$transaction(() => {
         a!.title = "Never";
         db.issue.create({ teamId: ids.teamB, title: "Never" });
         throw new Error("boom");
@@ -122,12 +122,12 @@ describe("sync with a server", () => {
     const errors: string[] = [];
     const { db, seeded } = setup({
       loopback: { validate: (tx) => (tx.ops.some((o) => o.op === "update" && o.data.title === "forbidden") ? { code: "Forbidden", message: "no" } : null) },
-      client: { onTxError: (r) => errors.push(r.code) },
+      client: { onTransactionError: (r) => errors.push(r.code) },
     });
     const issue = db.issue.get(seeded.issueRows[0]!.id)!;
     const handle = issue.update({ title: "forbidden" });
     expect(issue.title).toBe("forbidden");
-    await expect(handle.confirmed).rejects.toBeInstanceOf(TxError);
+    await expect(handle.confirmed).rejects.toBeInstanceOf(TransactionError);
     expect(issue.title).toBe("Issue 0");
     expect(handle.status).toBe("rejected");
     expect(errors).toEqual(["Forbidden"]);

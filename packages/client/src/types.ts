@@ -1,5 +1,5 @@
 import type { AnySchema, ForwardRelations, Insert, InverseRelations, ModelNames, Row, Update } from "@baredb/schema";
-import type { TxRejection } from "./protocol";
+import type { TransactionRejection } from "./protocol";
 
 /**
  * Register custom model classes once so relations return them everywhere:
@@ -37,7 +37,7 @@ export type InverseProps<S extends AnySchema, N extends string> = {
 };
 
 export interface DeleteResult {
-  readonly handle: TxHandle;
+  readonly handle: TransactionHandle;
   readonly undoable: boolean;
   readonly unloadedDescendants: number;
 }
@@ -51,11 +51,11 @@ export interface EntityMethods<S extends AnySchema, N extends ModelNames<S>> {
   readonly isArchived: boolean;
   readonly isDeleted: boolean;
   set(data: Update<S, N>): this;
-  save(): TxHandle | null;
+  save(): TransactionHandle | null;
   revert(): void;
-  update(data: Update<S, N>): TxHandle;
-  archive(): TxHandle;
-  unarchive(): TxHandle;
+  update(data: Update<S, N>): TransactionHandle;
+  archive(): TransactionHandle;
+  unarchive(): TransactionHandle;
   /** Hard delete. `undoable` is false when partially loaded descendants were never fetched (see `loadSubtree`). */
   delete(): DeleteResult;
   /** Loads all partially loaded owned descendants (makes a following `delete()` undoable). */
@@ -99,16 +99,16 @@ export interface Collection<E> {
   [Symbol.iterator](): Iterator<E>;
 }
 
-export interface TxHandle {
+export interface TransactionHandle {
   readonly id: string;
   readonly sent: Promise<void>;
   readonly confirmed: Promise<void>;
   readonly status: "pending" | "sent" | "confirmed" | "rejected";
-  readonly rejection: TxRejection | null;
+  readonly rejection: TransactionRejection | null;
 }
 
 export interface UndoResult {
-  readonly handle: TxHandle;
+  readonly handle: TransactionHandle;
   /** Fields that changed since (by someone else) and were therefore left alone. */
   readonly skipped: readonly { readonly model: string; readonly id: string; readonly field: string }[];
 }

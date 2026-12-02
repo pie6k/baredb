@@ -105,7 +105,7 @@ enum UndoStep {
   case unarchive(model: String, id: String)
 }
 
-public enum TxMode: String, Sendable {
+public enum TransactionMode: String, Sendable {
   case normal, undo, redo, replay
 }
 
@@ -116,11 +116,11 @@ public final class Tx {
   /// Inverse steps in application order (undo applies them from the last to the first).
   var undo: [UndoStep] = []
   var draftRows = OrderedSet<RowState>()
-  public let mode: TxMode
+  public let mode: TransactionMode
   public internal(set) var undoable = true
   public internal(set) var sealed = false
 
-  init(id: String, mode: TxMode) {
+  init(id: String, mode: TransactionMode) {
     self.id = id
     self.mode = mode
   }
@@ -173,7 +173,7 @@ public struct PersistDelta: Sendable {
 
 public struct Settled: Sendable, Hashable {
   public let txId: String
-  public let rejection: TxRejection?
+  public let rejection: TransactionRejection?
 }
 
 public struct SkippedField: Sendable, Hashable {
@@ -202,9 +202,9 @@ public struct ReplicaSnapshot: Sendable {
   public var rows: [String: [WireRow]]
   public var groups: [String]
   public var syncId: String?
-  public var outbox: [WireTx]
+  public var outbox: [WireTransaction]
 
-  public init(rows: [String: [WireRow]], groups: [String], syncId: String?, outbox: [WireTx]) {
+  public init(rows: [String: [WireRow]], groups: [String], syncId: String?, outbox: [WireTransaction]) {
     self.rows = rows
     self.groups = groups
     self.syncId = syncId
@@ -441,7 +441,7 @@ public final class Replica {
 
   public var inTransaction: Bool { open != nil }
 
-  public func begin(_ id: String, mode: TxMode = .normal) throws {
+  public func begin(_ id: String, mode: TransactionMode = .normal) throws {
     if open != nil { throw CoreError(.validation, "A transaction is already open") }
     let tx = Tx(id: id, mode: mode)
     open = tx
@@ -637,7 +637,7 @@ public final class Replica {
 
   /// begin + apply each op + seal.
   @discardableResult
-  public func commit(_ id: String, _ ops: [Op], mode: TxMode = .normal) throws -> Tx? {
+  public func commit(_ id: String, _ ops: [Op], mode: TransactionMode = .normal) throws -> Tx? {
     try begin(id, mode: mode)
     do {
       for op in ops { try apply(op) }
@@ -660,8 +660,8 @@ public final class Replica {
   }
 
   /// Sealed transactions not yet confirmed or rejected, in commit order.
-  public func outbox() -> [WireTx] {
-    pending.filter(\.sealed).map { WireTx(clientId: clientId, clientTxId: $0.id, ops: $0.ops) }
+  public func outbox() -> [WireTransaction] {
+    pending.filter(\.sealed).map { WireTransaction(clientId: clientId, clientTxId: $0.id, ops: $0.ops) }
   }
 
   public var pendingCount: Int { pending.lazy.filter(\.sealed).count }
@@ -717,7 +717,7 @@ public final class Replica {
     return try invert(entry, txId, .redo)
   }
 
-  private func invert(_ entry: UndoEntry, _ txId: String, _ mode: TxMode) throws -> (tx: Tx?, skipped: [SkippedField]) {
+  private func invert(_ entry: UndoEntry, _ txId: String, _ mode: TransactionMode) throws -> (tx: Tx?, skipped: [SkippedField]) {
     var skipped: [SkippedField] = []
     var ops: [Op] = []
     for step in entry.steps.reversed() {
@@ -935,14 +935,14 @@ public final class Replica {
         row.rev = 0
         persist(row)
         for tx in row.txs ?? [] where tx.sealed {
-          settle(tx.id, TxRejection(clientTxId: tx.id, code: "AccessLost", message: "Lost access to \(table.name) \(row.id)"))
+          settle(tx.id, TransactionRejection(clientTxId: tx.id, code: "AccessLost", message: "Lost access to \(table.name) \(row.id)"))
         }
         recompute(row)
       }
     }
   }
 
-  private func settle(_ txId: String, _ rejection: TxRejection?) {
+  private func settle(_ txId: String, _ rejection: TransactionRejection?) {
     guard let tx = pending.first(where: { $0.id == txId && $0.sealed }) else { return }
     remove(tx)
     if rejection != nil { dropUndo(for: txId) }

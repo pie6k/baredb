@@ -43,7 +43,7 @@ public final class BareDB {
   @ObservationIgnored private var queries: [QuerySpec: WeakQuery] = [:]
   @ObservationIgnored private var txRows: [String: [RowState]] = [:]
   @ObservationIgnored private var waiters: [String: [CheckedContinuation<Void, Error>]] = [:]
-  @ObservationIgnored private var settledResults = OrderedDictionary<String, TxRejection?>()
+  @ObservationIgnored private var settledResults = OrderedDictionary<String, TransactionRejection?>()
   @ObservationIgnored private var storageChain: Task<Void, Never>?
   @ObservationIgnored private var pendingCoverage = OrderedDictionary<String, CoverageLoad>()
   @ObservationIgnored private var loadingCoverage = Set<String>()
@@ -256,7 +256,7 @@ public final class BareDB {
     guard let tx else { return }
     txRows[tx.id] = tx.rows
     for row in tx.rows { entities[row.model]?[row.id]?.value?._row.refreshStatus() }
-    let wire = WireTx(clientId: clientId, clientTxId: tx.id, ops: tx.ops)
+    let wire = WireTransaction(clientId: clientId, clientTxId: tx.id, ops: tx.ops)
     enqueueStorage { try await $0.outboxPut(wire) }
     sync?.outboxChanged()
   }

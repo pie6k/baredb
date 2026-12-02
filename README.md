@@ -96,7 +96,7 @@ The client keeps, for each row, the **server base** (the last confirmed server s
 Conflicts resolve per field, in the server's commit order: the last committed write wins. Unconfirmed transactions are kept and resent after reconnects, or across reloads with IndexedDB. The server deduplicates them by `(clientId, clientTxId)` in `baredb_tx`, so each one applies exactly once.
 
 ### Rejections
-If the server refuses a transaction, the whole transaction is dropped from the pending stack, so its optimistic changes disappear. Then `handle.confirmed` rejects with a `TxError`, `onTxError` is called, and its undo entry is removed.
+If the server refuses a transaction, the whole transaction is dropped from the pending stack, so its optimistic changes disappear. Then `handle.confirmed` rejects with a `TransactionError`, `onTransactionError` is called, and its undo entry is removed.
 
 | Code | Meaning |
 |---|---|
@@ -752,11 +752,11 @@ await todo.comments.preload();                       // optional: fetch early, e
 db.todo.archived; db.todo.includeArchived();
 db.$viewer?.name;                                     // the signed-in viewer's own row, verified by the server
 
-// Writes (optimistic; each returns a TxHandle: id, status, sent, confirmed, rejection)
+// Writes (optimistic; each returns a TransactionHandle: id, status, sent, confirmed, rejection)
 const todo = db.todo.create({ projectId, title: "New" });
 await todo.update({ title: "Renamed" }).confirmed;
 todo.title = "Draft"; todo.isDirty; todo.dirtyFields; todo.save(); todo.revert();  // assign, then save or revert
-db.$tx(() => {                                        // one atomic server transaction
+db.$transaction(() => {                                        // one atomic server transaction
   todo.update({ done: true });
   db.comment.create({ todoId: todo.id, body: "Done" });
 });
@@ -821,7 +821,7 @@ Rows travel as arrays in schema field order; the full message catalogue is `spec
 - `storage` (multi-tab coordination turns on automatically with it);
 - `live` (`true`, or `{ url }` for a live server on another host), `sync: false` (no network: tests and custom setups), `syncOnLoad` (default true), `syncOnFocus` (default true unless `live`), `syncIntervalMs`, `pushOnWrite` (default true);
 - `reconnect: { minDelayMs, maxDelayMs }`, `onError` (network or storage errors; the client keeps retrying and `db.$status` shows `offline` or `outdated`);
-- `models`, `reactivity`, `autoSave`, `undoLimit`, `onTxError`.
+- `models`, `reactivity`, `autoSave`, `undoLimit`, `onTransactionError`.
 
 `db.$ready("critical" | "all")`, `db.$status`, `db.$role` (`"leader" | "follower"`), `db.$reconnectNow()`, `db.$close()`.
 

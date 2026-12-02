@@ -11,16 +11,16 @@ import {
   type RowState,
   type SessionViewer,
   type SyncPacket,
-  type TxRejection,
+  type TransactionRejection,
   type WireRow,
-  type WireTx,
+  type WireTransaction,
 } from "@baredb/core";
 import { generateId, type AnySchema, type ModelNames } from "@baredb/schema";
 import { EntityBase, instantiate, Model, type EntityHost } from "./entity";
 import { Query, specKey, type QueryHost, type QuerySpec } from "./query";
 import { signals, type ReactiveAtom, type Reactivity } from "./reactivity";
 import type { Transport } from "./protocol";
-import type { Collection, CollectionStatus, DeleteResult, ModelAccessors, ModelsOption, TxHandle, UndoResult } from "./types";
+import type { Collection, CollectionStatus, DeleteResult, ModelAccessors, ModelsOption, TransactionHandle, UndoResult } from "./types";
 
 /** One coverage to fetch: every row of `model` with `field = key` the viewer may read (`field: null`: the whole model). */
 export interface CoverageLoad {
@@ -37,7 +37,7 @@ export interface ClientOptions<S extends AnySchema, M extends ModelsOption<S>> {
   readonly clientId?: string;
   readonly autoSave?: false | "microtask";
   readonly undoLimit?: number;
-  readonly onTxError?: (rejection: TxRejection) => void;
+  readonly onTransactionError?: (rejection: TransactionRejection) => void;
   /**
    * Fetches rows of partially loaded models and receives them (`$receive`): one call per batch of
    * coverages read in the same tick. Wired to `POST …/partial` by the database client.
@@ -49,30 +49,37 @@ export interface ClientOptions<S extends AnySchema, M extends ModelsOption<S>> {
 
 const defaultEnv: Env = { now: () => Date.now(), newId: () => generateId() };
 
-class Handle implements TxHandle {
-  status: TxHandle["status"] = "pending";
-  rejection: TxRejection | null = null;
+class Handle implements TransactionHandle {
+  status: TransactionHandle["status"] = "pending";
+  rejection: TransactionRejection | null = null;
   readonly sent: Promise<void>;
-  readonly confirmed: Promise<void>;
+  private readonly confirmedPromise: Promise<void>;
+  /** Someone awaited (or chained onto) `confirmed`: they handle a rejection themselves. */
+  observed = false;
   resolveSent!: () => void;
   resolveConfirmed!: () => void;
   rejectConfirmed!: (error: Error) => void;
 
   constructor(readonly id: string) {
     this.sent = new Promise((resolve) => (this.resolveSent = resolve));
-    this.confirmed = new Promise((resolve, reject) => {
+    this.confirmedPromise = new Promise((resolve, reject) => {
       this.resolveConfirmed = resolve;
       this.rejectConfirmed = reject;
     });
-    this.confirmed.catch(() => {});
+    this.confirmedPromise.catch(() => {});
   }
 
-  settle(rejection: TxRejection | null) {
+  get confirmed(): Promise<void> {
+    this.observed = true;
+    return this.confirmedPromise;
+  }
+
+  settle(rejection: TransactionRejection | null) {
     this.resolveSent();
     if (rejection) {
       this.status = "rejected";
       this.rejection = rejection;
-      this.rejectConfirmed(new TxError(rejection));
+      this.rejectConfirmed(new TransactionError(rejection));
     } else {
       this.status = "confirmed";
       this.resolveConfirmed();
@@ -80,8 +87,8 @@ class Handle implements TxHandle {
   }
 }
 
-export class TxError extends Error {
-  constructor(readonly rejection: TxRejection) {
+export class TransactionError extends Error {
+  constructor(readonly rejection: TransactionRejection) {
     super(`${rejection.code}: ${rejection.message}`);
   }
 }
@@ -128,6 +135,7 @@ export class ClientView implements EntityHost, QueryHost {
   private readonly autoSaveRows = new Set<RowState>();
   private openHandle: Handle | null = null;
   private readonly persistListeners = new Set<(delta: PersistDelta) => void>();
+  private readonly rejectionListeners = new Set<(rejection: TransactionRejection) => void>();
   private readonly outboxListeners = new Set<() => void>();
   private undoAtom: ReactiveAtom | undefined;
 
@@ -246,17 +254,36 @@ export class ClientView implements EntityHost, QueryHost {
       atoms?.[row.table.meta.fieldNames.length + 1]?.changed();
     }
     for (const key of changes.coverage) this.coverageAtoms.get(key)?.changed();
-    for (const { txId, rejection } of changes.settled) {
-      const handle = this.handles.get(txId);
-      this.handles.delete(txId);
-      this.sent.delete(txId);
+    for (const { transactionId, rejection } of changes.settled) {
+      const handle = this.handles.get(transactionId);
+      this.handles.delete(transactionId);
+      this.sent.delete(transactionId);
       handle?.settle(rejection);
-      if (rejection) this.options.onTxError?.(rejection);
+      if (rejection) this.reportRejection(rejection, handle);
     }
     if (changes.settled.length) this.undoAtom?.changed();
     for (const model of changes.reload) void this.reloadModel(model);
     if (changes.persist) for (const listener of this.persistListeners) listener(changes.persist);
     if (changes.settled.length) this.emitOutbox();
+  }
+
+  /** Listens to every rejected transaction (`db.$onTransactionError`); returns an unsubscribe function. */
+  onTransactionError(listener: (rejection: TransactionRejection) => void): () => void {
+    this.rejectionListeners.add(listener);
+    return () => this.rejectionListeners.delete(listener);
+  }
+
+  /**
+   * Rejections are never silent: with no `onTransactionError` handler or listener, and nobody awaiting
+   * `confirmed`, they are logged (always in development; `Forbidden`/`Validation` in production too).
+   */
+  private reportRejection(rejection: TransactionRejection, handle: Handle | undefined) {
+    this.options.onTransactionError?.(rejection);
+    for (const listener of this.rejectionListeners) listener(rejection);
+    if (this.options.onTransactionError || this.rejectionListeners.size || handle?.observed) return;
+    const production = typeof process !== "undefined" && process.env?.NODE_ENV === "production";
+    if (production && rejection.code !== "Forbidden" && rejection.code !== "Validation") return;
+    console.warn(`baredb: the server rejected a transaction (${rejection.code}: ${rejection.message}); its optimistic changes were undone.`);
   }
 
   private atomFor(row: RowState, index: number, label: string): ReactiveAtom {
@@ -481,7 +508,7 @@ export class ClientView implements EntityHost, QueryHost {
   }
 
   /** Runs `fn` as one transaction: applied immediately, sent atomically, undone as one step. */
-  tx<T>(fn: () => T): { result: T; handle: TxHandle } {
+  tx<T>(fn: () => T): { result: T; handle: TransactionHandle } {
     this.assertWritable();
     if (this.openHandle) return { result: fn(), handle: this.openHandle };
     const id = this.env.newId();
@@ -520,7 +547,7 @@ export class ClientView implements EntityHost, QueryHost {
   }
 
   /** Applies an op to the open transaction (opening one when needed). */
-  private applyOp(op: Op): { handle: TxHandle; unloaded: number } {
+  private applyOp(op: Op): { handle: TransactionHandle; unloaded: number } {
     let unloaded = 0;
     const { handle } = this.tx(() => {
       unloaded = this.replica.apply(op).unloaded;
@@ -552,7 +579,7 @@ export class ClientView implements EntityHost, QueryHost {
     this.autoSaveRows.add(row);
   }
 
-  save(row: RowState): TxHandle | null {
+  save(row: RowState): TransactionHandle | null {
     if (!row.draft) return null;
     return this.tx(() => this.replica.includeDraft(row.model, row.id)).handle;
   }
@@ -562,7 +589,7 @@ export class ClientView implements EntityHost, QueryHost {
     this.flushChanges();
   }
 
-  update(row: RowState, data: Record<string, unknown>): TxHandle {
+  update(row: RowState, data: Record<string, unknown>): TransactionHandle {
     return this.tx(() => this.setFields(row, data)).handle;
   }
 
@@ -575,11 +602,11 @@ export class ClientView implements EntityHost, QueryHost {
     return this.entityFor(this.replica.table(model).rows.get(data.id as string)!);
   }
 
-  archive(row: RowState): TxHandle {
+  archive(row: RowState): TransactionHandle {
     return this.applyOp({ op: "archive", model: row.model, id: row.id, archivedAt: this.env.now(), archivedBy: this.viewerId }).handle;
   }
 
-  unarchive(row: RowState): TxHandle {
+  unarchive(row: RowState): TransactionHandle {
     return this.applyOp({ op: "unarchive", model: row.model, id: row.id }).handle;
   }
 
@@ -598,7 +625,7 @@ export class ClientView implements EntityHost, QueryHost {
     }
   }
 
-  call(name: string, args: unknown): TxHandle {
+  call(name: string, args: unknown): TransactionHandle {
     return this.applyOp({ op: "call", name, args }).handle;
   }
 
@@ -639,7 +666,7 @@ export class ClientView implements EntityHost, QueryHost {
     }
     if (!result) return null;
     const handle = new Handle(id);
-    this.afterSeal(handle, result.tx !== null);
+    this.afterSeal(handle, result.transaction !== null);
     return { handle, skipped: result.skipped };
   }
 
@@ -682,7 +709,7 @@ export class ClientView implements EntityHost, QueryHost {
   }
 
   /** Transactions not yet confirmed (resent after a reconnect; the server dedupes). */
-  unconfirmed(): WireTx[] {
+  unconfirmed(): WireTransaction[] {
     return this.replica.outbox();
   }
 

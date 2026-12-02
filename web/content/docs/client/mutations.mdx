@@ -4,7 +4,7 @@ navTitle: "Writing data"
 description: "Create, update, edit-then-save, archive and delete. Every write is optimistic and returns a handle you can await."
 ---
 
-Every write changes the data on the user's device immediately and is sent to your server in the background. Each returns a `TxHandle`, so you can await the server's verdict when it matters and ignore it when it doesn't.
+Every write changes the data on the user's device immediately and is sent to your server in the background. Each returns a `TransactionHandle`, so you can await the server's verdict when it matters and ignore it when it doesn't.
 
 ## Create
 
@@ -18,7 +18,7 @@ Omitted fields take their defaults; `id` is generated as a UUIDv7. A missing req
 
 ```ts
 const handle = issue.update({ title: "Renamed" });
-await handle.confirmed; // resolves when the server confirms, rejects with a TxError if it refuses
+await handle.confirmed; // resolves when the server confirms, rejects with a TransactionError if it refuses
 ```
 
 ## Edit, then save or revert
@@ -62,12 +62,12 @@ Deletes can be undone, restoring the subtree with the original ids. Undo is only
 ## The transaction handle
 
 ```ts
-interface TxHandle {
+interface TransactionHandle {
   readonly id: string;
   readonly status: "pending" | "sent" | "confirmed" | "rejected";
   readonly sent: Promise<void>;
-  readonly confirmed: Promise<void>;   // rejects with TxError
-  readonly rejection: TxRejection | null;
+  readonly confirmed: Promise<void>;   // rejects with TransactionError
+  readonly rejection: TransactionRejection | null;
 }
 ```
 

@@ -92,7 +92,7 @@ struct E2ETests {
     do {
       try await mutation.confirmed()
       Testing.Issue.record("expected a rejection")
-    } catch let rejection as TxRejection {
+    } catch let rejection as TransactionRejection {
       #expect(rejection.code == "Forbidden")
     }
     #expect(!issue.hidden)

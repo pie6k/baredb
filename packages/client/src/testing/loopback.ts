@@ -1,5 +1,5 @@
 import type { AnySchema } from "@baredb/schema";
-import type { Op, RowData, SyncAction, SyncPacket, Transport, TxRejection, WireTx } from "../protocol";
+import type { Op, RowData, SyncAction, SyncPacket, Transport, TransactionRejection, WireTransaction } from "../protocol";
 
 interface Connection {
   receive(packet: SyncPacket): void;
@@ -10,7 +10,7 @@ export interface LoopbackOptions {
   /** `auto` delivers packets on a microtask; `manual` waits for `deliver()`. */
   readonly mode?: "auto" | "manual";
   /** Return a rejection to refuse a transaction. */
-  readonly validate?: (tx: WireTx, server: LoopbackServer) => Omit<TxRejection, "clientTxId"> | null;
+  readonly validate?: (tx: WireTransaction, server: LoopbackServer) => Omit<TransactionRejection, "clientTxId"> | null;
 }
 
 /**
@@ -23,7 +23,7 @@ export class LoopbackServer {
   private syncId = 0;
   private readonly connections = new Set<Connection>();
   private scheduled = false;
-  readonly received: WireTx[] = [];
+  readonly received: WireTransaction[] = [];
 
   constructor(
     readonly schema: AnySchema,
@@ -74,7 +74,7 @@ export class LoopbackServer {
     });
   }
 
-  private broadcast(actions: SyncAction[], origin: Connection | null, confirmed: string[], rejected: TxRejection[]) {
+  private broadcast(actions: SyncAction[], origin: Connection | null, confirmed: string[], rejected: TransactionRejection[]) {
     const syncId = String(++this.syncId);
     for (const connection of this.connections) {
       const own = connection === origin;
@@ -89,7 +89,7 @@ export class LoopbackServer {
     return { type: "upsert", model, id: row.id as string, rev: row._rev as number, row: meta.fieldNames.map((f) => row[f] ?? null) };
   }
 
-  private handle(tx: WireTx, origin: Connection) {
+  private handle(tx: WireTransaction, origin: Connection) {
     this.received.push(tx);
     const rejection = this.options.validate?.(tx, this);
     if (rejection) {

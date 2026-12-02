@@ -11,8 +11,8 @@ export {
   type ReplicaOptions,
   type RowChange,
   type Settled,
-  type Tx,
-  type TxMode,
+  type LocalTransaction,
+  type TransactionMode,
   type UndoEntry,
   type UndoStep,
 } from "./replica";

@@ -32,7 +32,7 @@ const issue = db.issue.create({ teamId: "t1", title: "New" });
 await issue.update({ title: "Renamed" }).confirmed;
 ```
 
-Options: `mode: "manual"` holds packets until `server.deliver()` (to test optimistic state and rebase), and `validate(tx, server)` returns a rejection to test rollbacks and `onTxError`. `server.serverWrite(op)` simulates someone else's write.
+Options: `mode: "manual"` holds packets until `server.deliver()` (to test optimistic state and rebase), and `validate(tx, server)` returns a rejection to test rollbacks and `onTransactionError`. `server.serverWrite(op)` simulates someone else's write.
 
 ## Permissions and sync: `connectClient`
 

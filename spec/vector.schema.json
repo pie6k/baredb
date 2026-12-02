@@ -22,7 +22,7 @@
         "expect": { "$ref": "#/$defs/Observation" },
         "packet": { "$ref": "protocol.schema.json#/$defs/SyncPacket" },
         "ops": { "type": "array", "items": { "$ref": "protocol.schema.json#/$defs/Op" } },
-        "outbox": { "type": "array", "items": { "$ref": "protocol.schema.json#/$defs/WireTx" } },
+        "outbox": { "type": "array", "items": { "$ref": "protocol.schema.json#/$defs/WireTransaction" } },
         "steps": { "type": "array", "items": { "$ref": "#/$defs/Step" } }
       }
     },
@@ -34,10 +34,10 @@
         "visible": { "type": "object", "additionalProperties": { "type": "array", "items": { "type": "array" } } },
         "archived": { "type": "array", "items": { "type": "string" } },
         "drafts": { "type": "object" },
-        "outbox": { "type": "array", "items": { "$ref": "protocol.schema.json#/$defs/WireTx" } },
+        "outbox": { "type": "array", "items": { "$ref": "protocol.schema.json#/$defs/WireTransaction" } },
         "settled": {
           "type": "array",
-          "items": { "type": "object", "required": ["txId", "rejection"], "properties": { "txId": { "type": "string" }, "rejection": { "oneOf": [{ "type": "null" }, { "$ref": "protocol.schema.json#/$defs/TxRejection" }] } } }
+          "items": { "type": "object", "required": ["txId", "rejection"], "properties": { "txId": { "type": "string" }, "rejection": { "oneOf": [{ "type": "null" }, { "$ref": "protocol.schema.json#/$defs/TransactionRejection" }] } } }
         },
         "persist": { "type": "array" },
         "syncId": { "type": ["string", "null"] },

@@ -1,5 +1,5 @@
 import { resolveDefault, stableStringify, storageOf, type AnySchema, type ModelNames } from "@baredb/schema";
-import { PROTOCOL_VERSION, type Op, type SessionViewer, type SyncAction, type SyncPacket, type TxRejection, type WireTx } from "@baredb/core";
+import { PROTOCOL_VERSION, type Op, type SessionViewer, type SyncAction, type SyncPacket, type TransactionRejection, type WireTransaction } from "@baredb/core";
 import type { Pool, PoolClient } from "pg";
 import { compileAccess, type AccessPlan } from "./permissions/compile";
 import { RuleInterpreter, type RowObject } from "./permissions/interpret";
@@ -12,13 +12,13 @@ import type { SnapshotStore } from "./snapshots";
 export type PullMessage =
   | { readonly t: "meta"; readonly protocol: number; readonly syncId: string; readonly groups: readonly string[]; readonly schemaHash: string; readonly viewer: SessionViewer }
   | { readonly t: "actions"; readonly actions: readonly SyncAction[] }
-  | { readonly t: "end"; readonly syncId: string; readonly confirmed: readonly string[]; readonly rejected: readonly TxRejection[] }
+  | { readonly t: "end"; readonly syncId: string; readonly confirmed: readonly string[]; readonly rejected: readonly TransactionRejection[] }
   | { readonly t: "reset"; readonly reason: string };
 
 export interface PushResult {
   readonly clientTxId: string;
   readonly status: "ok" | "duplicate" | "rejected";
-  readonly rejection?: TxRejection;
+  readonly rejection?: TransactionRejection;
 }
 
 export type BootstrapMessage =
@@ -97,7 +97,7 @@ export interface EngineOptions<S extends AnySchema = AnySchema> {
 
 class Rejection extends Error {
   constructor(
-    readonly code: TxRejection["code"],
+    readonly code: TransactionRejection["code"],
     message: string,
   ) {
     super(message);
@@ -496,7 +496,7 @@ export class Connection {
 
   /** Sends transactions from this client; rejections are answered directly, confirmations arrive via the log. */
   private mutations: Promise<void> = Promise.resolve();
-  mutate(txs: readonly WireTx[]): Promise<void> {
+  mutate(txs: readonly WireTransaction[]): Promise<void> {
     this.mutations = this.mutations.then(async () => {
       for (const tx of txs) {
         // Confirmations are routed by the transaction's own client id (a multi-tab leader relays others').
@@ -966,11 +966,11 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     knownGroups: readonly string[];
     clientIds?: readonly string[];
     pending?: readonly string[];
-    txs?: readonly WireTx[];
+    txs?: readonly WireTransaction[];
     sequenceInline?: boolean;
     chunkSize?: number;
   }): AsyncGenerator<PullMessage> {
-    const rejected: TxRejection[] = [];
+    const rejected: TransactionRejection[] = [];
     const clientIds = new Set([input.clientId, ...(input.clientIds ?? [])]);
     for (const tx of input.txs ?? []) {
       if (input.viewerId === null) {
@@ -1009,7 +1009,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }
 
   /** HTTP push: applies transactions (idempotent per client and transaction id), then sequences inline. */
-  async push(input: { tenantId: string; viewerId: string | null; clientId: string; txs: readonly WireTx[]; sequenceInline?: boolean }): Promise<PushResult[]> {
+  async push(input: { tenantId: string; viewerId: string | null; clientId: string; txs: readonly WireTransaction[]; sequenceInline?: boolean }): Promise<PushResult[]> {
     const results: PushResult[] = [];
     for (const tx of input.txs) {
       if (input.viewerId === null) {
@@ -1065,7 +1065,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }
 
 
-  async mutate(ctx: { tenantId: string; viewerId: string | null; clientId: string | null }, tx: WireTx, system = false): Promise<{ ok: true; duplicate?: boolean } | { ok: false; rejection: TxRejection }> {
+  async mutate(ctx: { tenantId: string; viewerId: string | null; clientId: string | null }, tx: WireTransaction, system = false): Promise<{ ok: true; duplicate?: boolean } | { ok: false; rejection: TransactionRejection }> {
     for (let attempt = 0; ; attempt++) {
       const client = await this.pool.connect();
       try {
@@ -1103,16 +1103,16 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
 
   /**
    * Syncs rows the app wrote itself (Prisma Client, raw SQL), by id: `{ project: [id], member: ids }`. Pass
-   * the app's transaction as `tx` (a `pg` client, or `prismaExecutor(tx)`) so the sync log commits with the
+   * the app's transaction as `transaction` (a `pg` client, or `prismaExecutor(tx)`) so the sync log commits with the
    * write; without it the engine records the change in its own transaction, after yours. With the capture
    * triggers (`npx baredb-prisma triggers`) this happens automatically. Returns the number of log actions.
    */
-  async changed(rows: ChangedRows<S>, options: { tx?: Queryable; tenant?: string } = {}): Promise<number> {
+  async changed(rows: ChangedRows<S>, options: { transaction?: Queryable; tenant?: string } = {}): Promise<number> {
     const tenantId = options.tenant ?? "default";
     const changes = Object.entries(rows as Record<string, readonly string[] | undefined>).flatMap(([model, ids]) => (ids ?? []).map((id) => ({ model, id })));
-    if (!options.tx) return this.withTenant(tenantId, (client) => this.recordChanges(client, tenantId, changes));
-    await options.tx.query(`SELECT set_config('baredb.tenant', $1, true)`, [tenantId]);
-    return this.recordChanges(options.tx, tenantId, changes);
+    if (!options.transaction) return this.withTenant(tenantId, (client) => this.recordChanges(client, tenantId, changes));
+    await options.transaction.query(`SELECT set_config('baredb.tenant', $1, true)`, [tenantId]);
+    return this.recordChanges(options.transaction, tenantId, changes);
   }
 
   private async recordChanges(q: Queryable, tenantId: string, changes: readonly { readonly model: string; readonly id: string }[]): Promise<number> {

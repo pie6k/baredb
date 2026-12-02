@@ -1,6 +1,6 @@
 import type { RowState } from "@baredb/core";
 import type { AnySchema, ModelNames, Row, Update } from "@baredb/schema";
-import type { BaseEntity, Collection, DeleteResult, TxHandle } from "./types";
+import type { BaseEntity, Collection, DeleteResult, TransactionHandle } from "./types";
 
 /** The client operations entity accessors and methods call into. */
 export interface EntityHost {
@@ -10,11 +10,11 @@ export interface EntityHost {
   setFields(row: RowState, data: Record<string, unknown>): void;
   getEntity(model: string, id: string): object | undefined;
   inverseCollection(model: string, relation: string, id: string): Collection<object>;
-  save(row: RowState): TxHandle | null;
+  save(row: RowState): TransactionHandle | null;
   revert(row: RowState): void;
-  update(row: RowState, data: Record<string, unknown>): TxHandle;
-  archive(row: RowState): TxHandle;
-  unarchive(row: RowState): TxHandle;
+  update(row: RowState, data: Record<string, unknown>): TransactionHandle;
+  archive(row: RowState): TransactionHandle;
+  unarchive(row: RowState): TransactionHandle;
   delete(row: RowState): DeleteResult;
   loadSubtree(row: RowState): Promise<void>;
   isDirty(row: RowState): boolean;
@@ -78,19 +78,19 @@ export abstract class EntityBase {
     this.$host.setFields(this.$row, data);
     return this;
   }
-  save(): TxHandle | null {
+  save(): TransactionHandle | null {
     return this.$host.save(this.$row);
   }
   revert(): void {
     this.$host.revert(this.$row);
   }
-  update(data: Record<string, unknown>): TxHandle {
+  update(data: Record<string, unknown>): TransactionHandle {
     return this.$host.update(this.$row, data);
   }
-  archive(): TxHandle {
+  archive(): TransactionHandle {
     return this.$host.archive(this.$row);
   }
-  unarchive(): TxHandle {
+  unarchive(): TransactionHandle {
     return this.$host.unarchive(this.$row);
   }
   delete(): DeleteResult {
