@@ -1,4 +1,5 @@
 // swift-tools-version: 6.0
+// Development manifest for working inside swift/. The root Package.swift (what apps add from GitHub) mirrors it with paths into swift/; keep the two in sync.
 import PackageDescription
 
 let package = Package(

@@ -49,8 +49,10 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git fetch --tags --force --quiet
           yarn changeset git-tag
-          git push origin --tags
           version=$(node -p "require('./packages/client/package.json').version")
+          # A bare semver tag for Swift Package Manager (.package(url: "https://github.com/pie6k/clientdb", from: "0.3.0"))
+          git rev-parse -q --verify "refs/tags/$version" >/dev/null || git tag -a "$version" -m "clientdb $version"
+          git push origin --tags
           if ! gh release view "v$version" >/dev/null 2>&1; then
             {
               printf 'Published to npm:\n\n'

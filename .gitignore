@@ -135,3 +135,8 @@ bench/results/*.json
 packages/server/test/next-app/next-env.d.ts
 packages/server/test/next-app/tsconfig.json
 .env*
+
+# Swift package at the repository root (sources in swift/)
+/.build/
+/.swiftpm/
+/Package.resolved

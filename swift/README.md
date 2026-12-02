@@ -19,21 +19,28 @@ import { schema } from "../src/sync/schema";
 writeFileSync("clientdb.schema.json", JSON.stringify(exportSchema(schema)));
 ```
 
-2. Add the `swift/` folder of a clientdb checkout as a local package (for example `.package(path: "vendor/clientdb/swift")`), put `clientdb.schema.json` in your app target's sources, and enable the plugin that generates the models:
+2. Add the package. In Xcode: **File → Add Package Dependencies…**, paste `https://github.com/pie6k/clientdb`, choose "Up to Next Major Version" from `0.3.0`, and add the **ClientDB** and **ClientDBSQLite** products to your app target. (`ClientDBCore` comes with them; add it alone only if you build your own client on the replica.)
+
+3. Put `clientdb.schema.json` in your app target, then enable the plugin that generates the models: target → **Build Phases → Run Build Tool Plug-ins → +** → **ClientDBPlugin**. On the first build Xcode asks you to trust the plugin once: choose **Trust & Enable**.
+
+With SwiftPM instead of an Xcode project:
 
 ```swift
 // Package.swift
-.target(
-  name: "App",
-  dependencies: [
-    .product(name: "ClientDB", package: "clientdb"),
-    .product(name: "ClientDBSQLite", package: "clientdb"),
-  ],
-  plugins: [.plugin(name: "ClientDBPlugin", package: "clientdb")]
-)
+dependencies: [
+  .package(url: "https://github.com/pie6k/clientdb", from: "0.3.0"),
+],
+targets: [
+  .target(
+    name: "App",
+    dependencies: [
+      .product(name: "ClientDB", package: "clientdb"),
+      .product(name: "ClientDBSQLite", package: "clientdb"),
+    ],
+    plugins: [.plugin(name: "ClientDBPlugin", package: "clientdb")]
+  ),
+]
 ```
-
-In an Xcode project, add the local package and enable the plugin under the target's Build Phases → Run Build Tool Plug-ins.
 
 ## Example
 

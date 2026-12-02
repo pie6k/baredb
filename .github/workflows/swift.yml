@@ -2,9 +2,9 @@ name: Swift
 on:
   push:
     branches: ["**"]
-    paths: ["swift/**", "spec/**", "packages/server/**", "packages/core/**", "packages/schema/**", "packages/fixtures/**", "package.json", "yarn.lock", ".github/workflows/swift.yml"]
+    paths: ["swift/**", "spec/**", "packages/server/**", "packages/core/**", "packages/schema/**", "packages/fixtures/**", "package.json", "yarn.lock", "Package.swift", ".github/workflows/swift.yml"]
   pull_request:
-    paths: ["swift/**", "spec/**", "packages/server/**", "packages/core/**", "packages/schema/**", "packages/fixtures/**", "package.json", "yarn.lock", ".github/workflows/swift.yml"]
+    paths: ["swift/**", "spec/**", "packages/server/**", "packages/core/**", "packages/schema/**", "packages/fixtures/**", "package.json", "yarn.lock", "Package.swift", ".github/workflows/swift.yml"]
 
 jobs:
   linux:
@@ -16,6 +16,8 @@ jobs:
       - name: Build and test (core vectors, codegen, client, storage, sync)
         working-directory: swift
         run: swift test
+      - name: Build the root manifest (what apps add from GitHub)
+        run: swift build
 
   # Apple-only code paths (SwiftUI helpers, streaming URLSession, native WebSockets, Xcode plugin).
   macos:
