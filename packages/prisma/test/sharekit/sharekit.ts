@@ -1,5 +1,5 @@
 import { fromPrisma } from "@baredb/prisma";
-import { definePermissions, type RowRef } from "@baredb/server";
+import { createRules, definePermissions } from "@baredb/server";
 import { datamodel } from "./generated/baredb";
 
 /** ShareKit's baredb schema: everything comes from schema.prisma except what never syncs. */
@@ -13,34 +13,37 @@ export const sharekitSchema = fromPrisma(datamodel, {
 
 export type SharekitSchema = typeof sharekitSchema;
 
-export const sharekitPermissions = definePermissions(sharekitSchema, { viewer: "user" }, ({ viewer, and, or, named }) => {
-  const memberOf = (t: RowRef<SharekitSchema, "team">) => named("team.member", t.members.some((m) => m.userId.is(viewer.id)));
-  const adminOf = (t: RowRef<SharekitSchema, "team">) =>
-    named("team.admin", t.members.some((m) => and(m.userId.is(viewer.id), m.role.in(["OWNER", "ADMIN"]))));
-  return {
-    user: { read: (u) => or(u.id.is(viewer.id), u.teamMemberships.some((m) => memberOf(m.team))), update: { when: (u) => u.id.is(viewer.id), fields: ["name", "image"] } },
-    team: { read: (t) => memberOf(t), update: { when: (t) => adminOf(t), fields: ["name", "brandColor", "logoObjectKey"] } },
-    teamSlugRedirect: { read: (r) => memberOf(r.team) },
-    teamMember: {
-      read: (m) => memberOf(m.team),
-      update: { when: (m) => adminOf(m.team), fields: ["role"] },
-      delete: { when: (m) => or(adminOf(m.team), m.userId.is(viewer.id)) },
-    },
-    teamInvite: { read: (i) => adminOf(i.team), update: { when: (i) => adminOf(i.team), fields: ["revokedAt"] } },
-    uploadLink: {
-      read: (l) => memberOf(l.team),
-      create: { when: (l) => memberOf(l.team) },
-      update: { when: (l) => memberOf(l.team) },
-      delete: { when: (l) => adminOf(l.team) },
-    },
-    uploadLinkSubscriber: {
-      read: (s) => memberOf(s.link.team),
-      create: { when: (s) => and(s.member.userId.is(viewer.id), memberOf(s.link.team)) },
-      delete: { when: (s) => s.member.userId.is(viewer.id) },
-    },
-    upload: { read: (u) => memberOf(u.team), update: { when: (u) => memberOf(u.team), fields: ["deletedAt"] } },
-    uploadFile: { read: (f) => f.upload.canRead() },
-    notificationSettings: { read: (s) => s.userId.is(viewer.id), update: { when: (s) => s.userId.is(viewer.id), fields: ["submissionEmailCadence"] } },
-    notification: { read: (n) => n.userId.is(viewer.id), delete: { when: (n) => n.userId.is(viewer.id) } },
-  };
-});
+export const { $, rules } = createRules(sharekitSchema, { viewer: "user" });
+
+const isMember = rules.fn("team", (team) => team.members.some((m) => m.userId.is($.viewer.id)), { name: "team.member" });
+const isAdmin = rules.fn("team", (team) => team.members.some((m) => $.all(m.userId.is($.viewer.id), m.role.in(["OWNER", "ADMIN"]))), { name: "team.admin" });
+
+export const sharekitPermissions = definePermissions(sharekitSchema, [
+  rules("user", {
+    read: (u) => $.any(u.id.is($.viewer.id), u.teamMemberships.some((m) => isMember(m.team))),
+    update: { when: (u) => u.id.is($.viewer.id), fields: ["name", "image"] },
+  }),
+  rules("team", { read: (t) => isMember(t), update: { when: (t) => isAdmin(t), fields: ["name", "brandColor", "logoObjectKey"] } }),
+  rules("teamSlugRedirect", { read: (r) => isMember(r.team) }),
+  rules("teamMember", {
+    read: (m) => isMember(m.team),
+    update: { when: (m) => isAdmin(m.team), fields: ["role"] },
+    delete: { when: (m) => $.anyOf({ admin: isAdmin(m.team), self: m.userId.is($.viewer.id) }) },
+  }),
+  rules("teamInvite", { read: (i) => isAdmin(i.team), update: { when: (i) => isAdmin(i.team), fields: ["revokedAt"] } }),
+  rules("uploadLink", {
+    read: (l) => isMember(l.team),
+    create: { when: (l) => isMember(l.team) },
+    update: { when: (l) => isMember(l.team) },
+    delete: { when: (l) => isAdmin(l.team) },
+  }),
+  rules("uploadLinkSubscriber", {
+    read: (s) => isMember(s.link.team),
+    create: { when: (s) => $.all(s.member.userId.is($.viewer.id), isMember(s.link.team)) },
+    delete: { when: (s) => s.member.userId.is($.viewer.id) },
+  }),
+  rules("upload", { read: (u) => isMember(u.team), update: { when: (u) => isMember(u.team), fields: ["deletedAt"] } }),
+  rules("uploadFile", { read: (f) => f.upload.canRead() }),
+  rules("notificationSettings", { read: (s) => s.userId.is($.viewer.id), update: { when: (s) => s.userId.is($.viewer.id), fields: ["submissionEmailCadence"] } }),
+  rules("notification", { read: (n) => n.userId.is($.viewer.id), delete: { when: (n) => n.userId.is($.viewer.id) } }),
+]);

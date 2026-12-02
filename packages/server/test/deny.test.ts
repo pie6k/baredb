@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { afterEach, describe, expect, it } from "vitest";
 import { generateId, model, schema, t } from "@baredb/schema";
-import { compileAccess, connectClient, definePermissions, MemoryData, Router, RuleInterpreter, type RowRef } from "@baredb/server";
+import { compileAccess, connectClient, createRules, definePermissions, MemoryData, Router, RuleInterpreter, type RowRef } from "@baredb/server";
 import { describePg, freshEngine } from "./pg";
 
 /** A small domain exercising deny groups (blocked users) and an explicit group (auditors). */
@@ -19,33 +19,30 @@ const docsSchema = schema({ user, team, teamMember, doc, docBlock }, (r) => [
 ]);
 type DocsSchema = typeof docsSchema;
 
-const permissions = definePermissions(
-  docsSchema,
-  {
-    viewer: "user",
-    groups: {
-      // Escape hatch: membership computed in TypeScript (here: a flag on the user row).
-      auditors: {
-        members: async (viewerId, db) => ((await db.get("user", viewerId))?.auditor ? ["*"] : []),
-        affects: { user: (row) => row.id as string },
-      },
+const { $, rules } = createRules(docsSchema, {
+  viewer: "user",
+  groups: {
+    // Escape hatch: membership computed in TypeScript (here: a flag on the user row).
+    auditors: {
+      members: async (viewerId, db) => ((await db.get("user", viewerId))?.auditor ? ["*"] : []),
+      affects: { user: (row) => row.id as string },
     },
   },
-  ({ viewer, and, or, not, group, authenticated }) => {
-    const memberOf = (team: RowRef<DocsSchema, "team">) => team.members.some((m) => m.userId.is(viewer.id));
-    return {
-      user: { read: () => authenticated },
-      team: { read: (t) => memberOf(t) },
-      teamMember: { read: (m) => memberOf(m.team) },
-      doc: {
-        // Team members (or auditors for audited docs) — except users blocked on that doc.
-        read: (d) => and(not(d.blocks.some((b) => b.userId.is(viewer.id))), or(memberOf(d.team), and(d.audited, group("auditors")))),
-        update: { when: (d) => memberOf(d.team) },
-      },
-      docBlock: { read: (b) => b.doc.canRead(), create: { when: (b) => memberOf(b.doc.team) }, delete: { when: (b) => memberOf(b.doc.team) } },
-    };
-  },
-);
+});
+
+const memberOf = (team: RowRef<DocsSchema, "team">) => team.members.some((m) => m.userId.is($.viewer.id));
+
+const permissions = definePermissions(docsSchema, [
+  rules("user", { read: () => $.authenticated }),
+  rules("team", { read: (t) => memberOf(t) }),
+  rules("teamMember", { read: (m) => memberOf(m.team) }),
+  rules("doc", {
+    // Team members (or auditors for audited docs) — except users blocked on that doc.
+    read: (d) => $.and($.not(d.blocks.some((b) => b.userId.is($.viewer.id))), $.or(memberOf(d.team), $.and(d.audited, $.group("auditors")))),
+    update: { when: (d) => memberOf(d.team) },
+  }),
+  rules("docBlock", { read: (b) => b.doc.canRead(), create: { when: (b) => memberOf(b.doc.team) }, delete: { when: (b) => memberOf(b.doc.team) } }),
+]);
 
 describe("deny groups and explicit groups (compiler + oracle)", () => {
   const plan = compileAccess(permissions);

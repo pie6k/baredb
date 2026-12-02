@@ -107,6 +107,8 @@ export function describe(expr: Expr | null): string {
       return `¬(${describe(expr.item)})`;
     case "named":
       return `${expr.name}:${describe(expr.item)}`;
+    case "label":
+      return `[${expr.name}] ${describe(expr.item)}`;
     case "cmp": {
       const path = [expr.ref.root === "viewer" ? "viewer" : "", ...expr.ref.rels, expr.ref.field].filter(Boolean).join(".");
       const op = { eq: "=", ne: "≠", in: "∈", nin: "∉" }[expr.op];
@@ -131,6 +133,7 @@ function hasViewer(expr: Expr): boolean {
       return expr.items.some(hasViewer);
     case "not":
     case "named":
+    case "label":
       return hasViewer(expr.item);
     case "some":
       return hasViewer(expr.where);
@@ -187,6 +190,9 @@ class Compiler {
         return { t: "not", item: rec(expr.item) };
       case "named":
         return except.has(expr.name) ? FALSE : { t: "named", name: expr.name, item: rec(expr.item) };
+      case "label":
+        // Labels only exist for `except`, explain and rejections: they never name a group kind.
+        return except.has(expr.name) ? FALSE : rec(expr.item);
       case "cmp":
         return expr.ref.root === "row" ? { ...expr, ref: { ...expr.ref, rels: [...prefix, ...expr.ref.rels] } } : expr;
       case "some":
@@ -217,6 +223,8 @@ class Compiler {
         return [[{ expr, names }]];
       case "named":
         return this.dnf(expr.item, negated, [...names, expr.name]);
+      case "label":
+        return this.dnf(expr.item, negated, names);
       case "not":
         return this.dnf(expr.item, !negated, names);
       case "and":
@@ -448,6 +456,7 @@ class Compiler {
         return;
       case "not":
       case "named":
+      case "label":
         this.watchExpr(target, model, expr.item, reverse);
         return;
       case "cmp":
@@ -509,7 +518,7 @@ function anchorDescription(anchor: GroupAnchor): string {
 function collectFields(expr: Expr, into: Set<string>) {
   if (expr.t === "cmp") into.add(expr.ref.field);
   else if (expr.t === "and" || expr.t === "or") expr.items.forEach((i) => collectFields(i, into));
-  else if (expr.t === "not" || expr.t === "named") collectFields(expr.item, into);
+  else if (expr.t === "not" || expr.t === "named" || expr.t === "label") collectFields(expr.item, into);
 }
 
 function guardAtoms(guard: Expr | null): Set<string> {

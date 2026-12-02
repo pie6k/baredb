@@ -95,6 +95,7 @@ export class RuleInterpreter {
       case "not":
         return !(await this.eval(expr.item, viewer, ctx));
       case "named":
+      case "label":
         if (ctx.except.has(expr.name)) return false;
         return this.eval(expr.item, viewer, ctx);
       case "cmp": {

@@ -1,27 +1,107 @@
-import { issuesSchema, type IssuesSchema } from "@baredb/fixtures";
-import { definePermissions, type RowRef } from "@baredb/server";
+import { issuesSchema } from "@baredb/fixtures";
+import { createRules, definePermissions } from "@baredb/server";
 
 /** Permissions for the issues example (design doc §3.5). */
-export const issuesPermissions = definePermissions(issuesSchema, { viewer: "user" }, ({ viewer, and, or, not, named }) => {
-  const memberOf = (t: RowRef<IssuesSchema, "team">) => named("team.member", t.members.some((m) => m.userId.is(viewer.id)));
-  const adminOf = (t: RowRef<IssuesSchema, "team">) => named("team.admin", t.members.some((m) => and(m.userId.is(viewer.id), m.role.is("admin"))));
-  return {
-    user: { read: (u) => or(u.id.is(viewer.id), u.memberships.some((m) => memberOf(m.team))) },
-    team: { read: (t) => memberOf(t) },
-    teamMember: {
-      read: (m) => memberOf(m.team),
-      create: { when: (m) => adminOf(m.team) },
-      update: { when: (m) => adminOf(m.team), fields: ["role"] },
-      delete: { when: (m) => or(adminOf(m.team), m.userId.is(viewer.id)) },
-    },
-    issue: {
-      read: (i) => or(and(not(i.hidden), memberOf(i.team)), and(i.hidden, adminOf(i.team))),
-      create: { when: (i) => memberOf(i.team) },
-      update: { when: (i) => memberOf(i.team), fields: { title: true, assigneeId: true, updatedAt: true, teamId: true, hidden: (i) => adminOf(i.team) } },
-      archive: { when: (i) => memberOf(i.team) },
-      delete: { when: (i) => memberOf(i.team) },
-    },
-    comment: { read: (c) => c.issue.canRead(), create: { when: (c) => c.issue.canRead() }, delete: { when: (c) => c.issue.canRead() } },
-  };
-});
+export const { $, rules } = createRules(issuesSchema, { viewer: "user" });
 
+export const isMember = rules.fn(
+  "team",
+  (team) => {
+    return team.members.some((member) => member.userId.is($.viewer.id));
+  },
+  { name: "team.member" },
+);
+
+export const isAdmin = rules.fn(
+  "team",
+  (team) => {
+    return team.members.some((member) => $.all(member.userId.is($.viewer.id), member.role.is("admin")));
+  },
+  { name: "team.admin" },
+);
+
+export const issuesPermissions = definePermissions(issuesSchema, [
+  rules("user", {
+    read: (user) => {
+      return $.any(user.id.is($.viewer.id), user.memberships.some((membership) => isMember(membership.team)));
+    },
+  }),
+  rules("team", {
+    read: (team) => {
+      return isMember(team);
+    },
+  }),
+  rules("teamMember", {
+    read: (member) => {
+      return isMember(member.team);
+    },
+    create: {
+      when: (member) => {
+        return isAdmin(member.team);
+      },
+    },
+    update: {
+      when: (member) => {
+        return isAdmin(member.team);
+      },
+      fields: ["role"],
+    },
+    delete: {
+      when: (member) => {
+        return $.anyOf({ admin: isAdmin(member.team), self: member.userId.is($.viewer.id) });
+      },
+    },
+  }),
+  rules("issue", {
+    read: (issue) => {
+      return $.anyOf({
+        visible: [$.not(issue.hidden), isMember(issue.team)],
+        hidden: [issue.hidden, isAdmin(issue.team)],
+      });
+    },
+    create: {
+      when: (issue) => {
+        return isMember(issue.team);
+      },
+    },
+    update: {
+      when: (issue) => {
+        return isMember(issue.team);
+      },
+      fields: {
+        title: true,
+        assigneeId: true,
+        updatedAt: true,
+        teamId: true,
+        hidden: (issue) => {
+          return isAdmin(issue.team);
+        },
+      },
+    },
+    archive: {
+      when: (issue) => {
+        return isMember(issue.team);
+      },
+    },
+    delete: {
+      when: (issue) => {
+        return isMember(issue.team);
+      },
+    },
+  }),
+  rules("comment", {
+    read: (comment) => {
+      return comment.issue.canRead();
+    },
+    create: {
+      when: (comment) => {
+        return comment.issue.canRead();
+      },
+    },
+    delete: {
+      when: (comment) => {
+        return comment.issue.canRead();
+      },
+    },
+  }),
+]);

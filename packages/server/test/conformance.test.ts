@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { issuesSchema } from "@baredb/fixtures";
 import { toRowObject, type Op, type Vector } from "@baredb/core";
-import { definePermissions } from "@baredb/server";
+import { createRules, definePermissions } from "@baredb/server";
 import { describePg, freshEngine } from "./pg";
 
 /**
@@ -19,7 +19,8 @@ const vectors = readdirSync(spec)
   .map((file) => JSON.parse(readFileSync(new URL(file, spec), "utf8")) as Vector)
   .filter((v) => v.schema === "issues.json" && v.steps.every((s) => LOCAL_STEPS.has(s.do)));
 
-const everyone = definePermissions(issuesSchema, { viewer: "user" }, () => ({}));
+const { rules } = createRules(issuesSchema, { viewer: "user" });
+const everyone = definePermissions(issuesSchema, [rules("user", {})]);
 
 describePg("server conformance with spec/vectors (expand rules)", () => {
   it(`replays the local writes of ${vectors.length} vectors`, async () => {

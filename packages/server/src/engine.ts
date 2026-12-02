@@ -3,7 +3,7 @@ import { PROTOCOL_VERSION, type Op, type SyncAction, type SyncPacket, type TxRej
 import type { Pool, PoolClient } from "pg";
 import { compileAccess, type AccessPlan } from "./permissions/compile";
 import { RuleInterpreter, type RowObject } from "./permissions/interpret";
-import type { Permissions, Value } from "./permissions/ir";
+import { branchLabels, type Permissions, type Value } from "./permissions/ir";
 import { Router, isVisible, visibleGroups } from "./permissions/routing";
 import { PgAccess } from "./pg/access";
 import { NativeTables, type Queryable, type StoredRecord, type Tables } from "./pg/tables";
@@ -144,7 +144,10 @@ class TxWriter {
     if (this.system) return;
     const rule = this.engine.permissions.rule(model, kind);
     if (!rule) throw new Rejection("Forbidden", `${kind} is not allowed on ${model}`);
-    if (!(await this.interpreter.check(rule, model, row, { id: this.viewerId }))) throw new Rejection("Forbidden", `Not allowed to ${kind} ${model} ${row.id}`);
+    if (!(await this.interpreter.check(rule, model, row, { id: this.viewerId }))) {
+      const labels = branchLabels(rule);
+      throw new Rejection("Forbidden", `Not allowed to ${kind} ${model} ${row.id}${labels.length ? ` (no branch of ${model}.${kind} holds: ${labels.join(", ")})` : ""}`);
+    }
   }
 
   private async validate(model: string, op: "create" | "update" | "delete" | "archive" | "unarchive", before: RowObject | null, after: RowObject | null) {
@@ -154,7 +157,7 @@ class TxWriter {
     if (error) throw new Rejection("Validation", error);
   }
 
-  private presetValue(value: Value): unknown {
+  private enforcedValue(value: Value): unknown {
     return value.t === "viewerId" ? this.viewerId : value.v;
   }
 
@@ -220,7 +223,7 @@ class TxWriter {
       else if (config.nullable) row[name] = null;
       else throw new Rejection("Validation", `Missing field "${name}" on ${model}`);
     }
-    if (!this.system) for (const [field, value] of Object.entries(this.engine.permissions.preset(model))) row[field] = this.presetValue(value);
+    if (!this.system) for (const [field, value] of Object.entries(this.engine.permissions.enforced(model))) row[field] = this.enforcedValue(value);
     if (meta.idFrom) {
       const derived = meta.idFrom.map((f) => String(row[f])).join("|");
       if (data.id !== undefined && data.id !== derived) throw new Rejection("Validation", `${model} id must be ${meta.idFrom.join(" | ")}`);

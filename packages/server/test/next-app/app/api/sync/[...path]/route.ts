@@ -2,14 +2,15 @@
 import pg from "pg";
 import { issuesSchema } from "@baredb/fixtures";
 import { baredbHandler } from "@baredb/server/next";
-import { createEngine, definePermissions } from "@baredb/server";
+import { createEngine, createRules, definePermissions } from "@baredb/server";
 
-const permissions = definePermissions(issuesSchema, { viewer: "user" }, ({ viewer, authenticated }) => ({
-  user: { read: () => authenticated },
-  team: { read: (t) => t.members.some((m) => m.userId.is(viewer.id)) },
-  teamMember: { read: (m) => m.team.canRead() },
-  issue: { read: (i) => i.team.canRead() },
-}));
+const { $, rules } = createRules(issuesSchema, { viewer: "user" });
+const permissions = definePermissions(issuesSchema, [
+  rules("user", { read: () => $.authenticated }),
+  rules("team", { read: (team) => team.members.some((member) => member.userId.is($.viewer.id)) }),
+  rules("teamMember", { read: (member) => member.team.canRead() }),
+  rules("issue", { read: (issue) => issue.team.canRead() }),
+]);
 const engine = createEngine({ schema: issuesSchema, permissions, pool: new pg.Pool({ connectionString: process.env.DATABASE_URL }) });
 
 export const { GET, POST } = baredbHandler(engine, {
