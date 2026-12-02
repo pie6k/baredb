@@ -132,6 +132,8 @@ interface Written {
 
 class TxWriter {
   private readonly written = new Map<string, Written>();
+  /** Depth of mutator runs: their writes are made on the server, so the server stamps `updatedAt`. */
+  private inMutator = 0;
   private readonly interpreter: RuleInterpreter;
   private readonly router: Router;
 
@@ -218,22 +220,27 @@ class TxWriter {
         const error = mutator.validate?.(op.args);
         if (error) throw new Rejection("Validation", error);
         const systemWriter = new TxWriter(this.engine, this.db, this.viewerId, true);
-        await mutator.run(
-          {
-            viewer: this.viewerId,
-            get: (m, id) => this.db.get(m, id),
-            find: (m, f, v) => this.db.find(m, f, v),
-            apply: (inner) => this.apply(inner),
-            asSystem: () => ({
-              apply: async (inner) => {
-                await systemWriter.apply(inner);
-                for (const entry of systemWriter.written.values()) this.record(entry.model, entry.id, entry.before, entry.beforeGroups, entry.after);
-                systemWriter.written.clear();
-              },
-            }),
-          },
-          op.args,
-        );
+        this.inMutator++;
+        try {
+          await mutator.run(
+            {
+              viewer: this.viewerId,
+              get: (m, id) => this.db.get(m, id),
+              find: (m, f, v) => this.db.find(m, f, v),
+              apply: (inner) => this.apply(inner),
+              asSystem: () => ({
+                apply: async (inner) => {
+                  await systemWriter.apply(inner);
+                  for (const entry of systemWriter.written.values()) this.record(entry.model, entry.id, entry.before, entry.beforeGroups, entry.after);
+                  systemWriter.written.clear();
+                },
+              }),
+            },
+            op.args,
+          );
+        } finally {
+          this.inMutator--;
+        }
         return;
       }
     }
@@ -275,12 +282,16 @@ class TxWriter {
       if (!Object.is(before[name], value)) patch[name] = value;
     }
     if (Object.keys(patch).length === 0) return;
+    // Clients stamp `updatedAt` on their own updates; writes made on the server (system, mutators) get it here.
+    const now = Date.now();
+    if (kind === "update" && (this.system || this.inMutator > 0)) for (const field of meta.updatedAtFields) if (!(field in data)) patch[field] = now;
     const after = { ...before, ...patch };
     if (kind === "update") {
       await this.allow(model, "update", before);
       if (!this.system) {
         this.checkEnforced(model, after, Object.keys(patch));
         for (const field of Object.keys(patch)) {
+          if (meta.updatedAtFields.includes(field)) continue;
           const fieldRule = this.engine.permissions.fieldRule(model, field);
           if (fieldRule === "forbidden") throw new Rejection("Forbidden", `Field "${field}" of ${model} is not writable`);
           if (fieldRule && !(await this.interpreter.check(fieldRule, model, before, { id: this.viewerId }))) {

@@ -21,8 +21,6 @@ export interface ModelOptions<F> {
    * derived from these fields, joined with `|`.
    */
   readonly idFrom?: readonly (keyof F & string)[];
-  /** Fields set to the current time on every write (Prisma `@updatedAt`). */
-  readonly updatedAt?: readonly (keyof F & string)[];
 }
 
 export type ArchiveFields = {
@@ -61,6 +59,9 @@ export function model<
   }
   if (load === "onDemand") throw new Error(`Model "${name}": \`load: "onDemand"\` was removed; use \`load: "lazy"\` (they behaved the same)`);
   if (load === "local") throw new Error(`Model "${name}": \`load: "local"\` was removed; use \`serverOnly: true\` for models that never reach clients`);
+  if ((options as { updatedAt?: unknown } | undefined)?.updatedAt !== undefined) {
+    throw new Error(`Model "${name}": the \`updatedAt\` model option was replaced by the field modifier: \`updatedAt: t.timestamp().updatedAt()\``);
+  }
   if ((options as { sync?: unknown } | undefined)?.sync !== undefined) {
     throw new Error(`Model "${name}": \`sync: false\` was replaced by \`serverOnly: true\``);
   }

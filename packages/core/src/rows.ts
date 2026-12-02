@@ -45,6 +45,20 @@ export function completeRow(meta: ModelMeta, input: RowData, environment: Client
   return { id: derived ?? (input.id as string | undefined) ?? environment.newId(), ...out };
 }
 
+/**
+ * Completes an update or draft (`spec/replica.md` §4.1): when `data` changes any field of `current` other
+ * than the `updatedAt` fields, each `updatedAt` field it doesn't set becomes `environment.now()`.
+ */
+export function completeUpdate(meta: ModelMeta, data: RowData, current: RowData, environment: Pick<ClientEnvironment, "now">): RowData {
+  if (meta.updatedAtFields.length === 0) return data;
+  const changes = Object.keys(data).some((name) => !meta.updatedAtFields.includes(name) && !Object.is(current[name], data[name]));
+  if (!changes) return data;
+  const out: RowData = { ...data };
+  const now = environment.now();
+  for (const name of meta.updatedAtFields) if (!(name in data)) out[name] = now;
+  return out;
+}
+
 export type CoreErrorCode = "Validation" | "Conflict" | "NotFound" | "Restrict" | "ReadOnly";
 
 /** A local operation the core refuses before anything is sent. */

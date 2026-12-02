@@ -48,6 +48,20 @@ public func toRowObject(_ meta: ModelMeta, _ row: [JSONValue]) -> RowData {
   return out
 }
 
+/// Completes an update or draft (`spec/replica.md` §4.1): when `data` changes a field of `current` other than
+/// the `updatedAt` fields, each `updatedAt` field it doesn't set becomes `environment.now()`.
+public func completeUpdate(_ meta: ModelMeta, _ data: RowData, current: [JSONValue], environment: ClientEnvironment) -> RowData {
+  if meta.updatedAtFields.isEmpty { return data }
+  let changes = data.contains { name, value in
+    !meta.updatedAtFields.contains(name) && meta.fieldIndex[name].map { current[$0] != value } ?? true
+  }
+  if !changes { return data }
+  var out = data
+  let now = environment.now()
+  for name in meta.updatedAtFields where out[name] == nil { out[name] = .number(now) }
+  return out
+}
+
 /// Completes an insert (`spec/replica.md` §4.1): `@updatedAt` fields, IR defaults, nullable fields as
 /// null, and the id (the `idFrom` fields joined with `|`, else the given id, else a new UUIDv7).
 public func completeRow(_ meta: ModelMeta, _ input: RowData, environment: ClientEnvironment) throws -> RowData {

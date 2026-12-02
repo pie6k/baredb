@@ -1,5 +1,6 @@
 import {
   completeRow,
+  completeUpdate,
   Replica,
   toRowObject,
   type ChangeSet,
@@ -343,7 +344,8 @@ export class ClientView implements EntityHost, QueryHost {
 
   dirtyFields(row: RowState): string[] {
     this.isDirty(row);
-    return this.replica.draftFields(row);
+    const stamped = row.table.meta.updatedAtFields;
+    return this.replica.draftFields(row).filter((field) => !stamped.includes(field));
   }
 
   toJSON(row: RowState): RowData {
@@ -564,7 +566,7 @@ export class ClientView implements EntityHost, QueryHost {
   setFields(row: RowState, data: Record<string, unknown>) {
     this.assertWritable();
     if (!row.visible) throw new Error(`Cannot modify deleted ${row.model} ${row.id}`);
-    this.replica.setDraft(row.model, row.id, data);
+    this.replica.setDraft(row.model, row.id, completeUpdate(row.table.meta, data, toRowObject(row.table.meta, row.data), this.environment));
     this.flushChanges();
     if (!this.openHandle && this.options.autoSave === "microtask") this.scheduleAutoSave(row);
   }

@@ -146,6 +146,6 @@ extension Entity {
     guard let meta = db.schema[Self.modelName] else { throw CoreError(.validation, "Unknown model \(Self.modelName)") }
     var changes = Changes(_storage: ChangeStorage(meta: meta, current: _row.state.data))
     try change(&changes)
-    return changes._storage.changed
+    return completeUpdate(meta, changes._storage.changed, current: _row.state.data, environment: db.environment)
   }
 }

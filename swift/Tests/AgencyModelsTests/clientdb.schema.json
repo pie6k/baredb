@@ -338,7 +338,9 @@
       "serverOnly": false,
       "archivable": true,
       "idFrom": null,
-      "updatedAt": [],
+      "updatedAt": [
+        "updatedAt"
+      ],
       "indexes": [
         [
           "projectId",

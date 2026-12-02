@@ -150,6 +150,9 @@ describePg("ShareKit on Prisma-managed tables", () => {
     const team = await prisma.team.findUniqueOrThrow({ where: { id: team1 } });
     expect(team.name).toBe("Acme Inc");
     expect(team.updatedAt.getTime()).toBeGreaterThan(before);
+    // The client stamped @updatedAt at once and the table keeps that value; other devices receive it.
+    expect(team.updatedAt.getTime()).toBe(alice.db.team.get(team1)!.updatedAt);
+    await vi_waitFor(() => bob.db.team.get(team1)?.updatedAt === team.updatedAt.getTime());
 
     const created = alice.db.uploadLink.create({ teamId: team1, slug: "big", title: "Big files", allowedMimeTypes: ["video/mp4"], maxFileSizeBytes: 5 * GiB });
     await engine.idle();

@@ -84,6 +84,13 @@ A transaction is `{ id, clientId, operations }` (the creating client; transactio
 - other fields use their IR default: `now` → `environment.now()`, `uuid` → `environment.newId()`, `value` → the value; nullable fields default to null; otherwise `Validation`;
 - `id` = `idFrom` fields joined with `|`, else the given id, else `environment.newId()` (UUIDv7).
 
+`completeUpdate(model, data, current, environment)`, applied to every update and draft before it reaches the core:
+
+- when `data` sets a field of the model's `updatedAt` list, or changes no other field of `current`, `data` is unchanged;
+- otherwise each `updatedAt` field `data` doesn't set becomes `environment.now()`, so the operation sent to the server carries it.
+
+The server keeps the value a client sends and stamps `updatedAt` fields itself only on updates made on the server (system writes, mutators). Undo and redo restore the recorded values and are not stamped again.
+
 ### 4.2 Drafts
 
 - `setDraft(model, id, data)` records unsaved values (`NotFound` if the row isn't visible; `Validation` for unknown fields or `id`).

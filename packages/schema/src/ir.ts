@@ -94,7 +94,7 @@ export function exportSchema(s: AnySchema): SchemaIR {
   return { format: "clientdb.schema", version: 1, hash: s.hash, models, relations };
 }
 
-function fieldFromIR(f: FieldIR): AnyField {
+function fieldFromIR(f: FieldIR, updatedAt: boolean): AnyField {
   let field: AnyField;
   switch (f.kind) {
     case "id":
@@ -126,6 +126,7 @@ function fieldFromIR(f: FieldIR): AnyField {
   else if (f.default?.kind === "uuid") field = (field as never as ReturnType<typeof t.string>).defaultUuid();
   else if (f.default?.kind === "value") field = field.default(f.default.value as never);
   else if (f.default?.kind === "computed") field = field.default(undefined as never);
+  if (updatedAt) field = (field as never as ReturnType<typeof t.timestamp>).updatedAt();
   if (f.indexed) field = field.indexed();
   return field;
 }
@@ -137,14 +138,13 @@ export function schemaFromIR(ir: SchemaIR): AnySchema {
     const fields: Record<string, AnyField> = {};
     for (const f of m.fields) {
       if (m.archivable && (f.name === "archivedAt" || f.name === "archivedBy")) continue;
-      fields[f.name] = fieldFromIR(f);
+      fields[f.name] = fieldFromIR(f, m.updatedAt.includes(f.name));
     }
     models[m.name] = model(m.name, fields as never, {
       load: m.load,
       serverOnly: m.serverOnly,
       ...(m.archivable ? { archivable: true } : {}),
       ...(m.idFrom ? { idFrom: m.idFrom } : {}),
-      ...(m.updatedAt.length ? { updatedAt: m.updatedAt } : {}),
       ...(m.indexes.length ? { indexes: m.indexes } : {}),
     } as never);
   }

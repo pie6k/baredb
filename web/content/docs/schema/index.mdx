@@ -25,7 +25,7 @@ const issue = model(
     title: t.string(),
     hidden: t.boolean().default(false),
     assigneeId: t.uuid().nullable(),
-    updatedAt: t.timestamp().default(() => Date.now()),
+    updatedAt: t.timestamp().updatedAt(),
   },
   { archivable: true, indexes: [["teamId", "updatedAt"]] },
 );
@@ -51,7 +51,7 @@ export const issuesSchema = schema({ user, team, teamMember, issue, comment }, (
 | `t.enum([...])` | one of the listed strings |
 | `t.json<T>()` | any JSON value, typed as `T` |
 
-Modifiers: `.nullable()`, `.default(value)` or `.default(() => value)` and `.indexed()`. Every foreign key is indexed automatically. A field such as `authorId` is an ordinary field: the client passes it on create (`authorId: db.$viewerId`), and an [`enforce`](/docs/server/permissions) rule checks it.
+Modifiers: `.nullable()`, `.default(value)`, `.defaultNow()` and `.defaultUuid()` (computed on insert by every client, Swift included; a function default like `.default(() => value)` works only in TypeScript), `.updatedAt()` (set to the current time on create and on every update, like Prisma's `@updatedAt`; the client stamps it at once) and `.indexed()`. Every foreign key is indexed automatically. A field such as `authorId` is an ordinary field: the client passes it on create (`authorId: db.$viewerId`), and an [`enforce`](/docs/server/permissions) rule checks it.
 
 ## Relations
 
@@ -89,7 +89,7 @@ Give the child its own `read` rule to decide differently. Children readable exac
 - `archivable: true` adds `archivedAt` and `archivedBy` and enables [archiving](/docs/server/archive-delete).
 - `serverOnly: true` keeps a model on the server: it needs no rules, clients can't write it, and it and its relations are left out of client types. Rules can still read it, for example a membership table that decides who sees what.
 - `indexes: [["teamId", "updatedAt"]]` declares extra indexes for queries.
-- `idFrom` and `updatedAt` are used by Prisma mappings (composite keys, `@updatedAt`).
+- `idFrom` is used by Prisma mappings (composite keys).
 
 ## Types you get
 

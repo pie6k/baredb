@@ -47,6 +47,7 @@ export interface EntityMethods<S extends AnySchema, N extends ModelNames<S>> {
   readonly $model: N;
   /** True while the entity has unsaved field changes. */
   readonly isDirty: boolean;
+  /** Fields with unsaved changes; `updatedAt` fields are stamped automatically and not listed. */
   readonly dirtyFields: readonly (keyof Row<S, N>)[];
   /** True when archived directly or through an owning ancestor. */
   readonly isArchived: boolean;

@@ -58,7 +58,7 @@ The engine's own models (`clientdb_*` tables) are always skipped.
 | `String[]` and other lists | arrays (`json` field) |
 | `?` optional | `.nullable()` |
 | `@default(uuid(7))`, `uuid()`, `cuid()`, `now()`, literals | client-side default (ids become UUIDv7) |
-| `@updatedAt` | default now, set on every write |
+| `@updatedAt` | `.updatedAt()`: set on create and on every update |
 | `@id` named `id` (String) | `id` |
 | `@@id([a, b])`, or `@id` on another field | derived `id`: key fields joined with `\|`; key fields can't be updated |
 | relation with `fields: [fk]` | `belongsTo` edge; the back-relation becomes the inverse |

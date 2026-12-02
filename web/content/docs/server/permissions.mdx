@@ -65,7 +65,6 @@ export const issueRules = rules("issue", {
     fields: {
       title: true,
       assigneeId: true,
-      updatedAt: true,
       teamId: true,
       hidden: (issue) => {
         return isAdmin(issue.team);

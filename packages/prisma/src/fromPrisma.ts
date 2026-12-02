@@ -182,10 +182,11 @@ function scalarField(dm: PrismaDatamodel, model: PrismaModel, f: PrismaField): A
     }
   }
   if (!f.isRequired) field = field.nullable();
-  if (f.hasDefaultValue) {
+  if (f.isUpdatedAt) field = (field as never as Field<number>).updatedAt();
+  else if (f.hasDefaultValue) {
     const d = defaultValue(model, f);
     field = d.kind === "now" ? (field as never as Field<number>).defaultNow() : d.kind === "uuid" ? (field as never as Field<string>).defaultUuid() : field.default(d.value as never);
-  } else if (f.isUpdatedAt) field = (field as never as Field<number>).defaultNow();
+  }
   return field;
 }
 
@@ -227,13 +228,11 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
       fields[f.name] = scalarField(datamodel, m, f);
     }
     for (const k of idFrom ?? []) if (!(k in fields)) throw new Error(`omit: ${m.name}.${k} is part of the primary key`);
-    const updatedAt = m.fields.filter((f) => f.isUpdatedAt && f.name in fields).map((f) => f.name);
     const key = modelKey(m.name);
     models[key] = model(key, fields as never, {
       ...(load[m.name] ? { load: load[m.name] } : {}),
       ...(serverOnly.has(m.name) ? { serverOnly: true } : {}),
       ...(idFrom ? { idFrom } : {}),
-      ...(updatedAt.length ? { updatedAt } : {}),
     } as never);
   }
 

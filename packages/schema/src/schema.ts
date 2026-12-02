@@ -146,7 +146,7 @@ function buildMeta(models: Record<string, AnyModel>, edges: readonly AnyEdge[]):
       archivable: def.options.archivable === true,
       serverOnly: def.serverOnly === true,
       idFrom: def.options.idFrom ? [...def.options.idFrom] : null,
-      updatedAtFields: def.options.updatedAt ? [...def.options.updatedAt] : [],
+      updatedAtFields: fieldNames.filter((f) => fields[f]!.updatedAt === true),
       hash,
       shapeHash,
       fieldHashes,

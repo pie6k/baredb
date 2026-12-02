@@ -58,8 +58,12 @@ describePg("server conformance with spec/vectors (expand rules)", () => {
           expect(error, label).toBe(after.error ? CODES[after.error]! : null);
           for (const model of ORDER) {
             const result = await env.pool.query(`SELECT * FROM "m_${model}" WHERE tenant_id = $1 ORDER BY id`, [tenant]);
-            const rows = result.rows.map((r) => issuesSchema.meta[model].fieldNames.map((f) => r[f] ?? null));
-            expect(rows, `${label}: ${model}`).toEqual(after.error ? (before.visible[model] ?? []) : (after.visible[model] ?? []));
+            // System writes stamp `updatedAt` (server policy, not an expand rule), so those values aren't compared.
+            const meta = issuesSchema.meta[model];
+            const stamped = new Set(meta.updatedAtFields.map((f) => meta.fieldIndex[f]!));
+            const comparable = (row: readonly unknown[]) => row.map((value, index) => (stamped.has(index) ? "<updatedAt>" : value));
+            const rows = result.rows.map((r) => comparable(meta.fieldNames.map((f) => r[f] ?? null)));
+            expect(rows, `${label}: ${model}`).toEqual((after.error ? (before.visible[model] ?? []) : (after.visible[model] ?? [])).map(comparable));
           }
         }
       }

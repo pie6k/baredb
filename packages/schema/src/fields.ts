@@ -10,6 +10,8 @@ export interface FieldConfig {
   readonly defaultKind?: "now" | "uuid";
   readonly values?: readonly string[];
   readonly indexed: boolean;
+  /** Set to the current time on every create and update (`.updatedAt()`, Prisma `@updatedAt`). */
+  readonly updatedAt?: boolean;
 }
 
 /**
@@ -34,6 +36,14 @@ export class Field<T, Nullable extends boolean = false, HasDefault extends boole
   /** Defaults to the current time (epoch ms) on insert. Portable: every client language computes it. */
   defaultNow(this: Field<number, Nullable, HasDefault>): Field<number, Nullable, true> {
     return new Field({ ...this.config, hasDefault: true, defaultValue: undefined, defaultKind: "now" });
+  }
+
+  /**
+   * Set to the current time (epoch ms) on create and on every update that changes another field: by the client
+   * at once (optimistically) and by the server for writes that don't set it. Like Prisma's `@updatedAt`.
+   */
+  updatedAt(this: Field<number, Nullable, HasDefault>): Field<number, Nullable, true> {
+    return new Field({ ...this.config, hasDefault: true, defaultValue: undefined, defaultKind: "now", updatedAt: true });
   }
 
   /** Defaults to a new UUIDv7 on insert. */
