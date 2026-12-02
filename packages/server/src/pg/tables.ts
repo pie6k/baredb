@@ -235,7 +235,7 @@ export interface ExternalMapping {
 }
 
 const META = "baredb_row";
-const INFRA = ["baredb_outbox", "baredb_log", "baredb_head", "baredb_viewer_groups", "baredb_group_touch", "baredb_tx", META];
+const INFRA = ["baredb_outbox", "baredb_log", "baredb_head", "baredb_viewer_groups", "baredb_group_touch", "baredb_tx", "baredb_changes", META];
 
 export class ExternalTables implements Tables {
   readonly kind = "external" as const;
@@ -324,7 +324,7 @@ export class ExternalTables implements Tables {
   async install(q: Queryable) {
     for (const table of INFRA) {
       const exists = await q.query(`SELECT to_regclass($1) AS t`, [`public.${quote(table)}`]);
-      if (!exists.rows[0].t) throw new Error(`Table ${table} is missing: add the baredb models to schema.prisma (baredbPrismaModels()) and run prisma migrate`);
+      if (!exists.rows[0].t) throw new Error(`Table ${table} is missing: add the baredb models to schema.prisma (\`npx baredb-prisma models\`) and run prisma migrate`);
     }
     await q.query(`INSERT INTO baredb_head (id, head) VALUES (1, 0) ON CONFLICT DO NOTHING`);
   }
@@ -464,6 +464,38 @@ export class ExternalTables implements Tables {
       params,
     );
     return result.rows.map((r) => ({ ...this.record(model, r), tenantId, id: String(r.id) }));
+  }
+
+  /** Keyset pages of rows with their last synced copy (`snapshot`, null when never synced), for `reconcile()`. */
+  async pageWithSnapshots(q: Queryable, model: string, after: { tenantId: string; id: string } | null, limit: number): Promise<(PagedRecord & { snapshot: RowObject | null })[]> {
+    const m = this.model(model);
+    const params: unknown[] = [this.tenantId, model, limit];
+    let where = "TRUE";
+    if (after) {
+      const parts = m.key.length === 1 ? [after.id] : after.id.split("|");
+      where = `(${m.key.map((k) => this.col(model, k)).join(", ")}) > (${m.key.map((k, i) => `$${params.push(parts[i])}${this.cast(model, k)}`).join(", ")})`;
+    }
+    const result = await q.query(
+      `SELECT ${this.selectList(model)}, r.rev::text AS _rev, r.groups AS _groups, r.data AS _data FROM ${quote(m.table)} t
+       LEFT JOIN ${META} r ON r.tenant_id = $1 AND r.model = $2 AND ${this.metaJoin(model)}
+       WHERE ${where} ORDER BY ${m.key.map((k) => this.col(model, k)).join(", ")} LIMIT $3`,
+      params,
+    );
+    return result.rows.map((r) => ({
+      ...this.record(model, r),
+      tenantId: this.tenantId,
+      id: String(r.id),
+      snapshot: r._data == null ? null : ((typeof r._data === "string" ? JSON.parse(r._data) : r._data) as RowObject),
+    }));
+  }
+
+  /** Ids with sync metadata whose row no longer exists (deleted outside the engine). */
+  async deletedIds(q: Queryable, tenantId: string, model: string): Promise<string[]> {
+    const result = await q.query(
+      `SELECT r.id FROM ${META} r WHERE r.tenant_id = $1 AND r.model = $2 AND NOT EXISTS (SELECT 1 FROM ${quote(this.model(model).table)} t WHERE ${this.metaJoin(model)})`,
+      [tenantId, model],
+    );
+    return result.rows.map((r) => String(r.id));
   }
 
   async countByTenant(q: Queryable, model: string) {

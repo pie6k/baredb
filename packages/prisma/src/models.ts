@@ -10,6 +10,7 @@ export const ENGINE_TABLES = [
   "baredb_rev",
   "baredb_migrations",
   "baredb_schema",
+  "baredb_changes",
 ] as const;
 
 export function missingEngineModels(tableNames: readonly string[]): string[] {
@@ -110,6 +111,15 @@ model BaredbMigration {
   appliedAt DateTime @default(now()) @map("applied_at") @db.Timestamptz(6)
 
   @@map("baredb_migrations")
+}
+
+/// Ids of rows written outside baredb, recorded by the triggers from \`npx baredb-prisma triggers\`.
+model BaredbChange {
+  id    BigInt @id @default(autoincrement())
+  model String
+  rowId String @map("row_id")
+
+  @@map("baredb_changes")
 }
 
 model BaredbSchema {
