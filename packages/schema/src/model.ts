@@ -11,7 +11,10 @@ export type LoadMode = "eager" | "lazy";
 export interface ModelOptions<F> {
   readonly load?: LoadMode;
   readonly indexes?: readonly (readonly (keyof F & string)[])[];
-  /** Adds `archivedAt` and `archivedBy` and enables `archive()` / `unarchive()`. Archived rows are kept. */
+  /**
+   * Adds `archivedAt` and `archivedBy` and enables `archive()` / `unarchive()`. Archived rows are kept until the
+   * engine's `retention.archived` deletes them.
+   */
   readonly archivable?: boolean;
   /**
    * Never synced: no rules needed, writes from clients are refused, and the model and its relations are left
@@ -150,7 +153,7 @@ export function model<D extends ModelShape, const O extends ModelOptions<FieldsW
   }
   if (options?.load !== undefined && options.load !== "eager" && options.load !== "lazy") throw new Error(`model(): load takes "eager" or "lazy"`);
   if (options?.archivable !== undefined && typeof options.archivable !== "boolean") {
-    throw new Error(`model(): archivable takes true or false (archived rows are kept; there is no retention setting)`);
+    throw new Error(`model(): archivable takes true or false`);
   }
   if (options?.archivable) {
     columns.archivedAt = t.timestamp().nullable().default(null as never);

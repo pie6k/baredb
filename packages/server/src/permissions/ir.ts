@@ -344,7 +344,7 @@ function isSchema(value: unknown): value is AnySchema {
 
 function viewerModel(schema: AnySchema, caller: string): string {
   const viewer = schema.viewer;
-  if (!viewer) throw new Error(`${caller}: the schema has no viewer model; declare it with schema(models, relations, { viewer: "<model whose rows are users>" })`);
+  if (!viewer) throw new Error(`${caller}: the schema has no viewer model; add a \`user\` model, or name it with createSchema(models, { viewer: "<model whose rows are users>" })`);
   if (!schema.meta[viewer]) throw new Error(`${caller}: unknown viewer model "${viewer}"`);
   return viewer;
 }
