@@ -1,12 +1,16 @@
 {
   "format": "clientdb.schema",
-  "version": 1,
-  "hash": "40b14cdf",
+  "version": 2,
+  "hash": "e236ca56",
   "models": [
     {
       "name": "member",
-      "hash": "64a4be93",
-      "load": "eager:critical",
+      "hash": "c2e39ee5",
+      "load": "eager",
+      "loadKeys": [
+        "id",
+        "orgId"
+      ],
       "serverOnly": false,
       "archivable": false,
       "idFrom": null,
@@ -19,6 +23,8 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "1286b274"
         },
         {
@@ -27,6 +33,8 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "157896c0"
         },
         {
@@ -41,6 +49,8 @@
             "guest"
           ],
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "31583c32"
         },
         {
@@ -56,6 +66,8 @@
             "suspended"
           ],
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "5c3657c9"
         },
         {
@@ -64,14 +76,20 @@
           "nullable": true,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "f2b4ef53"
         }
       ]
     },
     {
       "name": "memberPrivate",
-      "hash": "9113b809",
+      "hash": "90b4e05d",
       "load": "eager",
+      "loadKeys": [
+        "id",
+        "memberId"
+      ],
       "serverOnly": false,
       "archivable": false,
       "idFrom": null,
@@ -84,6 +102,8 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "1286b274"
         },
         {
@@ -92,6 +112,8 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "36854e36"
         },
         {
@@ -100,14 +122,19 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "157896c0"
         }
       ]
     },
     {
       "name": "clientOrg",
-      "hash": "cc4a78db",
-      "load": "eager:critical",
+      "hash": "f765efc8",
+      "load": "eager",
+      "loadKeys": [
+        "id"
+      ],
       "serverOnly": false,
       "archivable": false,
       "idFrom": null,
@@ -120,6 +147,8 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "1286b274"
         },
         {
@@ -128,14 +157,19 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "157896c0"
         }
       ]
     },
     {
       "name": "team",
-      "hash": "7a292153",
-      "load": "eager:critical",
+      "hash": "5d790114",
+      "load": "eager",
+      "loadKeys": [
+        "id"
+      ],
       "serverOnly": false,
       "archivable": false,
       "idFrom": null,
@@ -148,6 +182,8 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "1286b274"
         },
         {
@@ -156,6 +192,8 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "157896c0"
         },
         {
@@ -171,14 +209,21 @@
             "private"
           ],
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "ea8b4949"
         }
       ]
     },
     {
       "name": "teamMembership",
-      "hash": "327d2fb2",
+      "hash": "6ace5258",
       "load": "eager",
+      "loadKeys": [
+        "id",
+        "teamId",
+        "memberId"
+      ],
       "serverOnly": false,
       "archivable": false,
       "idFrom": null,
@@ -191,6 +236,8 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "1286b274"
         },
         {
@@ -199,6 +246,8 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "36854e36"
         },
         {
@@ -207,6 +256,8 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "36854e36"
         },
         {
@@ -222,14 +273,20 @@
             "member"
           ],
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "51e6c6dc"
         }
       ]
     },
     {
       "name": "project",
-      "hash": "3dd037a7",
+      "hash": "fd516e9e",
       "load": "eager",
+      "loadKeys": [
+        "id",
+        "teamId"
+      ],
       "serverOnly": false,
       "archivable": true,
       "idFrom": null,
@@ -242,6 +299,8 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "1286b274"
         },
         {
@@ -250,6 +309,8 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "36854e36"
         },
         {
@@ -258,6 +319,8 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "157896c0"
         },
         {
@@ -269,6 +332,8 @@
             "value": false
           },
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "38ef71cb"
         },
         {
@@ -280,6 +345,8 @@
             "value": null
           },
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "94ac1128"
         },
         {
@@ -291,14 +358,21 @@
             "value": null
           },
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "f2b4ef53"
         }
       ]
     },
     {
       "name": "projectShare",
-      "hash": "c7e9d5cb",
+      "hash": "026410e2",
       "load": "eager",
+      "loadKeys": [
+        "id",
+        "projectId",
+        "orgId"
+      ],
       "serverOnly": false,
       "archivable": false,
       "idFrom": null,
@@ -311,6 +385,8 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "1286b274"
         },
         {
@@ -319,6 +395,8 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "36854e36"
         },
         {
@@ -327,14 +405,21 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "36854e36"
         }
       ]
     },
     {
       "name": "task",
-      "hash": "24e511e8",
+      "hash": "2810ca39",
       "load": "eager",
+      "loadKeys": [
+        "id",
+        "projectId",
+        "assigneeId"
+      ],
       "serverOnly": false,
       "archivable": true,
       "idFrom": null,
@@ -354,6 +439,8 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "1286b274"
         },
         {
@@ -362,6 +449,8 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "36854e36"
         },
         {
@@ -370,6 +459,8 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "157896c0"
         },
         {
@@ -386,6 +477,8 @@
             "confidential"
           ],
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "36f6ebf2"
         },
         {
@@ -397,6 +490,8 @@
             "value": false
           },
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "38ef71cb"
         },
         {
@@ -405,6 +500,8 @@
           "nullable": true,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "f2b4ef53"
         },
         {
@@ -415,6 +512,8 @@
             "kind": "now"
           },
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "0a9e229f"
         },
         {
@@ -426,6 +525,8 @@
             "value": null
           },
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "94ac1128"
         },
         {
@@ -437,14 +538,21 @@
             "value": null
           },
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "f2b4ef53"
         }
       ]
     },
     {
       "name": "taskWatcher",
-      "hash": "42ecece1",
+      "hash": "99d71db3",
       "load": "eager",
+      "loadKeys": [
+        "id",
+        "taskId",
+        "memberId"
+      ],
       "serverOnly": false,
       "archivable": false,
       "idFrom": null,
@@ -457,6 +565,8 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "1286b274"
         },
         {
@@ -465,6 +575,8 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "36854e36"
         },
         {
@@ -473,14 +585,21 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "36854e36"
         }
       ]
     },
     {
       "name": "comment",
-      "hash": "adc2b13a",
-      "load": "partial",
+      "hash": "e07b6837",
+      "load": "lazy",
+      "loadKeys": [
+        "id",
+        "taskId",
+        "authorId"
+      ],
       "serverOnly": false,
       "archivable": false,
       "idFrom": null,
@@ -493,6 +612,8 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "1286b274"
         },
         {
@@ -501,6 +622,8 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "36854e36"
         },
         {
@@ -509,6 +632,8 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "36854e36"
         },
         {
@@ -517,6 +642,8 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "157896c0"
         },
         {
@@ -528,14 +655,20 @@
             "value": false
           },
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "38ef71cb"
         }
       ]
     },
     {
       "name": "attachment",
-      "hash": "3b0e3a4f",
-      "load": "partial",
+      "hash": "9a6ab42b",
+      "load": "lazy",
+      "loadKeys": [
+        "id",
+        "commentId"
+      ],
       "serverOnly": false,
       "archivable": false,
       "idFrom": null,
@@ -548,6 +681,8 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "1286b274"
         },
         {
@@ -556,6 +691,8 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "36854e36"
         },
         {
@@ -564,14 +701,21 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "157896c0"
         }
       ]
     },
     {
       "name": "timeEntry",
-      "hash": "2f16ee10",
+      "hash": "5df94cd1",
       "load": "eager",
+      "loadKeys": [
+        "id",
+        "taskId",
+        "memberId"
+      ],
       "serverOnly": false,
       "archivable": false,
       "idFrom": null,
@@ -584,6 +728,8 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "1286b274"
         },
         {
@@ -592,6 +738,8 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "36854e36"
         },
         {
@@ -600,6 +748,8 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "36854e36"
         },
         {
@@ -608,14 +758,20 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "e1be6c10"
         }
       ]
     },
     {
       "name": "timeRate",
-      "hash": "c9a2bf6d",
+      "hash": "c4219daf",
       "load": "eager",
+      "loadKeys": [
+        "id",
+        "timeEntryId"
+      ],
       "serverOnly": false,
       "archivable": false,
       "idFrom": null,
@@ -628,6 +784,8 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "1286b274"
         },
         {
@@ -636,6 +794,8 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "36854e36"
         },
         {
@@ -644,6 +804,8 @@
           "nullable": false,
           "default": null,
           "indexed": false,
+          "unique": false,
+          "generated": false,
           "hash": "e1be6c10"
         }
       ]
@@ -658,7 +820,8 @@
       "inverse": "guests",
       "nullable": true,
       "owned": false,
-      "onDelete": "setNull"
+      "onDelete": "setNull",
+      "eager": false
     },
     {
       "child": "memberPrivate",
@@ -668,7 +831,8 @@
       "inverse": "private",
       "nullable": false,
       "owned": true,
-      "onDelete": "cascade"
+      "onDelete": "cascade",
+      "eager": false
     },
     {
       "child": "teamMembership",
@@ -678,7 +842,8 @@
       "inverse": "memberships",
       "nullable": false,
       "owned": true,
-      "onDelete": "cascade"
+      "onDelete": "cascade",
+      "eager": false
     },
     {
       "child": "teamMembership",
@@ -688,7 +853,8 @@
       "inverse": "teamMemberships",
       "nullable": false,
       "owned": false,
-      "onDelete": "cascade"
+      "onDelete": "cascade",
+      "eager": false
     },
     {
       "child": "project",
@@ -698,7 +864,8 @@
       "inverse": "projects",
       "nullable": false,
       "owned": false,
-      "onDelete": "restrict"
+      "onDelete": "restrict",
+      "eager": false
     },
     {
       "child": "projectShare",
@@ -708,7 +875,8 @@
       "inverse": "shares",
       "nullable": false,
       "owned": true,
-      "onDelete": "cascade"
+      "onDelete": "cascade",
+      "eager": false
     },
     {
       "child": "projectShare",
@@ -718,7 +886,8 @@
       "inverse": "shares",
       "nullable": false,
       "owned": false,
-      "onDelete": "cascade"
+      "onDelete": "cascade",
+      "eager": false
     },
     {
       "child": "task",
@@ -728,7 +897,8 @@
       "inverse": "tasks",
       "nullable": false,
       "owned": true,
-      "onDelete": "cascade"
+      "onDelete": "cascade",
+      "eager": false
     },
     {
       "child": "task",
@@ -738,7 +908,8 @@
       "inverse": "assignedTasks",
       "nullable": true,
       "owned": false,
-      "onDelete": "setNull"
+      "onDelete": "setNull",
+      "eager": false
     },
     {
       "child": "taskWatcher",
@@ -748,7 +919,8 @@
       "inverse": "watchers",
       "nullable": false,
       "owned": true,
-      "onDelete": "cascade"
+      "onDelete": "cascade",
+      "eager": false
     },
     {
       "child": "taskWatcher",
@@ -758,7 +930,8 @@
       "inverse": "watching",
       "nullable": false,
       "owned": false,
-      "onDelete": "cascade"
+      "onDelete": "cascade",
+      "eager": false
     },
     {
       "child": "comment",
@@ -768,7 +941,8 @@
       "inverse": "comments",
       "nullable": false,
       "owned": true,
-      "onDelete": "cascade"
+      "onDelete": "cascade",
+      "eager": false
     },
     {
       "child": "comment",
@@ -778,7 +952,8 @@
       "inverse": "comments",
       "nullable": false,
       "owned": false,
-      "onDelete": "restrict"
+      "onDelete": "restrict",
+      "eager": false
     },
     {
       "child": "attachment",
@@ -788,7 +963,8 @@
       "inverse": "attachments",
       "nullable": false,
       "owned": true,
-      "onDelete": "cascade"
+      "onDelete": "cascade",
+      "eager": false
     },
     {
       "child": "timeEntry",
@@ -798,7 +974,8 @@
       "inverse": "timeEntries",
       "nullable": false,
       "owned": true,
-      "onDelete": "cascade"
+      "onDelete": "cascade",
+      "eager": false
     },
     {
       "child": "timeEntry",
@@ -808,7 +985,8 @@
       "inverse": "timeEntries",
       "nullable": false,
       "owned": false,
-      "onDelete": "restrict"
+      "onDelete": "restrict",
+      "eager": false
     },
     {
       "child": "timeRate",
@@ -818,7 +996,8 @@
       "inverse": "rate",
       "nullable": false,
       "owned": true,
-      "onDelete": "cascade"
+      "onDelete": "cascade",
+      "eager": false
     }
   ]
 }
