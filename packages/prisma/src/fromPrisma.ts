@@ -3,8 +3,6 @@ import type { PrismaDatamodel, PrismaField, PrismaModel } from "./dmmf";
 import { idFromOf, isEngineModel, modelKey } from "./keys";
 import { prismaMapping } from "./mapping";
 
-export { idFromOf, modelKey };
-
 /* ------------------------------------------------------------------------------------------------
  * Types: the clientdb schema inferred from the `as const` datamodel
  * ---------------------------------------------------------------------------------------------- */
@@ -531,10 +529,7 @@ function relationsOf(prismaModel: PrismaModel, kept: readonly PrismaModel[], set
       if (nullable) throw new Error(`${where}: ${prismaModel.name}.${field.name} is optional, so it can't be owned: make ${foreignKey} required or drop owned`);
       if (relationOptions.onDelete !== undefined) throw new Error(`${where}: ${prismaModel.name}.${field.name} is owned, so it always cascades: remove onDelete`);
       if (field.relationOnDelete !== "Cascade") {
-        throw new Error(
-          `${where}: an owned relation deletes its children with the parent, but schema.prisma says onDelete: ${field.relationOnDelete ?? "Restrict (the default)"}. ` +
-            `Add onDelete: Cascade to the relation so Prisma Client and clientdb agree, or drop owned.`,
-        );
+        throw new Error(`${where}: ${prismaModel.name}.${field.name} is owned, so schema.prisma must say onDelete: Cascade on it (it says ${field.relationOnDelete ?? "nothing, so Restrict"})`);
       }
     }
     if (relationOptions.onDelete === "setNull" && !nullable) throw new Error(`${where}: ${prismaModel.name}.${field.name} is required, so it can't use onDelete "setNull"`);

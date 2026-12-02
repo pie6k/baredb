@@ -111,7 +111,7 @@ export const todoRules = defineModelRules(schema, "todo", {
 });
 ```
 
-Some columns only some viewers may read, such as a project's `billingEmail`. Mark them restricted (`fromPrisma(prismaModels, { restricted: { Project: ["billingEmail"] } })`, or `.restricted()` on a hand-written field) and give them a field rule: the row reaches every member, the field only admins, and everyone else gets `undefined`:
+Some columns only some viewers may read, such as a project's `billingEmail`. Mark them restricted (`fromPrisma(prismaModels, { models: { Project: { restricted: ["billingEmail"] } } })`, or `.restricted()` on a hand-written field) and give them a field rule: the row reaches every member, the field only admins, and everyone else gets `undefined`:
 
 ```ts
 export const projectRules = defineModelRules(schema, "project", {
@@ -227,7 +227,7 @@ This is why apps built with clientdb feel instant.
 1. **Load everything once.** When Maya opens the app, her device downloads every row she may see and saves it. Next time it starts from that copy, and only fetches what changed.
 2. **It usually fits.** A team's tasks, a company's customers, a project's issues: thousands of rows, not billions. Even 100,000 rows take only about 17 MB in the browser.
 3. **Then everything is instant.** Reading data is a plain function call, and a change shows on screen in the same frame.
-4. **Too big? Load it in parts.** Some data is too much to send up front, like the comments on every todo. Mark the model partial, and each todo's comments load the first time they're needed.
+4. **Too big? Load it in parts.** Some data is too much to send up front, like the comments on every todo. Leave that model lazy (the default) and only list the rest as eager: each todo's comments load the first time they're needed.
 
 ```ts
 // src/sync/schema.ts
@@ -236,11 +236,13 @@ import { prismaModels } from "@/generated/clientdb";
 
 export const schema = fromPrisma(prismaModels, {
   omit: { User: ["passwordHash"] },
-  owned: ["Comment.todo"], // comments belong to their todo (onDelete: Cascade in schema.prisma)
-  load: {
-    Comment: "partial", // fetched per todo, the first time they are read
+  models: {
+    User: { load: "eager" },
+    Project: { load: "eager" },
+    Todo: { load: "eager" },
+    // Comments load per todo, the first time they are read. They belong to their todo (onDelete: Cascade in schema.prisma).
+    Comment: { relations: { todo: { owned: true } } },
   },
-  // every other model loads all at once
 });
 ```
 

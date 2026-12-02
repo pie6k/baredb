@@ -43,25 +43,25 @@ const DEFAULT_SQL: Record<string, string> = {
 
 const quote = (name: string) => `"${name.replaceAll('"', '""')}"`;
 
-function sqlType(dm: PrismaDatamodel, f: PrismaField): string {
+function sqlType(datamodel: PrismaDatamodel, field: PrismaField): string {
   let base: string;
-  if (f.kind === "enum") {
-    const e = dm.enums.find((x) => x.name === f.type)!;
-    base = quote(e.dbName ?? e.name);
-  } else if (f.nativeType) {
-    const native = NATIVE[f.nativeType[0]];
-    if (!native) throw new Error(`${f.name}: unsupported native type @db.${f.nativeType[0]}`);
+  if (field.kind === "enum") {
+    const prismaEnum = datamodel.enums.find((candidate) => candidate.name === field.type)!;
+    base = quote(prismaEnum.dbName ?? prismaEnum.name);
+  } else if (field.nativeType) {
+    const native = NATIVE[field.nativeType[0]];
+    if (!native) throw new Error(`${field.name}: unsupported native type @db.${field.nativeType[0]}`);
     base = native;
-  } else base = DEFAULT_SQL[f.type] ?? "text";
-  return f.isList ? `${base}[]` : base;
+  } else base = DEFAULT_SQL[field.type] ?? "text";
+  return field.isList ? `${base}[]` : base;
 }
 
-function conversion(f: PrismaField): ExternalModelStorage["columns"][string]["conversion"] {
-  if (f.isList) return "plain";
-  if (f.type === "DateTime") return "timestamp";
-  if (f.type === "BigInt") return "bigint";
-  if (f.type === "Decimal") return "decimal";
-  if (f.type === "Json") return "json";
+function conversion(field: PrismaField): ExternalModelStorage["columns"][string]["conversion"] {
+  if (field.isList) return "plain";
+  if (field.type === "DateTime") return "timestamp";
+  if (field.type === "BigInt") return "bigint";
+  if (field.type === "Decimal") return "decimal";
+  if (field.type === "Json") return "json";
   return "plain";
 }
 
@@ -69,25 +69,25 @@ function conversion(f: PrismaField): ExternalModelStorage["columns"][string]["co
 export function prismaMapping(datamodel: PrismaDatamodel, schema: AnySchema): ExternalStorage {
   const models: Record<string, ExternalModelStorage> = {};
   for (const [key, meta] of Object.entries(schema.meta)) {
-    const m = datamodel.models.find((x) => modelKey(x.name) === key);
-    if (!m) throw new Error(`Schema model "${key}" is not in the Prisma datamodel`);
+    const prismaModel = datamodel.models.find((candidate) => modelKey(candidate.name) === key);
+    if (!prismaModel) throw new Error(`Schema model "${key}" is not in the Prisma datamodel`);
     const columns: Record<string, ExternalModelStorage["columns"][string]> = {};
-    for (const field of meta.fieldNames) {
-      const f = m.fields.find((x) => x.name === field);
-      if (!f) {
-        if (field === "id") continue;
-        throw new Error(`${m.name}.${field} is not in the Prisma datamodel`);
+    for (const name of meta.fieldNames) {
+      const field = prismaModel.fields.find((candidate) => candidate.name === name);
+      if (!field) {
+        if (name === "id") continue;
+        throw new Error(`${prismaModel.name}.${name} is not in the Prisma datamodel`);
       }
-      columns[field] = { column: f.dbName ?? f.name, sqlType: sqlType(datamodel, f), conversion: conversion(f) };
+      columns[name] = { column: field.dbName ?? field.name, sqlType: sqlType(datamodel, field), conversion: conversion(field) };
     }
     models[key] = {
-      table: m.dbName ?? m.name,
+      table: prismaModel.dbName ?? prismaModel.name,
       columns,
-      key: idFromOf(m) ?? ["id"],
-      updatedAt: m.fields.filter((f) => f.isUpdatedAt && f.name in columns).map((f) => f.name),
-      requiredOmitted: m.fields
-        .filter((f) => (f.kind === "scalar" || f.kind === "enum") && !(f.name in columns) && f.isRequired && !f.hasDefaultValue && !f.isUpdatedAt && !f.isId)
-        .map((f) => f.name),
+      key: idFromOf(prismaModel) ?? ["id"],
+      updatedAt: prismaModel.fields.filter((field) => field.isUpdatedAt && field.name in columns).map((field) => field.name),
+      requiredOmitted: prismaModel.fields
+        .filter((field) => (field.kind === "scalar" || field.kind === "enum") && !(field.name in columns) && field.isRequired && !field.hasDefaultValue && !field.isUpdatedAt && !field.isId)
+        .map((field) => field.name),
     };
   }
   return { kind: "external", models, revSequence: "clientdb_revision_id_seq" };
@@ -106,8 +106,12 @@ interface CaptureTarget {
  */
 export function prismaTriggersSql(datamodel: PrismaDatamodel): string {
   const targets = datamodel.models
-    .filter((m) => !isEngineModel(m))
-    .map((m) => ({ model: modelKey(m.name), table: m.dbName ?? m.name, keyColumns: (idFromOf(m) ?? ["id"]).map((field) => columnOf(m, field)) }));
+    .filter((prismaModel) => !isEngineModel(prismaModel))
+    .map((prismaModel) => ({
+      model: modelKey(prismaModel.name),
+      table: prismaModel.dbName ?? prismaModel.name,
+      keyColumns: (idFromOf(prismaModel) ?? ["id"]).map((field) => columnOf(prismaModel, field)),
+    }));
   return captureTriggersSql(targets, "schema.prisma (every app table)");
 }
 
@@ -158,10 +162,10 @@ function captureTriggersSql(targets: readonly CaptureTarget[], source: string): 
   ];
   for (const { model, table, keyColumns } of targets) {
     const key = keyColumns.map(quote);
-    const id = key.length === 1 ? `${key[0]}::text` : key.map((k) => `${k}::text`).join(" || '|' || ");
-    const fn = quote(`clientdb_capture_${table}`);
+    const id = key.map((column) => `${column}::text`).join(" || '|' || ");
+    const capture = quote(`clientdb_capture_${table}`);
     out.push(
-      `CREATE OR REPLACE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS $$`,
+      `CREATE OR REPLACE FUNCTION ${capture}() RETURNS trigger LANGUAGE plpgsql AS $$`,
       `BEGIN`,
       `  IF current_setting('clientdb.writer', true) = 'engine' THEN RETURN NULL; END IF;`,
       `  IF TG_OP = 'DELETE' THEN`,
@@ -172,19 +176,19 @@ function captureTriggersSql(targets: readonly CaptureTarget[], source: string): 
       `  RETURN NULL;`,
       `END $$;`,
       `DROP TRIGGER IF EXISTS clientdb_capture_insert ON ${quote(table)};`,
-      `CREATE TRIGGER clientdb_capture_insert AFTER INSERT ON ${quote(table)} REFERENCING NEW TABLE AS clientdb_new FOR EACH STATEMENT EXECUTE FUNCTION ${fn}();`,
+      `CREATE TRIGGER clientdb_capture_insert AFTER INSERT ON ${quote(table)} REFERENCING NEW TABLE AS clientdb_new FOR EACH STATEMENT EXECUTE FUNCTION ${capture}();`,
       `DROP TRIGGER IF EXISTS clientdb_capture_update ON ${quote(table)};`,
-      `CREATE TRIGGER clientdb_capture_update AFTER UPDATE ON ${quote(table)} REFERENCING NEW TABLE AS clientdb_new FOR EACH STATEMENT EXECUTE FUNCTION ${fn}();`,
+      `CREATE TRIGGER clientdb_capture_update AFTER UPDATE ON ${quote(table)} REFERENCING NEW TABLE AS clientdb_new FOR EACH STATEMENT EXECUTE FUNCTION ${capture}();`,
       `DROP TRIGGER IF EXISTS clientdb_capture_delete ON ${quote(table)};`,
-      `CREATE TRIGGER clientdb_capture_delete AFTER DELETE ON ${quote(table)} REFERENCING OLD TABLE AS clientdb_old FOR EACH STATEMENT EXECUTE FUNCTION ${fn}();`,
+      `CREATE TRIGGER clientdb_capture_delete AFTER DELETE ON ${quote(table)} REFERENCING OLD TABLE AS clientdb_old FOR EACH STATEMENT EXECUTE FUNCTION ${capture}();`,
       "",
     );
   }
   return out.join("\n");
 }
 
-function columnOf(m: PrismaModel, field: string): string {
-  const f = m.fields.find((x) => x.name === field);
-  if (!f) throw new Error(`${m.name}.${field} is not in the Prisma datamodel`);
-  return f.dbName ?? f.name;
+function columnOf(prismaModel: PrismaModel, name: string): string {
+  const field = prismaModel.fields.find((candidate) => candidate.name === name);
+  if (!field) throw new Error(`${prismaModel.name}.${name} is not in the Prisma datamodel`);
+  return field.dbName ?? field.name;
 }

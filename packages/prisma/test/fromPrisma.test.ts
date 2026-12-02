@@ -159,10 +159,10 @@ describe("fromPrisma (ShareKit schema)", () => {
       ),
     };
     expect(() => fromPrisma(restrict as unknown as typeof datamodel, { omit: SECRETS, notSecret: NOT_SECRET, models: { UploadFile: { relations: { upload: { owned: true } } } } })).toThrow(
-      /models\.UploadFile\.relations\.upload: .* onDelete: Restrict\. Add onDelete: Cascade/,
+      "models.UploadFile.relations.upload: UploadFile.upload is owned, so schema.prisma must say onDelete: Cascade on it (it says Restrict)",
     );
     // @ts-expect-error Entry.book is owned, so schema.prisma must say onDelete: Cascade on it
-    expect(() => fromPrisma(ledger, { models: { Entry: { relations: { book: { owned: true } } } } })).toThrow(/onDelete: Restrict \(the default\)/);
+    expect(() => fromPrisma(ledger, { models: { Entry: { relations: { book: { owned: true } } } } })).toThrow("models.Entry.relations.book: Entry.book is owned, so schema.prisma must say onDelete: Cascade on it (it says nothing, so Restrict)");
     expect(fromPrisma(ledger).meta.entry.forward.book).toMatchObject({ onDelete: "restrict", owned: false });
   });
 

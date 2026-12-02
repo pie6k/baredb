@@ -54,31 +54,31 @@ export interface DmmfDatamodelLike {
 
 export function datamodelSubset(dmmf: DmmfDatamodelLike): PrismaDatamodel {
   return {
-    models: dmmf.models.map((m) => ({
-      name: m.name,
-      dbName: m.dbName ?? null,
-      primaryKey: m.primaryKey ? { fields: [...m.primaryKey.fields] } : null,
-      fields: m.fields.map((f) => ({
-        name: f.name as string,
-        kind: f.kind as PrismaField["kind"],
-        type: f.type as string,
-        isList: !!f.isList,
-        isRequired: !!f.isRequired,
-        isId: !!f.isId,
-        isUnique: !!f.isUnique,
-        isUpdatedAt: !!f.isUpdatedAt,
-        hasDefaultValue: !!f.hasDefaultValue,
-        default: f.default ?? null,
-        dbName: (f.dbName as string | null | undefined) ?? null,
-        nativeType: (f.nativeType as PrismaField["nativeType"] | undefined) ?? null,
-        relationName: (f.relationName as string | undefined) ?? null,
-        relationFromFields: (f.relationFromFields as string[] | undefined) ?? null,
-        relationToFields: (f.relationToFields as string[] | undefined) ?? null,
-        relationOnDelete: (f.relationOnDelete as string | undefined) ?? null,
-        documentation: (f.documentation as string | undefined) ?? null,
+    models: dmmf.models.map((prismaModel) => ({
+      name: prismaModel.name,
+      dbName: prismaModel.dbName ?? null,
+      primaryKey: prismaModel.primaryKey ? { fields: [...prismaModel.primaryKey.fields] } : null,
+      fields: prismaModel.fields.map((field) => ({
+        name: field.name as string,
+        kind: field.kind as PrismaField["kind"],
+        type: field.type as string,
+        isList: !!field.isList,
+        isRequired: !!field.isRequired,
+        isId: !!field.isId,
+        isUnique: !!field.isUnique,
+        isUpdatedAt: !!field.isUpdatedAt,
+        hasDefaultValue: !!field.hasDefaultValue,
+        default: field.default ?? null,
+        dbName: (field.dbName as string | null | undefined) ?? null,
+        nativeType: (field.nativeType as PrismaField["nativeType"] | undefined) ?? null,
+        relationName: (field.relationName as string | undefined) ?? null,
+        relationFromFields: (field.relationFromFields as string[] | undefined) ?? null,
+        relationToFields: (field.relationToFields as string[] | undefined) ?? null,
+        relationOnDelete: (field.relationOnDelete as string | undefined) ?? null,
+        documentation: (field.documentation as string | undefined) ?? null,
       })),
     })),
-    enums: dmmf.enums.map((e) => ({ name: e.name, dbName: e.dbName ?? null, values: e.values.map((v) => ({ name: v.name, dbName: v.dbName ?? null })) })),
+    enums: dmmf.enums.map((prismaEnum) => ({ name: prismaEnum.name, dbName: prismaEnum.dbName ?? null, values: prismaEnum.values.map((value) => ({ name: value.name, dbName: value.dbName ?? null })) })),
   };
 }
 

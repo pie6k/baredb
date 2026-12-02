@@ -15,7 +15,7 @@ export function startGenerator(): void {
   generatorHelper.generatorHandler({
     onManifest: () => ({ prettyName: "clientdb datamodel", defaultOutput: `./${DEFAULT_OUTPUT}` }),
     async onGenerate(options) {
-      const missing = missingEngineModels(options.dmmf.datamodel.models.map((m) => m.dbName ?? m.name));
+      const missing = missingEngineModels(options.dmmf.datamodel.models.map((prismaModel) => prismaModel.dbName ?? prismaModel.name));
       if (missing.length) {
         throw new Error(`schema.prisma lacks the clientdb engine tables (${missing.join(", ")}). Add the models printed by \`npx clientdb-prisma models\` and run \`prisma migrate dev\`.`);
       }

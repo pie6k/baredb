@@ -15,7 +15,7 @@ export const ENGINE_TABLES = [
 
 export function missingEngineModels(tableNames: readonly string[]): string[] {
   const present = new Set(tableNames);
-  return ENGINE_TABLES.filter((t) => !present.has(t));
+  return ENGINE_TABLES.filter((table) => !present.has(table));
 }
 
 /**

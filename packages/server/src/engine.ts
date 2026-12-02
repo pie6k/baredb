@@ -1706,16 +1706,15 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
    * Rows of synced models that clients never receive because they were written outside clientdb and never
    * tracked (external tables only). `migrate()` adopts them; `clientdbHandler` warns about them in development.
    */
-  async untracked(): Promise<{ model: string; rows: number }[]> {
+  async untracked(q?: Queryable): Promise<{ model: string; rows: number }[]> {
     if (this.tables.kind !== "external") return [];
-    const out: { model: string; rows: number }[] = [];
-    await this.withTenant("*", async (client) => {
-      for (const model of Object.keys(this.plan.routes)) {
-        const rows = await this.tables.countUntracked(client, model);
-        if (rows > 0) out.push({ model, rows });
-      }
-    }, "BEGIN READ ONLY");
-    return out;
+    if (!q) return this.withTenant("*", (client) => this.untracked(client), "BEGIN READ ONLY");
+    const untracked: { model: string; rows: number }[] = [];
+    for (const model of Object.keys(this.plan.routes)) {
+      const rows = await this.tables.countUntracked(q, model);
+      if (rows > 0) untracked.push({ model, rows });
+    }
+    return untracked;
   }
 
   /**

@@ -74,7 +74,10 @@ import { prismaModels } from "@/generated/clientdb"; // written by the generator
 // Auth models (Session, Account, …) never sync. Columns that look secret need a decision:
 export const schema = fromPrisma(prismaModels, {
   omit: { User: ["passwordHash"] },  // stays on the server
-  owned: ["Comment.todo"],           // comments belong to their todo: deleted with it, readable when it is
+  models: {
+    // comments belong to their todo: deleted with it, readable when it is
+    Comment: { relations: { todo: { owned: true } } },
+  },
 });
 export type Schema = typeof schema;`,
   },
@@ -351,11 +354,13 @@ import { prismaModels } from "@/generated/clientdb";
 
 export const schema = fromPrisma(prismaModels, {
   omit: { User: ["passwordHash"] },
-  owned: ["Comment.todo"],
-  load: {
-    Comment: "partial", // too many to load up front: fetched per todo, the first time they are read
+  models: {
+    User: { load: "eager" },
+    Project: { load: "eager" },
+    Todo: { load: "eager" },
+    // too many to load up front: fetched per todo, the first time they are read
+    Comment: { relations: { todo: { owned: true } } },
   },
-  // every other model loads all at once
 });`,
   },
   localClient: {

@@ -25,9 +25,11 @@ Then add clientdb's bookkeeping tables and the triggers that pick up writes your
 ```bash
 npx clientdb-prisma models >> prisma/schema.prisma
 npx prisma migrate dev --name clientdb
-npx clientdb-prisma triggers > prisma/migrations/20261202_clientdb_triggers/migration.sql
+npx clientdb-prisma triggers src/sync/schema.ts > prisma/migrations/20261202_clientdb_triggers/migration.sql
 npx prisma migrate dev
 ```
+
+`triggers <module>` covers the models your schema syncs and removes the triggers of tables that stopped syncing; run it again when that changes (`npx clientdb migrate <engine module> --dry-run` reports drift). Without a module it prints the generator's `triggers.sql`, for every app table.
 
 Build the schema from the generated models:
 
@@ -39,15 +41,22 @@ import { prismaModels } from "@/generated/clientdb"; // written by the generator
 // Auth models (Session, Account, …) never sync. Columns that look secret need a decision:
 export const schema = fromPrisma(prismaModels, {
   omit: { User: ["passwordHash"] }, // stays on the server
-  owned: ["Comment.todo"], // comments belong to their todo (onDelete: Cascade in schema.prisma)
-  load: { Comment: "partial" }, // fetched per todo, the first time they are read
+  models: {
+    User: { load: "eager" }, // every row the session may read arrives at startup
+    Todo: { load: "eager" },
+    // Comments load lazily (the default): per todo, the first time they are read. They belong to their todo,
+    // which needs onDelete: Cascade on the relation in schema.prisma.
+    Comment: { relations: { todo: { owned: true } } },
+  },
 });
 export type Schema = typeof schema;
 ```
 
-A `"partial"` model loads by each of its foreign keys (`WHERE "todoId" = $1`), so give each one an index: `@@index([todoId])` in `schema.prisma`. Postgres doesn't index foreign keys on its own.
+`models` takes, per Prisma model: `load`, `id: { prefix }` for prefixed ids, `restricted` fields, and `relations` options (`owned`, `eager`, `onDelete`) on the relation fields that hold the foreign key. Unknown models, fields and relations, a list-side relation, an owned optional relation and a prefix on a non-string id are type errors on the offending key.
 
-A column whose name looks secret (token, secret, hash, password, salt, key) must be in `omit` or in `notSecret` before the schema builds, so a new `apiToken` column can't leak to devices. A `/// @clientdb.omit` comment in `schema.prisma` works like `omit`.
+A lazy model loads by each of its foreign keys (`WHERE "todoId" = $1`), so give each one an index: `@@index([todoId])` in `schema.prisma`. Postgres doesn't index foreign keys on its own.
+
+A column whose name looks secret (token, secret, hash, password, salt, key) must be in `omit`, in `models.<Model>.restricted` or in `notSecret` before the schema builds, so a new `apiToken` column can't leak to devices. A `/// @clientdb.omit` comment in `schema.prisma` works like `omit`.
 
 See [Prisma](https://clientdblib.vercel.app/docs/schema/prisma) and the [quick start](https://clientdblib.vercel.app/docs/quick-start). Full documentation: [clientdblib.vercel.app/docs](https://clientdblib.vercel.app/docs).
 

@@ -17,7 +17,7 @@ export interface Migration {
   readonly name?: string;
   /** DDL / data SQL, run in one transaction with the version record. */
   readonly sql?: string | readonly string[];
-  readonly run?: (ctx: MigrationContext) => Promise<void>;
+  readonly run?: (context: MigrationContext) => Promise<void>;
   /** Models whose rows changed in bulk: clients get per-row actions or a model invalidation (see `resync`). */
   readonly resync?: readonly string[];
 }
@@ -99,13 +99,7 @@ function refusal(engine: SyncEngine, changes: readonly SchemaChange[], pending: 
 }
 
 async function untrackedRows(engine: SyncEngine, q: Queryable): Promise<Record<string, number>> {
-  const untracked: Record<string, number> = {};
-  if (engine.tables.kind !== "external") return untracked;
-  for (const model of Object.keys(engine.plan.routes)) {
-    const rows = await engine.tables.countUntracked(q, model);
-    if (rows > 0) untracked[model] = rows;
-  }
-  return untracked;
+  return Object.fromEntries((await engine.untracked(q)).map(({ model, rows }) => [model, rows]));
 }
 
 /** What `runMigrations` would do, read in one read-only transaction. */
@@ -120,7 +114,7 @@ export async function planMigrations(engine: SyncEngine, migrations: readonly Mi
       const stored = await storedState(client);
       const { changes, rerouted, viewersRecomputed } = compare(engine, stored);
       const installed = !!(await client.query(`SELECT to_regclass('clientdb_log') AS t`)).rows[0].t;
-      const retention = engine.retention.log !== null || engine.retention.archived !== null;
+      const pruning = engine.retention.log !== null || engine.retention.archived !== null;
       return {
         firstRun: stored === null,
         pending: pending.map((candidate) => ({ version: candidate.version, name: candidate.name ?? null })),
@@ -131,7 +125,7 @@ export async function planMigrations(engine: SyncEngine, migrations: readonly Mi
         viewersRecomputed,
         resync: [...new Set(pending.flatMap((candidate) => candidate.resync ?? []))],
         triggers: await engine.captureDrift(client),
-        prune: !retention ? null : installed ? await prunable(engine, engine.retention) : { logEntries: 0, transactions: 0, archived: {}, archivedKept: {} },
+        prune: !pruning ? null : installed ? await prunable(engine, engine.retention) : { logEntries: 0, transactions: 0, archived: {}, archivedKept: {} },
       };
     },
     "BEGIN READ ONLY",
@@ -173,7 +167,7 @@ export async function migrationProblem(engine: SyncEngine): Promise<string | nul
   return null;
 }
 
-async function emit(client: PoolClient, engine: SyncEngine, tenantId: string, actions: LogAction[]) {
+async function emit(client: PoolClient, tenantId: string, actions: LogAction[]) {
   if (actions.length === 0) return;
   await client.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, NULL, NULL, $2)`, [tenantId, JSON.stringify(actions)]);
 }
@@ -189,27 +183,27 @@ export async function runMigrations(engine: SyncEngine, migrations: readonly Mig
     await lock.query(`SELECT pg_advisory_lock(hashtext('clientdb_migrate'))`);
     await lock.query(`CREATE TABLE IF NOT EXISTS clientdb_migrations (version int PRIMARY KEY, name text, applied_at timestamptz NOT NULL DEFAULT now())`);
     await lock.query(`CREATE TABLE IF NOT EXISTS clientdb_schema (id int PRIMARY KEY, snapshot jsonb NOT NULL, plan jsonb NOT NULL)`);
-    const done = new Set((await lock.query(`SELECT version FROM clientdb_migrations`)).rows.map((r) => Number(r.version)));
+    const done = new Set((await lock.query(`SELECT version FROM clientdb_migrations`)).rows.map((row) => Number(row.version)));
     const applied: number[] = [];
     const resyncModels = new Set<string>();
-    for (const m of [...migrations].sort((a, b) => a.version - b.version)) {
-      if (done.has(m.version)) continue;
+    for (const pending of [...migrations].sort((left, right) => left.version - right.version)) {
+      if (done.has(pending.version)) continue;
       const client = await engine.pool.connect();
       try {
         await client.query("BEGIN");
         await client.query(`SELECT set_config('clientdb.tenant', '*', true)`);
-        for (const statement of typeof m.sql === "string" ? [m.sql] : (m.sql ?? [])) await client.query(statement);
-        await m.run?.({ client, engine });
-        await client.query(`INSERT INTO clientdb_migrations (version, name) VALUES ($1, $2)`, [m.version, m.name ?? null]);
+        for (const statement of typeof pending.sql === "string" ? [pending.sql] : (pending.sql ?? [])) await client.query(statement);
+        await pending.run?.({ client, engine });
+        await client.query(`INSERT INTO clientdb_migrations (version, name) VALUES ($1, $2)`, [pending.version, pending.name ?? null]);
         await client.query("COMMIT");
       } catch (error) {
         await client.query("ROLLBACK").catch(() => {});
-        throw new Error(`Migration ${m.version}${m.name ? ` (${m.name})` : ""} failed: ${(error as Error).message}`);
+        throw new Error(`Migration ${pending.version}${pending.name ? ` (${pending.name})` : ""} failed: ${(error as Error).message}`);
       } finally {
         client.release();
       }
-      applied.push(m.version);
-      for (const model of m.resync ?? []) resyncModels.add(model);
+      applied.push(pending.version);
+      for (const model of pending.resync ?? []) resyncModels.add(model);
     }
 
     const { snapshot, plan, changes, rerouted, viewersRecomputed } = compare(engine, await storedState(lock));
@@ -225,7 +219,7 @@ export async function runMigrations(engine: SyncEngine, migrations: readonly Mig
     engine.markMigrated();
     engine.wake();
     const reconciled: Record<string, number> = { ...adopted };
-    for (const [model, n] of Object.entries(await engine.reconcile())) reconciled[model] = (reconciled[model] ?? 0) + n;
+    for (const [model, rows] of Object.entries(await engine.reconcile())) reconciled[model] = (reconciled[model] ?? 0) + rows;
     return { applied, rerouted, reconciled, viewersRecomputed };
   } finally {
     await lock.query(`SELECT pg_advisory_unlock(hashtext('clientdb_migrate'))`).catch(() => {});
@@ -260,23 +254,23 @@ export async function reroute(engine: SyncEngine, model: string, batchSize = 500
           const groups = engine.plan.routes[model] ? await router.rowGroups(model, record.row) : [];
           const old = record.groups;
           // Rows without metadata (adopted from existing tables) always get it written.
-          if (record.revision > 0 && groups.length === old.length && groups.every((g, i) => g === old[i])) continue;
+          if (record.revision > 0 && groups.length === old.length && groups.every((group, index) => group === old[index])) continue;
           changes.push({ record, groups });
         }
         const revisions = await access.nextRevisions(changes.length);
-        await engine.tables.setMetaMany(client, tenantId, model, changes.map(({ record, groups }, i) => ({ id: record.id, row: record.row, revision: revisions[i]!, groups })));
-        const actions: LogAction[] = changes.map(({ record, groups }, i) => ({
+        await engine.tables.setMetaMany(client, tenantId, model, changes.map(({ record, groups }, index) => ({ id: record.id, row: record.row, revision: revisions[index]!, groups })));
+        const actions: LogAction[] = changes.map(({ record, groups }, index) => ({
           kind: "row",
           model,
           id: record.id,
-          revision: revisions[i]!,
+          revision: revisions[index]!,
           type: "upsert",
           data: record.row,
           groups,
           oldGroups: record.groups,
         }));
         changed += actions.length;
-        await emit(client, engine, tenantId, actions);
+        await emit(client, tenantId, actions);
       }
       await client.query("COMMIT");
       const last = page[page.length - 1]!;
@@ -303,7 +297,7 @@ export async function recomputeViewers(engine: SyncEngine): Promise<void> {
     for (;;) {
       const page = await engine.tables.page(client, viewerModel, after, 1000, {});
       if (page.length === 0) break;
-      viewers.push(...page.map((r) => ({ tenantId: r.tenantId, id: r.id })));
+      viewers.push(...page.map((record) => ({ tenantId: record.tenantId, id: record.id })));
       after = viewers[viewers.length - 1]!;
     }
     await client.query("COMMIT");
@@ -314,11 +308,11 @@ export async function recomputeViewers(engine: SyncEngine): Promise<void> {
       const lock = await client.query(`SELECT groups FROM clientdb_viewer_groups WHERE tenant_id = $1 AND viewer_id = $2 FOR UPDATE`, [tenantId, id]);
       const old = new Set<string>((lock.rows[0]?.groups as string[] | undefined) ?? []);
       const next = new Set(await router.viewerGroups(id));
-      const add = [...next].filter((g) => !old.has(g));
-      const remove = [...old].filter((g) => !next.has(g));
+      const add = [...next].filter((group) => !old.has(group));
+      const remove = [...old].filter((group) => !next.has(group));
       if (add.length || remove.length) {
         await client.query(`INSERT INTO clientdb_viewer_groups (tenant_id, viewer_id, groups) VALUES ($1, $2, $3) ON CONFLICT (tenant_id, viewer_id) DO UPDATE SET groups = EXCLUDED.groups`, [tenantId, id, [...next].sort()]);
-        await emit(client, engine, tenantId, [{ kind: "groups", viewerId: id, add, remove }]);
+        await emit(client, tenantId, [{ kind: "groups", viewerId: id, add, remove }]);
       }
       await client.query("COMMIT");
     }
