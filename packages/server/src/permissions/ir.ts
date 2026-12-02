@@ -237,12 +237,16 @@ const RULE_SET = Symbol.for("baredb.ruleSet");
 export interface RuleSet<S extends AnySchema = AnySchema> {
   readonly [RULE_SET]: RulesOrigin;
   readonly model: ModelNames<S>;
-  readonly permissions: ModelPermissions<S, never>;
+  /** `"server-only"`: deliberately never synced. */
+  readonly permissions: ModelPermissions<S, never> | "server-only";
 }
 
 export interface Rules<S extends AnySchema> {
-  /** The rules of one model: who may read it, and who may create, update, delete or archive its rows. */
-  <N extends ModelNames<S>>(model: N, permissions: ModelPermissions<S, N>): RuleSet<S>;
+  /**
+   * The rules of one model: who may read it, and who may create, update, delete or archive its rows.
+   * `"server-only"` says the model never syncs (so strict mode doesn't ask for rules).
+   */
+  <N extends ModelNames<S>>(model: N, permissions: ModelPermissions<S, N> | "server-only"): RuleSet<S>;
   /**
    * A reusable, typed condition on rows of `model`. `name` is optional: it gives the condition a readable,
    * stable group id (as `named()` does); without it the id is derived from the condition itself.
@@ -255,23 +259,26 @@ function branchExpr(branch: Branch): Expr {
 }
 
 /**
- * The permission helpers (`$`) and the typed `rules` function for one schema and viewer model. Call it once
- * and share the result between permission files.
+ * The permission helpers (`$`) and the typed `rules` function for one schema. Call it once and share the
+ * result between permission files. `viewer` is the model whose rows are users (default: the model `user`).
  *
  * ```ts
- * export const { $, rules } = createRules(schema, { viewer: "user" });
+ * export const { $, rules } = createRules(schema);
  * ```
  */
-export function createRules<S extends AnySchema, const V extends ModelNames<S>>(
+export function createRules<S extends AnySchema, const V extends ModelNames<S> = "user" & ModelNames<S>>(
   schema: S,
-  options: { readonly viewer: V; readonly groups?: Readonly<Record<string, ExplicitGroup>> },
+  options: { readonly viewer?: V; readonly groups?: Readonly<Record<string, ExplicitGroup>> } = {},
 ): { readonly $: PermissionHelpers<S, V>; readonly rules: Rules<S> } {
-  if (!schema.meta[options.viewer]) throw new Error(`createRules: unknown viewer model "${options.viewer}"`);
-  const origin: RulesOrigin = { schema, viewer: options.viewer, groups: options.groups ?? {} };
+  const viewer = (options.viewer ?? "user") as V;
+  if (!schema.meta[viewer]) {
+    throw new Error(options.viewer ? `createRules: unknown viewer model "${viewer}"` : `createRules: the schema has no "user" model; pass { viewer: "<model whose rows are users>" }`);
+  }
+  const origin: RulesOrigin = { schema, viewer, groups: options.groups ?? {} };
   const all = (...items: Condition[]) => node({ t: "and", items: items.map(toExpr) });
   const any = (...items: Condition[]) => node({ t: "or", items: items.map(toExpr) });
   const $: PermissionHelpers<S, V> = {
-    viewer: { id: viewerIdToken, row: rowRef(schema, options.viewer, "viewer") as RowRef<S, V> },
+    viewer: { id: viewerIdToken, row: rowRef(schema, viewer, "viewer") as RowRef<S, V> },
     all,
     any,
     and: all,
@@ -291,7 +298,7 @@ export function createRules<S extends AnySchema, const V extends ModelNames<S>>(
       return node({ t: "explicit", name, ref });
     },
   };
-  const rules = ((model: string, permissions: ModelPermissions<S, never>): RuleSet<S> => {
+  const rules = ((model: string, permissions: ModelPermissions<S, never> | "server-only"): RuleSet<S> => {
     if (!schema.meta[model]) throw new Error(`rules: unknown model "${model}"`);
     return { [RULE_SET]: origin, model: model as ModelNames<S>, permissions };
   }) as Rules<S>;
@@ -324,23 +331,44 @@ export function branchLabels(expr: Expr): string[] {
   return expr.items.flatMap((item) => (item.t === "label" ? [item.name] : []));
 }
 
+function isRuleSet(value: unknown): value is RuleSet<AnySchema> {
+  return typeof value === "object" && value !== null && RULE_SET in value;
+}
+
 /**
- * Combines the rule sets of every model (each from `rules(model, { … })`). Models without rules never
- * sync, and a missing write rule refuses that operation.
+ * Combines the rules of every model, given as a list or as a module of rule sets (other values are
+ * ignored, so a barrel file works). The schema comes from the rules.
  *
  * ```ts
- * export const permissions = definePermissions(schema, [userRules, projectRules, memberRules, todoRules]);
+ * import * as modelRules from "./rules"; // rules/index.ts re-exports each model file
+ * export const permissions = definePermissions(modelRules);
  * ```
+ *
+ * `strict` (default: on outside production) makes a model without rules an error; mark models that never
+ * sync with `rules("session", "server-only")`. Without strict, models without rules simply never sync.
  */
-export function definePermissions<S extends AnySchema>(schema: S, sets: readonly RuleSet<S>[]): Permissions<S> {
+export function definePermissions<S extends AnySchema>(input: readonly RuleSet<S>[] | Readonly<Record<string, unknown>>, options: { readonly strict?: boolean } = {}): Permissions<S> {
+  const sets = (Array.isArray(input) ? input : Object.values(input)).filter(isRuleSet) as RuleSet<S>[];
   const origin = sets[0]?.[RULE_SET];
   if (!origin) throw new Error("definePermissions needs at least one rule set (rules(model, { … }))");
+  const schema = origin.schema as S;
   const byModel: Record<string, ModelPermissions<S, never>> = {};
+  const declared = new Set<string>();
   for (const set of sets) {
     if (set[RULE_SET] !== origin) throw new Error(`definePermissions: the rules of "${set.model}" come from another createRules() call`);
-    if (origin.schema !== schema) throw new Error("definePermissions: the rules were created for another schema");
-    if (byModel[set.model]) throw new Error(`definePermissions: "${set.model}" has rules in two rule sets`);
-    byModel[set.model] = set.permissions;
+    if (declared.has(set.model)) throw new Error(`definePermissions: "${set.model}" has rules in two rule sets`);
+    declared.add(set.model);
+    if (set.permissions !== "server-only") byModel[set.model] = set.permissions;
+  }
+  const production = typeof process !== "undefined" && process.env?.NODE_ENV === "production";
+  if (options.strict ?? !production) {
+    const missing = Object.values(schema.meta).filter((meta) => meta.sync !== false && !declared.has(meta.name)).map((meta) => meta.name);
+    if (missing.length) {
+      throw new Error(
+        `definePermissions: no rules for ${missing.join(", ")}. Add rules("${missing[0]}", { read: … }) to sync it, or rules("${missing[0]}", "server-only") to keep it off clients. ` +
+          `(Checked outside production; pass { strict: false } to let models without rules silently not sync.)`,
+      );
+    }
   }
   const record = (model: string, fn: Rule<S, never> | undefined): Expr | null =>
     fn ? toExpr((fn as (row: unknown) => ExprNode | boolean)(rowRef(schema, model, "row"))) : null;

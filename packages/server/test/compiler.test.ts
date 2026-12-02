@@ -1,6 +1,6 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { issuesSchema } from "@baredb/fixtures";
+import { agencySchema, issuesSchema } from "@baredb/fixtures";
 import { AccessCompileError, compileAccess, createRules, definePermissions, MemoryData, Router, RuleInterpreter, type RowRef, type Rule, type RuleSet } from "@baredb/server";
 import { agencyPermissions } from "./agency";
 import { buildWorld, worldShape } from "./world";
@@ -37,7 +37,7 @@ describe("access compiler", () => {
   /** Permissions over the issues schema from a list of rule sets. */
   const define = (sets: (helpers: ReturnType<typeof createRules<typeof issuesSchema, "user">>) => RuleSet<typeof issuesSchema>[]) => {
     const created = createRules(issuesSchema, { viewer: "user" });
-    return definePermissions(issuesSchema, sets(created));
+    return definePermissions(sets(created), { strict: false });
   };
 
   it("rejects rules outside the routable fragment with explanations", () => {
@@ -66,10 +66,23 @@ describe("access compiler", () => {
     const { $, rules } = createRules(issuesSchema, { viewer: "user" });
     const other = createRules(issuesSchema, { viewer: "user" });
     const userRules = rules("user", { read: (u) => u.id.is($.viewer.id) });
-    expect(() => definePermissions(issuesSchema, [userRules, rules("user", { read: (u) => u.id.is($.viewer.id) })])).toThrow(/"user" has rules in two rule sets/);
-    expect(() => definePermissions(issuesSchema, [userRules, other.rules("team", { read: () => other.$.authenticated })])).toThrow(/another createRules/);
-    expect(() => definePermissions(issuesSchema, [])).toThrow(/at least one rule set/);
-    expect(Object.keys(definePermissions(issuesSchema, [userRules]).read)).toEqual(["user"]);
+    expect(() => definePermissions([userRules, rules("user", { read: (u) => u.id.is($.viewer.id) })])).toThrow(/"user" has rules in two rule sets/);
+    expect(() => definePermissions([userRules, other.rules("team", { read: () => other.$.authenticated })])).toThrow(/another createRules/);
+    expect(() => definePermissions([])).toThrow(/at least one rule set/);
+    expect(Object.keys(definePermissions([userRules], { strict: false }).read)).toEqual(["user"]);
+  });
+
+  it("takes a module of rule sets, defaults the viewer to user, and is strict outside production", () => {
+    const { $, rules } = createRules(issuesSchema);
+    const userRules = rules("user", { read: (u) => u.id.is($.viewer.id) });
+    // A barrel module: other exports ($, helpers) are ignored.
+    const module = { $, rules, userRules, teamRules: rules("team", "server-only"), memberRules: rules("teamMember", "server-only") };
+    expect(() => definePermissions(module)).toThrow(/no rules for issue, comment\. Add rules\("issue", \{ read: … \}\) to sync it, or rules\("issue", "server-only"\)/);
+    const permissions = definePermissions({ ...module, issueRules: rules("issue", "server-only"), commentRules: rules("comment", "server-only") });
+    expect(permissions.viewerModel).toBe("user");
+    expect(Object.keys(permissions.read)).toEqual(["user"]);
+    expect(Object.keys(definePermissions(module, { strict: false }).read)).toEqual(["user"]);
+    expect(() => createRules(agencySchema)).toThrow(/no "user" model/);
   });
 
   it("rules.fn needs no name: unnamed conditions get a derived group id, named ones the given id", () => {
@@ -77,7 +90,7 @@ describe("access compiler", () => {
     const memberCondition = (team: RowRef<typeof issuesSchema, "team">) => team.members.some((m) => m.userId.is($.viewer.id));
     const unnamed = rules.fn("team", memberCondition);
     const named = rules.fn("team", memberCondition, { name: "team.member" });
-    const kinds = (isMember: typeof unnamed) => [...compileAccess(definePermissions(issuesSchema, [rules("team", { read: (team) => isMember(team) })])).kinds.keys()];
+    const kinds = (isMember: typeof unnamed) => [...compileAccess(definePermissions([rules("team", { read: (team) => isMember(team) })], { strict: false })).kinds.keys()];
     expect(kinds(unnamed)).toEqual(["team.members"]);
     expect(kinds(named)).toEqual(["team.member"]);
   });

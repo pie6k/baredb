@@ -17,7 +17,7 @@ export const makeAgencyPermissions = (options: { restrictedVisibleToTeam?: boole
   const teamLead = (team: RowRef<AgencySchema, "team">) => named("team.lead", and(active, isLead(team)));
   const guestOf = (org: RowRef<AgencySchema, "clientOrg">) => org.guests.some((g) => g.id.is(viewer.id));
 
-  return definePermissions(agencySchema, [
+  return definePermissions([
     rules("member", {
       read: (m) =>
         or(
