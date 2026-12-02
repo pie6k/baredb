@@ -736,7 +736,7 @@ function createDriver(host: DriverHost): Driver {
   }
 
   /** Syncing stopped until something new starts it (a focus, `$reconnectNow`): nothing waits for a sync meanwhile. */
-  function stop(error: unknown) {
+  function stop(error: Error) {
     stopped = true;
     ready.reject(error);
     for (const waiter of syncWaiters) waiter.resolve();
