@@ -34,12 +34,26 @@ public protocol LiveConnection: Sendable {
   func close()
 }
 
+/// One coverage to fetch: every row of `model` with `field == key` the viewer may read (`field == nil`: the whole model).
+public struct CoverageLoad: Sendable, Hashable {
+  public let model: String
+  public let field: String?
+  public let key: JSONValue
+
+  public init(model: String, field: String?, key: JSONValue) {
+    self.model = model
+    self.field = field
+    self.key = key
+  }
+}
+
 /// The sync endpoints (`spec/protocol.md`). `HTTPTransport` talks to a real server; tests inject fakes.
 public protocol SyncTransport: Sendable {
   func bootstrap(models: [String]?) async throws -> AsyncThrowingStream<StreamMessage, Error>
   func pull(_ request: PullRequest) async throws -> AsyncThrowingStream<StreamMessage, Error>
   func push(clientId: String, txs: [WireTx]) async throws -> [PushResult]
-  func partial(model: String, field: String?, key: JSONValue) async throws -> [SyncAction]
+  /// Rows of partially loaded models for every coverage in `loads`, in one request.
+  func partial(_ loads: [CoverageLoad]) async throws -> [SyncAction]
   func connect(_ hello: Hello) async throws -> any LiveConnection
 }
 
@@ -133,13 +147,14 @@ public struct HTTPTransport: SyncTransport {
     return try (response["results"]?.arrayValue ?? []).map(PushResult.init(json:))
   }
 
-  public func partial(model: String, field: String?, key: JSONValue) async throws -> [SyncAction] {
-    var query = [URLQueryItem(name: "model", value: model)]
-    if let field {
-      query.append(URLQueryItem(name: "field", value: field))
-      query.append(URLQueryItem(name: "key", value: key.jsString))
-    }
-    let response = try await json(request("partial", query: query))
+  public func partial(_ loads: [CoverageLoad]) async throws -> [SyncAction] {
+    let body: JSONValue = [
+      "loads": .array(
+        loads.map { load in
+          ["model": .string(load.model), "field": load.field.map(JSONValue.string) ?? .null, "key": load.field == nil ? .null : .string(load.key.jsString)]
+        })
+    ]
+    let response = try await json(request("partial", method: "POST", body: body))
     return try (response.arrayValue ?? []).map(SyncAction.init(json:))
   }
 

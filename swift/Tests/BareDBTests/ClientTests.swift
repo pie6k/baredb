@@ -235,10 +235,49 @@ struct SyncTests {
     let db = try await open(server)
     await eventually { db.syncStatus == .online }
     let comments = db.issues["i1"]!.comments
-    try await comments.load()
-    #expect(comments.status == .complete)
+    #expect(comments.status == .partial)
+    // Reading the rows fetches them; they fill in when they arrive.
+    #expect(comments.rows.isEmpty)
+    await eventually { comments.status == .complete }
     #expect(comments.rows.map(\.body) == ["hello"])
-    #expect(await server.partialRequests == ["comment.issueId=i1"])
+    #expect(await server.partialRequests == [["comment.issueId=i1"]])
+    await db.close()
+  }
+
+  @Test func readsOfOneTurnAreOneRequestAndEachCoverageIsFetchedOnce() async throws {
+    let server = FakeServer(schema: .generated)
+    await server.seed("team", ["id": "t1", "name": "Core"])
+    for i in 1...3 {
+      await server.seed("issue", ["id": .string("i\(i)"), "teamId": "t1", "title": "A", "hidden": false, "updatedAt": .number(Double(i)), "archivedAt": nil, "archivedBy": nil])
+      await server.seed("comment", ["id": .string("c\(i)"), "issueId": .string("i\(i)"), "body": "hello"])
+    }
+    let db = try await open(server)
+    await eventually { db.syncStatus == .online }
+    // Like a list whose rows each read a relation.
+    let counts = db.issues.all.rows.map { $0.comments.count }
+    #expect(counts == [0, 0, 0])
+    await eventually { db.issues.all.rows.allSatisfy { $0.comments.status == .complete } }
+    #expect(db.issues.all.rows.map { $0.comments.count } == [1, 1, 1])
+    #expect(await server.partialRequests == [["comment.issueId=i1", "comment.issueId=i2", "comment.issueId=i3"]])
+    _ = db.issues["i1"]!.comments.first
+    try await db.issues["i2"]!.comments.preload()
+    #expect(await server.partialRequests.count == 1)
+    await db.close()
+  }
+
+  @Test func preloadFetchesWithoutReadingAndReportsLoading() async throws {
+    let server = FakeServer(schema: .generated)
+    await server.seed("team", ["id": "t1", "name": "Core"])
+    await server.seed("issue", ["id": "i1", "teamId": "t1", "title": "A", "hidden": false, "updatedAt": 1, "archivedAt": nil, "archivedBy": nil])
+    await server.seed("comment", ["id": "c1", "issueId": "i1", "body": "hello"])
+    let db = try await open(server)
+    await eventually { db.syncStatus == .online }
+    let comments = db.issues["i1"]!.comments
+    let task = Task { try await comments.preload() }
+    await eventually { comments.isLoading }
+    try await task.value
+    #expect(!comments.isLoading)
+    #expect(comments.count == 1)
     await db.close()
   }
 

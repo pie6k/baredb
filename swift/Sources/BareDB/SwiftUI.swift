@@ -6,7 +6,7 @@
   ///
   ///     @Live(.where(\.teamId == teamID).sorted(by: \.updatedAt, .descending)) var issues: [Issue]
   ///
-  /// `$issues` is the underlying `LiveQuery` (count, status, `load()`).
+  /// `$issues` is the underlying `LiveQuery` (count, status, isLoading, `preload()`).
   @MainActor
   @propertyWrapper
   public struct Live<T: Entity>: DynamicProperty {

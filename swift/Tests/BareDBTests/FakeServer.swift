@@ -13,7 +13,8 @@ actor FakeServer: SyncTransport {
   var groups = ["g1"]
   var reject: @Sendable (WireTx) -> String? = { _ in nil }
   var pulls: [PullRequest] = []
-  var partialRequests: [String] = []
+  /// One entry per partial request: the coverage keys it asked for.
+  var partialRequests: [[String]] = []
   var schemaHash: String
   var viewer: SessionViewer? = SessionViewer(model: "user", id: "u-alice")
 
@@ -130,14 +131,16 @@ actor FakeServer: SyncTransport {
 
   nonisolated func push(clientId: String, txs: [WireTx]) async throws -> [PushResult] { [] }
 
-  nonisolated func partial(model: String, field: String?, key: JSONValue) async throws -> [SyncAction] { await partialActions(model, field, key) }
+  nonisolated func partial(_ loads: [CoverageLoad]) async throws -> [SyncAction] { await partialActions(loads) }
 
-  private func partialActions(_ model: String, _ field: String?, _ key: JSONValue) -> [SyncAction] {
-    partialRequests.append(coverageKey(model, field, key))
-    let meta = schema[model]!
-    return (rows[model] ?? OrderedDictionary()).values
-      .filter { field == nil || $0.row[meta.fieldIndex[field!]!] == key }
-      .map { .upsert(model: model, id: $0.row[0].stringValue!, rev: $0.rev, row: $0.row, groups: groups) }
+  private func partialActions(_ loads: [CoverageLoad]) -> [SyncAction] {
+    partialRequests.append(loads.map { coverageKey($0.model, $0.field, $0.key) })
+    return loads.flatMap { load -> [SyncAction] in
+      let meta = schema[load.model]!
+      return (rows[load.model] ?? OrderedDictionary()).values
+        .filter { load.field == nil || $0.row[meta.fieldIndex[load.field!]!] == load.key }
+        .map { .upsert(model: load.model, id: $0.row[0].stringValue!, rev: $0.rev, row: $0.row, groups: groups) }
+    }
   }
 
   // MARK: Live (WebSocket) connections

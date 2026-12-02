@@ -75,7 +75,7 @@ struct E2ETests {
 
     // Delete with undo round-trips through the server too.
     let comment = try bob.comments.create(.init(issueId: id, body: "note"))
-    try await bob.issues[id]!.comments.load()
+    try await bob.issues[id]!.comments.preload()
     try await bob.issues[id]!.delete().confirmed()
     #expect(!comment.exists)
     if !alice.isLive { try await alice.sync() }
@@ -103,7 +103,7 @@ struct E2ETests {
   @Test func partialCommentsLoadOnDemand() async throws {
     let bob = try await open(Seed.bob)
     let comments = bob.issues[Seed.issue1]!.comments
-    try await comments.load()
+    try await comments.preload()
     #expect(comments.status == .complete)
     #expect(comments.rows.map(\.body).contains("first comment"))
     await bob.close()
