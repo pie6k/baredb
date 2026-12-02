@@ -89,7 +89,7 @@ async function main() {
     const db = await database("baredb_bench_native");
     const pool = new pg.Pool({ connectionString: db.url, max: 20 });
     const engine = createEngine({ schema: sharekitSchema, permissions: sharekitPermissions, pool });
-    await engine.install();
+    await engine.migrate();
     await engine.start();
     const alice = "user_alice";
     const team = generateId();

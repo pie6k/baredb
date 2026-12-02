@@ -1,0 +1,872 @@
+import { PROTOCOL_VERSION, type ServerMessage, type SessionViewer, type StreamMessage, type SyncAction, type SyncPacket, type WireRow, type WireTx } from "@baredb/core";
+import type { AnySchema, ModelNames } from "@baredb/schema";
+import { ClientView, sameViewer, type ClientOptions } from "./client";
+import type { ReactiveAtom, Reactivity } from "./reactivity";
+import type { ClientStorage, StorageFactory } from "./storage";
+import type { EntityOf, ModelAccessors, ModelsOption, TxHandle, UndoResult } from "./types";
+
+export type SyncStatus = "idle" | "loading" | "bootstrapping" | "connecting" | "online" | "offline" | "outdated" | "closed";
+
+export interface TabLocks {
+  request(name: string, callback: () => Promise<void>): Promise<unknown>;
+}
+
+export interface MultiTabOptions {
+  /** Channel and lock name (default: the storage name). */
+  readonly name?: string;
+  readonly locks?: TabLocks;
+  readonly BroadcastChannel?: typeof globalThis.BroadcastChannel;
+}
+
+export interface DatabaseClientOptions<S extends AnySchema, M extends ModelsOption<S>> extends Omit<ClientOptions<S, M>, "transport" | "loader"> {
+  /**
+   * `false`: a local database with no server (tests, previews). Default: sync with the server at `url`.
+   */
+  readonly sync?: false;
+  /** A custom transport instead of HTTP (tests, in-process servers); `loader` serves partial loads. */
+  readonly transport?: ClientOptions<S, M>["transport"];
+  readonly loader?: ClientOptions<S, M>["loader"];
+  /**
+   * HTTP base of the sync endpoints: absolute (`https://api.example.com/sync`) or relative to the page
+   * (`/api/sync`, resolved against `location.href`). Default `"/api/sync"`.
+   */
+  readonly url?: string;
+  /**
+   * A token for the server to verify (`Authorization: Bearer …`), e.g. your auth provider's current JWT.
+   * Not needed when the sync endpoints are on your app's origin: the session cookie is sent anyway.
+   */
+  readonly token?: () => Promise<string | null | undefined> | string | null | undefined;
+  /**
+   * Realtime updates over a WebSocket (default off: the client syncs over HTTP on load, on focus, on an
+   * interval and after writes). `{ url }` puts the WebSocket on another host; the client then fetches a
+   * short-lived token from `{url of the HTTP endpoints}/token` (see the server's `tokens` option).
+   */
+  readonly live?: boolean | { readonly url: string };
+  readonly WebSocket?: typeof globalThis.WebSocket;
+  readonly fetch?: typeof globalThis.fetch;
+  readonly reconnect?: { readonly minDelayMs?: number; readonly maxDelayMs?: number };
+  /** Persistent local storage, e.g. `indexedDb()`. With stored data the client starts offline-first and resumes. */
+  readonly storage?: StorageFactory;
+  /** Share one connection between tabs (default: on whenever `storage` is set). */
+  readonly multiTab?: boolean | MultiTabOptions;
+  /** Pull right after start (default true). */
+  readonly syncOnLoad?: boolean;
+  /** Pull when the window regains focus, becomes visible or comes back online (default: `!live`). */
+  readonly syncOnFocus?: boolean;
+  /** Pull every N ms (default off). */
+  readonly syncIntervalMs?: number;
+  /** Without `live`, sync right after local writes (default true). */
+  readonly pushOnWrite?: boolean;
+  /** Where focus/visibility/online events come from (default `window`); tests pass an EventTarget. */
+  readonly focusTarget?: EventTarget;
+  /** Network and storage errors (the client keeps running and retries); `$status` shows `offline`. */
+  readonly onError?: (error: Error) => void;
+}
+
+/** Client members of a database client: everything except the models, prefixed with `$`. */
+export interface DatabaseApi<S extends AnySchema> {
+  readonly $schema: S;
+  readonly $reactivity: Reactivity;
+  /** The signed-in viewer's own row (null when anonymous or not known yet). Reactive. */
+  readonly $viewer: EntityOf<S, ModelNames<S>> | null;
+  /** The viewer id the server verified (null when anonymous or not known yet). */
+  readonly $viewerId: string | null;
+  readonly $clientId: string;
+  readonly $canUndo: boolean;
+  readonly $canRedo: boolean;
+  readonly $pendingCount: number;
+  readonly $groups: ReadonlySet<string>;
+  readonly $lastSyncId: string | null;
+  /** Sync state; reactive. */
+  readonly $status: SyncStatus;
+  /** `leader` owns the connection; `follower` tabs relay through it. Single-tab clients are leaders. */
+  readonly $role: "leader" | "follower";
+  /** Runs `fn` as one transaction: applied immediately, sent atomically, undone as one step. */
+  $tx(fn: () => void): TxHandle;
+  $undo(): UndoResult | null;
+  $redo(): UndoResult | null;
+  /** Several transactions as one undo step. */
+  $undoGroup<T>(fn: () => T): T;
+  /** Calls a server-side mutator. */
+  $call(name: string, args: unknown): TxHandle;
+  /**
+   * Resolves when critical models (or everything) are usable, from local storage or the network. Starts the
+   * client if it hasn't started yet; safe to call any number of times.
+   */
+  $ready(level?: "critical" | "all"): Promise<void>;
+  /**
+   * Pushes pending writes and pulls everything since the last sync (one round trip). Concurrent calls
+   * coalesce. Follower tabs ask the leader.
+   */
+  $sync(): Promise<void>;
+  /** Drops the WebSocket and reconnects immediately. */
+  $reconnectNow(): void;
+  /** Simulates going offline until `$reconnectNow()`. */
+  $goOffline(): void;
+  /** Stops syncing and closes storage. */
+  $close(): Promise<void>;
+  /**
+   * Deletes local data and pending writes (call it on sign-out). The client starts again, empty, on next use.
+   */
+  $clear(): Promise<void>;
+  /** Sends queued transactions now instead of at the end of the current microtask. */
+  $flush(): void;
+  /** Applies a server packet (custom transports, tests). */
+  $receive(packet: SyncPacket): void;
+  /** Bulk rows as arrays in schema field order, optionally followed by revision and groups (tests, custom bootstraps). */
+  $ingest<N extends ModelNames<S>>(model: N, rows: readonly WireRow[]): void;
+  $markCovered<N extends ModelNames<S>>(model: N, field: string | null, key: unknown): void;
+  /** @internal The reactive view (used by storage, tabs and tests). */
+  readonly $view: ClientView;
+}
+
+export type BareDb<S extends AnySchema, M = {}> = DatabaseApi<S> & ModelAccessors<S, M>;
+
+class Deferred {
+  readonly promise: Promise<void>;
+  resolve!: () => void;
+  reject!: (error: Error) => void;
+  constructor() {
+    this.promise = new Promise((resolve, reject) => {
+      this.resolve = resolve;
+      this.reject = reject;
+    });
+    this.promise.catch(() => {});
+  }
+}
+
+export class SchemaOutdatedError extends Error {
+  constructor(
+    readonly serverHash: string,
+    readonly clientHash: string,
+  ) {
+    super(`Schema mismatch: server ${serverHash}, client ${clientHash}; reload the app`);
+  }
+}
+
+/** Splits a streamed response body into JSON lines. */
+async function* ndjson(body: ReadableStream<Uint8Array>): AsyncGenerator<StreamMessage> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let newline: number;
+    while ((newline = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, newline);
+      buffer = buffer.slice(newline + 1);
+      if (line) yield JSON.parse(line) as StreamMessage;
+    }
+  }
+  if (buffer.trim()) yield JSON.parse(buffer) as StreamMessage;
+}
+
+/** Messages between tabs. */
+type TabMessage =
+  | { readonly t: "packet"; readonly packet: SyncPacket }
+  | { readonly t: "outbox" }
+  | { readonly t: "status"; readonly status: SyncStatus }
+  | { readonly t: "reset" }
+  | { readonly t: "sync"; readonly id: string }
+  | { readonly t: "synced"; readonly id: string };
+
+/* ------------------------------------------------------------------------------------------------
+ * HTTP transport
+ * ---------------------------------------------------------------------------------------------- */
+
+const DEFAULT_SYNC_URL = "/api/sync";
+
+/** Absolute base URL (no trailing slash); relative URLs resolve against the page's `location`. */
+function resolveSyncUrl(url: string = DEFAULT_SYNC_URL, base: string | undefined = (globalThis as { location?: { href?: string } }).location?.href): string {
+  let resolved: URL;
+  try {
+    resolved = new URL(url, base);
+  } catch {
+    throw new Error(
+      base
+        ? `createDatabaseClient: invalid url "${url}"`
+        : `createDatabaseClient: url "${url}" is relative and there is no page location to resolve it against; pass an absolute URL (e.g. "https://app.example.com${url.startsWith("/") ? url : `/${url}`}")`,
+    );
+  }
+  return resolved.href.replace(/\/$/, "");
+}
+
+/** The server's view of who this client is, reported in `meta` (HTTP) or `hello` (WebSocket). */
+class ViewerChanged extends Error {}
+
+class HttpTransport {
+  private readonly doFetch: typeof fetch;
+  readonly base: string;
+  private readonly liveBase: string | null;
+  private syncToken: { token: string; expiresAt: number } | null = null;
+
+  constructor(
+    private readonly options: Pick<DatabaseClientOptions<AnySchema, {}>, "url" | "token" | "fetch" | "live">,
+    private readonly schemaHash: string,
+  ) {
+    this.doFetch = options.fetch ?? globalThis.fetch.bind(globalThis);
+    this.base = resolveSyncUrl(options.url);
+    this.liveBase = typeof options.live === "object" ? resolveSyncUrl(options.live.url) : null;
+  }
+
+  private async token(): Promise<string | null> {
+    return (await this.options.token?.()) ?? null;
+  }
+
+  private async request(path: string, params: Record<string, string> = {}) {
+    const token = await this.token();
+    const url = new URL(`${this.base}${path}`);
+    for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
+    return { url, headers: token ? { authorization: `Bearer ${token}` } : ({} as Record<string, string>) };
+  }
+
+  /** A sync token for a WebSocket on another host, minted by the server's `GET …/token`. */
+  private async liveToken(): Promise<string | null> {
+    if (this.syncToken && this.syncToken.expiresAt - Date.now() > 30_000) return this.syncToken.token;
+    const { url, headers } = await this.request("/token");
+    const res = await this.doFetch(url, { headers, credentials: "include" });
+    if (!res.ok) throw new Error(`/token failed: ${res.status}`);
+    this.syncToken = (await res.json()) as { token: string; expiresAt: number };
+    return this.syncToken.token;
+  }
+
+  /** WebSocket URL; browsers can't set WebSocket headers, so the token goes in the query string. */
+  async liveUrl(): Promise<URL> {
+    const url = new URL(`${this.liveBase ?? this.base}/live`);
+    url.protocol = url.protocol === "https:" ? "wss:" : url.protocol === "http:" ? "ws:" : url.protocol;
+    const token = this.liveBase ? await this.liveToken() : await this.token();
+    if (token) url.searchParams.set("token", token);
+    return url;
+  }
+
+  private async stream(path: string, init: RequestInit, params?: Record<string, string>): Promise<AsyncGenerator<StreamMessage>> {
+    const { url, headers } = await this.request(path, params);
+    const res = await this.doFetch(url, { ...init, headers: { ...headers, ...(init.headers as Record<string, string> | undefined) } });
+    if (res.status === 409) throw new SchemaOutdatedError("protocol", String(PROTOCOL_VERSION));
+    if (!res.ok || !res.body) throw new Error(`${path} failed: ${res.status}${res.status === 503 ? ` (${await res.text().catch(() => "")})` : ""}`);
+    return this.checked(ndjson(res.body));
+  }
+
+  private async *checked(messages: AsyncGenerator<StreamMessage>): AsyncGenerator<StreamMessage> {
+    for await (const message of messages) {
+      if (message.t === "meta" && (message.protocol !== PROTOCOL_VERSION || message.schemaHash !== this.schemaHash)) throw new SchemaOutdatedError(message.schemaHash, this.schemaHash);
+      if (message.t === "error") throw new Error(`${message.code}: ${message.message}`);
+      yield message;
+    }
+  }
+
+  bootstrap(models?: readonly string[]) {
+    return this.stream("/bootstrap", {}, models ? { models: models.join(",") } : undefined);
+  }
+
+  pull(body: object) {
+    return this.stream("/pull", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ protocol: PROTOCOL_VERSION, ...body }) });
+  }
+
+  async partial(model: string, field: string | null, key: unknown): Promise<SyncAction[]> {
+    const { url, headers } = await this.request("/partial", { model, ...(field ? { field } : {}), key: String(key ?? "") });
+    const res = await this.doFetch(url, { headers });
+    if (!res.ok) throw new Error(`partial load failed: ${res.status}`);
+    return (await res.json()) as SyncAction[];
+  }
+}
+
+/* ------------------------------------------------------------------------------------------------
+ * Driver: one run of loading and syncing (replaced by `$clear()`)
+ * ---------------------------------------------------------------------------------------------- */
+
+interface Driver {
+  start(): void;
+  readonly started: boolean;
+  ready(level: "critical" | "all"): Promise<void>;
+  readonly status: SyncStatus;
+  readonly role: "leader" | "follower";
+  sync(): Promise<void>;
+  reconnectNow(): void;
+  goOffline(): void;
+  close(): Promise<void>;
+  /** Called by the view when new local transactions exist. */
+  onLocalTxs(): void;
+}
+
+interface DriverHost {
+  readonly view: ClientView;
+  readonly http: HttpTransport;
+  readonly storage: ClientStorage | null;
+  readonly options: DatabaseClientOptions<AnySchema, {}>;
+  setStatus(status: SyncStatus): void;
+  report(error: unknown): void;
+}
+
+function createDriver(host: DriverHost): Driver {
+  const { view, http, storage, options } = host;
+  const realtime = !!options.live;
+  const multiTab = storage && options.multiTab !== false ? { ...(typeof options.multiTab === "object" ? options.multiTab : {}) } : null;
+  const tabName = multiTab ? (multiTab.name ?? `baredb-tabs:${(storage as { name?: string }).name ?? "default"}`) : "";
+  const critical = new Deferred();
+  const all = new Deferred();
+  const closedSignal = new Deferred();
+  const cleanups: (() => void)[] = [];
+  const followerSyncs = new Map<string, () => void>();
+
+  let started = false;
+  let status: SyncStatus = "idle";
+  let role: "leader" | "follower" = multiTab ? "follower" : "leader";
+  let closed = false;
+  let offline = false;
+  let socket: WebSocket | null = null;
+  let attempt = 0;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let channel: BroadcastChannel | null = null;
+  let syncing: Promise<void> | null = null;
+  let syncAgain = false;
+  let pushScheduled = false;
+  /** The viewer the stored data belongs to (undefined: nothing stored or never verified). */
+  let storedViewer: SessionViewer | undefined;
+  /** Transactions sent on the current WebSocket connection. */
+  const sentOnSocket = new Set<string>();
+  /** Own unconfirmed transactions already written to the storage outbox. */
+  const journaled = new Set<string>();
+  const report = host.report;
+
+  function setStatus(next: SyncStatus) {
+    status = next;
+    host.setStatus(next);
+    if (role === "leader") channel?.postMessage({ t: "status", status: next } satisfies TabMessage);
+  }
+
+  /**
+   * Applies the viewer the server verified. When stored data belongs to someone else, it is deleted (in
+   * memory and on disk) and `ViewerChanged` asks the caller to start over with a bootstrap.
+   */
+  async function verifiedViewer(viewer: SessionViewer, midStream: boolean) {
+    const previous = storedViewer ?? view.viewer;
+    if (previous !== undefined && !sameViewer(previous, viewer)) {
+      view.clear();
+      journaled.clear();
+      await storage?.clear();
+      channel?.postMessage({ t: "reset" } satisfies TabMessage);
+      storedViewer = undefined;
+      if (midStream) {
+        view.setViewer(viewer);
+        throw new ViewerChanged();
+      }
+    }
+    view.setViewer(viewer);
+    if (storage && !sameViewer(storedViewer, viewer)) {
+      storedViewer = viewer;
+      await storage.setViewer(viewer);
+    }
+  }
+
+  /** Everything not yet confirmed: this tab's outbox plus (multi-tab) other tabs' journaled transactions. */
+  async function pendingTxs(): Promise<WireTx[]> {
+    const own = view.unconfirmed();
+    if (!storage || !multiTab) return own;
+    const ids = new Set(own.map((tx) => tx.clientTxId));
+    return [...own, ...(await storage.outbox()).filter((tx) => !ids.has(tx.clientTxId))];
+  }
+
+  /** Keeps the durable outbox in step with this tab's unconfirmed transactions. */
+  async function journal() {
+    if (!storage) return;
+    const current = view.unconfirmed();
+    const ids = new Set(current.map((tx) => tx.clientTxId));
+    const added = current.filter((tx) => !journaled.has(tx.clientTxId));
+    const removed = [...journaled].filter((id) => !ids.has(id));
+    for (const tx of added) journaled.add(tx.clientTxId);
+    for (const id of removed) journaled.delete(id);
+    await storage.outboxPut(added);
+    await storage.outboxDelete(removed);
+  }
+
+  /** New local transactions: journal them, then send (leader) or tell the leader (follower). */
+  function onLocalTxs() {
+    view.markAllSent();
+    if (!started) return;
+    void journal()
+      .then(() => {
+        if (role === "follower") channel?.postMessage({ t: "outbox" } satisfies TabMessage);
+        else void deliver();
+      })
+      .catch(report);
+  }
+
+  /** Leader: sends what the server hasn't seen on this connection (realtime) or pushes via pull. */
+  async function deliver() {
+    if (closed || role !== "leader") return;
+    if (!realtime) return schedulePush();
+    if (socket?.readyState !== 1) return;
+    const txs = (await pendingTxs()).filter((tx) => !sentOnSocket.has(tx.clientTxId));
+    if (!txs.length) return;
+    for (const tx of txs) sentOnSocket.add(tx.clientTxId);
+    socket.send(JSON.stringify({ t: "txs", txs }));
+  }
+
+  function onServerPacket(packet: SyncPacket) {
+    view.receive(packet);
+    channel?.postMessage({ t: "packet", packet } satisfies TabMessage);
+    const settled = [...(packet.confirmed ?? []), ...(packet.rejected ?? []).map((r) => r.clientTxId)];
+    if (settled.length && storage) void storage.outboxDelete(settled).catch(report);
+    void journal().catch(report);
+  }
+
+  async function bootstrap(models?: readonly string[]) {
+    setStatus("bootstrapping");
+    const criticalModels = new Set(Object.values(options.schema.meta).filter((m) => m.load === "eager:critical").map((m) => m.name));
+    let syncId: string | null = null;
+    for await (const message of await http.bootstrap(models)) {
+      if (message.t === "meta") {
+        await verifiedViewer(message.viewer, false);
+        if (models) continue;
+        syncId = message.syncId;
+        view.receive({ syncId: null, actions: [{ type: "groups", add: message.groups, remove: [] }] });
+      } else if (message.t === "rows") view.ingest(message.model, message.rows);
+      else if (message.t === "done") {
+        criticalModels.delete(message.model);
+        if (criticalModels.size === 0) critical.resolve();
+      } else if (message.t === "end") {
+        critical.resolve();
+        if (!models) view.receive({ syncId, actions: [] });
+      }
+    }
+  }
+
+  function schedulePush() {
+    if (options.pushOnWrite === false || pushScheduled) return;
+    pushScheduled = true;
+    queueMicrotask(() => {
+      pushScheduled = false;
+      void sync().catch(report);
+    });
+  }
+
+  async function pullOnce() {
+    if (view.replica.syncId === null) return bootstrap();
+    const txs = await pendingTxs();
+    const own = view.clientId;
+    try {
+      for await (const message of await http.pull({
+        clientId: own,
+        since: view.replica.syncId,
+        knownGroups: [...view.replica.groups],
+        clientIds: [...new Set(txs.map((tx) => tx.clientId).filter((id) => id !== own))],
+        pending: txs.map((tx) => tx.clientTxId),
+        txs,
+      })) {
+        if (message.t === "meta") await verifiedViewer(message.viewer, true);
+        else if (message.t === "actions") onServerPacket({ syncId: null, actions: message.actions });
+        else if (message.t === "end") onServerPacket({ syncId: message.syncId ?? null, actions: [], confirmed: message.confirmed ?? [], rejected: message.rejected ?? [] });
+        else if (message.t === "reset") {
+          // The server's log is behind our position (e.g. a database restore): start over.
+          await bootstrap();
+        }
+      }
+    } catch (error) {
+      if (!(error instanceof ViewerChanged)) throw error;
+      await bootstrap();
+    }
+  }
+
+  async function sync(): Promise<void> {
+    start();
+    if (closed) return;
+    if (role === "follower" && channel) {
+      const id = Math.random().toString(36).slice(2);
+      const done = new Promise<void>((resolve) => followerSyncs.set(id, resolve));
+      channel.postMessage({ t: "sync", id } satisfies TabMessage);
+      return done;
+    }
+    if (syncing) {
+      syncAgain = true;
+      return syncing;
+    }
+    syncing = (async () => {
+      try {
+        await pullOnce();
+        if (!realtime || status !== "online") setStatus("online");
+        all.resolve();
+      } catch (error) {
+        if (!(error instanceof SchemaOutdatedError) && !realtime) setStatus("offline");
+        throw error;
+      }
+    })().finally(() => {
+      syncing = null;
+      if (syncAgain) {
+        syncAgain = false;
+        void sync().catch(report);
+      }
+    });
+    return syncing;
+  }
+
+  function installTriggers() {
+    const target = options.focusTarget ?? (typeof window !== "undefined" ? (window as unknown as EventTarget) : undefined);
+    if ((options.syncOnFocus ?? !realtime) && target) {
+      const onFocus = () => void sync().catch(report);
+      const onVisible = () => {
+        if (typeof document === "undefined" || document.visibilityState === "visible") onFocus();
+      };
+      for (const event of ["focus", "online"]) target.addEventListener(event, onFocus);
+      target.addEventListener("visibilitychange", onVisible);
+      cleanups.push(() => {
+        for (const event of ["focus", "online"]) target.removeEventListener(event, onFocus);
+        target.removeEventListener("visibilitychange", onVisible);
+      });
+    }
+    if (options.syncIntervalMs) {
+      const timer = setInterval(() => void sync().catch(report), options.syncIntervalMs);
+      cleanups.push(() => clearInterval(timer));
+    }
+  }
+
+  async function open() {
+    if (closed || offline || role !== "leader") return;
+    setStatus("connecting");
+    const WS = options.WebSocket ?? globalThis.WebSocket;
+    const ws = new WS(await http.liveUrl());
+    socket = ws;
+    ws.onopen = () => {
+      attempt = 0;
+      sentOnSocket.clear();
+      void pendingTxs().then((txs) => {
+        if (socket !== ws) return;
+        const own = view.clientId;
+        ws.send(JSON.stringify({ t: "hello", protocol: PROTOCOL_VERSION, clientId: own, since: view.replica.syncId, knownGroups: [...view.replica.groups], clientIds: [...new Set(txs.map((tx) => tx.clientId).filter((id) => id !== own))] }));
+        if (txs.length) {
+          for (const tx of txs) sentOnSocket.add(tx.clientTxId);
+          ws.send(JSON.stringify({ t: "txs", txs }));
+        }
+        setStatus("online");
+        all.resolve();
+      }, report);
+    };
+    ws.onmessage = (event) => {
+      const message = JSON.parse(String(event.data)) as ServerMessage;
+      if (message.t === "packet") onServerPacket(message.packet);
+      else if (message.t === "hello") {
+        void verifiedViewer(message.viewer, true).catch((error) => {
+          // Another viewer than the stored data's: start over (the socket resumes from scratch).
+          if (error instanceof ViewerChanged) ws.close();
+          else report(error);
+        });
+      } else if (message.code === "ProtocolMismatch") report(new SchemaOutdatedError("protocol", String(PROTOCOL_VERSION)));
+      else report(new Error(`${message.code}: ${message.message}`));
+    };
+    ws.onclose = () => {
+      if (socket === ws) socket = null;
+      if (closed || status === "outdated") return;
+      setStatus("offline");
+      if (offline) return;
+      const min = options.reconnect?.minDelayMs ?? 250;
+      const max = options.reconnect?.maxDelayMs ?? 10_000;
+      const delay = Math.min(max, min * 2 ** attempt++) * (0.5 + Math.random() / 2);
+      reconnectTimer = setTimeout(() => void open().catch(report), delay);
+    };
+    ws.onerror = () => {};
+  }
+
+  let loadedFromStorage = false;
+
+  /** Loads local data (offline-first), or bootstraps from the network when there is none. */
+  async function loadData() {
+    setStatus("loading");
+    const state = (await storage?.load()) ?? null;
+    if (state) {
+      loadedFromStorage = true;
+      storedViewer = state.viewer;
+      if (state.viewer !== undefined) view.setViewer(state.viewer);
+      view.restore({ rows: state.rows, groups: state.groups, syncId: state.syncId, outbox: state.outbox });
+      for (const tx of state.outbox) journaled.add(tx.clientTxId);
+      critical.resolve();
+      if (state.staleModels.length) await bootstrap(state.staleModels).catch(report);
+      all.resolve();
+    } else {
+      await bootstrap();
+    }
+  }
+
+  async function startNetwork() {
+    installTriggers();
+    if (realtime) {
+      // A first visit needs the viewer's rows before the socket can resume from a sync id.
+      if (view.replica.syncId === null) await bootstrap();
+      await open();
+    } else if (options.syncOnLoad !== false) await sync().catch(report);
+    else all.resolve();
+  }
+
+  async function becomeLeader() {
+    role = "leader";
+    if (storage) {
+      if (!loadedFromStorage || multiTab) await storage.writeAll(view.snapshot(), { syncId: view.replica.syncId, groups: [...view.replica.groups] });
+      if (view.viewer !== undefined && !sameViewer(storedViewer, view.viewer)) {
+        storedViewer = view.viewer;
+        await storage.setViewer(view.viewer);
+      }
+      cleanups.push(view.onPersist((delta) => void storage.write(delta).catch(report)));
+    }
+    await startNetwork();
+  }
+
+  cleanups.push(view.onOutboxChange(() => void journal().catch(report)));
+
+  async function startMultiTab() {
+    const BC = multiTab!.BroadcastChannel ?? globalThis.BroadcastChannel;
+    const locks = multiTab!.locks ?? (globalThis.navigator as { locks?: TabLocks } | undefined)?.locks;
+    if (!locks || !BC) {
+      // No Web Locks or BroadcastChannel (old browsers, tests): run as a single tab.
+      role = "leader";
+      return startSingle();
+    }
+    channel = new BC(tabName);
+    const buffered: SyncPacket[] = [];
+    let loaded = false;
+    channel.onmessage = (event: MessageEvent<TabMessage>) => {
+      const message = event.data;
+      if (message.t === "packet" && role === "follower") {
+        if (loaded) view.receive(message.packet);
+        else buffered.push(message.packet);
+      } else if (message.t === "reset" && role === "follower") {
+        view.clear();
+        journaled.clear();
+        void sync().catch(report);
+      } else if (message.t === "outbox" && role === "leader") void deliver().catch(report);
+      else if (message.t === "sync" && role === "leader") {
+        void sync()
+          .catch(report)
+          .finally(() => channel?.postMessage({ t: "synced", id: message.id } satisfies TabMessage));
+      } else if (message.t === "synced" && role === "follower") {
+        followerSyncs.get(message.id)?.();
+        followerSyncs.delete(message.id);
+      } else if (message.t === "status" && role === "follower") {
+        status = message.status;
+        host.setStatus(message.status);
+        if (message.status === "online") all.resolve();
+      }
+    };
+    await loadData();
+    loaded = true;
+    for (const packet of buffered.splice(0)) view.receive(packet);
+    void locks.request(tabName, async () => {
+      if (closed) return;
+      await becomeLeader();
+      await closedSignal.promise;
+    });
+  }
+
+  async function startSingle() {
+    await loadData();
+    await becomeLeader();
+  }
+
+  function start() {
+    if (started) return;
+    started = true;
+    (multiTab ? startMultiTab() : startSingle()).catch((error: Error) => {
+      report(error);
+      critical.reject(error);
+      all.reject(error);
+    });
+    // Transactions made before the start are sent once the client is running.
+    if (view.unconfirmed().length) onLocalTxs();
+  }
+
+  return {
+    start,
+    get started() {
+      return started;
+    },
+    ready(level) {
+      start();
+      return level === "critical" ? critical.promise : all.promise;
+    },
+    get status() {
+      return status;
+    },
+    get role() {
+      return role;
+    },
+    sync,
+    onLocalTxs,
+    reconnectNow() {
+      start();
+      offline = false;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (socket) socket.close();
+      else if (realtime) void open().catch(report);
+    },
+    goOffline() {
+      offline = true;
+      socket?.close();
+    },
+    async close() {
+      closed = true;
+      for (const cleanup of cleanups.splice(0)) cleanup();
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      socket?.close();
+      setStatus("closed");
+      channel?.close();
+      channel = null;
+      closedSignal.resolve();
+      for (const resolve of followerSyncs.values()) resolve();
+      followerSyncs.clear();
+      if (started) await journal().catch(() => {});
+      await storage?.close().catch(() => {});
+    },
+  };
+}
+
+/* ------------------------------------------------------------------------------------------------
+ * createDatabaseClient
+ * ---------------------------------------------------------------------------------------------- */
+
+/** Starts the client on first use in a browser; on the server (SSR) it stays inert. */
+const autoStart = typeof window !== "undefined" && typeof document !== "undefined";
+
+/**
+ * The local database: your models as live, typed collections (`db.todo`), optimistic writes, undo, and
+ * sync with the server. Creating it does no IO: it starts on first use in the browser, or on `$ready()`.
+ *
+ * ```ts
+ * export const db = createDatabaseClient({ schema, storage: indexedDb() });
+ * const todos = db.todo.where({ projectId }).all;
+ * ```
+ */
+export function createDatabaseClient<S extends AnySchema, const M extends ModelsOption<S> = {}>(options: DatabaseClientOptions<S, M>): BareDb<S, M> {
+  const networked = options.sync !== false && !options.transport;
+  if (networked && options.multiTab && !options.storage) throw new Error("multiTab needs storage: tabs share the outbox through it");
+  const http = networked ? new HttpTransport(options, options.schema.hash) : null;
+  let driver: Driver | null = null;
+  let status: SyncStatus = "idle";
+  let statusAtom: ReactiveAtom | null = null;
+  let storage: ClientStorage | null = null;
+
+  const view = new ClientView(options.schema, {
+    ...options,
+    transport: options.transport ?? (networked ? { send: () => driver?.onLocalTxs() } : undefined),
+    loader:
+      options.loader ??
+      (http
+        ? async (model, field, key) => {
+            const actions = await http.partial(model, field, key);
+            view.receive({ syncId: null, actions });
+          }
+        : undefined),
+  } as ClientOptions<AnySchema, ModelsOption<AnySchema>>);
+
+  const host: DriverHost | null = http
+    ? {
+        view,
+        http,
+        get storage() {
+          storage ??= options.storage ? options.storage(options.schema) : null;
+          return storage;
+        },
+        options: options as unknown as DatabaseClientOptions<AnySchema, {}>,
+        setStatus(next) {
+          status = next;
+          statusAtom?.changed();
+        },
+        report(error) {
+          if (error instanceof SchemaOutdatedError) host!.setStatus("outdated");
+          options.onError?.(error instanceof Error ? error : new Error(String(error)));
+        },
+      }
+    : null;
+
+  const current = (): Driver | null => {
+    if (!host) return null;
+    driver ??= createDriver(host);
+    return driver;
+  };
+  const use = () => {
+    if (autoStart) current()?.start();
+  };
+
+  const api: Record<string, unknown> = {
+    $schema: options.schema,
+    $reactivity: view.reactivity,
+    $view: view,
+    $tx: (fn: () => void) => view.tx(fn).handle,
+    $undo: () => view.undo(),
+    $redo: () => view.redo(),
+    $undoGroup: <T>(fn: () => T) => view.undoGroup(fn),
+    $call: (name: string, args: unknown) => view.call(name, args),
+    $receive: (packet: SyncPacket) => view.receive(packet),
+    $ingest: (model: string, rows: readonly WireRow[]) => view.ingest(model, rows),
+    $markCovered: (model: string, field: string | null, key: unknown) => view.markCovered(model, field, key),
+    $flush: () => view.flush(),
+    $ready: (level: "critical" | "all" = "all") => current()?.ready(level) ?? Promise.resolve(),
+    $sync: () => current()?.sync() ?? Promise.resolve(),
+    $reconnectNow: () => current()?.reconnectNow(),
+    $goOffline: () => current()?.goOffline(),
+    $close: async () => {
+      await driver?.close();
+      if (!driver) await storage?.close();
+    },
+    $clear: async () => {
+      const previous = driver;
+      driver = null;
+      await previous?.close();
+      view.clear();
+      const store = storage ?? (options.storage ? options.storage(options.schema) : null);
+      storage = null;
+      await store?.clear();
+      await store?.close();
+      host?.setStatus("idle");
+    },
+  };
+  const getters: Record<string, () => unknown> = {
+    $clientId: () => view.clientId,
+    $groups: () => view.replica.groups,
+    $canUndo: () => view.canUndo,
+    $canRedo: () => view.canRedo,
+    $pendingCount: () => view.replica.pendingCount,
+    $lastSyncId: () => view.replica.syncId,
+    $viewerId: () => view.viewer?.id ?? null,
+    $viewer: () => {
+      const viewer = view.viewer;
+      return viewer ? (view.getEntity(viewer.model, viewer.id) ?? null) : null;
+    },
+    $status: () => {
+      (statusAtom ??= view.reactivity.atom("sync.status")).report();
+      return status;
+    },
+    $role: () => current()?.role ?? "leader",
+  };
+  for (const [key, get] of Object.entries(getters)) Object.defineProperty(api, key, { get, enumerable: true });
+
+  for (const name of Object.keys(options.schema.meta)) {
+    const accessor = {
+      get: (id: string) => (use(), view.getEntity(name, id)),
+      create: (data: Record<string, unknown>) => view.create(name, data),
+    } as Record<string, unknown>;
+    // Collection members resolve to the (interned) live query of the whole model.
+    for (const key of ["all", "first", "last", "count", "isEmpty", "status"]) {
+      Object.defineProperty(accessor, key, { get: () => (use(), (view.allQuery(name) as unknown as Record<string, unknown>)[key]) });
+    }
+    for (const key of ["findById", "where", "orderBy", "limit", "includeArchived", "load"]) {
+      accessor[key] = (...args: unknown[]) => (use(), (view.allQuery(name) as unknown as Record<string, (...a: unknown[]) => unknown>)[key]!(...args));
+    }
+    accessor[Symbol.iterator as unknown as string] = () => (use(), view.allQuery(name)[Symbol.iterator]());
+    Object.defineProperty(accessor, "archived", { get: () => (use(), view.allQuery(name, "only")) });
+    api[name] = accessor;
+  }
+  return api as unknown as BareDb<S, M>;
+}
+
+/** In-process `TabLocks` for tests and environments without Web Locks. */
+export function createMemoryLocks(): TabLocks {
+  const queues = new Map<string, Promise<unknown>>();
+  return {
+    request(name, callback) {
+      const previous = queues.get(name) ?? Promise.resolve();
+      const next = previous.then(() => callback()).catch(() => {});
+      queues.set(name, next);
+      return next;
+    },
+  };
+}

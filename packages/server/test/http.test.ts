@@ -1,7 +1,7 @@
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, expect, it } from "vitest";
-import { createSyncClient, SchemaOutdatedError } from "@baredb/client";
+import { createDatabaseClient, SchemaOutdatedError } from "@baredb/client";
 import { issuesSchema } from "@baredb/fixtures";
 import { generateId, model, schema, t } from "@baredb/schema";
 import { createSyncServer, MemorySnapshotStore, requestToken, type SyncEngine } from "@baredb/server";
@@ -44,10 +44,10 @@ describePg("HTTP + WebSocket transport", () => {
     await seed(env.engine, tenant);
     // Test auth: token = viewer id ("anon" for anonymous). Real deployments verify a signed token here.
     const sync = createSyncServer(env.engine, {
-      authenticate: (request) => {
+      anonymous: true,
+      viewer: (request) => {
         const token = requestToken(request);
-        if (!token) return null;
-        return { tenantId: tenant, viewerId: token === "anon" ? null : token };
+        return { viewer: !token || token === "anon" ? null : token, tenant };
       },
     });
     const server: Server = createServer();
@@ -57,8 +57,8 @@ describePg("HTTP + WebSocket transport", () => {
     cleanups.push(() => sync.close());
     const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/sync`;
     const client = (viewerId: string | null, schemaOverride = issuesSchema) => {
-      const c = createSyncClient({ schema: schemaOverride, url, auth: () => viewerId ?? "anon", viewerId, readOnly: viewerId === null, reconnect: { minDelayMs: 20, maxDelayMs: 100 } });
-      cleanups.push(() => c.close());
+      const c = createDatabaseClient({ schema: schemaOverride, url, live: true, token: () => viewerId ?? "anon", reconnect: { minDelayMs: 20, maxDelayMs: 100 } });
+      cleanups.push(() => c.$close());
       return c;
     };
     return { engine: env.engine, url, client };
@@ -68,17 +68,19 @@ describePg("HTTP + WebSocket transport", () => {
     const { client, engine } = await boot();
     const alice = client(ids.alice);
     const bob = client(ids.bob);
-    await alice.ready("critical");
-    await Promise.all([alice.ready(), bob.ready()]);
-    expect(alice.db.issue.count).toBe(2);
-    expect(bob.db.issue.all.map((i) => i.title)).toEqual(["Visible"]);
-    expect(bob.status).toBe("online");
+    await alice.$ready("critical");
+    await Promise.all([alice.$ready(), bob.$ready()]);
+    expect(alice.issue.count).toBe(2);
+    expect(alice.$viewerId).toBe(ids.alice);
+    expect((alice.$viewer as { name?: string } | null)?.name).toBe("Alice");
+    expect(bob.issue.all.map((i) => i.title)).toEqual(["Visible"]);
+    expect(bob.$status).toBe("online");
 
-    await alice.db.issue.get(ids.i1)!.update({ title: "Live" }).confirmed;
-    await until(() => bob.db.issue.get(ids.i1)?.title === "Live");
+    await alice.issue.get(ids.i1)!.update({ title: "Live" }).confirmed;
+    await until(() => bob.issue.get(ids.i1)?.title === "Live");
 
-    await alice.db.teamMember.get(ids.mBob)!.update({ role: "admin" }).confirmed;
-    await until(() => bob.db.issue.count === 2);
+    await alice.teamMember.get(ids.mBob)!.update({ role: "admin" }).confirmed;
+    await until(() => bob.issue.count === 2);
     await engine.idle();
   });
 
@@ -86,11 +88,11 @@ describePg("HTTP + WebSocket transport", () => {
     const { client } = await boot();
     const alice = client(ids.alice);
     const bob = client(ids.bob);
-    await Promise.all([alice.ready(), bob.ready()]);
-    await expect(bob.db.issue.get(ids.i1)!.update({ hidden: true }).confirmed).rejects.toMatchObject({ rejection: { code: "Forbidden" } });
-    alice.db.comment.create({ issueId: ids.i1, body: "hello" });
-    await until(() => alice.db.pendingCount === 0);
-    const issue = bob.db.issue.get(ids.i1)!;
+    await Promise.all([alice.$ready(), bob.$ready()]);
+    await expect(bob.issue.get(ids.i1)!.update({ hidden: true }).confirmed).rejects.toMatchObject({ rejection: { code: "Forbidden" } });
+    alice.comment.create({ issueId: ids.i1, body: "hello" });
+    await until(() => alice.$pendingCount === 0);
+    const issue = bob.issue.get(ids.i1)!;
     await issue.comments.load();
     expect(issue.comments.all.map((c) => c.body)).toEqual(["hello"]);
   });
@@ -99,24 +101,24 @@ describePg("HTTP + WebSocket transport", () => {
     const { client, engine } = await boot();
     const alice = client(ids.alice);
     const bob = client(ids.bob);
-    await Promise.all([alice.ready(), bob.ready()]);
-    bob.goOffline();
-    await until(() => bob.status === "offline");
-    await alice.db.issue.get(ids.i1)!.update({ title: "While Bob was offline" }).confirmed;
-    const created = bob.db.issue.create({ teamId: ids.team, title: "Created offline" });
-    expect(bob.db.pendingCount).toBe(1);
-    bob.reconnectNow();
-    await until(() => bob.db.pendingCount === 0 && bob.db.issue.get(ids.i1)?.title === "While Bob was offline");
-    await until(() => alice.db.issue.get(created.id) !== undefined);
+    await Promise.all([alice.$ready(), bob.$ready()]);
+    bob.$goOffline();
+    await until(() => bob.$status === "offline");
+    await alice.issue.get(ids.i1)!.update({ title: "While Bob was offline" }).confirmed;
+    const created = bob.issue.create({ teamId: ids.team, title: "Created offline" });
+    expect(bob.$pendingCount).toBe(1);
+    bob.$reconnectNow();
+    await until(() => bob.$pendingCount === 0 && bob.issue.get(ids.i1)?.title === "While Bob was offline");
+    await until(() => alice.issue.get(created.id) !== undefined);
 
     // Resend after a drop between send and confirmation must not apply twice.
-    const twice = bob.db.issue.create({ teamId: ids.team, title: "Sent twice" });
-    bob.reconnectNow();
-    await until(() => bob.db.pendingCount === 0);
+    const twice = bob.issue.create({ teamId: ids.team, title: "Sent twice" });
+    bob.$reconnectNow();
+    await until(() => bob.$pendingCount === 0);
     await engine.idle();
     const rows = await engine.pool.query(`SELECT count(*)::int AS n FROM m_issue WHERE title = 'Sent twice'`);
     expect(rows.rows[0].n).toBe(1);
-    expect(alice.db.issue.get(twice.id)?.title).toBe("Sent twice");
+    expect(alice.issue.get(twice.id)?.title).toBe("Sent twice");
 
     // Engine-level: the same (clientId, clientTxId) applied twice is a confirmed no-op.
     const tx = { clientId: "dup-client", clientTxId: generateId(), ops: [{ op: "update" as const, model: "issue", id: ids.i1, data: { title: "once" } }] };
@@ -126,40 +128,43 @@ describePg("HTTP + WebSocket transport", () => {
     expect(second).toEqual({ ok: true, duplicate: true });
   });
 
-  it("refuses unauthenticated requests, outdated schemas and anonymous writes", async () => {
+  it("serves anonymous sessions read-only and refuses outdated schemas", async () => {
     const { url, client } = await boot();
-    expect((await fetch(`${url}/bootstrap`)).status).toBe(401);
+    const anonymous = await fetch(`${url}/bootstrap`);
+    expect(anonymous.status).toBe(200);
+    expect(JSON.parse((await anonymous.text()).split("\n")[0]!)).toMatchObject({ t: "meta", viewer: null });
     const otherSchema = schema({ user: model("user", { id: t.id(), name: t.string(), extra: t.string() }) });
     const outdated = client(ids.alice, otherSchema as never);
-    await expect(outdated.ready()).rejects.toBeInstanceOf(SchemaOutdatedError);
-    expect(outdated.status).toBe("outdated");
+    await expect(outdated.$ready()).rejects.toBeInstanceOf(SchemaOutdatedError);
+    expect(outdated.$status).toBe("outdated");
     const anon = client(null);
-    await anon.ready();
-    expect(anon.db.issue.count).toBe(0);
-    expect(() => anon.db.issue.create({ teamId: ids.team, title: "x" })).toThrow(/read-only/);
+    await anon.$ready();
+    expect(anon.$viewerId).toBeNull();
+    expect(anon.issue.count).toBe(0);
+    expect(() => anon.issue.create({ teamId: ids.team, title: "x" })).toThrow(/read-only/);
   });
 
   it("serves bootstraps from the snapshot cache until a group's contents change", async () => {
     const store = new MemorySnapshotStore();
     const { client, engine } = await boot({ snapshotStore: store });
     const first = client(ids.bob);
-    await first.ready();
+    await first.$ready();
     const missesAfterFirst = engine.stats.snapshotMisses;
     expect(missesAfterFirst).toBeGreaterThan(0);
     const second = client(ids.bob);
-    await second.ready();
+    await second.$ready();
     expect(engine.stats.snapshotMisses).toBe(missesAfterFirst);
     expect(engine.stats.snapshotHits).toBeGreaterThan(0);
-    expect(second.db.issue.all.map((i) => i.title)).toEqual(["Visible"]);
+    expect(second.issue.all.map((i) => i.title)).toEqual(["Visible"]);
 
     const alice = client(ids.alice);
-    await alice.ready();
-    await alice.db.issue.get(ids.i1)!.update({ title: "Changed" }).confirmed;
+    await alice.$ready();
+    await alice.issue.get(ids.i1)!.update({ title: "Changed" }).confirmed;
     await engine.idle();
     const third = client(ids.bob);
-    await third.ready();
+    await third.$ready();
     expect(engine.stats.snapshotMisses).toBeGreaterThan(missesAfterFirst);
-    expect(third.db.issue.get(ids.i1)?.title).toBe("Changed");
-    expect(third.db.issue.get(ids.i2)).toBeUndefined();
+    expect(third.issue.get(ids.i1)?.title).toBe("Changed");
+    expect(third.issue.get(ids.i2)).toBeUndefined();
   });
 });

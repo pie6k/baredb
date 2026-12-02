@@ -1,0 +1,48 @@
+import { describe, expect, it, vi } from "vitest";
+import * as mobx from "mobx";
+import { computed, createDatabaseClient, effect } from "@baredb/client";
+import { issuesSchema } from "@baredb/fixtures";
+import { computed as mobxComputed, effect as mobxEffect, mobxReactivity } from "@baredb/mobx";
+import { generateId } from "@baredb/schema";
+
+function seeded(reactivity?: ReturnType<typeof mobxReactivity>) {
+  const db = createDatabaseClient({ schema: issuesSchema, sync: false, ...(reactivity ? { reactivity } : {}) });
+  const teamId = generateId();
+  db.$ingest("team", [[teamId, "Team"]]);
+  return { db, teamId };
+}
+
+describe("standalone computed() and effect()", () => {
+  it("track a client on the built-in signals", () => {
+    const { db, teamId } = seeded();
+    const name = computed(() => db.team.get(teamId)?.name);
+    const seen: (string | undefined)[] = [];
+    const stop = effect(() => void seen.push(name.get()));
+    db.team.get(teamId)!.update({ name: "Renamed" });
+    stop();
+    db.team.get(teamId)!.update({ name: "After stop" });
+    expect(seen).toEqual(["Team", "Renamed"]);
+  });
+
+  it("track a MobX-backed client when imported from @baredb/mobx", () => {
+    const { db, teamId } = seeded(mobxReactivity(mobx));
+    const name = mobxComputed(() => db.team.get(teamId)?.name);
+    const seen: (string | undefined)[] = [];
+    const stop = mobxEffect(() => void seen.push(name.get()));
+    db.team.get(teamId)!.update({ name: "Renamed" });
+    stop();
+    expect(seen).toEqual(["Team", "Renamed"]);
+  });
+
+  it("warn once when a signals effect reads a MobX-backed client", () => {
+    const { db, teamId } = seeded(mobxReactivity(mobx));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const stop = effect(() => void db.team.get(teamId)?.name);
+      stop();
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/Import computed and effect from @baredb\/mobx/));
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});

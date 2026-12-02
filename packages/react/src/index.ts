@@ -1,12 +1,55 @@
 import * as React from "react";
-import { createContext, createElement, memo, useCallback, useContext, useEffect, useReducer, useRef, useSyncExternalStore, type FunctionComponent, type NamedExoticComponent, type ReactNode } from "react";
+import { createContext, createElement, Fragment, memo, useCallback, useContext, useEffect, useReducer, useRef, useState, useSyncExternalStore, type FunctionComponent, type NamedExoticComponent, type ReactNode } from "react";
 import { onUntrackedRead, signals, type ReactiveComputed, type Reactivity } from "@baredb/client";
 
+/** The parts of a database client the React bindings use. */
+interface DatabaseLike {
+  readonly $reactivity: Reactivity;
+  $ready(level?: "critical" | "all"): Promise<void>;
+}
+
+const DatabaseContext = createContext<DatabaseLike | null>(null);
 const ReactivityContext = createContext<Reactivity>(signals);
 
-/** Provides the client's reactivity to `useLive` and `live()`. Not needed with the default signals. */
-export function ClientProvider({ client, children }: { client: { reactivity: Reactivity }; children?: ReactNode }) {
-  return createElement(ReactivityContext.Provider, { value: client.reactivity }, children);
+export interface DatabaseProviderProps<D extends DatabaseLike> {
+  readonly db: D;
+  /** Render `fallback` until critical models (or everything) are usable. Without it, children render at once. */
+  readonly ready?: "critical" | "all";
+  readonly fallback?: ReactNode;
+  readonly children?: ReactNode;
+}
+
+/**
+ * Makes `db` available to `useDatabase()`, `useLive()` and `live()` (with its reactivity, signals or MobX),
+ * starts it, and optionally waits until it is ready.
+ *
+ * ```tsx
+ * <DatabaseProvider db={db} ready="critical" fallback={<Spinner />}>{children}</DatabaseProvider>
+ * ```
+ */
+export function DatabaseProvider<D extends DatabaseLike>({ db, ready, fallback = null, children }: DatabaseProviderProps<D>) {
+  const [state, setState] = useState<{ db: D; done: boolean; error: unknown }>({ db, done: false, error: null });
+  const current = state.db === db ? state : { db, done: false, error: null };
+  useEffect(() => {
+    let active = true;
+    db.$ready(ready ?? "critical").then(
+      () => active && setState({ db, done: true, error: null }),
+      (error: unknown) => active && setState({ db, done: false, error }),
+    );
+    return () => {
+      active = false;
+    };
+  }, [db, ready]);
+  if (ready && current.error) throw current.error;
+  const content = ready && !current.done ? fallback : children;
+  return createElement(DatabaseContext.Provider, { value: db }, createElement(ReactivityContext.Provider, { value: db.$reactivity }, createElement(Fragment, null, content)));
+}
+
+/** The database client from the nearest `DatabaseProvider`. */
+export function useDatabase<D extends DatabaseLike>(): D {
+  const db = useContext(DatabaseContext);
+  if (!db) throw new Error("useDatabase() needs a <DatabaseProvider db={db}> above this component");
+  return db as D;
 }
 
 function depsChanged(a: readonly unknown[] | undefined, b: readonly unknown[]) {

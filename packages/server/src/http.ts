@@ -4,16 +4,8 @@ import { WebSocketServer, type WebSocket } from "ws";
 import { PROTOCOL_VERSION, type ClientMessage, type ServerMessage } from "@baredb/core";
 import { Readable } from "node:stream";
 import type { Connection, SyncEngine } from "./engine";
-import { createFetchHandler, type AuthContext } from "./fetch";
-
-export type { AuthContext } from "./fetch";
-
-/** The client's token: `Authorization: Bearer …` (HTTP) or `?token=` (WebSocket, where browsers can't set headers). */
-export function requestToken(request: { readonly headers: IncomingMessage["headers"] | Headers; readonly url: URL | string }): string | null {
-  const header = request.headers instanceof Headers ? request.headers.get("authorization") : (request.headers.authorization ?? null);
-  if (header?.startsWith("Bearer ")) return header.slice(7);
-  return new URL(request.url).searchParams.get("token");
-}
+import { authContext, requestToken, verifyJwtToken, type AuthContext, type SyncTokenOptions, type ViewerFn } from "./auth";
+import { createFetchHandler } from "./fetch";
 
 export interface AuthRequest {
   readonly headers: IncomingMessage["headers"];
@@ -21,8 +13,15 @@ export interface AuthRequest {
 }
 
 export interface SyncServerOptions {
-  /** Verifies credentials (header or `token` query parameter; browsers can't set WebSocket headers). Return null to refuse. */
-  readonly authenticate: (request: AuthRequest) => Promise<AuthContext | null> | AuthContext | null;
+  /**
+   * Who is connecting: the id of a row of the viewer model, or null. Browsers can't set WebSocket headers,
+   * so tokens arrive as `?token=` there (`requestToken(request)` reads both); `verifyJwt` does it for you.
+   */
+  readonly viewer: ViewerFn<AuthRequest>;
+  /** Serve viewers that resolve to null as anonymous, read-only sessions (default: 401). */
+  readonly anonymous?: boolean;
+  /** Accept sync tokens minted by a handler with the same `tokens.secret` (and serve `GET {base}/token`). */
+  readonly tokens?: SyncTokenOptions;
   readonly basePath?: string;
   /** Sequence inline after pushes and before pulls (default true; safe alongside a background sequencer). */
   readonly inlineSequencing?: boolean;
@@ -43,12 +42,19 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
 
   async function auth(req: IncomingMessage): Promise<{ ctx: AuthContext; url: URL } | null> {
     const url = new URL(req.url ?? "/", "http://localhost");
-    const ctx = await options.authenticate({ headers: req.headers, url });
+    const request = { headers: req.headers, url };
+    const token = options.tokens ? requestToken(request) : null;
+    const claims = token && options.tokens ? await verifyJwtToken(token, { secret: options.tokens.secret }) : null;
+    const ctx = claims
+      ? authContext({ viewer: typeof claims.sub === "string" ? claims.sub : null, tenant: typeof claims.tid === "string" ? claims.tid : null }, options.anonymous === true)
+      : authContext(await options.viewer(request), options.anonymous === true);
     return ctx ? { ctx, url } : null;
   }
 
   const fetchHandler = createFetchHandler(engine, {
-    authenticate: (request) => options.authenticate({ headers: Object.fromEntries(request.headers) as IncomingMessage["headers"], url: new URL(request.url) }),
+    viewer: (request) => options.viewer({ headers: Object.fromEntries(request.headers) as IncomingMessage["headers"], url: new URL(request.url) }),
+    anonymous: options.anonymous,
+    tokens: options.tokens,
     inlineSequencing: options.inlineSequencing,
   });
 
@@ -85,7 +91,13 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
   function handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer) {
     const url = new URL(req.url ?? "/", "http://localhost");
     if (url.pathname !== `${base}/live`) return false;
-    void auth(req).then((authed) => {
+    void engine.servingProblem().then(async (problem) => {
+      if (problem) {
+        socket.write("HTTP/1.1 503 Service Unavailable\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      const authed = await auth(req);
       if (!authed) {
         socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
         socket.destroy();
@@ -120,6 +132,7 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
           ws.close();
           return;
         }
+        send({ t: "hello", viewer: engine.viewerOf(ctx.viewerId) });
         connection = await engine.connect({
           tenantId: ctx.tenantId,
           viewerId: ctx.viewerId,

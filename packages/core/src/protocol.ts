@@ -74,9 +74,12 @@ export interface PullRequest extends Hello {
   readonly pending?: readonly string[];
 }
 
+/** The viewer the server verified for this session: a row of the viewer model, or null (anonymous). */
+export type SessionViewer = { readonly model: string; readonly id: string } | null;
+
 /** NDJSON lines of `GET …/bootstrap` and `POST …/pull`. */
 export type StreamMessage =
-  | { readonly t: "meta"; readonly protocol: number; readonly syncId: string; readonly groups: readonly string[]; readonly schemaHash: string }
+  | { readonly t: "meta"; readonly protocol: number; readonly syncId: string; readonly groups: readonly string[]; readonly schemaHash: string; readonly viewer: SessionViewer }
   | { readonly t: "rows"; readonly model: string; readonly rows: readonly WireRow[] }
   | { readonly t: "done"; readonly model: string }
   | { readonly t: "actions"; readonly actions: readonly SyncAction[] }
@@ -86,4 +89,8 @@ export type StreamMessage =
 
 /** WebSocket messages. */
 export type ClientMessage = ({ readonly t: "hello" } & Hello) | { readonly t: "txs"; readonly txs: readonly WireTx[] };
-export type ServerMessage = { readonly t: "packet"; readonly packet: SyncPacket } | { readonly t: "error"; readonly code: string; readonly message: string };
+export type ServerMessage =
+  /** First message on a WebSocket: who the server verified this connection as. */
+  | { readonly t: "hello"; readonly viewer: SessionViewer }
+  | { readonly t: "packet"; readonly packet: SyncPacket }
+  | { readonly t: "error"; readonly code: string; readonly message: string };

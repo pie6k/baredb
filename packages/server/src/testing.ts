@@ -1,4 +1,4 @@
-import { createClient, type BareDb, type ModelsOption, type Reactivity, type SyncPacket } from "@baredb/client";
+import { createDatabaseClient, type BareDb, type ModelsOption, type Reactivity, type SyncPacket } from "@baredb/client";
 import type { AnySchema } from "@baredb/schema";
 import type { Connection, SyncEngine } from "./engine";
 
@@ -12,8 +12,8 @@ export interface ConnectedClient<S extends AnySchema> {
 }
 
 /**
- * Connects a real `@baredb/client` to an in-process engine: the transport calls `engine.mutate`, the
- * loader calls `engine.partial`, and packets from the fanout go to `db.receive`.
+ * Connects a real `@baredb/client` database client to an in-process engine: the transport calls
+ * `engine.mutate`, the loader calls `engine.partial`, and packets from the fanout go to `db.$receive`.
  */
 export async function connectClient<S extends AnySchema>(
   engine: SyncEngine,
@@ -22,10 +22,8 @@ export async function connectClient<S extends AnySchema>(
   let connection: Connection | null = null;
   let online = true;
   const queued: Parameters<Connection["mutate"]>[0][] = [];
-  const db = createClient({
+  const db = createDatabaseClient({
     schema: options.schema,
-    viewerId: options.viewerId,
-    readOnly: options.viewerId === null,
     reactivity: options.reactivity,
     models: options.models as never,
     transport: {
@@ -36,21 +34,23 @@ export async function connectClient<S extends AnySchema>(
     },
     loader: async (model, field, key) => {
       const actions = await current.partial(options.tenantId, options.viewerId, model, field, key);
-      db.receive({ syncId: null, actions });
+      db.$receive({ syncId: null, actions });
     },
-  }) as BareDb<S>;
+  }) as unknown as BareDb<S>;
+  // What the server would report in `meta` for this session.
+  db.$view.setViewer(engine.viewerOf(options.viewerId));
   const receive = (packet: SyncPacket) => {
-    if (online) db.receive(packet);
+    if (online) db.$receive(packet);
   };
   let current = engine;
   const open = async (resume: boolean) => {
     connection = await current.connect({
       tenantId: options.tenantId,
       viewerId: options.viewerId,
-      clientId: db.clientId,
+      clientId: db.$clientId,
       send: receive,
-      since: resume && db.lastSyncId !== null ? Number(db.lastSyncId) : null,
-      knownGroups: resume ? [...db.groups] : undefined,
+      since: resume && db.$lastSyncId !== null ? Number(db.$lastSyncId) : null,
+      knownGroups: resume ? [...db.$groups] : undefined,
     });
   };
   await open(false);

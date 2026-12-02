@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import * as mobx from "mobx";
-import { createClient, signals, type Reactivity } from "@baredb/client";
+import { createDatabaseClient, signals, type Reactivity } from "@baredb/client";
 import { mobxReactivity } from "@baredb/mobx";
 import { generateId, model, schema, t } from "@baredb/schema";
 
@@ -37,18 +37,18 @@ function bench(reactivity: Reactivity, N: number): Result {
   const rows = Array.from({ length: N }, (_, i) => [generateId(), `d${i}`, owners[i % 100]![0], i]);
 
   // Bulk ingest (bootstrap path).
-  const db = createClient({ schema: benchSchema, reactivity, viewerId: generateId() });
-  db.ingest("owner", owners);
+  const db = createDatabaseClient({ schema: benchSchema, reactivity, sync: false });
+  db.$ingest("owner", owners);
   const m0 = heap();
   const t0 = performance.now();
-  db.ingest("dog", rows);
+  db.$ingest("dog", rows);
   const t1 = performance.now();
   const m1 = heap();
   void rows;
 
   // Optimistic creates (the legacy "create" path), on a separate client.
-  const createDb = createClient({ schema: benchSchema, reactivity, viewerId: generateId() });
-  createDb.ingest("owner", owners);
+  const createDb = createDatabaseClient({ schema: benchSchema, reactivity, sync: false });
+  createDb.$ingest("owner", owners);
   const createN = Math.min(N, 20_000);
   const c0 = performance.now();
   for (let i = 0; i < createN; i++) createDb.dog.create({ name: `d${i}`, ownerId: owners[i % 100]![0] as string });
@@ -75,7 +75,7 @@ function bench(reactivity: Reactivity, N: number): Result {
 
   // Update propagation to an observed indexed collection + a field observer.
   let runs = 0;
-  const dispose = db.reactivity.effect(() => {
+  const dispose = db.$reactivity.effect(() => {
     void db.owner.get(ownerId)!.dogs.where({ name: "never" }).count;
     void target.name;
     runs++;

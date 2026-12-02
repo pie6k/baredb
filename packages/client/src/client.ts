@@ -9,6 +9,7 @@ import {
   type PersistRow,
   type RowData,
   type RowState,
+  type SessionViewer,
   type SyncPacket,
   type TxRejection,
   type WireRow,
@@ -26,10 +27,7 @@ export interface ClientOptions<S extends AnySchema, M extends ModelsOption<S>> {
   readonly models?: M;
   readonly reactivity?: Reactivity;
   readonly transport?: Transport;
-  /** Member id of the viewer; recorded as `archivedBy`. `null` for anonymous read-only sessions. */
-  readonly viewerId?: string | null;
   readonly clientId?: string;
-  readonly readOnly?: boolean;
   readonly autoSave?: false | "microtask";
   readonly undoLimit?: number;
   readonly onTxError?: (rejection: TxRejection) => void;
@@ -38,8 +36,6 @@ export interface ClientOptions<S extends AnySchema, M extends ModelsOption<S>> {
   /** Clock and id source (tests). */
   readonly env?: Env;
 }
-
-const RESERVED = new Set(["tx", "undo", "redo", "undoGroup", "canUndo", "canRedo", "receive", "ingest", "schema", "reactivity", "viewerId", "pendingCount", "call", "markCovered", "clientId", "groups", "flush", "lastSyncId", "view", "replica"]);
 
 const defaultEnv: Env = { now: () => Date.now(), newId: () => generateId() };
 
@@ -97,10 +93,14 @@ interface ModelQueries {
  * The reactive view over a `Replica`: entities, live queries, transaction handles and atoms, all
  * driven by the change sets the replica returns.
  */
+let warnedMismatch = false;
+
 export class ClientView implements EntityHost, QueryHost {
   readonly replica: Replica;
   readonly reactivity: Reactivity;
-  readonly viewerId: string | null;
+  /** The viewer the server verified (`undefined` until the server has answered; `null` = anonymous). */
+  private sessionViewer: SessionViewer | undefined = undefined;
+  private viewerAtom: ReactiveAtom | undefined;
   private readonly env: Env;
   private readonly classes: Record<string, new () => object> = {};
   private readonly membership = new Map<string, ReactiveAtom>();
@@ -123,11 +123,10 @@ export class ClientView implements EntityHost, QueryHost {
     private readonly options: ClientOptions<AnySchema, ModelsOption<AnySchema>>,
   ) {
     this.reactivity = options.reactivity ?? signals;
-    this.viewerId = options.viewerId ?? null;
     this.env = options.env ?? defaultEnv;
     this.replica = new Replica(schema, { clientId: options.clientId ?? generateId(), ...(options.undoLimit ? { undoLimit: options.undoLimit } : {}) });
     for (const meta of Object.values(schema.meta)) {
-      if (RESERVED.has(meta.name)) throw new Error(`Model name "${meta.name}" is reserved by the client API`);
+      if (meta.name.startsWith("$")) throw new Error(`Model name "${meta.name}": names starting with $ are reserved for client members`);
       const base = Model(schema, meta.name);
       const custom = (options.models as Record<string, new () => object> | undefined)?.[meta.name];
       if (custom && !(custom.prototype instanceof base)) throw new Error(`Custom class for "${meta.name}" must extend Model(schema, "${meta.name}")`);
@@ -137,6 +136,32 @@ export class ClientView implements EntityHost, QueryHost {
 
   get clientId() {
     return this.replica.clientId;
+  }
+
+  get viewer(): SessionViewer | undefined {
+    if (this.reactivity.isTracking()) (this.viewerAtom ??= this.reactivity.atom("viewer")).report();
+    return this.sessionViewer;
+  }
+
+  get viewerId(): string | null {
+    return this.sessionViewer?.id ?? null;
+  }
+
+  /** Records the viewer the server verified. Anonymous sessions (`null`) are read-only. */
+  setViewer(viewer: SessionViewer) {
+    if (sameViewer(this.sessionViewer, viewer)) return;
+    this.sessionViewer = viewer;
+    this.viewerAtom?.changed();
+  }
+
+  /** Forgets all local state (see `Replica.clear`); pending transactions settle as `AccessLost`. */
+  clear() {
+    this.replica.clear();
+    this.sent.clear();
+    this.flushChanges();
+    this.sessionViewer = undefined;
+    this.viewerAtom?.changed();
+    this.undoAtom?.changed();
   }
 
   /* --------------------------------------------------------------------------------------------
@@ -244,6 +269,7 @@ export class ClientView implements EntityHost, QueryHost {
 
   readField(row: RowState, field: number): unknown {
     if (this.reactivity.isTracking()) this.atomFor(row, field, row.table.meta.fieldNames[field]!).report();
+    else if (this.reactivity !== signals && signals.isTracking()) warnReactivityMismatch(this.reactivity.name);
     return row.data[field];
   }
 
@@ -389,7 +415,7 @@ export class ClientView implements EntityHost, QueryHost {
    * ------------------------------------------------------------------------------------------ */
 
   private assertWritable() {
-    if (this.options.readOnly) throw new Error("This client is read-only (anonymous session)");
+    if (this.sessionViewer === null) throw new Error("This client is read-only (anonymous session)");
   }
 
   /** Runs `fn` as one transaction: applied immediately, sent atomically, undone as one step. */
@@ -658,76 +684,18 @@ function coverageKeyOf(model: string, field: string | null, key: unknown) {
   return field === null ? `${model}:*` : `${model}.${field}=${String(key)}`;
 }
 
-/* ------------------------------------------------------------------------------------------------
- * Public API
- * ---------------------------------------------------------------------------------------------- */
-
-export interface ClientApi<S extends AnySchema> {
-  readonly schema: S;
-  readonly reactivity: Reactivity;
-  readonly viewerId: string | null;
-  readonly clientId: string;
-  readonly canUndo: boolean;
-  readonly canRedo: boolean;
-  readonly pendingCount: number;
-  readonly groups: ReadonlySet<string>;
-  readonly lastSyncId: string | null;
-  tx(fn: () => void): TxHandle;
-  undo(): UndoResult | null;
-  redo(): UndoResult | null;
-  undoGroup<T>(fn: () => T): T;
-  call(name: string, args: unknown): TxHandle;
-  receive(packet: SyncPacket): void;
-  /** Bulk rows as arrays in schema field order, optionally followed by revision and groups. */
-  ingest<N extends ModelNames<S>>(model: N, rows: readonly WireRow[]): void;
-  markCovered<N extends ModelNames<S>>(model: N, field: string | null, key: unknown): void;
-  /** Sends queued transactions now instead of at the end of the current microtask. */
-  flush(): void;
-  /** @internal The reactive view (used by the sync client, storage and tests). */
-  readonly view: ClientView;
+function sameViewer(a: SessionViewer | undefined, b: SessionViewer | undefined): boolean {
+  return a === b || (!!a && !!b && a.model === b.model && a.id === b.id);
 }
 
-export type BareDb<S extends AnySchema, M = {}> = ClientApi<S> & ModelAccessors<S, M>;
-
-export function createClient<S extends AnySchema, const M extends ModelsOption<S> = {}>(options: ClientOptions<S, M>): BareDb<S, M> {
-  const view = new ClientView(options.schema, options as never);
-  const api: Record<string, unknown> = {
-    schema: options.schema,
-    reactivity: view.reactivity,
-    viewerId: view.viewerId,
-    clientId: view.clientId,
-    groups: view.replica.groups,
-    view,
-    tx: (fn: () => void) => view.tx(fn).handle,
-    undo: () => view.undo(),
-    redo: () => view.redo(),
-    undoGroup: <T>(fn: () => T) => view.undoGroup(fn),
-    call: (name: string, args: unknown) => view.call(name, args),
-    receive: (packet: SyncPacket) => view.receive(packet),
-    ingest: (model: string, rows: readonly WireRow[]) => view.ingest(model, rows),
-    markCovered: (model: string, field: string | null, key: unknown) => view.markCovered(model, field, key),
-    flush: () => view.flush(),
-  };
-  Object.defineProperty(api, "canUndo", { get: () => view.canUndo });
-  Object.defineProperty(api, "canRedo", { get: () => view.canRedo });
-  Object.defineProperty(api, "pendingCount", { get: () => view.replica.pendingCount });
-  Object.defineProperty(api, "lastSyncId", { get: () => view.replica.syncId });
-
-  for (const name of Object.keys(options.schema.meta)) {
-    const accessor = {
-      get: (id: string) => view.getEntity(name, id),
-      create: (data: RowData) => view.create(name, data),
-    } as Record<string, unknown>;
-    // Collection members resolve to the (interned) live query of the whole model.
-    for (const key of ["all", "first", "last", "count", "isEmpty", "status"]) Object.defineProperty(accessor, key, { get: () => (view.allQuery(name) as unknown as Record<string, unknown>)[key] });
-    for (const key of ["findById", "where", "orderBy", "limit", "includeArchived", "load"]) {
-      accessor[key] = (...args: unknown[]) => (view.allQuery(name) as unknown as Record<string, (...a: unknown[]) => unknown>)[key]!(...args);
-    }
-    accessor[Symbol.iterator as unknown as string] = () => view.allQuery(name)[Symbol.iterator]();
-    Object.defineProperty(accessor, "archived", { get: () => view.allQuery(name, "only") });
-    api[name] = accessor;
-  }
-  return api as unknown as BareDb<S, M>;
+function warnReactivityMismatch(name: string) {
+  if (warnedMismatch || (typeof process !== "undefined" && process.env?.NODE_ENV === "production")) return;
+  warnedMismatch = true;
+  console.warn(
+    `baredb: an effect() or computed() from @baredb/client read data of a client that uses ${name} reactivity, so it won't re-run when that data changes. ` +
+      `Import computed and effect from @baredb/${name} instead.`,
+  );
 }
 
+export { sameViewer };
 export { EntityBase, Model };

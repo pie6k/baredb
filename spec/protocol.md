@@ -16,9 +16,9 @@ JSON everywhere; streams are NDJSON (one JSON value per line). Message shapes ar
 | `POST /pull`, body `PullRequest` | NDJSON: `meta`; `actions`* (group delta, snapshot of newly granted groups, the log range compacted to the latest action per row); `end` with `syncId`, `confirmed`, `rejected`. Or `reset` when the client's `since` is ahead of the server (start over with a bootstrap). Pushed `txs` are applied before pulling. |
 | `POST /push`, body `{ clientId, txs }` | `{ results: [{ clientTxId, ok, duplicate?, rejection? }] }` |
 | `GET /partial?model=&field=&key=` | JSON array of `upsert` actions: visible rows of `(model, field = key)`, or the whole model without `field` |
-| `WS /live` | client sends `hello` (a `Hello`), then `txs`; server sends `packet` and `error` |
+| `WS /live` | client sends `hello` (a `Hello`), then `txs`; server sends `hello` (the verified `viewer`) first, then `packet` and `error` |
 
-**Auth:** HTTP requests send `Authorization: Bearer <token>`. WebSocket clients send `?token=` because browsers can't set WebSocket headers. Cookies work for same-origin HTTP.
+**Auth:** HTTP requests send `Authorization: Bearer <token>`. WebSocket clients send `?token=` because browsers can't set WebSocket headers. Cookies work for same-origin HTTP. The server derives the viewer from these credentials only, and reports it back as `viewer` in every `meta` (and in the WebSocket `hello`): `{ model, id }` for a row of the viewer model, or `null` for anonymous sessions. Clients never send their viewer; stored local data belongs to the viewer it was stored for, and a client that sees another viewer deletes it.
 
 ## Semantics the client relies on
 

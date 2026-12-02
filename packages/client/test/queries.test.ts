@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { ids, setup, tick } from "./helpers";
 
-const interned = (db: ReturnType<typeof setup>["db"]) => (db.view as unknown as { interned: Map<string, unknown> }).interned.size;
+const interned = (db: ReturnType<typeof setup>["db"]) => (db.$view as unknown as { interned: Map<string, unknown> }).interned.size;
 
 describe("live queries", () => {
   it("range filters and composite sorts stay correct under writes", () => {
@@ -9,7 +9,7 @@ describe("live queries", () => {
     const q = db.issue.where({ updatedAt: { gte: 1003, lt: 1008 } }).orderBy("hidden").orderBy("updatedAt", "desc");
     let runs = 0;
     let titles: string[] = [];
-    const dispose = db.reactivity.effect(() => {
+    const dispose = db.$reactivity.effect(() => {
       titles = q.all.map((i) => i.title);
       runs++;
     });
@@ -28,8 +28,8 @@ describe("live queries", () => {
     const { db } = setup({ issueCount: 6 });
     const q = db.issue.orderBy("updatedAt").limit(4);
     let ids: string[] = [];
-    const dispose = db.reactivity.effect(() => void (ids = q.all.map((i) => i.title)));
-    db.tx(() => {
+    const dispose = db.$reactivity.effect(() => void (ids = q.all.map((i) => i.title)));
+    db.$tx(() => {
       for (const issue of db.issue.all) issue.updatedAt = 2000 - issue.updatedAt;
     });
     expect(ids).toEqual(["Issue 5", "Issue 4", "Issue 3", "Issue 2"]);
@@ -40,7 +40,7 @@ describe("live queries", () => {
     const { db } = setup({ issueCount: 20 });
     for (const issue of db.issue.all) void issue.comments.count;
     for (let i = 0; i < 50; i++) void db.issue.where({ title: `x${i}` }).count;
-    const dispose = db.reactivity.effect(() => void db.team.get(ids.teamA)!.issues.count);
+    const dispose = db.$reactivity.effect(() => void db.team.get(ids.teamA)!.issues.count);
     expect(interned(db)).toBeGreaterThan(50);
     await tick();
     expect(interned(db)).toBe(1);
@@ -54,7 +54,7 @@ describe("live queries", () => {
     const q = db.issue.where({ hidden: false }).where((i) => i.title.endsWith("3") || i.title.endsWith("7")).orderBy((i) => -i.updatedAt);
     expect(q.all.map((i) => i.title)).toEqual(["Issue 7", "Issue 3"]);
     let seen: string[] = [];
-    const dispose = db.reactivity.effect(() => void (seen = q.all.map((i) => i.title)));
+    const dispose = db.$reactivity.effect(() => void (seen = q.all.map((i) => i.title)));
     db.issue.where({ title: "Issue 3" }).first!.hidden = true;
     expect(seen).toEqual(["Issue 7"]);
     dispose();

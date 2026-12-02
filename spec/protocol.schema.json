@@ -4,6 +4,13 @@
   "title": "baredb wire protocol v2",
   "description": "Every message exchanged between clients and the server. See spec/protocol.md.",
   "$defs": {
+    "SessionViewer": {
+      "description": "The viewer the server verified for this session (a row of the viewer model), or null for anonymous sessions.",
+      "oneOf": [
+        { "type": "null" },
+        { "type": "object", "required": ["model", "id"], "properties": { "model": { "type": "string" }, "id": { "type": "string" } }, "additionalProperties": false }
+      ]
+    },
     "RowData": { "type": "object", "description": "Field name → value." },
     "Row": { "type": "array", "description": "Field values in schema field order (id first)." },
     "WireRow": { "type": "array", "description": "[...fields, rev, groups]: a row with its revision and routing groups (null when unknown)." },
@@ -103,8 +110,8 @@
       "oneOf": [
         {
           "type": "object",
-          "required": ["t", "protocol", "syncId", "groups", "schemaHash"],
-          "properties": { "t": { "const": "meta" }, "protocol": { "const": 2 }, "syncId": { "type": "string" }, "groups": { "$ref": "#/$defs/Groups" }, "schemaHash": { "type": "string" } },
+          "required": ["t", "protocol", "syncId", "groups", "schemaHash", "viewer"],
+          "properties": { "t": { "const": "meta" }, "protocol": { "const": 2 }, "syncId": { "type": "string" }, "groups": { "$ref": "#/$defs/Groups" }, "schemaHash": { "type": "string" }, "viewer": { "$ref": "#/$defs/SessionViewer" } },
           "additionalProperties": false
         },
         { "type": "object", "required": ["t", "model", "rows"], "properties": { "t": { "const": "rows" }, "model": { "type": "string" }, "rows": { "type": "array", "items": { "$ref": "#/$defs/WireRow" } } }, "additionalProperties": false },
@@ -135,6 +142,7 @@
     "ServerMessage": {
       "description": "WebSocket server → client.",
       "oneOf": [
+        { "type": "object", "required": ["t", "viewer"], "properties": { "t": { "const": "hello" }, "viewer": { "$ref": "#/$defs/SessionViewer" } }, "additionalProperties": false },
         { "type": "object", "required": ["t", "packet"], "properties": { "t": { "const": "packet" }, "packet": { "$ref": "#/$defs/SyncPacket" } }, "additionalProperties": false },
         { "type": "object", "required": ["t", "code", "message"], "properties": { "t": { "const": "error" }, "code": { "type": "string" }, "message": { "type": "string" } }, "additionalProperties": false }
       ]

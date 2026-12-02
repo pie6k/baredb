@@ -1,29 +1,28 @@
 import type { SyncEngine } from "./engine";
-import { createFetchHandler, type AuthContext } from "./fetch";
+import { createFetchHandler, type FetchHandlerOptions } from "./fetch";
 
-export interface BaredbHandlerOptions {
-  /** Verifies the request (e.g. a session cookie or bearer token) and returns tenant and viewer. */
-  readonly auth: (request: Request) => Promise<AuthContext | null> | AuthContext | null;
-  /** Sequence inline in the request (default true): no background process needed on serverless hosts. */
-  readonly inlineSequencing?: boolean;
-  /** Warn in development about rows written outside baredb (see `FetchHandlerOptions.warnUntracked`). */
-  readonly warnUntracked?: boolean;
-}
+export type BaredbHandlerOptions = FetchHandlerOptions;
 
 /**
  * Next.js App Router plug-in. In `app/api/sync/[...path]/route.ts`:
  *
  * ```ts
- * export const { GET, POST } = baredbHandler(engine, { auth });
+ * export const { GET, POST } = baredbHandler(engine, {
+ *   viewer: async () => {
+ *     const session = await auth();
+ *     return session?.user?.id ?? null;
+ *   },
+ * });
  * ```
  *
  * No route segment config: route handlers default to the Node.js runtime and reading the request makes
  * them dynamic. (`runtime`/`dynamic` exports are build errors under Next 16 `cacheComponents`.)
  *
- * Serves `…/bootstrap`, `…/pull`, `…/push` and `…/partial`. Pair it with `createSyncClient({ realtime: false })`.
+ * Serves `…/bootstrap`, `…/pull`, `…/push`, `…/partial` (and `…/token` with `tokens`). Pair it with
+ * `createDatabaseClient({ schema })`, whose default url is `/api/sync`.
  */
 export function baredbHandler(engine: SyncEngine, options: BaredbHandlerOptions) {
-  const handler = createFetchHandler(engine, { authenticate: options.auth, inlineSequencing: options.inlineSequencing, warnUntracked: options.warnUntracked });
+  const handler = createFetchHandler(engine, options);
   const route = (request: Request, _context?: unknown) => handler(request);
   return { GET: route, POST: route };
 }

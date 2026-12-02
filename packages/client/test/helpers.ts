@@ -1,4 +1,4 @@
-import { createClient, type ClientOptions, type ModelsOption, type Reactivity, type SyncPacket } from "@baredb/client";
+import { createDatabaseClient, type DatabaseClientOptions, type ModelsOption, type Reactivity, type SyncPacket } from "@baredb/client";
 import { LoopbackServer, type LoopbackOptions } from "@baredb/client/testing";
 import { issuesSchema, type IssuesSchema } from "@baredb/fixtures";
 import { generateId } from "@baredb/schema";
@@ -39,15 +39,16 @@ export function seedIssues(server: LoopbackServer, issueCount = 3) {
   return { users, teams, issues, issueRows };
 }
 
-export function setup(options: { loopback?: LoopbackOptions; reactivity?: Reactivity; issueCount?: number; client?: Partial<ClientOptions<IssuesSchema, ModelsOption<IssuesSchema>>> } = {}) {
+export function setup(options: { loopback?: LoopbackOptions; reactivity?: Reactivity; issueCount?: number; client?: Partial<DatabaseClientOptions<IssuesSchema, ModelsOption<IssuesSchema>>> } = {}) {
   const server = new LoopbackServer(issuesSchema, options.loopback);
   const seeded = seedIssues(server, options.issueCount);
   const makeClient = (viewerId: string = ids.alice) => {
     let receive: (packet: SyncPacket) => void = () => {};
     const transport = server.connect((packet) => receive(packet));
-    const db = createClient({ schema: issuesSchema, transport, viewerId, reactivity: options.reactivity ?? testReactivity, ...options.client });
-    receive = (packet) => db.receive(packet);
-    for (const model of ["user", "team", "teamMember", "issue", "comment"] as const) db.ingest(model, server.snapshot(model));
+    const db = createDatabaseClient({ schema: issuesSchema, transport, reactivity: options.reactivity ?? testReactivity, ...options.client });
+    db.$view.setViewer({ model: "user", id: viewerId });
+    receive = (packet) => db.$receive(packet);
+    for (const model of ["user", "team", "teamMember", "issue", "comment"] as const) db.$ingest(model, server.snapshot(model));
     return db;
   };
   return { server, seeded, makeClient, db: makeClient() };

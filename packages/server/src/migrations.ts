@@ -32,11 +32,39 @@ export interface MigrateResult {
   readonly viewersRecomputed: boolean;
 }
 
-/** Per-model fingerprint of routing, so a permission change re-routes only the affected models. */
-function planFingerprint(engine: SyncEngine) {
+/**
+ * Per-model fingerprint of routing: a model's routes plus the group kinds those routes use, so a changed
+ * rule or group kind re-routes only the models that use it.
+ */
+export function planFingerprint(engine: SyncEngine) {
   const kinds = Object.fromEntries([...engine.plan.kinds.entries()].map(([id, kind]) => [id, kind]));
-  const models = Object.fromEntries(Object.keys(engine.schema.meta).map((model) => [model, hashString(stableStringify({ routes: engine.plan.routes[model] ?? null, kinds }))]));
+  const models = Object.fromEntries(
+    Object.keys(engine.schema.meta).map((model) => {
+      const routes = engine.plan.routes[model] ?? null;
+      const used = Object.fromEntries([...new Set((routes ?? []).map((route) => route.kind))].sort().map((id) => [id, kinds[id]]));
+      return [model, hashString(stableStringify({ routes, kinds: used }))];
+    }),
+  );
   return { kinds: hashString(stableStringify(kinds)), models };
+}
+
+/**
+ * Null when the database was migrated for this schema and access plan; otherwise what is out of date.
+ * Serving an unmigrated plan would compute viewer groups that no stored row carries yet.
+ */
+export async function migrationProblem(engine: SyncEngine): Promise<string | null> {
+  const exists = await engine.pool.query(`SELECT to_regclass('baredb_schema') AS t`);
+  if (!exists.rows[0].t) return "engine.migrate() has never run on this database";
+  const stored = (await engine.pool.query(`SELECT snapshot, plan FROM baredb_schema WHERE id = 1`)).rows[0] as { snapshot: SchemaSnapshot; plan: ReturnType<typeof planFingerprint> } | undefined;
+  if (!stored) return "engine.migrate() has never run on this database";
+  const plan = planFingerprint(engine);
+  const models = Object.keys(plan.models).filter((model) => stored.plan.models?.[model] !== plan.models[model]);
+  if (models.length || stored.plan.kinds !== plan.kinds) {
+    return `the permission rules changed since the last engine.migrate() (${models.length ? `models: ${models.join(", ")}` : "group kinds"})`;
+  }
+  const changes = diffSnapshots(stored.snapshot, schemaSnapshot(engine.schema));
+  if (changes.length) return `the schema changed since the last engine.migrate() (${changes.map((c) => `${c.kind} ${c.model}${"field" in c ? `.${c.field}` : ""}`).join(", ")})`;
+  return null;
 }
 
 async function emit(client: PoolClient, engine: SyncEngine, tenantId: string, actions: LogAction[]) {
@@ -110,6 +138,7 @@ export async function runMigrations(engine: SyncEngine, migrations: readonly Mig
     if (viewersRecomputed) await recomputeViewers(engine);
     for (const model of resyncModels) await engine.resync(model);
     await lock.query(`INSERT INTO baredb_schema (id, snapshot, plan) VALUES (1, $1, $2) ON CONFLICT (id) DO UPDATE SET snapshot = EXCLUDED.snapshot, plan = EXCLUDED.plan`, [JSON.stringify(snapshot), JSON.stringify(plan)]);
+    engine.markMigrated();
     engine.wake();
     return { applied, rerouted, adopted, viewersRecomputed };
   } finally {

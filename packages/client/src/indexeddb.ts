@@ -1,14 +1,18 @@
-import type { PersistDelta, PersistRow, WireRow, WireTx } from "@baredb/core";
+import type { PersistDelta, PersistRow, SessionViewer, WireRow, WireTx } from "@baredb/core";
 import type { AnySchema } from "@baredb/schema";
 import type { ClientStorage, StoredState } from "./storage";
 
-export interface IndexedDbStorageOptions {
-  /** One database per (user, tenant), e.g. `baredb:<tenant>:<user>`. */
-  readonly name: string;
-  readonly schema: AnySchema;
+export interface IndexedDbOptions {
+  /**
+   * Database name (default `"baredb"`). Stored data remembers which viewer it belongs to; when the server
+   * reports another viewer, the client deletes it and loads that viewer's data.
+   */
+  readonly name?: string;
   /** Defaults to `globalThis.indexedDB`; tests pass a fake-indexeddb factory. */
   readonly indexedDB?: IDBFactory;
 }
+
+export type IndexedDbStorage = ClientStorage & { readonly name: string; database(): Promise<IDBDatabase>; destroy(): Promise<void> };
 
 interface StoredRow {
   readonly model: string;
@@ -23,6 +27,7 @@ interface Meta {
   readonly groups: readonly string[];
   readonly schemaHash: string;
   readonly modelHashes: Record<string, string>;
+  readonly viewer?: SessionViewer;
 }
 
 interface OutboxEntry {
@@ -61,16 +66,22 @@ let sequence = 0;
  * with one record per transaction, shared by all tabs. Rows are written with relaxed durability, the
  * outbox with strict durability. Models whose shape changed are dropped and reported as stale.
  */
-export function indexedDbStorage(options: IndexedDbStorageOptions): ClientStorage & { database(): Promise<IDBDatabase>; destroy(): Promise<void> } {
+export function indexedDb(options: IndexedDbOptions = {}): (schema: AnySchema) => IndexedDbStorage {
+  return (schema: AnySchema) => indexedDbStorage(schema, options);
+}
+
+function indexedDbStorage(schema: AnySchema, options: IndexedDbOptions): IndexedDbStorage {
+  const name = options.name ?? "baredb";
   const factory = options.indexedDB ?? globalThis.indexedDB;
-  const models = Object.values(options.schema.meta).filter((m) => m.sync !== false);
+  const models = Object.values(schema.meta).filter((m) => m.sync !== false);
+  let viewer: SessionViewer | undefined;
   const modelHashes = Object.fromEntries(models.map((m) => [m.name, m.hash]));
   let db: Promise<IDBDatabase> | null = null;
   let writes = Promise.resolve();
 
   const open = () =>
     (db ??= new Promise<IDBDatabase>((resolve, reject) => {
-      const req = factory.open(options.name, VERSION);
+      const req = factory.open(name, VERSION);
       req.onupgradeneeded = () => {
         const database = req.result;
         for (const name of [...database.objectStoreNames]) database.deleteObjectStore(name);
@@ -96,14 +107,22 @@ export function indexedDbStorage(options: IndexedDbStorageOptions): ClientStorag
     }
   };
 
-  const meta = (m: { syncId: string | null; groups: readonly string[] }): Meta => ({ syncId: m.syncId, groups: [...m.groups], schemaHash: options.schema.hash, modelHashes });
+  const meta = (m: { syncId: string | null; groups: readonly string[] }): Meta => ({
+    syncId: m.syncId,
+    groups: [...m.groups],
+    schemaHash: schema.hash,
+    modelHashes,
+    ...(viewer !== undefined ? { viewer } : {}),
+  });
 
   return {
+    name,
     database: open,
 
     async load(): Promise<StoredState | null> {
       const database = await open();
       const stored = (await request(database.transaction(META).objectStore(META).get("meta"))) as Meta | undefined;
+      viewer = stored?.viewer;
       if (!stored || stored.syncId === null) return null;
       const stale = models.filter((m) => stored.modelHashes[m.name] !== m.hash).map((m) => m.name);
       const gone = Object.keys(stored.modelHashes).filter((name) => !(name in modelHashes));
@@ -126,7 +145,7 @@ export function indexedDbStorage(options: IndexedDbStorageOptions): ClientStorag
         if (stored.length) rows[m.name] = stored.map((r) => [...r.row, r.rev, r.groups]);
       }
       const outbox = ((await request(read.objectStore(OUTBOX).getAll())) as OutboxEntry[]).sort((a, b) => a.at - b.at).map((e) => e.tx);
-      return { rows, groups: stored.groups, syncId: stored.syncId, outbox, staleModels: stale };
+      return { rows, groups: stored.groups, syncId: stored.syncId, outbox, staleModels: stale, viewer: stored.viewer };
     },
 
     write(delta: PersistDelta) {
@@ -171,6 +190,26 @@ export function indexedDbStorage(options: IndexedDbStorageOptions): ClientStorag
       await done(tx);
     },
 
+    setViewer(next) {
+      viewer = next;
+      return queue(async (database) => {
+        const tx = database.transaction(META, "readwrite");
+        const store = tx.objectStore(META);
+        const current = (await request(store.get("meta"))) as Meta | undefined;
+        store.put({ ...(current ?? meta({ syncId: null, groups: [] })), viewer: next }, "meta");
+        await done(tx);
+      });
+    },
+
+    clear() {
+      viewer = undefined;
+      return queue(async (database) => {
+        const tx = database.transaction([ROWS, META, OUTBOX], "readwrite");
+        for (const store of [ROWS, META, OUTBOX]) tx.objectStore(store).clear();
+        await done(tx);
+      });
+    },
+
     async close() {
       await writes;
       if (db) (await db).close();
@@ -180,7 +219,7 @@ export function indexedDbStorage(options: IndexedDbStorageOptions): ClientStorag
     async destroy() {
       await this.close();
       await new Promise<void>((resolve, reject) => {
-        const req = factory.deleteDatabase(options.name);
+        const req = factory.deleteDatabase(name);
         req.onsuccess = () => resolve();
         req.onerror = () => reject(req.error);
       });

@@ -1,6 +1,6 @@
 import { toRowArray } from "@baredb/core";
 import { describe, expect, it } from "vitest";
-import { createClient, TxError } from "@baredb/client";
+import { createDatabaseClient, TxError } from "@baredb/client";
 import { issuesSchema } from "@baredb/fixtures";
 import { ids, setup, tick } from "./helpers";
 
@@ -49,10 +49,10 @@ describe("mutation API", () => {
     expect(server.rows.issue!.has(issue.id)).toBe(true);
   });
 
-  it("db.tx is atomic, collects assignments and rolls back on throw", async () => {
+  it("db.$tx is atomic, collects assignments and rolls back on throw", async () => {
     const { db, seeded, server } = setup();
     const [a, b] = seeded.issueRows.map((r) => db.issue.get(r.id)!);
-    const handle = db.tx(() => {
+    const handle = db.$tx(() => {
       a!.title = "A2";
       b!.title = "B2";
       db.issue.create({ teamId: ids.teamB, title: "C" });
@@ -62,7 +62,7 @@ describe("mutation API", () => {
     expect(server.received[0]!.ops.map((o) => o.op)).toEqual(["create", "update", "update"]);
 
     expect(() =>
-      db.tx(() => {
+      db.$tx(() => {
         a!.title = "Never";
         db.issue.create({ teamId: ids.teamB, title: "Never" });
         throw new Error("boom");
@@ -82,8 +82,9 @@ describe("mutation API", () => {
 
   it("read-only clients refuse writes", () => {
     const { server, seeded } = setup();
-    const db = createClient({ schema: issuesSchema, readOnly: true, viewerId: null });
-    db.ingest("issue", server.snapshot("issue"));
+    const db = createDatabaseClient({ schema: issuesSchema, sync: false });
+    db.$view.setViewer(null);
+    db.$ingest("issue", server.snapshot("issue"));
     const issue = db.issue.get(seeded.issueRows[0]!.id)!;
     expect(() => (issue.title = "x")).toThrow(/read-only/);
     expect(() => db.issue.create({ teamId: ids.teamA, title: "x" })).toThrow(/read-only/);
@@ -101,7 +102,7 @@ describe("sync with a server", () => {
     server.deliver();
     expect(issue.title).toBe("Local");
     expect(issue.hidden).toBe(true);
-    expect(db.pendingCount).toBe(0);
+    expect(db.$pendingCount).toBe(0);
     expect(server.rows.issue!.get(issue.id)!.title).toBe("Local");
   });
 
@@ -114,7 +115,7 @@ describe("sync with a server", () => {
     // The other write was applied first on the server, ours second: ours wins after confirmation.
     server.deliver();
     expect(issue.title).toBe("Mine");
-    expect(db.pendingCount).toBe(0);
+    expect(db.$pendingCount).toBe(0);
   });
 
   it("rolls back rejected transactions and reports them", async () => {
@@ -147,8 +148,8 @@ describe("sync with a server", () => {
   it("ignores stale actions by revision", () => {
     const { db, seeded } = setup();
     const id = seeded.issueRows[0]!.id;
-    db.receive({ syncId: "1", actions: [{ type: "upsert", model: "issue", id, rev: 100, row: issueRow({ ...seeded.issueRows[0]!, title: "new" }) }] });
-    db.receive({ syncId: "2", actions: [{ type: "upsert", model: "issue", id, rev: 50, row: issueRow({ ...seeded.issueRows[0]!, title: "old" }) }] });
+    db.$receive({ syncId: "1", actions: [{ type: "upsert", model: "issue", id, rev: 100, row: issueRow({ ...seeded.issueRows[0]!, title: "new" }) }] });
+    db.$receive({ syncId: "2", actions: [{ type: "upsert", model: "issue", id, rev: 50, row: issueRow({ ...seeded.issueRows[0]!, title: "old" }) }] });
     expect(db.issue.get(id)!.title).toBe("new");
   });
 });

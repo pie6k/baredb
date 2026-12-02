@@ -5,7 +5,7 @@ import { issuesSchema } from "@baredb/fixtures";
 import { generateId } from "@baredb/schema";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { createSyncClient } from "@baredb/client";
+import { createDatabaseClient } from "@baredb/client";
 import { PROTOCOL_VERSION } from "@baredb/core";
 import { connectClient, createEngine, createFetchHandler, createSyncServer, createRules, definePermissions, MemorySnapshotStore, requestToken } from "@baredb/server";
 
@@ -48,7 +48,7 @@ async function main() {
   const pool = new pg.Pool({ connectionString: url.toString(), max: 20 });
   const snapshotStore = new MemorySnapshotStore();
   const engine = createEngine({ schema: issuesSchema, permissions, pool, snapshotStore });
-  await engine.install();
+  await engine.migrate();
   await engine.start();
   const tenant = "bench";
   const alice = generateId();
@@ -154,18 +154,18 @@ async function main() {
     results.hideToMoveOutMs = +(performance.now() - h0).toFixed(1);
 
     // HTTP: streamed NDJSON bootstrap into a real client, cold cache vs warm snapshot cache.
-    const sync = createSyncServer(engine, { authenticate: (request) => ({ tenantId: tenant, viewerId: requestToken(request) }) });
+    const sync = createSyncServer(engine, { viewer: (request) => ({ viewer: requestToken(request), tenant }) });
     const server = createServer();
     sync.attach(server);
     await new Promise<void>((resolve) => server.listen(0, resolve));
     const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/sync`;
     const httpBootstrap = async () => {
       const t0 = performance.now();
-      const client = createSyncClient({ schema: issuesSchema, url, auth: () => alice, viewerId: alice });
-      await client.ready();
+      const client = createDatabaseClient({ schema: issuesSchema, url, live: true, token: () => alice });
+      await client.$ready();
       const ms = performance.now() - t0;
-      const rows = client.db.issue.count;
-      await client.close();
+      const rows = client.issue.count;
+      await client.$close();
       return { ms: +ms.toFixed(1), rows };
     };
     const misses0 = engine.stats.snapshotMisses;
@@ -201,7 +201,7 @@ async function main() {
 
     // Socket-free (serverless) mode: separate engine instances without start(), sequencing inline.
     const lambda = createEngine({ schema: issuesSchema, permissions, pool });
-    const handler = createFetchHandler(lambda, { authenticate: (request) => ({ tenantId: tenant, viewerId: request.headers.get("x-viewer") }) });
+    const handler = createFetchHandler(lambda, { viewer: (request) => ({ viewer: request.headers.get("x-viewer"), tenant }) });
     const call = async (path: string, body: unknown) => {
       const response = await handler(new Request(`http://bench/sync/${path}`, { method: "POST", headers: { "content-type": "application/json", "x-viewer": alice }, body: JSON.stringify({ protocol: PROTOCOL_VERSION, ...(body as object) }) }));
       if (!response.ok) throw new Error(`${path}: ${response.status} ${await response.text()}`);

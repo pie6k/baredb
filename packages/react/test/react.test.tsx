@@ -4,28 +4,28 @@ import { observer } from "mobx-react-lite";
 import * as mobx from "mobx";
 import { StrictMode, useState } from "react";
 import { describe, expect, it } from "vitest";
-import { createClient, type Reactivity } from "@baredb/client";
+import { createDatabaseClient, type Reactivity } from "@baredb/client";
 import { issuesSchema, type IssuesSchema } from "@baredb/fixtures";
 import { mobxReactivity } from "@baredb/mobx";
-import { ClientProvider, live, useLive } from "@baredb/react";
+import { DatabaseProvider, live, useDatabase, useLive } from "@baredb/react";
 import { generateId } from "@baredb/schema";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 function makeDb(reactivity?: Reactivity) {
-  const db = createClient({ schema: issuesSchema, reactivity, viewerId: generateId() });
+  const db = createDatabaseClient({ schema: issuesSchema, reactivity, sync: false });
   const teamId = generateId();
-  db.ingest("team", [[teamId, "Team"]]);
+  db.$ingest("team", [[teamId, "Team"]]);
   const meta = issuesSchema.meta.issue;
   const rows = Array.from({ length: 20 }, (_, i) => {
     const row: Record<string, unknown> = { id: generateId(), teamId, title: `Issue ${i}`, hidden: false, assigneeId: null, updatedAt: i, archivedAt: null, archivedBy: null };
     return meta.fieldNames.map((f) => row[f]);
   });
-  db.ingest("issue", rows);
+  db.$ingest("issue", rows);
   return { db, teamId };
 }
 
-type Db = ReturnType<typeof createClient<IssuesSchema>>;
+type Db = ReturnType<typeof createDatabaseClient<IssuesSchema>>;
 
 describe("useLive (default signals)", () => {
   it("re-renders only the row whose data changed, and the list only on membership changes", () => {
@@ -44,7 +44,7 @@ describe("useLive (default signals)", () => {
       return <ul>{issues.map((i) => <Row key={i.id} id={i.id} />)}</ul>;
     }
 
-    const view = render(<ClientProvider client={db}><List /></ClientProvider>);
+    const view = render(<DatabaseProvider db={db}><List /></DatabaseProvider>);
     expect(view.container.querySelectorAll("li")).toHaveLength(20);
     const target = db.issue.all[3]!;
     act(() => void (target.title = "Changed"));
@@ -61,11 +61,11 @@ describe("useLive (default signals)", () => {
 
 /** Teams arrive before their issues, like the README's uploads before their files (both eager). */
 function teamsThenIssues(reactivity?: Reactivity) {
-  const db = createClient({ schema: issuesSchema, reactivity, viewerId: generateId() });
+  const db = createDatabaseClient({ schema: issuesSchema, reactivity, sync: false });
   const teams = [generateId(), generateId()];
-  db.ingest("team", teams.map((id, i) => [id, `Team ${i}`]));
+  db.$ingest("team", teams.map((id, i) => [id, `Team ${i}`]));
   const addIssues = (teamId: string, count: number) =>
-    db.ingest("issue", Array.from({ length: count }, (_, i) => [generateId(), teamId, `Issue ${i}`, false, null, i, null, null]));
+    db.$ingest("issue", Array.from({ length: count }, (_, i) => [generateId(), teamId, `Issue ${i}`, false, null, i, null, null]));
   return { db, teams, addIssues };
 }
 
@@ -121,10 +121,10 @@ describe("live() components", () => {
     expect(view.container.textContent).toBe("2 issues");
   });
 
-  it("work with MobX reactivity through ClientProvider", () => {
+  it("work with MobX reactivity through DatabaseProvider", () => {
     const { db, teams, addIssues } = teamsThenIssues(mobxReactivity(mobx));
     const Count = live(({ teamId }: { teamId: string }) => <span>{db.team.get(teamId)!.issues.count}</span>);
-    const view = render(<ClientProvider client={db}><Count teamId={teams[0]!} /></ClientProvider>);
+    const view = render(<DatabaseProvider db={db}><Count teamId={teams[0]!} /></DatabaseProvider>);
     act(() => addIssues(teams[0]!, 4));
     expect(view.container.textContent).toBe("4");
   });
@@ -189,7 +189,42 @@ describe("observer components (MobX adapter)", () => {
     const error = console.error;
     console.error = () => {};
     try {
-      expect(() => render(<ClientProvider client={db}><Bad /></ClientProvider>)).toThrow(/observer/);
+      expect(() => render(<DatabaseProvider db={db}><Bad /></DatabaseProvider>)).toThrow(/observer/);
+    } finally {
+      console.error = error;
+    }
+  });
+});
+
+describe("DatabaseProvider", () => {
+  it("renders the fallback until the database is ready, then the children with useDatabase()", async () => {
+    const { db, teamId } = makeDb();
+    let release!: () => void;
+    const ready = new Promise<void>((resolve) => (release = resolve));
+    const gated = Object.assign(Object.create(db) as Db, { $ready: () => ready });
+    function TeamName() {
+      const database = useDatabase<Db>();
+      return <p>{useLive(() => database.team.get(teamId)?.name)}</p>;
+    }
+    const view = render(
+      <DatabaseProvider db={gated} ready="critical" fallback={<p>Loading…</p>}>
+        <TeamName />
+      </DatabaseProvider>,
+    );
+    expect(view.container.textContent).toBe("Loading…");
+    await act(async () => release());
+    expect(view.container.textContent).toBe("Team");
+  });
+
+  it("useDatabase() explains a missing provider", () => {
+    function Orphan() {
+      useDatabase();
+      return null;
+    }
+    const error = console.error;
+    console.error = () => {};
+    try {
+      expect(() => render(<Orphan />)).toThrow(/DatabaseProvider/);
     } finally {
       console.error = error;
     }

@@ -14,8 +14,8 @@ const permissions = definePermissions(issuesSchema, [
 const engine = createEngine({ schema: issuesSchema, permissions, pool: new pg.Pool({ connectionString: process.env.DATABASE_URL }) });
 
 export const { GET, POST } = baredbHandler(engine, {
-  auth: (request) => {
-    const viewerId = request.headers.get("authorization")?.replace("Bearer ", "");
-    return viewerId ? { tenantId: "default", viewerId } : null;
+  viewer: (request) => {
+    // Test auth: the bearer token is the viewer id. Real apps read their auth library's session here.
+    return request.headers.get("authorization")?.replace("Bearer ", "") ?? null;
   },
 });

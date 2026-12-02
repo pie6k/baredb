@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
+import "fake-indexeddb/auto";
 import { afterEach, expect, it } from "vitest";
-import { createSyncClient } from "@baredb/client";
+import { createDatabaseClient, indexedDb } from "@baredb/client";
 import { PROTOCOL_VERSION, type StreamMessage } from "@baredb/core";
 import { issuesSchema } from "@baredb/fixtures";
 
@@ -9,44 +10,51 @@ afterEach(async () => {
   for (const c of cleanups.splice(0)) await c();
 });
 
-/** A server that answers every bootstrap with an empty dataset and records the requested URLs. */
-function fakeServer() {
+const tick = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+/**
+ * A server whose verified viewer is `state.viewer`: bootstraps answer that viewer's own user row, pulls
+ * answer nothing new. Records the requested URLs.
+ */
+function fakeServer(state: { viewer: string | null } = { viewer: "alice" }) {
   const urls: string[] = [];
   const fetch: typeof globalThis.fetch = async (input) => {
-    urls.push(String(input));
-    const lines: StreamMessage[] = [
-      { t: "meta", protocol: PROTOCOL_VERSION, syncId: "1", groups: [], schemaHash: issuesSchema.hash },
-      { t: "end", syncId: "1" },
-    ];
+    const url = String(input);
+    urls.push(url);
+    const viewer = state.viewer === null ? null : { model: "user", id: state.viewer };
+    const meta: StreamMessage = { t: "meta", protocol: PROTOCOL_VERSION, syncId: "1", groups: state.viewer ? [`user|${state.viewer}`] : [], schemaHash: issuesSchema.hash, viewer };
+    const lines: StreamMessage[] = url.includes("/bootstrap")
+      ? [meta, ...(state.viewer ? [{ t: "rows" as const, model: "user", rows: [[state.viewer, state.viewer.toUpperCase(), 1, [`user|${state.viewer}`]]] }] : []), { t: "end", syncId: "1" }]
+      : [meta, { t: "end", syncId: "1", confirmed: [], rejected: [] }];
     return new Response(lines.map((l) => `${JSON.stringify(l)}\n`).join(""), { headers: { "content-type": "application/x-ndjson" } });
   };
-  return { urls, fetch };
+  return { urls, fetch, state };
 }
 
-const start = (options: { url?: string; fetch: typeof globalThis.fetch }) => {
-  const client = createSyncClient({ schema: issuesSchema, viewerId: "alice", realtime: false, focusTarget: new EventTarget(), ...options });
-  cleanups.push(() => client.close());
-  return client;
+const start = (options: { url?: string; fetch: typeof globalThis.fetch; storage?: ReturnType<typeof indexedDb> }) => {
+  const db = createDatabaseClient({ schema: issuesSchema, focusTarget: new EventTarget(), ...options });
+  cleanups.push(() => db.$close());
+  return db;
 };
 
 it("resolves a relative url against the page location", async () => {
   const server = fakeServer();
-  const client = start({ url: "/api/sync", fetch: server.fetch });
-  await client.ready();
+  const db = start({ url: "/api/sync", fetch: server.fetch });
+  await db.$ready();
   expect(server.urls[0]).toBe(`${location.origin}/api/sync/bootstrap`);
-  expect(client.status).toBe("online");
+  expect(db.$status).toBe("online");
 });
 
 it("defaults the url to /api/sync", async () => {
   const server = fakeServer();
-  const client = start({ fetch: server.fetch });
-  await client.ready();
+  const db = start({ fetch: server.fetch });
+  await db.$ready();
   expect(server.urls[0]).toBe(`${location.origin}/api/sync/bootstrap`);
 });
 
 it("keeps absolute urls and strips a trailing slash", async () => {
   const server = fakeServer();
-  await start({ url: "https://sync.example.com/v1/", fetch: server.fetch }).ready();
+  await start({ url: "https://sync.example.com/v1/", fetch: server.fetch }).$ready();
   expect(server.urls[0]).toBe("https://sync.example.com/v1/bootstrap");
 });
 
@@ -54,8 +62,62 @@ it("explains a relative url without a page location", () => {
   const original = Object.getOwnPropertyDescriptor(globalThis, "location");
   Object.defineProperty(globalThis, "location", { value: undefined, configurable: true });
   try {
-    expect(() => createSyncClient({ schema: issuesSchema, viewerId: "alice", url: "/api/sync", realtime: false, fetch: fakeServer().fetch })).toThrow(/relative.*absolute URL/);
+    expect(() => createDatabaseClient({ schema: issuesSchema, url: "/api/sync", fetch: fakeServer().fetch })).toThrow(/relative.*absolute URL/);
   } finally {
     if (original) Object.defineProperty(globalThis, "location", original);
   }
+});
+
+it("does no IO when created and starts on first use", async () => {
+  const server = fakeServer();
+  const db = start({ fetch: server.fetch });
+  await tick();
+  expect(server.urls).toEqual([]);
+  expect(db.user.all).toEqual([]);
+  await tick();
+  expect(server.urls[0]).toBe(`${location.origin}/api/sync/bootstrap`);
+});
+
+it("knows the viewer the server verified", async () => {
+  const server = fakeServer();
+  const db = start({ fetch: server.fetch });
+  expect(db.$viewerId).toBeNull();
+  await db.$ready();
+  expect(db.$viewerId).toBe("alice");
+  expect((db.$viewer as { name?: string } | null)?.name).toBe("ALICE");
+});
+
+it("deletes stored data of another viewer and loads the new viewer's", async () => {
+  const name = `viewer-switch-${Math.random()}`;
+  const server = fakeServer({ viewer: "alice" });
+  const first = createDatabaseClient({ schema: issuesSchema, fetch: server.fetch, storage: indexedDb({ name }), focusTarget: new EventTarget() });
+  await first.$ready();
+  await tick();
+  expect(first.user.all.map((user) => user.id)).toEqual(["alice"]);
+  await first.$close();
+
+  // Bob signs in on the same browser: the stored data is Alice's, so it is shown offline-first until the
+  // server says otherwise, then deleted.
+  server.state.viewer = "bob";
+  const second = start({ fetch: server.fetch, storage: indexedDb({ name }) });
+  await second.$ready();
+  await second.$sync();
+  expect(second.$viewerId).toBe("bob");
+  expect(second.user.all.map((user) => user.id)).toEqual(["bob"]);
+});
+
+it("$clear() deletes local data and starts again, empty, on next use", async () => {
+  const name = `clear-${Math.random()}`;
+  const server = fakeServer();
+  const db = start({ fetch: server.fetch, storage: indexedDb({ name }) });
+  await db.$ready();
+  expect(db.user.count).toBe(1);
+  await db.$clear();
+  expect(db.$status).toBe("idle");
+  expect(db.$viewerId).toBeNull();
+  expect(db.$view.replica.tables.user!.rows.size).toBe(0);
+  server.urls.length = 0;
+  await db.$ready();
+  expect(server.urls[0]).toContain("/bootstrap");
+  expect(db.user.count).toBe(1);
 });

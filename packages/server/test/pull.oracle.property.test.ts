@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { NextRequest } from "next/server";
 import { expect, it } from "vitest";
-import { createSyncClient, type SyncAction } from "@baredb/client";
+import { createDatabaseClient, type SyncAction } from "@baredb/client";
 import { agencySchema, type AgencySchema } from "@baredb/fixtures";
 import { baredbHandler, RuleInterpreter, type RowObject } from "@baredb/server";
 import { agencyPermissions } from "./agency";
@@ -30,15 +30,12 @@ describePg("oracle property over HTTP pull (serverless, Next.js handlers)", () =
               const order = ["clientOrg", "member", "memberPrivate", "team", "teamMembership", "project", "projectShare", "task", "taskWatcher", "comment", "attachment", "timeEntry", "timeRate"];
               await engine.systemWrite(tenant, order.flatMap((model) => world.rows[model]!.map((row) => ({ op: "create" as const, model, id: row.id as string, data: row }))));
               await engine.sequenceNow();
-              const route = baredbHandler(engine, { auth: (request) => ({ tenantId: tenant, viewerId: request.headers.get("x-viewer") || null }) });
+              const route = baredbHandler(engine, { anonymous: true, viewer: (request) => ({ viewer: request.headers.get("x-viewer") || null, tenant }) });
               const received: { viewerId: string | null; actions: SyncAction[] }[] = [];
               const clientFor = (viewerId: string | null) =>
-                createSyncClient({
+                createDatabaseClient({
                   schema: agencySchema,
                   url: "http://app.test/api/sync",
-                  viewerId,
-                  readOnly: viewerId === null,
-                  realtime: false,
                   syncOnFocus: false,
                   pushOnWrite: false,
                   fetch: async (input, init) => {
@@ -60,10 +57,10 @@ describePg("oracle property over HTTP pull (serverless, Next.js handlers)", () =
                   },
                 });
               const viewers = [...world.memberIds, null].map((id) => ({ id, client: clientFor(id) }));
-              await Promise.all(viewers.map((v) => v.client.ready()));
+              await Promise.all(viewers.map((v) => v.client.$ready()));
 
               const check = async (label: string, full: boolean, synced: Set<string | null>) => {
-                if (full) for (const viewer of viewers) if (synced.has(viewer.id)) await loadPartials(viewer.client.db);
+                if (full) for (const viewer of viewers) if (synced.has(viewer.id)) await loadPartials(viewer.client);
                 const data = await loadOracle(engine);
                 const oracle = new RuleInterpreter(agencyPermissions, data);
                 for (const { viewerId, actions } of received.splice(0)) {
@@ -77,7 +74,7 @@ describePg("oracle property over HTTP pull (serverless, Next.js handlers)", () =
                   if (!synced.has(viewer.id)) continue;
                   for (const model of MODELS) {
                     const partial = typeof agencySchema.meta[model as keyof typeof agencySchema.meta].load === "object";
-                    const local = localRows(viewer.client.db as never, model);
+                    const local = localRows(viewer.client as never, model);
                     const expected = new Map<string, RowObject>();
                     for (const row of data.all(model)) if (await oracle.canRead(model, row, { id: viewer.id })) expected.set(row.id as string, row);
                     for (const id of local.keys()) if (!expected.has(id)) throw new Error(`[${label}] ${viewer.id} holds invisible ${model} ${id}`);
@@ -97,14 +94,14 @@ describePg("oracle property over HTTP pull (serverless, Next.js handlers)", () =
                 const synced = new Set<string | null>();
                 for (const [index, viewer] of viewers.entries()) {
                   if (index % 8 === skip || (index % 2 === 1 && stepIndex % 3 !== 2)) continue;
-                  await viewer.client.sync();
+                  await viewer.client.$sync();
                   synced.add(viewer.id);
                 }
                 await check(label, false, synced);
               }
-              for (const viewer of viewers) await viewer.client.sync();
+              for (const viewer of viewers) await viewer.client.$sync();
               await check("final", true, new Set(viewers.map((v) => v.id)));
-              for (const viewer of viewers) await viewer.client.close();
+              for (const viewer of viewers) await viewer.client.$close();
             } finally {
               await env.close();
             }

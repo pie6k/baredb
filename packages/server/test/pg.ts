@@ -20,7 +20,7 @@ export async function freshEngine(
   url.pathname = `/${name}`;
   const pool = new pg.Pool({ connectionString: url.toString(), max: 8 });
   const engine = createEngine({ schema, permissions, pool, ...extra });
-  await engine.install();
+  await engine.migrate();
   await engine.start();
   const others: SyncEngine[] = [];
   return {

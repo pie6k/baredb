@@ -44,7 +44,7 @@ describePg("engine: users / teams / hidden issues (design doc §3.5)", () => {
     expect(alice.db.issue.all.map((i) => i.title).sort()).toEqual(["Hidden", "Visible"]);
     expect(bob.db.issue.all.map((i) => i.title)).toEqual(["Visible"]);
     expect(bob.db.team.all.map((t) => t.name)).toEqual(["T"]);
-    expect([...bob.db.groups].sort()).toEqual([`team.member|${ids.teamT}`, `user|${ids.bob}`]);
+    expect([...bob.db.$groups].sort()).toEqual([`team.member|${ids.teamT}`, `user|${ids.bob}`]);
   });
 
   it("promotion delivers hidden issues; demotion evicts them and rejects pending edits", async () => {
@@ -52,7 +52,7 @@ describePg("engine: users / teams / hidden issues (design doc §3.5)", () => {
     await alice.db.teamMember.get(ids.mBob)!.update({ role: "admin" }).confirmed;
     await engine.idle();
     expect(bob.db.issue.all.map((i) => i.title).sort()).toEqual(["Hidden", "Visible"]);
-    expect(bob.db.groups.has(`team.admin|${ids.teamT}`)).toBe(true);
+    expect(bob.db.$groups.has(`team.admin|${ids.teamT}`)).toBe(true);
 
     // Bob edits the hidden issue while Alice demotes him.
     const edit = bob.db.issue.get(ids.i2)!;
@@ -103,7 +103,7 @@ describePg("engine: users / teams / hidden issues (design doc §3.5)", () => {
     expect(bob.db.issue.count).toBe(0);
     expect(bob.db.team.count).toBe(0);
 
-    await alice.db.tx(() => void alice.db.teamMember.create({ userId: ids.bob, teamId: ids.teamT, role: "member" })).confirmed;
+    await alice.db.$tx(() => void alice.db.teamMember.create({ userId: ids.bob, teamId: ids.teamT, role: "member" })).confirmed;
     await engine.idle();
     expect(bob.db.issue.all.map((i) => i.title).sort()).toEqual(["Created while away", "Renamed while Bob was away"]);
     expect(bob.db.issue.get(newIssue.id)).toBeDefined();
@@ -136,7 +136,7 @@ describePg("engine: users / teams / hidden issues (design doc §3.5)", () => {
     expect(bob.db.issue.get(ids.i1)).toBeUndefined();
     expect(bob.db.comment.includeArchived().count).toBe(0);
 
-    await alice.db.undo()!.handle.confirmed;
+    await alice.db.$undo()!.handle.confirmed;
     await engine.idle();
     expect(bob.db.issue.get(ids.i1)?.title).toBe("Visible");
     expect(bob.db.comment.includeArchived().all.map((c) => c.id)).toEqual([comment.id]);

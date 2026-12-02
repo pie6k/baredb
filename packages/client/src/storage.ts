@@ -1,4 +1,5 @@
-import type { PersistDelta, PersistRow, WireRow, WireTx } from "@baredb/core";
+import type { PersistDelta, PersistRow, SessionViewer, WireRow, WireTx } from "@baredb/core";
+import type { AnySchema } from "@baredb/schema";
 
 /** What a client restores at startup. */
 export interface StoredState {
@@ -10,6 +11,8 @@ export interface StoredState {
   readonly outbox: readonly WireTx[];
   /** Models whose stored rows were dropped because their shape changed: re-fetch them. */
   readonly staleModels: readonly string[];
+  /** The viewer the stored data belongs to (as verified by the server when it was stored). */
+  readonly viewer: SessionViewer | undefined;
 }
 
 /**
@@ -26,5 +29,12 @@ export interface ClientStorage {
   outbox(): Promise<WireTx[]>;
   outboxPut(txs: readonly WireTx[]): Promise<void>;
   outboxDelete(txIds: readonly string[]): Promise<void>;
+  /** Records which viewer the stored data belongs to. */
+  setViewer(viewer: SessionViewer): Promise<void>;
+  /** Deletes every stored row, the outbox and the sync position (sign-out, or another viewer signed in). */
+  clear(): Promise<void>;
   close(): Promise<void>;
 }
+
+/** Storage for a schema: what `storage: indexedDb()` passes to `createDatabaseClient`. */
+export type StorageFactory = (schema: AnySchema) => ClientStorage;

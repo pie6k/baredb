@@ -9,7 +9,7 @@ const issueRow = (data: Record<string, unknown>) => toRowArray(issuesSchema.meta
 function withComments(setupResult: ReturnType<typeof setup>, issueId: string, count: number) {
   const { db } = setupResult;
   const comments = Array.from({ length: count }, (_, i) => db.comment.create({ issueId, body: `c${i}` }));
-  db.markCovered("comment", "issueId", issueId);
+  db.$markCovered("comment", "issueId", issueId);
   return comments;
 }
 
@@ -38,10 +38,10 @@ describe("archive", () => {
     const { db, seeded, server } = setup();
     const issue = db.issue.get(seeded.issueRows[0]!.id)!;
     await issue.archive().confirmed;
-    await db.undo()!.handle.confirmed;
+    await db.$undo()!.handle.confirmed;
     expect(issue.isArchived).toBe(false);
     expect(server.rows.issue!.get(issue.id)!.archivedAt).toBeNull();
-    await db.redo()!.handle.confirmed;
+    await db.$redo()!.handle.confirmed;
     expect(issue.isArchived).toBe(true);
   });
 });
@@ -89,7 +89,7 @@ describe("hard delete", () => {
       expect(result.undoable).toBe(true);
       if (phase !== "unsent") await tick();
       if (phase === "confirmed") await result.handle.confirmed;
-      const undone = db.undo()!;
+      const undone = db.$undo()!;
       expect(db.issue.get(issue.id)?.title).toBe("Issue 1");
       expect(db.issue.get(issue.id)!.comments.all.map((c) => c.id).sort()).toEqual(commentIds);
       await tick();
@@ -107,17 +107,17 @@ describe("hard delete", () => {
     expect(issue.comments.status).toBe("partial");
     const result = issue.delete();
     expect(result).toMatchObject({ undoable: false, unloadedDescendants: 1 });
-    expect(db.canUndo).toBe(false);
+    expect(db.$canUndo).toBe(false);
   });
 
   it("tombstones stop stale upserts from resurrecting deleted rows", () => {
     const { db, seeded } = setup();
     const id = seeded.issueRows[0]!.id;
-    db.receive({ syncId: "1", actions: [{ type: "delete", model: "issue", id, rev: 10 }] });
+    db.$receive({ syncId: "1", actions: [{ type: "delete", model: "issue", id, rev: 10 }] });
     expect(db.issue.get(id)).toBeUndefined();
-    db.receive({ syncId: "2", actions: [{ type: "upsert", model: "issue", id, rev: 5, row: issueRow(seeded.issueRows[0]!) }] });
+    db.$receive({ syncId: "2", actions: [{ type: "upsert", model: "issue", id, rev: 5, row: issueRow(seeded.issueRows[0]!) }] });
     expect(db.issue.get(id)).toBeUndefined();
-    db.receive({ syncId: "3", actions: [{ type: "upsert", model: "issue", id, rev: 11, row: issueRow(seeded.issueRows[0]!) }] });
+    db.$receive({ syncId: "3", actions: [{ type: "upsert", model: "issue", id, rev: 11, row: issueRow(seeded.issueRows[0]!) }] });
     expect(db.issue.get(id)?.title).toBe("Issue 0");
   });
 });
@@ -129,26 +129,26 @@ describe("undo / redo", () => {
     await issue.update({ title: "Mine", hidden: true }).confirmed;
     server.serverWrite({ op: "update", model: "issue", id: issue.id, data: { hidden: false } });
     await tick();
-    const result = db.undo()!;
+    const result = db.$undo()!;
     expect(result.skipped).toEqual([{ model: "issue", id: issue.id, field: "hidden" }]);
     expect(issue.title).toBe("Issue 0");
     await result.handle.confirmed;
-    expect(db.canRedo).toBe(true);
-    await db.redo()!.handle.confirmed;
+    expect(db.$canRedo).toBe(true);
+    await db.$redo()!.handle.confirmed;
     expect(issue.title).toBe("Mine");
   });
 
   it("undoes creates and groups several transactions into one step", async () => {
     const { db } = setup();
     const created = db.issue.create({ teamId: ids.teamA, title: "temp" });
-    db.undo();
+    db.$undo();
     expect(created.isDeleted).toBe(true);
-    db.undoGroup(() => {
+    db.$undoGroup(() => {
       db.issue.create({ id: generateId(), teamId: ids.teamA, title: "g1" });
       db.issue.create({ teamId: ids.teamA, title: "g2" });
     });
     expect(db.issue.where({ teamId: ids.teamA }).count).toBe(5);
-    db.undo();
+    db.$undo();
     expect(db.issue.where({ teamId: ids.teamA }).count).toBe(3);
     await tick();
   });
@@ -157,14 +157,14 @@ describe("undo / redo", () => {
     const { db, seeded } = setup({ loopback: { validate: (tx) => (tx.ops.some((o) => o.op === "update" && o.data.title === "bad") ? { code: "Forbidden", message: "no" } : null) } });
     const issue = db.issue.get(seeded.issueRows[0]!.id)!;
     await issue.update({ title: "one" }).confirmed;
-    db.undo();
-    expect(db.canRedo).toBe(true);
+    db.$undo();
+    expect(db.$canRedo).toBe(true);
     issue.update({ title: "two" });
-    expect(db.canRedo).toBe(false);
+    expect(db.$canRedo).toBe(false);
     await tick();
     const bad = issue.update({ title: "bad" });
     await expect(bad.confirmed).rejects.toThrow();
-    db.undo();
+    db.$undo();
     expect(issue.title).not.toBe("two");
   });
 });
@@ -173,12 +173,12 @@ describe("permission groups", () => {
   it("evicts rows that leave every subscribed group and rejects their pending writes", async () => {
     const { db, seeded, server } = setup({ loopback: { mode: "manual" } });
     const hidden = seeded.issueRows[0]!;
-    db.receive({ syncId: "1", actions: [{ type: "groups", add: ["team.member:A", "team.admin:A"], remove: [] }] });
-    db.receive({ syncId: "2", actions: [{ type: "upsert", model: "issue", id: hidden.id, rev: 100, row: issueRow({ ...hidden, hidden: true }), groups: ["team.admin:A"] }] });
+    db.$receive({ syncId: "1", actions: [{ type: "groups", add: ["team.member:A", "team.admin:A"], remove: [] }] });
+    db.$receive({ syncId: "2", actions: [{ type: "upsert", model: "issue", id: hidden.id, rev: 100, row: issueRow({ ...hidden, hidden: true }), groups: ["team.admin:A"] }] });
     const issue = db.issue.get(hidden.id)!;
     const handle = issue.update({ title: "editing" });
     await tick();
-    db.receive({ syncId: "3", actions: [{ type: "groups", add: [], remove: ["team.admin:A"] }] });
+    db.$receive({ syncId: "3", actions: [{ type: "groups", add: [], remove: ["team.admin:A"] }] });
     expect(db.issue.get(hidden.id)).toBeUndefined();
     await expect(handle.confirmed).rejects.toMatchObject({ rejection: { code: "AccessLost" } });
     expect(db.issue.count).toBe(2);

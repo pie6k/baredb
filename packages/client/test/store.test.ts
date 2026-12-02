@@ -1,5 +1,5 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
-import { createClient, Model } from "@baredb/client";
+import { createDatabaseClient, Model } from "@baredb/client";
 import { issuesSchema } from "@baredb/fixtures";
 import { ids, setup, testReactivity } from "./helpers";
 
@@ -28,7 +28,7 @@ describe("entities and relations", () => {
 
   it("returns the same instance per row and lazily hydrates", () => {
     const { db, seeded } = setup();
-    const row = db.view.replica.tables.issue!.rows.get(seeded.issueRows[1]!.id)!;
+    const row = db.$view.replica.tables.issue!.rows.get(seeded.issueRows[1]!.id)!;
     const entity = () => (row.slot as { entity?: object } | undefined)?.entity;
     expect(entity()).toBeUndefined();
     const a = db.issue.get(row.id);
@@ -38,8 +38,9 @@ describe("entities and relations", () => {
 
   it("uses custom classes that extend the generated base", () => {
     const { server, seeded } = setup();
-    const db = createClient({ schema: issuesSchema, models: { issue: Issue }, viewerId: ids.alice, transport: server.connect(() => {}), reactivity: testReactivity });
-    db.ingest("issue", server.snapshot("issue"));
+    const db = createDatabaseClient({ schema: issuesSchema, models: { issue: Issue }, transport: server.connect(() => {}), reactivity: testReactivity });
+    db.$view.setViewer({ model: "user", id: ids.alice });
+    db.$ingest("issue", server.snapshot("issue"));
     const issue = db.issue.get(seeded.issueRows[0]!.id)!;
     expect(issue).toBeInstanceOf(Issue);
     expect(issue.isMine).toBe(true);
@@ -47,7 +48,7 @@ describe("entities and relations", () => {
     expect(issue.title).toBe("Renamed");
     expectTypeOf(issue).toEqualTypeOf<Issue>();
     class NotAModel {}
-    expect(() => createClient({ schema: issuesSchema, models: { issue: NotAModel as never } })).toThrow(/must extend/);
+    expect(() => createDatabaseClient({ schema: issuesSchema, sync: false, models: { issue: NotAModel as never } })).toThrow(/must extend/);
   });
 
   it("refuses direct construction", () => {
@@ -80,7 +81,7 @@ describe("collections", () => {
     const team = db.team.get(ids.teamA)!;
     const visible = team.issues.where({ hidden: false });
     let countRuns = 0;
-    const dispose = db.reactivity.effect(() => {
+    const dispose = db.$reactivity.effect(() => {
       void visible.count;
       countRuns++;
     });
@@ -98,7 +99,7 @@ describe("collections", () => {
     const a = db.issue.get(seeded.issueRows[0]!.id)!;
     const b = db.issue.get(seeded.issueRows[1]!.id)!;
     let runs = 0;
-    const dispose = db.reactivity.effect(() => {
+    const dispose = db.$reactivity.effect(() => {
       void a.title;
       runs++;
     });
