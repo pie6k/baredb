@@ -264,7 +264,7 @@ Past `maxRows`, the client drops the loads used longest ago, each as a whole: a 
 
 ## Archived rows
 
-Models declared with `archivable: true` (in a [TypeScript schema](/docs/schema)) can archive rows instead of deleting them. Default collections hide archived rows:
+Archivable models (`archivable: true` in the schema, or in `fromPrisma`'s `models`) can archive rows instead of deleting them. Default collections hide archived rows:
 
 ```ts
 import { db } from "@/sync/db";

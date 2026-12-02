@@ -1,74 +1,122 @@
 ---
 title: "Archive vs hard delete"
-description: "Both are first-class: archive is a reversible soft state that keeps syncing; hard delete removes the row and its owned subtree, and can still be undone."
+description: "Archive hides a row everywhere and keeps it, reversibly, until retention deletes it; hard delete removes the row and its owned children, and can still be undone."
 ---
+
+In the todo app, finishing a project shouldn't destroy it: people may want it back. Deleting a single todo, on the other hand, should simply remove it. clientdb supports both.
 
 ## Archive
 
-Models with `archivable` get `archivedAt` and `archivedBy` fields and an `archive` permission rule.
+Archiving hides a row on every device and keeps it in the database. Mark the model archivable; it gets two fields, `archivedAt` and `archivedBy`.
 
-```ts
-const issue = model("issue", { /* … */ }, { archivable: true });
+With Prisma, add the two columns to the model and set `archivable` in `fromPrisma`:
 
-// permissions
-export const issueRules = defineModelRules(schema, "issue", {
-  archive: {
-    when: (issue) => {
-      return isMember(issue.team);
-    },
-  },
-});
-
-// client
-issue.archive();
-issue.unarchive();
-issue.isArchived;
-db.issue.archived;              // only archived rows
-db.issue.includeArchived().all; // everything
+```prisma title="prisma/schema.prisma"
+model Project {
+  id         String    @id @default(uuid())
+  name       String
+  inviteCode String    @unique
+  archivedAt DateTime? @db.Timestamptz(3)
+  archivedBy String?
+  members    Member[]
+  todos      Todo[]
+}
 ```
 
-- Archived rows stay synced; default collections hide them.
-- An owned child counts as archived when an ancestor is.
-- Archiving is governed by the `archive` rule (for both archive and unarchive) and can be undone.
-- `archivedBy` is the id of the viewer who archived the row, set by the server from your `viewer(request)` callback.
+```ts title="src/sync/schema.ts"
+import { fromPrisma } from "@clientdb/prisma";
+import { prismaModels } from "../generated/clientdb";
 
-<Callout type="note">
-Archived rows are kept until you delete them; there is no automatic purge.
-</Callout>
+export const schema = fromPrisma(prismaModels, {
+  omit: { User: ["passwordHash"] },
+  models: {
+    User: { load: "eager" },
+    Project: { load: "eager", archivable: true },
+    Member: { load: "eager" },
+    Todo: { load: "eager" },
+    Comment: { relations: { todo: { owned: true } } },
+  },
+});
+export type Schema = typeof schema;
+```
+
+A model without both columns is a type error that names them. In a [TypeScript schema](/docs/schema), pass `{ archivable: true }` to `model()`, which adds the fields itself.
+
+Who may archive is the `archive` rule, for archiving and unarchiving alike:
+
+```ts
+// in projectRules, src/sync/permissions/project.ts
+archive: {
+  when: (project) => {
+    return isAdmin(project);
+  },
+},
+```
+
+On the device:
+
+```tsx title="src/app/projects/ArchiveButton.tsx"
+"use client";
+import type { Project } from "@/sync/db";
+
+export function ArchiveButton({ project }: { project: Project }) {
+  if (project.isArchived) {
+    return <button onClick={() => project.unarchive()}>Restore</button>;
+  }
+  return <button onClick={() => project.archive()}>Archive</button>;
+}
+```
+
+- Default collections hide archived rows: `db.project.all` leaves them out, `db.project.archived.all` lists only them, `db.project.includeArchived().all` both.
+- Archived rows keep syncing, so "Restore" works on every device. An owned child counts as archived when an ancestor is.
+- `archivedBy` is the id of the user who archived the row, set by the server from the session.
+- Archiving is undoable like any change, and Prisma writes to `archivedAt` sync like any other column.
+
+### Deleting archived rows after a while
+
+Archived rows are kept until `retention.archived` on the engine deletes them:
+
+```ts title="src/sync/engine.ts"
+import { createEngine } from "@clientdb/server";
+import { permissions } from "./permissions";
+
+export const engine = createEngine({
+  permissions,
+  retention: { log: "30d", archived: "90d" },
+});
+```
+
+`engine.prune()` (and `npx clientdb migrate`, after migrating) then deletes rows archived more than 90 days ago, with their owned children, and the deletes sync to every device. A row that a `restrict` relation still points at stays, and is counted in `archivedKept`. See [Retention](/docs/server/engine#retention) for running it on a schedule.
 
 ## Hard delete
 
 ```ts
-const { undoable, unloadedDescendants } = issue.delete();
+const { undoable, unloadedDescendants } = todo.delete();
 ```
 
 A hard delete:
 
 - removes the row;
-- cascades to owned children and to relations with `onDelete: "cascade"`;
+- deletes owned children and rows whose relation says `onDelete: "cascade"`;
 - sets nullable references with `onDelete: "setNull"` to null;
-- fails with `Conflict` when a `restrict` reference exists.
+- fails with `Conflict` while a `restrict` relation points at the row.
 
-On every client that held the row, a server delete removes it and its owned children and records a tombstone, so a late upsert can't bring it back.
+On every device that held the row, the delete removes it and its owned children and leaves a tombstone, so a late update can't bring it back.
 
 ### Undoing a delete
 
-Undo restores the subtree with the original ids and re-points the references that were nulled. It is only complete if the whole subtree was on this client when you deleted it: partial children that were never fetched can't be restored. `delete()` reports this as `undoable` and `unloadedDescendants`. To make undo complete, pass `ensureUndoable`: it first fetches the owned descendants that aren't on the device (in one request), then deletes, so the row disappears once they arrived:
+Undo restores the row and its owned children with their original ids, and points the references that were set to null back at it. It is only complete if all of them were on this device: comments are lazy, so a todo's comments may not be. `delete()` reports this as `undoable` and `unloadedDescendants`. Pass `ensureUndoable` to fetch what's missing first, in one request; the row then disappears after that round trip instead of at once:
 
 ```ts
-const { undoable } = await issue.delete({ ensureUndoable: true }); // undoable: true
+const { undoable } = await todo.delete({ ensureUndoable: true }); // undoable: true
 ```
-
-## With Prisma
-
-`fromPrisma` has no `archivable` option. Model soft deletes as normal fields, for example a `deletedAt` column with an `update` rule restricted to `fields: ["deletedAt"]`.
 
 ## Which one to use
 
 | | Archive | Hard delete |
 |---|---|---|
-| Row stays in the database | yes | no |
-| Still syncs | yes (hidden by default) | no |
-| Children | inherit archived state | owned children deleted |
-| Undo | always | complete when the subtree was loaded |
+| Row stays in the database | yes, until `retention.archived` | no |
+| Still syncs | yes, hidden by default | no |
+| Children | count as archived | owned children deleted |
+| Undo | always | complete when the children were on the device |
 | Permission rule | `archive` | `delete` |
