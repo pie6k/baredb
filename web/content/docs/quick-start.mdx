@@ -198,7 +198,7 @@ import * as modelRules from "./models";
 export const permissions = definePermissions(modelRules);
 ```
 
-In development a model without rules is an error that names it; write `rules("auditLog", "server-only")` for models that should never reach devices. A missing write rule refuses that operation, and defining the same model in two files is an error. See [Permissions](/docs/server/permissions).
+In development a model without rules is an error that names it; list models that should never reach devices in `fromPrisma`'s `serverOnly` (or `exclude`). A missing write rule refuses that operation, and defining the same model in two files is an error. See [Permissions](/docs/server/permissions).
 
 ## 4. The engine and the route handler
 

@@ -24,8 +24,13 @@ type ScalarKey<D extends PrismaDatamodel> = { [N in PrismaModelName<D>]: `${N}.$
 type OwnedKey<D extends PrismaDatamodel> = { [N in PrismaModelName<D>]: `${N}.${FkRelations<ModelNamed<D, N>>["name"]}` }[PrismaModelName<D>];
 
 export interface FromPrismaOptions<D extends PrismaDatamodel> {
-  /** Models that never sync (auth sessions, secrets, server-side queues). */
+  /** Models left out of the clientdb schema entirely (auth sessions, secrets, server-side queues). */
   readonly exclude?: readonly PrismaModelName<D>[];
+  /**
+   * Models that stay in the schema, so rules can read them, but never sync: no rules needed, no client API.
+   * For example a membership table that decides access but that devices never see.
+   */
+  readonly serverOnly?: readonly PrismaModelName<D>[];
   /** Auth models excluded by default (`Session`, `Account`, `Verification`, `VerificationToken`) to sync anyway. */
   readonly include?: readonly PrismaModelName<D>[];
   /**
@@ -56,13 +61,14 @@ type SecretWord = "token" | "secret" | "hash" | "password" | "salt" | "key";
 type LooksSecret<F extends string> = Lowercase<F> extends `${string}${SecretWord}${string}` ? true : false;
 /** `Model.field` keys of synced columns that look secret and are neither omitted nor listed in `sync`. */
 type UndecidedSecrets<D extends PrismaDatamodel, O> = {
-  [N in Kept<D, O>]: {
+  [N in Exclude<Kept<D, O>, ServerOnlyOf<O>>]: {
     [F in ScalarFields<ModelNamed<D, N>>["name"]]: LooksSecret<F> extends true ? (F extends OmittedOf<O, N, ModelNamed<D, N>> | ListedOf<O, "sync", N> | "id" ? never : `${N}.${F}`) : never;
   }[ScalarFields<ModelNamed<D, N>>["name"]];
-}[Kept<D, O>];
+}[Exclude<Kept<D, O>, ServerOnlyOf<O>>];
 /** A type error naming the undecided columns (the runtime check names them too). */
 type SecretCheck<D extends PrismaDatamodel, O> = [UndecidedSecrets<D, O>] extends [never] ? unknown : { readonly "add these columns to omit or sync": UndecidedSecrets<D, O> };
 type OwnedOf<O> = O extends { readonly owned: readonly (infer X)[] } ? X : never;
+type ServerOnlyOf<O> = O extends { readonly serverOnly: readonly (infer X)[] } ? X : never;
 type Kept<D extends PrismaDatamodel, O> = Exclude<PrismaModelName<D>, ExcludedOf<O>>;
 
 export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
@@ -91,7 +97,7 @@ type FieldsFor<D extends PrismaDatamodel, M extends PrismaModel, Omitted> = {
 } & { id: Field<string, false, true> };
 
 type ModelsFor<D extends PrismaDatamodel, O> = {
-  [N in Kept<D, O> as Uncapitalize<N>]: ModelDef<Uncapitalize<N>, FieldsFor<D, ModelNamed<D, N>, OmittedOf<O, N, ModelNamed<D, N>>>>;
+  [N in Kept<D, O> as Uncapitalize<N>]: ModelDef<Uncapitalize<N>, FieldsFor<D, ModelNamed<D, N>, OmittedOf<O, N, ModelNamed<D, N>>>, N extends ServerOnlyOf<O> ? true : false>;
 };
 
 type BackRelation<D extends PrismaDatamodel, R extends PrismaField> = Extract<
@@ -198,7 +204,12 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
   const owned = new Set<string>(options?.owned ?? []);
   const omit = (options?.omit ?? {}) as Record<string, readonly string[] | undefined>;
   const load = (options?.load ?? {}) as Record<string, LoadStrategy | undefined>;
+  const serverOnly = new Set<string>(options?.serverOnly ?? []);
   for (const name of excluded) if (!datamodel.models.some((m) => m.name === name)) throw new Error(`exclude: unknown model "${name}"`);
+  for (const name of serverOnly) {
+    if (!datamodel.models.some((m) => m.name === name)) throw new Error(`serverOnly: unknown model "${name}"`);
+    if (excluded.has(name)) throw new Error(`serverOnly: "${name}" is also excluded; pick one (exclude removes it, serverOnly keeps it for rules)`);
+  }
   const kept = datamodel.models.filter((m) => !isEngineModel(m) && !excluded.has(m.name));
   for (const key of owned) {
     const [modelName, relation] = key.split(".");
@@ -220,6 +231,7 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
     const key = modelKey(m.name);
     models[key] = model(key, fields as never, {
       ...(load[m.name] ? { load: load[m.name] } : {}),
+      ...(serverOnly.has(m.name) ? { serverOnly: true } : {}),
       ...(idFrom ? { idFrom } : {}),
       ...(updatedAt.length ? { updatedAt } : {}),
     } as never);
@@ -227,6 +239,7 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
 
   const undecided: string[] = [];
   for (const m of kept) {
+    if (serverOnly.has(m.name)) continue;
     for (const f of m.fields) {
       if ((f.kind !== "scalar" && f.kind !== "enum") || f.name === "id" || !SECRET.test(f.name)) continue;
       if (omit[m.name]?.includes(f.name) || allowed[m.name]?.includes(f.name) || f.documentation?.includes("@clientdb.omit")) continue;

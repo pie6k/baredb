@@ -1,5 +1,5 @@
 import type { RowState } from "@clientdb/core";
-import type { AnySchema, ModelNames, Row, Update } from "@clientdb/schema";
+import type { AnySchema, ClientModelNames, ModelNames, Row, Update } from "@clientdb/schema";
 import type { BaseEntity, Collection, DeleteResult, TransactionHandle } from "./types";
 
 /** The client operations entity accessors and methods call into. */
@@ -122,7 +122,7 @@ function pascal(name: string) {
  * Returns the runtime-generated base class for a model: prototype accessors for fields and relations,
  * built once per (schema, model). Extend it with an ordinary class to add custom logic.
  */
-export function Model<S extends AnySchema, N extends ModelNames<S>>(schema: S, name: N): ModelClass<S, N> {
+export function Model<S extends AnySchema, N extends ClientModelNames<S>>(schema: S, name: N): ModelClass<S, N> {
   let perSchema = classCache.get(schema);
   if (!perSchema) classCache.set(schema, (perSchema = new Map()));
   const cached = perSchema.get(name);
@@ -130,6 +130,7 @@ export function Model<S extends AnySchema, N extends ModelNames<S>>(schema: S, n
 
   const meta = schema.meta[name];
   if (!meta) throw new Error(`Unknown model "${name}"`);
+  if (meta.serverOnly) throw new Error(`Model "${name}" is serverOnly and never reaches clients`);
 
   const Generated = class extends EntityBase {};
   Object.defineProperty(Generated, "name", { value: pascal(name) });
@@ -153,6 +154,7 @@ export function Model<S extends AnySchema, N extends ModelNames<S>>(schema: S, n
   });
 
   for (const relation of Object.values(meta.forward)) {
+    if (schema.meta[relation.target]!.serverOnly) continue;
     const fkIndex = meta.fieldIndex[relation.fk]!;
     Object.defineProperty(proto, relation.name, {
       configurable: true,
@@ -165,6 +167,7 @@ export function Model<S extends AnySchema, N extends ModelNames<S>>(schema: S, n
   }
 
   for (const relation of Object.values(meta.inverse)) {
+    if (schema.meta[relation.source]!.serverOnly) continue;
     Object.defineProperty(proto, relation.name, {
       configurable: true,
       get(this: EntityBase) {

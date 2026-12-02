@@ -373,7 +373,7 @@ class Compiler {
 
   compileModel(model: string) {
     const rule = this.permissions.read[model];
-    if (!rule || this.schema.meta[model]!.sync === false) return;
+    if (!rule || this.schema.meta[model]!.serverOnly) return;
     const expanded = this.expand(rule, model, [], new Set(), 0);
     const conjuncts = this.dnf(expanded, false, []);
     const routes: Route[] = [];

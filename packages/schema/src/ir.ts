@@ -19,7 +19,7 @@ export interface ModelIR {
   readonly name: string;
   readonly hash: string;
   readonly load: LoadStrategy;
-  readonly sync: boolean;
+  readonly serverOnly: boolean;
   readonly archivable: boolean;
   readonly idFrom: readonly string[] | null;
   readonly updatedAt: readonly string[];
@@ -64,7 +64,7 @@ export function exportSchema(s: AnySchema): SchemaIR {
     name: meta.name,
     hash: meta.hash,
     load: meta.load,
-    sync: meta.sync,
+    serverOnly: meta.serverOnly,
     archivable: meta.archivable,
     idFrom: meta.idFrom,
     updatedAt: meta.updatedAtFields,
@@ -143,7 +143,7 @@ export function schemaFromIR(ir: SchemaIR): AnySchema {
     }
     models[m.name] = model(m.name, fields as never, {
       load: m.load,
-      sync: m.sync,
+      serverOnly: m.serverOnly,
       ...(m.archivable ? { archivable: true } : {}),
       ...(m.idFrom ? { idFrom: m.idFrom } : {}),
       ...(m.updatedAt.length ? { updatedAt: m.updatedAt } : {}),

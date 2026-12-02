@@ -4,15 +4,18 @@ import { Field, t, type AnyField } from "./fields";
  * `"partial"`: rows load per parent, the first time a parent's collection is read. Every foreign key of the
  * model's relations is a load key (`todo.comments` loads by `todoId`, `user.comments` by `authorId`).
  */
-export type LoadStrategy = "eager:critical" | "eager" | "lazy" | "onDemand" | "local" | "partial";
+export type LoadStrategy = "eager:critical" | "eager" | "lazy" | "onDemand" | "partial";
 
 export interface ModelOptions<F> {
   readonly load?: LoadStrategy;
   readonly indexes?: readonly (readonly (keyof F & string)[])[];
   /** Adds `archivedAt` and `archivedBy` and enables `archive()` / `unarchive()`. Archived rows are kept. */
   readonly archivable?: boolean;
-  /** Server-only models never sync to clients. */
-  readonly sync?: boolean;
+  /**
+   * Never synced: no rules needed, writes from clients are refused, and the model and its relations are left
+   * out of client types. Rules can still read it (e.g. a membership table that decides access).
+   */
+  readonly serverOnly?: boolean;
   /**
    * When the stored primary key is not a single `id` column (composite or differently named keys), `id` is
    * derived from these fields, joined with `|`.
@@ -29,20 +32,21 @@ export type ArchiveFields = {
 
 export type FieldsWithArchive<F, O> = O extends { archivable: true } ? F & ArchiveFields : F;
 
-export interface ModelDef<Name extends string = string, F extends Record<string, AnyField> = Record<string, AnyField>> {
+export interface ModelDef<Name extends string = string, F extends Record<string, AnyField> = Record<string, AnyField>, ServerOnly extends boolean = boolean> {
   readonly kind: "model";
   readonly name: Name;
   readonly fields: F;
+  readonly serverOnly: ServerOnly;
   readonly options: ModelOptions<Record<string, AnyField>>;
 }
 
-export type AnyModel = ModelDef<string, Record<string, AnyField>>;
+export type AnyModel = ModelDef<string, Record<string, AnyField>, boolean>;
 
 export function model<
   const Name extends string,
   F extends { id: Field<string, false, true> } & Record<string, AnyField>,
   const O extends ModelOptions<F> = {},
->(name: Name, fields: F, options?: O): ModelDef<Name, FieldsWithArchive<F, O>> {
+>(name: Name, fields: F, options?: O): ModelDef<Name, FieldsWithArchive<F, O>, O extends { serverOnly: true } ? true : false> {
   const allFields: Record<string, AnyField> = { ...fields };
   if (options?.archivable !== undefined && typeof options.archivable !== "boolean") {
     throw new Error(`Model "${name}": archivable takes true or false (archived rows are kept; there is no retention setting)`);
@@ -55,8 +59,12 @@ export function model<
   if (typeof load === "object" && load !== null) {
     throw new Error(`Model "${name}": \`load: { partial: [...] }\` was replaced by \`load: "partial"\` (every relation's foreign key is a load key)`);
   }
+  if (load === "local") throw new Error(`Model "${name}": \`load: "local"\` was removed; use \`serverOnly: true\` for models that never reach clients`);
+  if ((options as { sync?: unknown } | undefined)?.sync !== undefined) {
+    throw new Error(`Model "${name}": \`sync: false\` was replaced by \`serverOnly: true\``);
+  }
   if (!("id" in allFields) || allFields.id!.config.kind !== "id") {
     throw new Error(`Model "${name}" must declare "id: t.id()"`);
   }
-  return { kind: "model", name, fields: allFields as never, options: (options ?? {}) as never };
+  return { kind: "model", name, fields: allFields as never, serverOnly: (options?.serverOnly === true) as never, options: (options ?? {}) as never };
 }

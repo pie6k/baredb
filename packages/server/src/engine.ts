@@ -190,7 +190,7 @@ class TxWriter {
 
   private assertModel(model: string) {
     const meta = this.schema.meta[model];
-    if (!meta || meta.sync === false) throw new Rejection("Validation", `Unknown model "${model}"`);
+    if (!meta || meta.serverOnly) throw new Rejection("Validation", `Unknown model "${model}"`);
     return meta;
   }
 
@@ -838,7 +838,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   /** Eagerly synced models, `eager:critical` first. */
   eagerModels(): string[] {
     return Object.values(this.schema.meta)
-      .filter((m) => m.sync !== false && this.plan.routes[m.name] && m.load !== "partial" && m.load !== "lazy" && m.load !== "onDemand" && m.load !== "local")
+      .filter((m) => !m.serverOnly && this.plan.routes[m.name] && m.load !== "partial" && m.load !== "lazy" && m.load !== "onDemand")
       .sort((a, b) => Number(b.load === "eager:critical") - Number(a.load === "eager:critical"))
       .map((m) => m.name);
   }
@@ -1214,7 +1214,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       const n = await this.withTenant("default", async (client) => {
         const taken = await client.query(`DELETE FROM clientdb_changes WHERE id IN (SELECT id FROM clientdb_changes ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED) RETURNING model, row_id`, [batchSize]);
         const changes = taken.rows
-          .filter((r) => this.schema.meta[r.model] && this.schema.meta[r.model]!.sync !== false)
+          .filter((r) => this.schema.meta[r.model] && !this.schema.meta[r.model]!.serverOnly)
           .map((r) => ({ model: r.model as string, id: r.row_id as string }));
         if (changes.length) await this.recordChanges(client, "default", changes);
         return taken.rows.length;
@@ -1236,7 +1236,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     const tables = this.tables as ExternalTables;
     await this.drainChanges();
     for (const model of (options.models as readonly string[] | undefined) ?? Object.keys(this.plan.routes)) {
-      if (this.schema.meta[model]?.sync === false) continue;
+      if (this.schema.meta[model]?.serverOnly) continue;
       let after: { tenantId: string; id: string } | null = null;
       let changedRows = 0;
       for (;;) {

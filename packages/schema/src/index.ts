@@ -7,6 +7,7 @@ export {
   schemaSnapshot,
   snapshotShapeHash,
   type AnySchema,
+  type ClientModelNames,
   type FieldsOf,
   type ForwardRelationMeta,
   type ForwardRelations,

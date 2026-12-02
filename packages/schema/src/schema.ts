@@ -37,7 +37,8 @@ export interface ModelMeta {
   /** `load: "partial"`: the foreign keys rows load by (one per relation to a parent); otherwise empty. */
   readonly loadKeys: readonly string[];
   readonly archivable: boolean;
-  readonly sync: boolean;
+  /** Never synced to clients (`serverOnly: true`). */
+  readonly serverOnly: boolean;
   /** Fields the `id` is derived from (joined with `|`), or null when `id` is stored as such. */
   readonly idFrom: readonly string[] | null;
   readonly updatedAtFields: readonly string[];
@@ -124,7 +125,9 @@ function buildMeta(models: Record<string, AnyModel>, edges: readonly AnyEdge[]):
     const relationsSignature = Object.values(modelForward).map((r) => [r.name, r.fk, r.target, r.owned, r.inheritAccess]);
     const shapeHash = hashString(stableStringify({ fieldNames, fieldHashes, relationsSignature }));
     const load = def.options.load ?? "eager";
-    const hash = hashString(stableStringify({ shape: shapeHash, load, onDelete: Object.values(modelForward).map((r) => [r.name, r.onDelete]) }));
+    const hash = hashString(
+      stableStringify({ shape: shapeHash, load, onDelete: Object.values(modelForward).map((r) => [r.name, r.onDelete]), serverOnly: def.serverOnly === true || undefined }),
+    );
     const loadKeys = load === "partial" ? [...new Set(Object.values(modelForward).map((r) => r.fk))] : [];
     if (load === "partial" && loadKeys.length === 0) {
       throw new Error(`Model "${name}" is load: "partial" but has no relation to a parent to load by; use load: "lazy"`);
@@ -142,7 +145,7 @@ function buildMeta(models: Record<string, AnyModel>, edges: readonly AnyEdge[]):
       load,
       loadKeys,
       archivable: def.options.archivable === true,
-      sync: def.options.sync ?? true,
+      serverOnly: def.serverOnly === true,
       idFrom: def.options.idFrom ? [...def.options.idFrom] : null,
       updatedAtFields: def.options.updatedAt ? [...def.options.updatedAt] : [],
       hash,
@@ -168,6 +171,8 @@ function dedupeIndexes(indexes: string[][]): string[][] {
  * ---------------------------------------------------------------------------------------------- */
 
 export type ModelNames<S extends AnySchema> = keyof S["models"] & string;
+/** Models that reach clients: every model except `serverOnly` ones. */
+export type ClientModelNames<S extends AnySchema> = { [K in ModelNames<S>]: S["models"][K]["serverOnly"] extends true ? never : K }[ModelNames<S>];
 export type FieldsOf<S extends AnySchema, N extends ModelNames<S>> = S["models"][N]["fields"];
 
 export type Row<S extends AnySchema, N extends ModelNames<S>> = {

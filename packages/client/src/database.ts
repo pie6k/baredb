@@ -874,7 +874,8 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
   };
   for (const [key, get] of Object.entries(getters)) Object.defineProperty(api, key, { get, enumerable: true });
 
-  for (const name of Object.keys(options.schema.meta)) {
+  for (const [name, meta] of Object.entries(options.schema.meta)) {
+    if (meta.serverOnly) continue;
     const accessor = {
       get: (id: string) => (use(), view.getEntity(name, id)),
       create: (data: Record<string, unknown>) => view.create(name, data),

@@ -73,7 +73,7 @@ export function indexedDb(options: IndexedDbOptions = {}): (schema: AnySchema) =
 function indexedDbStorage(schema: AnySchema, options: IndexedDbOptions): IndexedDbStorage {
   const name = options.name ?? "clientdb";
   const factory = options.indexedDB ?? globalThis.indexedDB;
-  const models = Object.values(schema.meta).filter((m) => m.sync !== false);
+  const models = Object.values(schema.meta).filter((m) => !m.serverOnly);
   let viewer: SessionViewer | undefined;
   const modelHashes = Object.fromEntries(models.map((m) => [m.name, m.hash]));
   let db: Promise<IDBDatabase> | null = null;

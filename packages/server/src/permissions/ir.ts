@@ -1,4 +1,4 @@
-import { hashString, stableStringify, type AnySchema, type ForwardRelations, type InverseRelations, type ModelNames, type Row } from "@clientdb/schema";
+import { hashString, stableStringify, type AnySchema, type ClientModelNames, type ForwardRelations, type InverseRelations, type ModelNames, type Row } from "@clientdb/schema";
 
 /* ------------------------------------------------------------------------------------------------
  * Expression IR recorded by the permission DSL
@@ -240,16 +240,15 @@ const RULE_SET = Symbol.for("clientdb.ruleSet");
 export interface RuleSet<S extends AnySchema = AnySchema> {
   readonly [RULE_SET]: RulesOrigin;
   readonly model: ModelNames<S>;
-  /** `"server-only"`: deliberately never synced. */
-  readonly permissions: ModelPermissions<S, never> | "server-only";
+  readonly permissions: ModelPermissions<S, never>;
 }
 
 export interface Rules<S extends AnySchema> {
   /**
    * The rules of one model: who may read it, and who may create, update, delete or archive its rows.
-   * `"server-only"` says the model never syncs (so strict mode doesn't ask for rules).
+   * Models marked `serverOnly` in the schema never sync and take no rules.
    */
-  <N extends ModelNames<S>>(model: N, permissions: ModelPermissions<S, N> | "server-only"): RuleSet<S>;
+  <N extends ClientModelNames<S>>(model: N, permissions: ModelPermissions<S, N>): RuleSet<S>;
   /**
    * A reusable, typed condition on rows of `model`. `name` is optional: it gives the condition a readable,
    * stable group id (as `named()` does); without it the id is derived from the condition itself.
@@ -301,8 +300,12 @@ export function createRules<S extends AnySchema, const V extends ModelNames<S> =
       return node({ t: "explicit", name, ref });
     },
   };
-  const rules = ((model: string, permissions: ModelPermissions<S, never> | "server-only"): RuleSet<S> => {
+  const rules = ((model: string, permissions: ModelPermissions<S, never>): RuleSet<S> => {
     if (!schema.meta[model]) throw new Error(`rules: unknown model "${model}"`);
+    if ((permissions as unknown) === "server-only") {
+      throw new Error(`rules("${model}", "server-only") was removed: mark the model \`serverOnly: true\` in the schema (\`serverOnly: [...]\` in fromPrisma) instead`);
+    }
+    if (schema.meta[model]!.serverOnly) throw new Error(`rules: "${model}" is serverOnly in the schema, so it never syncs and takes no rules`);
     return { [RULE_SET]: origin, model: model as ModelNames<S>, permissions };
   }) as Rules<S>;
   rules.fn = (model, condition, fnOptions) => {
@@ -350,7 +353,7 @@ function isRuleSet(value: unknown): value is RuleSet<AnySchema> {
  * ```
  *
  * `strict` (default: on outside production) makes a model without rules an error; mark models that never
- * sync with `rules("session", "server-only")`. Without strict, models without rules simply never sync.
+ * sync `serverOnly: true` in the schema. Without strict, models without rules simply never sync.
  */
 export function definePermissions<S extends AnySchema>(input: readonly RuleSet<S>[] | Readonly<Record<string, unknown>>, options: { readonly strict?: boolean } = {}): Permissions<S> {
   const sets = (Array.isArray(input) ? input : Object.values(input)).filter(isRuleSet) as RuleSet<S>[];
@@ -363,14 +366,14 @@ export function definePermissions<S extends AnySchema>(input: readonly RuleSet<S
     if (set[RULE_SET] !== origin) throw new Error(`definePermissions: the rules of "${set.model}" come from another createRules() call`);
     if (declared.has(set.model)) throw new Error(`definePermissions: "${set.model}" has rules in two rule sets`);
     declared.add(set.model);
-    if (set.permissions !== "server-only") byModel[set.model] = set.permissions;
+    byModel[set.model] = set.permissions;
   }
   const production = typeof process !== "undefined" && process.env?.NODE_ENV === "production";
   if (options.strict ?? !production) {
-    const missing = Object.values(schema.meta).filter((meta) => meta.sync !== false && !declared.has(meta.name)).map((meta) => meta.name);
+    const missing = Object.values(schema.meta).filter((meta) => !meta.serverOnly && !declared.has(meta.name)).map((meta) => meta.name);
     if (missing.length) {
       throw new Error(
-        `definePermissions: no rules for ${missing.join(", ")}. Add rules("${missing[0]}", { read: … }) to sync it, or rules("${missing[0]}", "server-only") to keep it off clients. ` +
+        `definePermissions: no rules for ${missing.join(", ")}. Add rules("${missing[0]}", { read: … }) to sync it, or mark it \`serverOnly: true\` in the schema (\`serverOnly: [...]\` in fromPrisma) to keep it off clients. ` +
           `(Checked outside production; pass { strict: false } to let models without rules silently not sync.)`,
       );
     }

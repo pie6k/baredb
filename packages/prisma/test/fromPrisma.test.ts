@@ -107,6 +107,17 @@ describe("fromPrisma (ShareKit schema)", () => {
     expect(() => fromPrisma(datamodel, { include: ["Account"], omit: { TeamInvite: ["tokenHash"], Upload: ["uploadTokenHash", "ipHash"] }, sync: SYNC })).toThrow(/Account\.accessToken/);
   });
 
+  it("keeps serverOnly models for rules, skips their secret check, and hides them from clients", () => {
+    // TeamInvite's tokenHash needs no decision: the model never syncs.
+    const schema = fromPrisma(datamodel, { serverOnly: ["TeamInvite"], omit: { Upload: ["uploadTokenHash", "ipHash"] }, sync: SYNC });
+    expect(schema.meta.teamInvite.serverOnly).toBe(true);
+    expect(schema.meta.team.serverOnly).toBe(false);
+    expect("tokenHash" in schema.meta.teamInvite.fields).toBe(true);
+    expectTypeOf<typeof schema.models.teamInvite.serverOnly>().toEqualTypeOf<true>();
+    expectTypeOf<typeof schema.models.team.serverOnly>().toEqualTypeOf<false>();
+    expect(() => fromPrisma(datamodel, { serverOnly: ["TeamInvite"], exclude: ["TeamInvite"], omit: SECRETS, sync: SYNC })).toThrow(/also excluded/);
+  });
+
   it("keeps columns marked `/// @clientdb.omit` in schema.prisma off clients, in types and at runtime", () => {
     const field = <const N extends string, const Doc extends string | null = null>(name: N, documentation: Doc = null as Doc) =>
       ({ ...datamodel.models[0]!.fields[0]!, name, isId: name === "id", hasDefaultValue: false, default: null, documentation }) as const;

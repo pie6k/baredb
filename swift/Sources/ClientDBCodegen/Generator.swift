@@ -35,13 +35,13 @@ public struct Generator {
     out.line()
     out.line("extension ClientDB {")
     let taken = Set(["schema", "clientId", "syncStatus", "canUndo", "canRedo", "pendingCount", "replica", "onError", "sync", "settled"])
-    for model in schema.models {
+    for model in schema.models where !model.serverOnly {
       var name = Names.plural(model.name)
       if taken.contains(name) { name += "Collection" }
       out.line("  \(a) var \(Names.identifier(name)): ModelCollection<\(Names.type(model.name))> { collection(\(Names.type(model.name)).self) }")
     }
     out.line("}")
-    for model in schema.models {
+    for model in schema.models where !model.serverOnly {
       out.line()
       try generate(model, &out)
     }
@@ -114,9 +114,11 @@ public struct Generator {
     }
     out.line("  }")
 
-    // Relations
-    if !model.forward.isEmpty || !model.inverse.isEmpty { out.line() }
-    for r in model.forward {
+    // Relations (none to or from serverOnly models: their rows never reach the client)
+    let forward = model.forward.filter { schema[$0.parent]?.serverOnly != true }
+    let inverse = model.inverse.filter { schema[$0.child]?.serverOnly != true }
+    if !forward.isEmpty || !inverse.isEmpty { out.line() }
+    for r in forward {
       let fk = Names.identifier(r.fk)
       let target = Names.type(r.parent)
       let nullable = model.field(r.fk)?.nullable ?? false
@@ -127,7 +129,7 @@ public struct Generator {
         out.line("  \(a) var \(Names.identifier(r.as)): \(target)? { _row.db?.get(\(target).self, \(fk)) }")
       }
     }
-    for r in model.inverse {
+    for r in inverse {
       let source = Names.type(r.child)
       out.line("  /// \(r.child) rows whose `\(r.fk)` is this \(model.name)\(r.owned ? " (owned)" : "")")
       out.line("  \(a) var \(Names.identifier(r.inverse)): LiveQuery<\(source)> {")

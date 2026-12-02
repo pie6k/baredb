@@ -80,14 +80,14 @@ public struct FieldMeta: Sendable {
 
 public enum LoadStrategy: Sendable, Hashable {
   /// `partial`: rows load per parent; every relation's foreign key is a load key (`ModelMeta.loadKeys`).
-  case eagerCritical, eager, lazy, onDemand, local, partial
+  case eagerCritical, eager, lazy, onDemand, partial
 
   init(json: JSONValue?) throws {
     switch json {
     case .string("eager:critical"): self = .eagerCritical
     case .string("lazy"): self = .lazy
     case .string("onDemand"): self = .onDemand
-    case .string("local"): self = .local
+    case .string("local"): throw SchemaError("load: \"local\" was removed; server-only models are marked serverOnly; regenerate clientdb.schema.json")
     case .string("partial"): self = .partial
     case .object: throw SchemaError("load: { partial: [...] } was replaced by load: \"partial\"; regenerate clientdb.schema.json")
     default: self = .eager
@@ -147,7 +147,8 @@ public struct ModelMeta: Sendable {
   /// `load: partial`: the foreign keys rows load by (one per relation to a parent); otherwise empty.
   public let loadKeys: [String]
   public let archivable: Bool
-  public let sync: Bool
+  /// Never synced (`serverOnly: true`): no rows, no generated API, and relations to or from it are skipped.
+  public let serverOnly: Bool
   public let idFrom: [String]?
   public let updatedAtFields: [String]
 
@@ -190,7 +191,8 @@ public struct ModelMeta: Sendable {
     case .object: archivable = true
     default: archivable = false
     }
-    sync = json["sync"]?.boolValue ?? true
+    // Older schema files wrote `"sync": false` for server-only models.
+    serverOnly = json["serverOnly"]?.boolValue ?? (json["sync"]?.boolValue == false)
     idFrom = json["idFrom"]?.arrayValue?.compactMap(\.stringValue)
     updatedAtFields = json["updatedAt"]?.arrayValue?.compactMap(\.stringValue) ?? []
   }

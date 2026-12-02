@@ -83,12 +83,11 @@ Owned children whose read rule is exactly `parent.canRead()` are re-tagged in bu
 | `"eager"` (default) | streamed after the critical models |
 | `"lazy"` / `"onDemand"` | fetched as a whole the first time the collection is read |
 | `"partial"` | fetched per parent the first time it's read, e.g. `issue.comments.all`; every relation's foreign key is a load key |
-| `"local"` | never synced |
 
 ## Other model options
 
 - `archivable: true` adds `archivedAt` and `archivedBy` and enables [archiving](/docs/server/archive-delete).
-- `sync: false` makes a model server-only.
+- `serverOnly: true` keeps a model on the server: it needs no rules, clients can't write it, and it and its relations are left out of client types. Rules can still read it, for example a membership table that decides who sees what.
 - `indexes: [["teamId", "updatedAt"]]` declares extra indexes for queries.
 - `idFrom` and `updatedAt` are used by Prisma mappings (composite keys, `@updatedAt`).
 

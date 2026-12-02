@@ -1,4 +1,4 @@
-import type { AnySchema, ForwardRelations, Insert, InverseRelations, ModelNames, Row, Update } from "@clientdb/schema";
+import type { AnySchema, ClientModelNames, ForwardRelations, Insert, InverseRelations, ModelNames, Row, Update } from "@clientdb/schema";
 import type { TransactionRejection } from "./protocol";
 
 /**
@@ -22,8 +22,9 @@ export type EntityOf<S extends AnySchema, N extends string> = [S] extends [Regis
     : BaseEntity<S, N & ModelNames<S>>
   : BaseEntity<S, N & ModelNames<S>>;
 
+/** Relations to or from `serverOnly` models are left out: those rows never reach the client. */
 export type ForwardProps<S extends AnySchema, N extends string> = {
-  readonly [K in keyof ForwardRelations<S, N>]: ForwardRelations<S, N>[K] extends { target: infer T extends string; nullable: infer Null }
+  readonly [K in keyof ForwardRelations<S, N> as ForwardRelations<S, N>[K] extends { target: ClientModelNames<S> } ? K : never]: ForwardRelations<S, N>[K] extends { target: infer T extends string; nullable: infer Null }
     ? Null extends true
       ? EntityOf<S, T> | null
       : EntityOf<S, T>
@@ -31,7 +32,7 @@ export type ForwardProps<S extends AnySchema, N extends string> = {
 };
 
 export type InverseProps<S extends AnySchema, N extends string> = {
-  readonly [K in keyof InverseRelations<S, N>]: InverseRelations<S, N>[K] extends { source: infer T extends string }
+  readonly [K in keyof InverseRelations<S, N> as InverseRelations<S, N>[K] extends { source: ClientModelNames<S> } ? K : never]: InverseRelations<S, N>[K] extends { source: infer T extends string }
     ? Collection<EntityOf<S, T>>
     : never;
 };
@@ -131,7 +132,7 @@ export interface ModelAccessor<E, I, _N extends string = string> extends Collect
 
 export type AnyModelClass = abstract new () => object;
 
-export type ModelsOption<S extends AnySchema> = { [N in ModelNames<S>]?: new () => EntityOf<S, N> | BaseEntity<S, N> };
+export type ModelsOption<S extends AnySchema> = { [N in ClientModelNames<S>]?: new () => EntityOf<S, N> | BaseEntity<S, N> };
 
 type EntityFor<S extends AnySchema, M, N extends ModelNames<S>> = N extends keyof M
   ? M[N] extends new () => infer I
@@ -140,7 +141,7 @@ type EntityFor<S extends AnySchema, M, N extends ModelNames<S>> = N extends keyo
   : EntityOf<S, N>;
 
 export type ModelAccessors<S extends AnySchema, M> = {
-  readonly [N in ModelNames<S>]: ModelAccessor<EntityFor<S, M, N>, Insert<S, N>, N>;
+  readonly [N in ClientModelNames<S>]: ModelAccessor<EntityFor<S, M, N>, Insert<S, N>, N>;
 };
 
 export type { Insert, Update, Row };

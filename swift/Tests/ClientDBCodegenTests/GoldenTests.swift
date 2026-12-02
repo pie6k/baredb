@@ -31,7 +31,7 @@ struct GoldenTests {
 
   @Test func names() throws {
     let json = """
-      {"format":"clientdb.schema","version":1,"hash":"h","models":[{"name":"time_entry","hash":"m","load":"eager","sync":true,"archivable":null,"idFrom":null,"updatedAt":[],"indexes":[],
+      {"format":"clientdb.schema","version":1,"hash":"h","models":[{"name":"time_entry","hash":"m","load":"eager","serverOnly":false,"archivable":false,"idFrom":null,"updatedAt":[],"indexes":[],
       "fields":[{"name":"id","kind":"id","nullable":false,"default":null,"indexed":false,"hash":"a"},
       {"name":"state","kind":"enum","nullable":false,"default":{"kind":"value","value":"in-progress"},"values":["in-progress","done","2nd"],"indexed":false,"hash":"b"},
       {"name":"default","kind":"string","nullable":true,"default":null,"indexed":false,"hash":"c"}]}],"relations":[]}
@@ -42,5 +42,20 @@ struct GoldenTests {
     #expect(code.contains("case inProgress = \"in-progress\""))
     #expect(code.contains("case _2nd = \"2nd\""))
     #expect(code.contains("var `default`: String?"))
+  }
+
+  @Test func serverOnlyModelsAreSkipped() throws {
+    let field = #"{"name":"id","kind":"id","nullable":false,"default":null,"indexed":false,"hash":"a"}"#
+    let fk = #"{"name":"teamId","kind":"uuid","nullable":false,"default":null,"indexed":false,"hash":"b"}"#
+    let json = """
+      {"format":"clientdb.schema","version":1,"hash":"h","models":[
+      {"name":"team","hash":"t","load":"eager","serverOnly":false,"archivable":false,"idFrom":null,"updatedAt":[],"indexes":[],"fields":[\(field)]},
+      {"name":"membership","hash":"m","load":"eager","serverOnly":true,"archivable":false,"idFrom":null,"updatedAt":[],"indexes":[],"fields":[\(field),\(fk)]}],
+      "relations":[{"child":"membership","fk":"teamId","parent":"team","as":"team","inverse":"memberships","nullable":false,"owned":false,"inheritAccess":false,"onDelete":"restrict"}]}
+      """
+    let code = try Generator(schemaJSON: json).generate()
+    #expect(code.contains("final class Team: Entity"))
+    #expect(!code.contains("class Membership"))
+    #expect(!code.contains("var memberships"))
   }
 }

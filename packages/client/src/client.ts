@@ -149,7 +149,8 @@ export class ClientView implements EntityHost, QueryHost {
     this.replica = new Replica(schema, { clientId: options.clientId ?? generateId(), ...(options.undoLimit ? { undoLimit: options.undoLimit } : {}) });
     for (const meta of Object.values(schema.meta)) {
       if (meta.name.startsWith("$")) throw new Error(`Model name "${meta.name}": names starting with $ are reserved for client members`);
-      const base = Model(schema, meta.name);
+      if (meta.serverOnly) continue;
+      const base = Model(schema, meta.name as never);
       const custom = (options.models as Record<string, new () => object> | undefined)?.[meta.name];
       if (custom && !(custom.prototype instanceof base)) throw new Error(`Custom class for "${meta.name}" must extend Model(schema, "${meta.name}")`);
       this.classes[meta.name] = custom ?? base;

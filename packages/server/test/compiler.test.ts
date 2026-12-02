@@ -1,6 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { agencySchema, issuesSchema } from "@clientdb/fixtures";
+import { model, schema, t } from "@clientdb/schema";
 import { AccessCompileError, compileAccess, createRules, definePermissions, MemoryData, Router, RuleInterpreter, type RowRef, type Rule, type RuleSet } from "@clientdb/server";
 import { agencyPermissions } from "./agency";
 import { buildWorld, worldShape } from "./world";
@@ -76,13 +77,32 @@ describe("access compiler", () => {
     const { $, rules } = createRules(issuesSchema);
     const userRules = rules("user", { read: (u) => u.id.is($.viewer.id) });
     // A barrel module: other exports ($, helpers) are ignored.
-    const module = { $, rules, userRules, teamRules: rules("team", "server-only"), memberRules: rules("teamMember", "server-only") };
-    expect(() => definePermissions(module)).toThrow(/no rules for issue, comment\. Add rules\("issue", \{ read: … \}\) to sync it, or rules\("issue", "server-only"\)/);
-    const permissions = definePermissions({ ...module, issueRules: rules("issue", "server-only"), commentRules: rules("comment", "server-only") });
+    const module = { $, rules, userRules };
+    expect(() => definePermissions(module)).toThrow(/no rules for team, teamMember, issue, comment\. Add rules\("team", \{ read: … \}\) to sync it, or mark it `serverOnly: true`/);
+    const permissions = definePermissions(module, { strict: false });
     expect(permissions.viewerModel).toBe("user");
     expect(Object.keys(permissions.read)).toEqual(["user"]);
-    expect(Object.keys(definePermissions(module, { strict: false }).read)).toEqual(["user"]);
     expect(() => createRules(agencySchema)).toThrow(/no "user" model/);
+  });
+
+  it("serverOnly models need no rules, take none, and rules can still read them", () => {
+    const user = model("user", { id: t.id(), name: t.string() });
+    const team = model("team", { id: t.id(), name: t.string() });
+    const membership = model("membership", { id: t.id(), userId: t.uuid(), teamId: t.uuid() }, { serverOnly: true });
+    const s = schema({ user, team, membership }, (r) => [
+      r.belongsTo(membership, "userId", user, { as: "user", inverse: "memberships" }),
+      r.belongsTo(membership, "teamId", team, { as: "team", inverse: "memberships" }),
+    ]);
+    const { $, rules } = createRules(s);
+    const permissions = definePermissions([
+      rules("user", { read: (u) => u.id.is($.viewer.id) }),
+      rules("team", { read: (t) => t.memberships.some((m) => m.userId.is($.viewer.id)) }),
+    ]);
+    expect(Object.keys(permissions.read).sort()).toEqual(["team", "user"]);
+    // @ts-expect-error serverOnly models take no rules
+    expect(() => rules("membership", { read: () => $.authenticated })).toThrow(/serverOnly in the schema/);
+    // @ts-expect-error the old spelling
+    expect(() => rules("team", "server-only")).toThrow(/was removed: mark the model `serverOnly: true`/);
   });
 
   it("rules.fn needs no name: unnamed conditions get a derived group id, named ones the given id", () => {
