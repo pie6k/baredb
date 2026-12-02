@@ -89,6 +89,7 @@ export const agencySchema = schema(
     r.belongsTo(timeEntry, "memberId", member, { as: "member", inverse: "timeEntries" }),
     r.belongsTo(timeRate, "timeEntryId", timeEntry, { as: "timeEntry", inverse: "rate", owned: true }),
   ],
+  { viewer: "member" },
 );
 
 export type AgencySchema = typeof agencySchema;

@@ -1,5 +1,5 @@
 import { PROTOCOL_VERSION, type TransactionRejection, type ServerMessage, type SessionViewer, type StreamMessage, type SyncAction, type SyncPacket, type WireRow, type WireTransaction } from "@clientdb/core";
-import type { AnySchema, ModelNames } from "@clientdb/schema";
+import type { AnySchema, ModelNames, ViewerModel } from "@clientdb/schema";
 import { ClientView, sameViewer, type ClientOptions, type CoverageLoad } from "./client";
 import type { ReactiveAtom, Reactivity } from "./reactivity";
 import type { ClientStorage, StorageFactory } from "./storage";
@@ -68,7 +68,7 @@ export interface DatabaseApi<S extends AnySchema> {
   readonly $schema: S;
   readonly $reactivity: Reactivity;
   /** The signed-in viewer's own row (null when anonymous or not known yet). Reactive. */
-  readonly $viewer: EntityOf<S, ModelNames<S>> | null;
+  readonly $viewer: ([ViewerModel<S>] extends [never] ? EntityOf<S, ModelNames<S>> : EntityOf<S, ViewerModel<S>>) | null;
   /** The viewer id the server verified (null when anonymous or not known yet). */
   readonly $viewerId: string | null;
   readonly $clientId: string;

@@ -51,25 +51,43 @@ export interface ModelMeta {
 export interface Schema<
   M extends Record<string, AnyModel> = Record<string, AnyModel>,
   E extends readonly AnyEdge[] = readonly AnyEdge[],
+  V extends string = string,
 > {
   readonly models: M;
   readonly edges: E;
   readonly meta: Readonly<Record<keyof M & string, ModelMeta>>;
   readonly hash: string;
+  /** The model whose rows are the signed-in users (`db.$viewer`, `$.viewer`), or null when there is none. */
+  readonly viewer: V | null;
 }
 
-export type AnySchema = Schema<Record<string, AnyModel>, readonly AnyEdge[]>;
+export type AnySchema = Schema<Record<string, AnyModel>, readonly AnyEdge[], string>;
+
+/** The viewer model of a schema (`never` when it has none). */
+export type ViewerModel<S extends AnySchema> = S extends Schema<any, any, infer V> ? (string extends V ? never : V) : never;
+
+/** `{ viewer }` when given, else `"user"` when the schema has a `user` model. */
+type DefaultViewer<M, O> = O extends { readonly viewer: infer V extends string } ? V : "user" extends keyof M ? "user" : never;
+
+export interface SchemaOptions<M> {
+  /** The model whose rows are the signed-in users. Default: the `user` model, when there is one. */
+  readonly viewer?: keyof M & string;
+}
 
 type ModelMap<M> = { [K in keyof M]: M[K] extends AnyModel ? (M[K]["name"] extends K ? M[K] : never) : never };
 
-export function schema<M extends Record<string, AnyModel> & ModelMap<M>, const E extends readonly AnyEdge[] = []>(
+export function schema<M extends Record<string, AnyModel> & ModelMap<M>, const E extends readonly AnyEdge[] = [], const O extends SchemaOptions<M> = {}>(
   models: M,
   relations?: (r: RelationBuilder<M>) => E & ValidateEdges<M, E>,
-): Schema<M, E> {
+  options?: O,
+): Schema<M, E, DefaultViewer<M, O>> {
   const edges = (relations ? relations(createRelationBuilder<M>()) : []) as E;
   const meta = buildMeta(models, edges);
   const hash = hashString(stableStringify(Object.values(meta).map((m) => [m.name, m.hash])));
-  return { models, edges, meta: meta as Schema<M, E>["meta"], hash };
+  const viewer = options?.viewer ?? (meta.user && !meta.user.serverOnly ? "user" : null);
+  if (viewer !== null && !meta[viewer]) throw new Error(`schema: unknown viewer model "${viewer}"`);
+  if (viewer !== null && meta[viewer]!.serverOnly) throw new Error(`schema: the viewer model "${viewer}" can't be serverOnly`);
+  return { models, edges, meta: meta as Schema<M, E>["meta"], hash, viewer: viewer as never };
 }
 
 function fieldSignature(config: FieldConfig) {

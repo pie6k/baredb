@@ -91,6 +91,10 @@ Give the child its own `read` rule to decide differently. Children readable exac
 - `indexes: [["teamId", "updatedAt"]]` declares extra indexes for queries.
 - `idFrom` is used by Prisma mappings (composite keys).
 
+## The viewer model
+
+Signed-in users are rows of one model: `user` by default. Name another with a third argument, `schema({ … }, (relations) => [ … ], { viewer: "member" })`. It types `db.$viewer` on the client and `$.viewer` in [rules](/docs/server/permissions).
+
 ## Types you get
 
 ```ts

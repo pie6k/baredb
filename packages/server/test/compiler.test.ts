@@ -82,7 +82,12 @@ describe("access compiler", () => {
     const permissions = definePermissions(module, { strict: false });
     expect(permissions.viewerModel).toBe("user");
     expect(Object.keys(permissions.read)).toEqual(["user"]);
-    expect(() => createRules(agencySchema)).toThrow(/no "user" model/);
+    // The viewer model comes from the schema; an explicit one must match it.
+    expect(createRules(agencySchema).$.viewer).toBeDefined();
+    expect(() => createRules(agencySchema, { viewer: "clientOrg" })).toThrow(/differs from the schema's viewer model "member"/);
+    const noUser = schema({ team: model("team", { id: t.id() }) });
+    expect(noUser.viewer).toBeNull();
+    expect(() => createRules(noUser)).toThrow(/has no viewer model/);
   });
 
   it("serverOnly models need no rules, take none, and rules can still read them", () => {

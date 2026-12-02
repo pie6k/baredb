@@ -19,7 +19,9 @@ export {
   type Row,
   type Schema,
   type SchemaChange,
+  type SchemaOptions,
   type SchemaSnapshot,
+  type ViewerModel,
   type Update,
 } from "./schema";
 export { generateId } from "./id";

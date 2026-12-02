@@ -36,3 +36,17 @@ describe("serverOnly models", () => {
     expect(() => createDatabaseClient({ schema: serverOnlySchema, sync: false } as never)).toThrow(/renamed to `network: false`/);
   });
 });
+
+describe("the viewer model", () => {
+  it("comes from the schema (the user model by default) and types db.$viewer", () => {
+    const db = createDatabaseClient({ schema: serverOnlySchema, network: false });
+    expect(serverOnlySchema.viewer).toBe("user");
+    expectTypeOf(db.$viewer).toEqualTypeOf<NonNullable<ReturnType<typeof db.user.get>> | null>();
+    expectTypeOf<NonNullable<typeof db.$viewer>["name"]>().toEqualTypeOf<string>();
+
+    const named = schema({ member: model("member", { id: t.id(), email: t.string() }), team }, undefined, { viewer: "member" });
+    expect(named.viewer).toBe("member");
+    const memberDb = createDatabaseClient({ schema: named, network: false });
+    expectTypeOf<NonNullable<typeof memberDb.$viewer>["email"]>().toEqualTypeOf<string>();
+  });
+});

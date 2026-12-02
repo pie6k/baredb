@@ -148,7 +148,7 @@ import * as modelRules from "./models";
 export const permissions = definePermissions(modelRules);
 ```
 
-`definePermissions` takes every rule set in the module (other exports are ignored) and the schema from them; a list (`definePermissions([userRules, …])`) works too. Viewers are rows of the `user` model unless `createRules(schema, { viewer: "member" })` says otherwise; `$.viewer.id` is the id your `viewer(request)` callback returns.
+`definePermissions` takes every rule set in the module (other exports are ignored) and the schema from them; a list (`definePermissions([userRules, …])`) works too. Viewers are rows of the schema's viewer model: the `user` model, unless the schema names another (`schema(models, relations, { viewer: "member" })`, or `viewer: "Member"` in `fromPrisma`); `$.viewer.id` is the id your `viewer(request)` callback returns.
 
 `definePermissions` fails if two files define rules for the same model. Outside production it is also strict: a model with no rules is an error that names it, so a new model can't silently stay off devices. Say so on purpose by marking the model `serverOnly: true` in the schema (`serverOnly: ["AuditLog"]` in `fromPrisma`), or pass `{ strict: false }` to let models without rules simply not sync.
 

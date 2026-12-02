@@ -45,6 +45,8 @@ export interface FromPrismaOptions<D extends PrismaDatamodel> {
    * read rule of their own, readable exactly when the parent is.
    */
   readonly owned?: readonly OwnedKey<D>[];
+  /** The model whose rows are the signed-in users (`db.$viewer`, `$.viewer`). Default: `User`, when there is one. */
+  readonly viewer?: PrismaModelName<D>;
   readonly load?: { readonly [N in PrismaModelName<D>]?: LoadStrategy };
 }
 
@@ -123,7 +125,9 @@ type EdgeFor<D extends PrismaDatamodel, O, N extends string, R> = R extends Pris
 
 type EdgesFor<D extends PrismaDatamodel, O> = { [N in Kept<D, O>]: EdgeFor<D, O, N, FkRelations<ModelNamed<D, N>>> }[Kept<D, O>];
 
-export type PrismaSchema<D extends PrismaDatamodel, O = {}> = Schema<ModelsFor<D, O>, readonly EdgesFor<D, O>[]>;
+type ViewerFor<D extends PrismaDatamodel, O> = O extends { readonly viewer: infer V extends string } ? Uncapitalize<V> : "user" extends keyof ModelsFor<D, O> ? "user" : never;
+
+export type PrismaSchema<D extends PrismaDatamodel, O = {}> = Schema<ModelsFor<D, O>, readonly EdgesFor<D, O>[], ViewerFor<D, O>>;
 
 /* ------------------------------------------------------------------------------------------------
  * Runtime
@@ -207,6 +211,9 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
   const omit = (options?.omit ?? {}) as Record<string, readonly string[] | undefined>;
   const load = (options?.load ?? {}) as Record<string, LoadStrategy | undefined>;
   const serverOnly = new Set<string>(options?.serverOnly ?? []);
+  if (options?.viewer && (excluded.has(options.viewer) || !datamodel.models.some((m) => m.name === options.viewer))) {
+    throw new Error(`viewer: "${options.viewer}" is not a synced model`);
+  }
   for (const name of excluded) if (!datamodel.models.some((m) => m.name === name)) throw new Error(`exclude: unknown model "${name}"`);
   for (const name of serverOnly) {
     if (!datamodel.models.some((m) => m.name === name)) throw new Error(`serverOnly: unknown model "${name}"`);
@@ -285,7 +292,7 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
       }
     }
     return edges as never;
-  });
+  }, (options?.viewer ? { viewer: modelKey(options.viewer) } : {}) as never);
   // Rows live in Prisma's tables: the engine reads this mapping from the schema its permissions were made from.
   return withStorage(built, prismaMapping(datamodel, built)) as never;
 }

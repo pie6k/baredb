@@ -1,4 +1,4 @@
-import { hashString, stableStringify, type AnySchema, type ClientModelNames, type ForwardRelations, type InverseRelations, type ModelNames, type Row } from "@clientdb/schema";
+import { hashString, stableStringify, type AnySchema, type ClientModelNames, type ViewerModel, type ForwardRelations, type InverseRelations, type ModelNames, type Row } from "@clientdb/schema";
 
 /* ------------------------------------------------------------------------------------------------
  * Expression IR recorded by the permission DSL
@@ -264,14 +264,16 @@ function branchExpr(branch: Branch): Expr {
  * export const { $, rules } = createRules(schema);
  * ```
  */
-export function createRules<S extends AnySchema, const V extends ModelNames<S> = "user" & ModelNames<S>>(
+export function createRules<S extends AnySchema, const V extends ModelNames<S> = Extract<ViewerModel<S>, ModelNames<S>>>(
   schema: S,
   options: { readonly viewer?: V; readonly groups?: Readonly<Record<string, ExplicitGroup>> } = {},
 ): { readonly $: PermissionHelpers<S, V>; readonly rules: Rules<S> } {
-  const viewer = (options.viewer ?? "user") as V;
-  if (!schema.meta[viewer]) {
-    throw new Error(options.viewer ? `createRules: unknown viewer model "${viewer}"` : `createRules: the schema has no "user" model; pass { viewer: "<model whose rows are users>" }`);
+  if (options.viewer && schema.viewer && options.viewer !== schema.viewer) {
+    throw new Error(`createRules: viewer "${options.viewer}" differs from the schema's viewer model "${schema.viewer}"`);
   }
+  const viewer = (options.viewer ?? schema.viewer) as V;
+  if (!viewer) throw new Error(`createRules: the schema has no viewer model; declare it with schema(models, relations, { viewer: "<model whose rows are users>" })`);
+  if (!schema.meta[viewer]) throw new Error(`createRules: unknown viewer model "${viewer}"`);
   const origin: RulesOrigin = { schema, viewer, groups: options.groups ?? {} };
   const and = (...items: Condition[]) => node({ t: "and", items: items.map(toExpr) });
   const or = (...items: Condition[]) => node({ t: "or", items: items.map(toExpr) });
