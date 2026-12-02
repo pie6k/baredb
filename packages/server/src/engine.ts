@@ -23,7 +23,7 @@ import type { Pool, PoolClient } from "pg";
 import { compileAccess, type AccessPlan } from "./permissions/compile";
 import { RuleInterpreter, type RowObject } from "./permissions/interpret";
 import { branchLabels, type ModelUpdateGroup, type Permissions, type Value } from "./permissions/ir";
-import { Router, claimGroups, fieldTag, isClaimGroup, isVisible, rowTags } from "./permissions/routing";
+import { Router, UNROUTED, claimGroups, isClaimGroup, isVisible, sameGroups, sameRouting, type FieldReaders, type Routing } from "./permissions/routing";
 import { PgAccess } from "./pg/access";
 import { ExternalTables, NativeTables, type Queryable, type StoredRecord, type Tables } from "./pg/tables";
 import { isPool, looksPooled, openDatabase } from "./database";
@@ -98,6 +98,8 @@ export type LogAction =
       readonly type: "upsert" | "delete";
       readonly data: RowObject | null;
       readonly groups: readonly string[];
+      /** For models with restricted fields: which groups read which of them. */
+      readonly fieldReaders?: FieldReaders;
       readonly oldGroups: readonly string[];
     }
   | { readonly kind: "groups"; readonly viewerId: string; readonly add: readonly string[]; readonly remove: readonly string[] }
@@ -401,7 +403,7 @@ class TxWriter {
     await this.allow(model, "create", row);
     await this.validate(model, "create", null, row);
     const [revision] = await this.db.nextRevisions(1);
-    const stored = await this.db.insert(model, row, revision!, []);
+    const stored = await this.db.insert(model, row, revision!, UNROUTED);
     this.record(model, row.id as string, null, [], stored);
   }
 
@@ -515,7 +517,7 @@ class TxWriter {
       for (const record of changed) {
         const id = String(record.row.id);
         emitted.add(`${childModel}:${id}`);
-        actions.push({ kind: "row", model: childModel, id, revision: record.revision, type: "upsert", data: record.row, groups, oldGroups: record.oldGroups });
+        actions.push(upsertAction(childModel, id, record.revision, record.row, record, record.oldGroups));
       }
       await this.cascadeInherit(childModel, changed.map((r) => String(r.row.id)), groups, inherit, actions, emitted);
     }
@@ -561,7 +563,6 @@ class TxWriter {
       actions.push({ kind: "row", model: entry.model, id: entry.id, revision: revision!, type: "delete", data: null, groups: [], oldGroups: entry.beforeGroups });
     }
     const emitted = new Set<string>();
-    const sameGroups = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((g, i) => g === b[i]);
     const reroute = async (model: string, id: string) => {
       if (emitted.has(`${model}:${id}`)) return;
       const stored = await this.db.getStored(model, id, false);
@@ -571,22 +572,20 @@ class TxWriter {
         // state of the next external write, so a changed or deleted membership still re-routes.
         if (!this.written.has(`${model}:${id}`)) return;
         const [revision] = await this.db.nextRevisions(1);
-        await this.db.setGroups(model, id, [], revision!, stored.row);
+        await this.db.setRouting(model, id, UNROUTED, revision!, stored.row);
         emitted.add(`${model}:${id}`);
         return;
       }
       const parent = inherit[model];
-      const groups = parent
-        ? rowTags((await this.db.getStored(parent.parent, stored.row[parent.fk] as string, false))?.groups ?? [])
-        : await this.router.rowGroups(model, stored.row);
-      const dataChanged = this.written.has(`${model}:${id}`);
-      const groupsChanged = !sameGroups(groups, stored.groups);
-      if (!dataChanged && !groupsChanged) return;
+      const routing: Routing = parent
+        ? { groups: (await this.db.getStored(parent.parent, stored.row[parent.fk] as string, false))?.groups ?? [], fieldReaders: {} }
+        : await this.router.route(model, stored.row);
+      if (!this.written.has(`${model}:${id}`) && sameRouting(routing, stored)) return;
       const [revision] = await this.db.nextRevisions(1);
-      await this.db.setGroups(model, id, groups, revision!, stored.row);
+      await this.db.setRouting(model, id, routing, revision!, stored.row);
       emitted.add(`${model}:${id}`);
-      actions.push({ kind: "row", model, id, revision: revision!, type: "upsert", data: stored.row, groups, oldGroups: stored.groups });
-      if (groupsChanged) await this.cascadeInherit(model, [id], rowTags(groups), inherit, actions, emitted);
+      actions.push(upsertAction(model, id, revision!, stored.row, routing, stored.groups));
+      if (!sameGroups(routing.groups, stored.groups)) await this.cascadeInherit(model, [id], routing.groups, inherit, actions, emitted);
     };
     // Rows routed by their own rules first; pure-inherit rows then read their (already updated) owner.
     for (const [model, ids] of targets) if (!inherit[model]) for (const id of ids) await reroute(model, id);
@@ -1094,9 +1093,9 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     };
   }
 
-  /** A snapshot chunk row: every value and every tag, masked per viewer when served. */
+  /** A snapshot chunk row: every value, the revision and the routing (`[...values, revision, groups, fieldReaders]`), masked per viewer when served. */
   private chunkRow(model: string, record: StoredRecord): unknown[] {
-    return [...rowArray(this.schema, model, record.row), record.revision, record.groups];
+    return [...rowArray(this.schema, model, record.row), record.revision, record.groups, record.fieldReaders];
   }
 
   /** A loader for one response of the viewer, in the caller's read-only transaction (see `RowLoader`). */
@@ -1167,10 +1166,11 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
             const out: unknown[][] = [];
             for (const row of chunk.rows) {
               const id = row[0] as string;
-              if (sent.has(id) || !isVisible(row[fields + 1] as string[], visible)) continue;
+              const routing: Routing = { groups: row[fields + 1] as string[], fieldReaders: row[fields + 2] as FieldReaders };
+              if (sent.has(id) || !isVisible(routing.groups, visible)) continue;
               sent.add(id);
               ids.push(id);
-              out.push(viewerWireRow(meta, row.slice(0, fields), row[fields] as number, row[fields + 1] as string[], visible));
+              out.push(viewerWireRow(meta, row.slice(0, fields), row[fields] as number, routing, visible));
               if (out.length >= batchSize) yield { t: "rows", model, rows: out.splice(0) };
             }
             if (out.length) yield { t: "rows", model, rows: out };
@@ -1179,7 +1179,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
           for await (const batch of this.tables.scanByGroups(client, tenantId, model, groups, batchSize)) {
             const visibleRecords = batch.filter((record) => isVisible(record.groups, visible));
             for (const record of visibleRecords) ids.push(String(record.row.id));
-            if (visibleRecords.length) yield { t: "rows", model, rows: visibleRecords.map((record) => viewerWireRow(meta, rowArray(this.schema, model, record.row), record.revision, record.groups, visible)) };
+            if (visibleRecords.length) yield { t: "rows", model, rows: visibleRecords.map((record) => viewerWireRow(meta, rowArray(this.schema, model, record.row), record.revision, record, visible)) };
           }
         }
         counts.set(model, ids.length);
@@ -1243,9 +1243,10 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     const loader = this.rowLoader(client, tenantId, [...groups], new Set(eagerModels));
     const roots: CascadeRoots[] = [];
     for (const model of eagerModels) {
+      const ids = new Set(loader.addRoots(model, await this.tables.selectByGroups(client, tenantId, model, added)));
       // Rows already delivered whose restricted fields the new groups reveal come again, with those fields.
-      const tags = [...added, ...this.schema.meta[model]!.restrictedFields.flatMap((field) => added.map((group) => fieldTag(field, group)))];
-      roots.push({ model, ids: loader.addRoots(model, await this.tables.selectByGroups(client, tenantId, model, tags)) });
+      if (this.schema.meta[model]!.restrictedFields.length) for (const id of loader.addRoots(model, await this.tables.selectRevealed(client, tenantId, model, added))) ids.add(id);
+      roots.push({ model, ids: [...ids] });
     }
     await loader.cascade(roots);
     return loader.result();
@@ -1777,11 +1778,11 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
           const actions: LogAction[] = [];
           for (const record of page) {
             const row = record.row;
-            const groups = this.syncs(model) ? await router.rowGroups(model, row) : [];
-            for (const g of [...groups, ...record.groups]) seenGroups.add(g);
+            const routing = this.syncs(model) ? await router.route(model, row) : UNROUTED;
+            for (const group of [...routing.groups, ...record.groups]) seenGroups.add(group);
             const [revision] = await access.nextRevisions(1);
-            await access.setGroups(model, record.id, groups, revision!, row);
-            if (!invalidate && this.syncs(model)) actions.push({ kind: "row", model, id: record.id, revision: revision!, type: "upsert", data: row, groups, oldGroups: record.groups });
+            await access.setRouting(model, record.id, routing, revision!, row);
+            if (!invalidate && this.syncs(model)) actions.push(upsertAction(model, record.id, revision!, row, routing, record.groups));
           }
           if (actions.length) await client.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, NULL, NULL, $2)`, [tenantId, JSON.stringify(actions)]);
           await client.query("COMMIT");
@@ -1827,6 +1828,12 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }
 }
 
+/** The log action of a changed row or routing; `fieldReaders` only when the row has readers of restricted fields. */
+export function upsertAction(model: string, id: string, revision: number, data: RowObject, routing: Routing, oldGroups: readonly string[]): LogAction {
+  const readers = Object.keys(routing.fieldReaders).length ? { fieldReaders: routing.fieldReaders } : {};
+  return { kind: "row", model, id, revision, type: "upsert", data, groups: routing.groups, ...readers, oldGroups };
+}
+
 /** A row object as a wire row: values in schema field order. */
 export function rowArray(schema: AnySchema, model: string, row: RowObject): unknown[] {
   return schema.meta[model]!.fieldNames.map((f) => row[f] ?? null);
@@ -1837,7 +1844,8 @@ export function projectFor(schema: AnySchema, action: LogAction, groups: Readonl
   if (action.kind === "invalidate") return { type: "invalidate", model: action.model };
   if (action.kind !== "row") return null;
   if (action.type === "upsert" && isVisible(action.groups, groups)) {
-    const { row, groups: visible, fieldGroups } = viewerRow(schema.meta[action.model]!, rowArray(schema, action.model, action.data!), action.groups, groups);
+    const routing = { groups: action.groups, fieldReaders: action.fieldReaders ?? {} };
+    const { row, groups: visible, fieldGroups } = viewerRow(schema.meta[action.model]!, rowArray(schema, action.model, action.data!), routing, groups);
     return { type: "upsert", model: action.model, id: action.id, revision: action.revision, row, groups: visible, ...(fieldGroups ? { fieldGroups } : {}) };
   }
   if (isVisible(action.oldGroups, groups)) {

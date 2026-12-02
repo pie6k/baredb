@@ -85,17 +85,20 @@ model ClientdbViewerGroups {
   @@map("clientdb_viewer_groups")
 }
 
-/// Revision, routing groups and last synced value of every synced row of the app's tables.
+/// Revision, routing and last synced value of every row of the app's tables that clientdb tracks.
+/// fieldReaders: which groups read which restricted fields, { group: [field, …] }.
 model ClientdbRow {
-  tenantId String   @map("tenant_id")
-  model    String
-  id       String
-  revision      BigInt
-  groups   String[]
-  data     Json
+  tenantId     String   @map("tenant_id")
+  model        String
+  id           String
+  revision     BigInt
+  groups       String[]
+  fieldReaders Json     @default("{}") @map("field_readers")
+  data         Json
 
   @@id([tenantId, model, id])
   @@index([groups], map: "clientdb_row_groups", type: Gin)
+  @@index([fieldReaders], map: "clientdb_row_field_readers", type: Gin)
   @@map("clientdb_row")
 }
 

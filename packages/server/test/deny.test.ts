@@ -83,7 +83,7 @@ describe("deny groups and explicit groups (compiler + oracle)", () => {
             const groups = new Set(await router.viewerGroups(viewer));
             for (const name of ["doc", "docBlock", "team"]) {
               for (const row of db.all(name)) {
-                const routed = isVisible(await router.rowGroups(name, row), groups);
+                const routed = isVisible((await router.route(name, row)).groups, groups);
                 expect(routed).toBe(await oracle.canRead(name, row, { id: viewer }));
               }
             }

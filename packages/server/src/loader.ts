@@ -1,6 +1,6 @@
 import type { LoadKey, LoadResult, QueryCursor, SyncAction } from "@clientdb/core";
 import type { AnySchema, ForwardRelationMeta, ModelMeta } from "@clientdb/schema";
-import { isVisible, visibleFields, visibleGroups } from "./permissions/routing";
+import { isVisible, visibleFields, visibleGroups, type Routing } from "./permissions/routing";
 import type { TableQuery } from "./pg/query";
 import type { Queryable, StoredRecord, Tables } from "./pg/tables";
 
@@ -12,12 +12,12 @@ import type { Queryable, StoredRecord, Tables } from "./pg/tables";
 export function viewerRow(
   meta: ModelMeta,
   values: readonly unknown[],
-  tags: readonly string[],
+  routing: Routing,
   visible: ReadonlySet<string>,
 ): { row: unknown[]; groups: string[]; fieldGroups: Record<string, string[]> | null } {
-  const groups = visibleGroups(tags, visible);
+  const groups = visibleGroups(routing.groups, visible);
   if (meta.restrictedFields.length === 0) return { row: [...values], groups, fieldGroups: null };
-  const fieldGroups = visibleFields(tags, visible);
+  const fieldGroups = visibleFields(routing.fieldReaders, visible);
   const row = values.map((value, index) => {
     const name = meta.fieldNames[index]!;
     return meta.fields[name]!.restricted && !fieldGroups[name] ? null : value;
@@ -26,8 +26,8 @@ export function viewerRow(
 }
 
 /** A wire row (`[...fields, revision, groups]`, then `fieldGroups` for a model with restricted fields) for one viewer. */
-export function viewerWireRow(meta: ModelMeta, values: readonly unknown[], revision: number, tags: readonly string[], visible: ReadonlySet<string>): unknown[] {
-  const { row, groups, fieldGroups } = viewerRow(meta, values, tags, visible);
+export function viewerWireRow(meta: ModelMeta, values: readonly unknown[], revision: number, routing: Routing, visible: ReadonlySet<string>): unknown[] {
+  const { row, groups, fieldGroups } = viewerRow(meta, values, routing, visible);
   row.push(revision, groups);
   if (fieldGroups) row.push(fieldGroups);
   return row;
@@ -114,7 +114,7 @@ export class RowLoader {
   /** Everything loaded so far as the answer to `POST …/partial`. */
   result(): LoadResult {
     const actions: SyncAction[] = this.rows.map(({ model, record }) => {
-      const { row, groups, fieldGroups } = viewerRow(this.options.schema.meta[model]!, this.wireFields(model, record), record.groups, this.visible);
+      const { row, groups, fieldGroups } = viewerRow(this.options.schema.meta[model]!, this.wireFields(model, record), record, this.visible);
       return { type: "upsert", model, id: String(record.row.id), revision: record.revision, row, groups, ...(fieldGroups ? { fieldGroups } : {}) };
     });
     return { actions, covered: this.covered };
@@ -122,7 +122,7 @@ export class RowLoader {
 
   /** A delivered row as a bootstrap wire row. */
   wireRow(row: LoadedRow): unknown[] {
-    return viewerWireRow(this.options.schema.meta[row.model]!, this.wireFields(row.model, row.record), row.record.revision, row.record.groups, this.visible);
+    return viewerWireRow(this.options.schema.meta[row.model]!, this.wireFields(row.model, row.record), row.record.revision, row.record, this.visible);
   }
 
   private wireFields(model: string, record: StoredRecord): unknown[] {

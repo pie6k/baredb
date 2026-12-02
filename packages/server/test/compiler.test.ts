@@ -235,13 +235,13 @@ describe("access compiler", () => {
     db.put("user", alice);
     const router = new Router(permissions, plan, db);
     const oracle = new RuleInterpreter(permissions, db);
-    const rowGroups = await router.rowGroups("issue", visible);
+    const rowGroups = (await router.route("issue", visible)).groups;
     expect(rowGroups).toHaveLength(1);
     expect((await router.viewerGroups("alice")).some((g) => rowGroups.includes(g))).toBe(true);
     expect((await router.viewerGroups(null)).some((g) => rowGroups.includes(g))).toBe(false);
     expect(await oracle.canRead("issue", visible, { id: "alice" })).toBe(true);
     expect(await oracle.canRead("issue", visible, { id: null })).toBe(false);
-    expect(await router.rowGroups("issue", { ...visible, hidden: true })).toEqual([]);
+    expect((await router.route("issue", { ...visible, hidden: true })).groups).toEqual([]);
   });
 
   it("routes claims through one global group per claim, in $.anyOf, $.or and $.and", async () => {
@@ -268,10 +268,10 @@ describe("access compiler", () => {
     db.put("user", { id: "alice", name: "Alice" });
     db.put("team", team);
     const router = new Router(permissions, plan, db);
-    expect(await router.rowGroups("team", team)).toContain("claim:staff|*");
-    expect(await router.rowGroups("issue", open)).toContain("claim:staff|*");
-    expect(await router.rowGroups("issue", hidden)).not.toContain("claim:staff|*");
-    expect(await router.rowGroups("teamMember", { id: "m1", teamId: "t1", userId: "bob", role: "member" })).not.toContain("claim:staff|*");
+    expect((await router.route("team", team)).groups).toContain("claim:staff|*");
+    expect((await router.route("issue", open)).groups).toContain("claim:staff|*");
+    expect((await router.route("issue", hidden)).groups).not.toContain("claim:staff|*");
+    expect((await router.route("teamMember", { id: "m1", teamId: "t1", userId: "bob", role: "member" })).groups).not.toContain("claim:staff|*");
     // Claim groups belong to the session, never to the viewer's recorded groups.
     expect(await router.viewerGroups("alice")).not.toContain("claim:staff|*");
 
@@ -303,7 +303,7 @@ describe("access compiler", () => {
         for (const viewer of viewers) viewerGroups.set(viewer, new Set(await router.viewerGroups(viewer)));
         for (const [model, rows] of Object.entries(world.rows)) {
           for (const row of rows) {
-            const groups = await router.rowGroups(model, row);
+            const groups = (await router.route(model, row)).groups;
             for (const viewer of viewers) {
               const routed = groups.some((g) => viewerGroups.get(viewer)!.has(g));
               const allowed = await oracle.canRead(model, row, { id: viewer });

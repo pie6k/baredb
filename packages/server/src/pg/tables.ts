@@ -1,5 +1,6 @@
 import type { AnySchema, FieldKind, ModelMeta } from "@clientdb/schema";
 import type { RowObject } from "../permissions/interpret";
+import type { FieldReaders, Routing } from "../permissions/routing";
 import { quote, schemaDDL, tableName } from "./ddl";
 import { compileQuery, type QueryColumns, type TableQuery } from "./query";
 
@@ -8,7 +9,7 @@ export interface Queryable {
   query(sql: string, params?: readonly unknown[]): Promise<{ rows: any[]; rowCount: number | null }>;
 }
 
-export interface StoredRecord {
+export interface StoredRecord extends Routing {
   readonly row: RowObject;
   readonly revision: number;
   readonly groups: string[];
@@ -30,11 +31,10 @@ export interface PagedRecord extends StoredRecord {
  * tables with inline metadata columns; `ExternalTables` maps models onto existing (e.g. Prisma-managed)
  * tables and keeps metadata in a side table, never altering the mapped tables.
  */
-export interface MetaItem {
+export interface MetaItem extends Routing {
   readonly id: string;
   readonly row: RowObject;
   readonly revision: number;
-  readonly groups: readonly string[];
 }
 
 export interface Tables {
@@ -45,10 +45,10 @@ export interface Tables {
   get(q: Queryable, tenantId: string, model: string, id: string, lock: "share" | "update" | null): Promise<StoredRecord | null>;
   find(q: Queryable, tenantId: string, model: string, field: string, value: unknown): Promise<RowObject[]>;
   /** Inserts the row, leaving generated fields without a value to the database; returns the row as stored. */
-  insert(q: Queryable, tenantId: string, model: string, row: RowObject, revision: number, groups: string[]): Promise<RowObject>;
+  insert(q: Queryable, tenantId: string, model: string, row: RowObject, revision: number, routing: Routing): Promise<RowObject>;
   update(q: Queryable, tenantId: string, model: string, id: string, patch: RowObject, revision: number, after: RowObject): Promise<void>;
   /** Stores routing metadata (and, for external tables, the last synced row snapshot). */
-  setMeta(q: Queryable, tenantId: string, model: string, id: string, row: RowObject, revision: number, groups: string[]): Promise<void>;
+  setMeta(q: Queryable, tenantId: string, model: string, id: string, row: RowObject, revision: number, routing: Routing): Promise<void>;
   /** `setMeta` for many rows in one statement (re-routing, adoption). */
   setMetaMany(q: Queryable, tenantId: string, model: string, items: readonly MetaItem[]): Promise<void>;
   delete(q: Queryable, tenantId: string, model: string, id: string): Promise<void>;
@@ -61,6 +61,8 @@ export interface Tables {
    * `limit`, at most that many rows, ordered by the filter field (rows of one value come together).
    */
   selectByGroups(q: Queryable, tenantId: string, model: string, groups: readonly string[], filter?: RowFilter, limit?: number): Promise<StoredRecord[]>;
+  /** Rows some of whose restricted fields `groups` read (see `FieldReaders`). */
+  selectRevealed(q: Queryable, tenantId: string, model: string, groups: readonly string[]): Promise<StoredRecord[]>;
   /** One page of a server query over rows routed to any of `groups` (see `compileQuery`). */
   query(q: Queryable, tenantId: string, model: string, groups: readonly string[], query: TableQuery): Promise<StoredRecord[]>;
   /** Streams rows visible through `groups` in batches (needs an open transaction). */
@@ -76,12 +78,12 @@ export interface Tables {
   /** Rows without sync metadata: inserted outside the engine and never tracked (always 0 for native tables). */
   countUntracked(q: Queryable, model: string): Promise<number>;
   ids(q: Queryable, tenantId: string, model: string): Promise<string[]>;
-  /** Sets `groups` on children of `parentIds` (pure-inherit re-tag), returning changed rows with old groups. */
+  /** Sets `groups` on children of `parentIds` (pure-inherit re-routing), returning changed rows with old groups. */
   cascadeGroups(q: Queryable, tenantId: string, model: string, fk: string, parentIds: readonly string[], groups: readonly string[]): Promise<(StoredRecord & { oldGroups: string[] })[]>;
 }
 
 /* ------------------------------------------------------------------------------------------------
- * Native: engine-owned tables `m_<model>` with tenant_id, _revision and _groups columns
+ * Native: engine-owned tables `m_<model>` with tenant_id, _revision, _groups and _field_readers columns
  * ---------------------------------------------------------------------------------------------- */
 
 function nativeRow(meta: ModelMeta, record: Record<string, unknown>): RowObject {
@@ -116,7 +118,7 @@ export class NativeTables implements Tables {
     return this.schema.meta[model]!;
   }
   private record(model: string, record: Record<string, unknown>): StoredRecord {
-    return { row: nativeRow(this.meta(model), record), revision: Number(record._revision), groups: record._groups as string[] };
+    return { row: nativeRow(this.meta(model), record), revision: Number(record._revision), groups: record._groups as string[], fieldReaders: record._field_readers as FieldReaders };
   }
 
   async install(q: Queryable, options: { rowLevelSecurity?: boolean }) {
@@ -148,11 +150,11 @@ export class NativeTables implements Tables {
     return result.rows.map((r) => nativeRow(this.meta(model), r));
   }
 
-  async insert(q: Queryable, tenantId: string, model: string, row: RowObject, revision: number, groups: string[]) {
+  async insert(q: Queryable, tenantId: string, model: string, row: RowObject, revision: number, routing: Routing) {
     const meta = this.meta(model);
     const fields = insertedFields(meta, row);
-    const columns = ["tenant_id", ...fields, "_revision", "_groups"];
-    const values = [tenantId, ...fields.map((f) => row[f] ?? null), revision, groups];
+    const columns = ["tenant_id", ...fields, "_revision", "_groups", "_field_readers"];
+    const values = [tenantId, ...fields.map((f) => row[f] ?? null), revision, routing.groups, JSON.stringify(routing.fieldReaders)];
     const result = await q.query(`INSERT INTO ${tableName(model)} (${columns.map(quote).join(", ")}) VALUES (${columns.map((_, i) => `$${i + 1}`).join(", ")}) RETURNING *`, values);
     return nativeRow(meta, result.rows[0]);
   }
@@ -163,16 +165,23 @@ export class NativeTables implements Tables {
     await q.query(`UPDATE ${tableName(model)} SET ${sets.join(", ")} WHERE tenant_id = $1 AND id = $2`, [tenantId, id, ...fields.map((f) => patch[f]), revision]);
   }
 
-  async setMeta(q: Queryable, tenantId: string, model: string, id: string, _row: RowObject, revision: number, groups: string[]) {
-    await q.query(`UPDATE ${tableName(model)} SET _groups = $3, _revision = $4 WHERE tenant_id = $1 AND id = $2`, [tenantId, id, groups, revision]);
+  async setMeta(q: Queryable, tenantId: string, model: string, id: string, _row: RowObject, revision: number, routing: Routing) {
+    await q.query(`UPDATE ${tableName(model)} SET _groups = $3, _field_readers = $4, _revision = $5 WHERE tenant_id = $1 AND id = $2`, [
+      tenantId,
+      id,
+      routing.groups,
+      JSON.stringify(routing.fieldReaders),
+      revision,
+    ]);
   }
 
   async setMetaMany(q: Queryable, tenantId: string, model: string, items: readonly MetaItem[]) {
     if (items.length === 0) return;
     await q.query(
-      `UPDATE ${tableName(model)} AS t SET _groups = v.groups, _revision = v.revision FROM jsonb_to_recordset($2::jsonb) AS v(id text, revision bigint, groups text[])
+      `UPDATE ${tableName(model)} AS t SET _groups = v.groups, _field_readers = v.field_readers, _revision = v.revision
+       FROM jsonb_to_recordset($2::jsonb) AS v(id text, revision bigint, groups text[], field_readers jsonb)
        WHERE t.tenant_id = $1 AND t.id = v.id`,
-      [tenantId, JSON.stringify(items.map((i) => ({ id: i.id, revision: i.revision, groups: i.groups })))],
+      [tenantId, JSON.stringify(items.map((item) => ({ id: item.id, revision: item.revision, groups: item.groups, field_readers: item.fieldReaders })))],
     );
   }
 
@@ -187,9 +196,15 @@ export class NativeTables implements Tables {
   }
 
   async selectByGroups(q: Queryable, tenantId: string, model: string, groups: readonly string[], filter?: RowFilter, limit?: number) {
-    const params: unknown[] = [tenantId, groups];    const where = filter ? ` AND ${quote(filter.field)} = ANY($${params.push(filter.values)})` : "";
+    const params: unknown[] = [tenantId, groups];
+    const where = filter ? ` AND ${quote(filter.field)} = ANY($${params.push(filter.values)})` : "";
     const page = limit === undefined ? "" : ` ORDER BY ${quote(filter?.field ?? "id")} LIMIT ${Math.max(0, Math.floor(limit))}`;
     const result = await q.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND _groups && $2${where}${page}`, params);
+    return result.rows.map((r) => this.record(model, r));
+  }
+
+  async selectRevealed(q: Queryable, tenantId: string, model: string, groups: readonly string[]) {
+    const result = await q.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND _field_readers ?| $2`, [tenantId, groups]);
     return result.rows.map((r) => this.record(model, r));
   }
 
@@ -376,7 +391,12 @@ export class ExternalTables implements Tables {
   }
 
   private record(model: string, record: Record<string, unknown>): StoredRecord {
-    return { row: this.toRow(model, record), revision: Number(record._revision ?? 0), groups: (record._groups as string[] | null) ?? [] };
+    return {
+      row: this.toRow(model, record),
+      revision: Number(record._revision ?? 0),
+      groups: (record._groups as string[] | null) ?? [],
+      fieldReaders: (record._field_readers as FieldReaders | null) ?? {},
+    };
   }
 
   async install(q: Queryable) {
@@ -384,8 +404,13 @@ export class ExternalTables implements Tables {
       const exists = await q.query(`SELECT to_regclass($1) AS t`, [`public.${quote(table)}`]);
       if (!exists.rows[0].t) throw new Error(`Table ${table} is missing: add the clientdb models to schema.prisma (\`npx clientdb-prisma models\`) and run prisma migrate`);
     }
-    const logCreatedAt = await q.query(`SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'clientdb_log' AND column_name = 'created_at'`);
-    if (logCreatedAt.rows.length === 0) throw new Error("clientdb_log has no created_at column: replace the clientdb models in schema.prisma with the current `npx clientdb-prisma models` and run prisma migrate");
+    for (const [table, column] of [
+      ["clientdb_log", "created_at"],
+      [META, "field_readers"],
+    ]) {
+      const exists = await q.query(`SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2`, [table, column]);
+      if (exists.rows.length === 0) throw new Error(`${table} has no ${column} column: replace the clientdb models in schema.prisma with the current \`npx clientdb-prisma models\` and run prisma migrate`);
+    }
     await q.query(`INSERT INTO clientdb_head (id, head) VALUES (1, 0) ON CONFLICT DO NOTHING`);
   }
 
@@ -399,7 +424,7 @@ export class ExternalTables implements Tables {
     const params: unknown[] = [tenantId, model, id];
     const where = this.keyWhere(model, id, params);
     const result = await q.query(
-      `SELECT ${this.selectList(model)}, r.revision::text AS _revision, r.groups AS _groups FROM ${quote(this.model(model).table)} t
+      `SELECT ${this.selectList(model)}, ${this.metaList()} FROM ${quote(this.model(model).table)} t
        LEFT JOIN ${META} r ON r.tenant_id = $1 AND r.model = $2 AND r.id = $3
        WHERE ${where}${lock === "share" ? " FOR SHARE OF t" : lock === "update" ? " FOR UPDATE OF t" : ""}`,
       params,
@@ -416,15 +441,20 @@ export class ExternalTables implements Tables {
     return result.rows.map((r) => this.toRow(model, r));
   }
 
-  private async putMeta(q: Queryable, tenantId: string, model: string, id: string, row: RowObject, revision: number, groups: readonly string[]) {
+  /** The side table's columns as `StoredRecord` reads them. */
+  private metaList() {
+    return "r.revision::text AS _revision, r.groups AS _groups, r.field_readers AS _field_readers";
+  }
+
+  private async putMeta(q: Queryable, tenantId: string, model: string, id: string, row: RowObject, revision: number, routing: Routing) {
     await q.query(
-      `INSERT INTO ${META} (tenant_id, model, id, revision, groups, data) VALUES ($1, $2, $3, $4::bigint, $5::text[], $6::jsonb)
-       ON CONFLICT (tenant_id, model, id) DO UPDATE SET revision = EXCLUDED.revision, groups = EXCLUDED.groups, data = EXCLUDED.data`,
-      [tenantId, model, id, String(revision), groups, JSON.stringify(row)],
+      `INSERT INTO ${META} (tenant_id, model, id, revision, groups, field_readers, data) VALUES ($1, $2, $3, $4::bigint, $5::text[], $6::jsonb, $7::jsonb)
+       ON CONFLICT (tenant_id, model, id) DO UPDATE SET revision = EXCLUDED.revision, groups = EXCLUDED.groups, field_readers = EXCLUDED.field_readers, data = EXCLUDED.data`,
+      [tenantId, model, id, String(revision), routing.groups, JSON.stringify(routing.fieldReaders), JSON.stringify(row)],
     );
   }
 
-  async insert(q: Queryable, tenantId: string, model: string, row: RowObject, revision: number, groups: string[]) {
+  async insert(q: Queryable, tenantId: string, model: string, row: RowObject, revision: number, routing: Routing) {
     const m = this.model(model);
     const now = Date.now();
     const fields = insertedFields(this.schema.meta[model]!, row).filter((f) => f in m.columns);
@@ -435,7 +465,7 @@ export class ExternalTables implements Tables {
       params,
     );
     const stored = this.toRow(model, result.rows[0]);
-    await this.putMeta(q, tenantId, model, String(stored.id), stored, revision, groups);
+    await this.putMeta(q, tenantId, model, String(stored.id), stored, revision, routing);
     return stored;
   }
 
@@ -450,17 +480,17 @@ export class ExternalTables implements Tables {
     await q.query(`UPDATE ${META} SET revision = $4::bigint, data = $5::jsonb WHERE tenant_id = $1 AND model = $2 AND id = $3`, [tenantId, model, id, String(revision), JSON.stringify(after)]);
   }
 
-  async setMeta(q: Queryable, tenantId: string, model: string, id: string, row: RowObject, revision: number, groups: string[]) {
-    await this.putMeta(q, tenantId, model, id, row, revision, groups);
+  async setMeta(q: Queryable, tenantId: string, model: string, id: string, row: RowObject, revision: number, routing: Routing) {
+    await this.putMeta(q, tenantId, model, id, row, revision, routing);
   }
 
   async setMetaMany(q: Queryable, tenantId: string, model: string, items: readonly MetaItem[]) {
     if (items.length === 0) return;
     await q.query(
-      `INSERT INTO ${META} (tenant_id, model, id, revision, groups, data)
-       SELECT $1, $2, v.id, v.revision, v.groups, v.data FROM jsonb_to_recordset($3::jsonb) AS v(id text, revision bigint, groups text[], data jsonb)
-       ON CONFLICT (tenant_id, model, id) DO UPDATE SET revision = EXCLUDED.revision, groups = EXCLUDED.groups, data = EXCLUDED.data`,
-      [tenantId, model, JSON.stringify(items.map((i) => ({ id: i.id, revision: i.revision, groups: i.groups, data: i.row })))],
+      `INSERT INTO ${META} (tenant_id, model, id, revision, groups, field_readers, data)
+       SELECT $1, $2, v.id, v.revision, v.groups, v.field_readers, v.data FROM jsonb_to_recordset($3::jsonb) AS v(id text, revision bigint, groups text[], field_readers jsonb, data jsonb)
+       ON CONFLICT (tenant_id, model, id) DO UPDATE SET revision = EXCLUDED.revision, groups = EXCLUDED.groups, field_readers = EXCLUDED.field_readers, data = EXCLUDED.data`,
+      [tenantId, model, JSON.stringify(items.map((item) => ({ id: item.id, revision: item.revision, groups: item.groups, field_readers: item.fieldReaders, data: item.row })))],
     );
   }
 
@@ -475,14 +505,20 @@ export class ExternalTables implements Tables {
   }
 
   async snapshot(q: Queryable, tenantId: string, model: string, id: string) {
-    const result = await q.query(`SELECT data, revision::text AS revision, groups FROM ${META} WHERE tenant_id = $1 AND model = $2 AND id = $3 FOR UPDATE`, [tenantId, model, id]);
-    const r = result.rows[0];
-    return r ? { row: (typeof r.data === "string" ? JSON.parse(r.data) : r.data) as RowObject, revision: Number(r.revision), groups: r.groups as string[] } : null;
+    const result = await q.query(`SELECT data, revision::text AS revision, groups, field_readers FROM ${META} WHERE tenant_id = $1 AND model = $2 AND id = $3 FOR UPDATE`, [tenantId, model, id]);
+    const stored = result.rows[0];
+    if (!stored) return null;
+    return {
+      row: (typeof stored.data === "string" ? JSON.parse(stored.data) : stored.data) as RowObject,
+      revision: Number(stored.revision),
+      groups: stored.groups as string[],
+      fieldReaders: stored.field_readers as FieldReaders,
+    };
   }
 
   private visibleQuery(model: string, filter?: RowFilter, params: unknown[] = []) {
     const extra = filter ? ` AND ${this.col(model, filter.field)} = ANY($${params.push(filter.values.map((value) => this.param(model, filter.field, value)))}${this.cast(model, filter.field)}[])` : "";
-    return `SELECT ${this.selectList(model)}, r.revision::text AS _revision, r.groups AS _groups FROM ${META} r JOIN ${quote(this.model(model).table)} t ON ${this.metaJoin(model)}
+    return `SELECT ${this.selectList(model)}, ${this.metaList()} FROM ${META} r JOIN ${quote(this.model(model).table)} t ON ${this.metaJoin(model)}
             WHERE r.tenant_id = $1 AND r.model = $2 AND r.groups && $3::text[]${extra}`;
   }
 
@@ -500,6 +536,15 @@ export class ExternalTables implements Tables {
     const order = limit === undefined ? "" : ` ORDER BY ${filter ? this.col(model, filter.field) : "r.id"} LIMIT ${Math.max(0, Math.floor(limit))}`;
     const sql = `${this.visibleQuery(model, filter, params)}${order}`;
     return (await q.query(sql, params)).rows.map((r) => this.record(model, r));
+  }
+
+  async selectRevealed(q: Queryable, tenantId: string, model: string, groups: readonly string[]) {
+    const result = await q.query(
+      `SELECT ${this.selectList(model)}, ${this.metaList()} FROM ${META} r JOIN ${quote(this.model(model).table)} t ON ${this.metaJoin(model)}
+       WHERE r.tenant_id = $1 AND r.model = $2 AND r.field_readers ?| $3::text[]`,
+      [tenantId, model, groups],
+    );
+    return result.rows.map((r) => this.record(model, r));
   }
 
   async query(q: Queryable, tenantId: string, model: string, groups: readonly string[], query: TableQuery) {
@@ -544,7 +589,7 @@ export class ExternalTables implements Tables {
       where = `(${m.key.map((k) => this.col(model, k)).join(", ")}) > (${m.key.map((k, i) => `$${params.push(parts[i])}${this.cast(model, k)}`).join(", ")})`;
     }
     const result = await q.query(
-      `SELECT ${this.selectList(model)}, r.revision::text AS _revision, r.groups AS _groups FROM ${quote(m.table)} t
+      `SELECT ${this.selectList(model)}, ${this.metaList()} FROM ${quote(m.table)} t
        LEFT JOIN ${META} r ON r.tenant_id = $1 AND r.model = $2 AND ${this.metaJoin(model)}
        WHERE ${where}${options.untracked ? " AND r.id IS NULL" : ""} ORDER BY ${m.key.map((k) => this.col(model, k)).join(", ")} LIMIT $3${options.forUpdate ? " FOR UPDATE OF t" : ""}`,
       params,
@@ -562,7 +607,7 @@ export class ExternalTables implements Tables {
       where = `(${m.key.map((k) => this.col(model, k)).join(", ")}) > (${m.key.map((k, i) => `$${params.push(parts[i])}${this.cast(model, k)}`).join(", ")})`;
     }
     const result = await q.query(
-      `SELECT ${this.selectList(model)}, r.revision::text AS _revision, r.groups AS _groups, r.data AS _data FROM ${quote(m.table)} t
+      `SELECT ${this.selectList(model)}, ${this.metaList()}, r.data AS _data FROM ${quote(m.table)} t
        LEFT JOIN ${META} r ON r.tenant_id = $1 AND r.model = $2 AND ${this.metaJoin(model)}
        WHERE ${where} ORDER BY ${m.key.map((k) => this.col(model, k)).join(", ")} LIMIT $3`,
       params,
@@ -623,7 +668,7 @@ export class ExternalTables implements Tables {
     const out: (StoredRecord & { oldGroups: string[] })[] = [];
     for (const r of result.rows) {
       const current = await this.get(q, tenantId, model, r.id, null);
-      if (current) out.push({ row: current.row, revision: Number(r.revision), groups: [...groups], oldGroups: r.old_groups as string[] });
+      if (current) out.push({ row: current.row, revision: Number(r.revision), groups: [...groups], fieldReaders: current.fieldReaders, oldGroups: r.old_groups as string[] });
     }
     return out;
   }

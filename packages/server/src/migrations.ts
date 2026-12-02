@@ -1,7 +1,7 @@
 import { diffSnapshots, hashString, schemaSnapshot, snapshotShapeHash, stableStringify, type SchemaChange, type SchemaSnapshot } from "@clientdb/schema";
 import type { PoolClient } from "pg";
-import type { LogAction, SyncEngine } from "./engine";
-import { Router } from "./permissions/routing";
+import { upsertAction, type LogAction, type SyncEngine } from "./engine";
+import { Router, UNROUTED, sameRouting, type Routing } from "./permissions/routing";
 import { PgAccess } from "./pg/access";
 import type { Queryable } from "./pg/tables";
 import { prunable, type PruneResult } from "./retention";
@@ -232,7 +232,7 @@ export async function runMigrations(engine: SyncEngine, migrations: readonly Mig
 }
 
 /**
- * Recomputes `_groups` for every row of `model` (or, with `untracked`, only rows without metadata) in keyset
+ * Recomputes the routing of every row of `model` (or, with `untracked`, only rows without metadata) in keyset
  * batches and emits move-in/move-out actions.
  */
 export async function reroute(engine: SyncEngine, model: string, batchSize = 500, options: { untracked?: boolean } = {}): Promise<number> {
@@ -253,26 +253,16 @@ export async function reroute(engine: SyncEngine, model: string, batchSize = 500
       for (const [tenantId, records] of byTenant) {
         const access = new PgAccess(client, engine.schema, tenantId, false, engine.tables);
         const router = new Router(engine.permissions, engine.plan, access);
-        const changes: { record: (typeof records)[number]; groups: string[] }[] = [];
+        const changes: { record: (typeof records)[number]; routing: Routing }[] = [];
         for (const record of records) {
-          const groups = engine.syncs(model) ? await router.rowGroups(model, record.row) : [];
-          const old = record.groups;
+          const routing = engine.syncs(model) ? await router.route(model, record.row) : UNROUTED;
           // Rows without metadata (adopted from existing tables) always get it written.
-          if (record.revision > 0 && groups.length === old.length && groups.every((group, index) => group === old[index])) continue;
-          changes.push({ record, groups });
+          if (record.revision > 0 && sameRouting(routing, record)) continue;
+          changes.push({ record, routing });
         }
         const revisions = await access.nextRevisions(changes.length);
-        await engine.tables.setMetaMany(client, tenantId, model, changes.map(({ record, groups }, index) => ({ id: record.id, row: record.row, revision: revisions[index]!, groups })));
-        const actions: LogAction[] = changes.map(({ record, groups }, index) => ({
-          kind: "row",
-          model,
-          id: record.id,
-          revision: revisions[index]!,
-          type: "upsert",
-          data: record.row,
-          groups,
-          oldGroups: record.groups,
-        }));
+        await engine.tables.setMetaMany(client, tenantId, model, changes.map(({ record, routing }, index) => ({ id: record.id, row: record.row, revision: revisions[index]!, ...routing })));
+        const actions = changes.map(({ record, routing }, index) => upsertAction(model, record.id, revisions[index]!, record.row, routing, record.groups));
         changed += actions.length;
         if (engine.syncs(model)) await emit(client, tenantId, actions);
       }

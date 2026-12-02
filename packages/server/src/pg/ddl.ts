@@ -46,9 +46,11 @@ export function schemaDDL(schema: AnySchema): string[] {
     const table = tableName(meta.name);
     const columns = meta.fieldNames.map((f) => `${quote(f)} ${columnType(meta.name, f, meta.fields[f]!)}${meta.fields[f]!.nullable || f === "id" ? "" : " NOT NULL"}`);
     statements.push(
-      `CREATE TABLE IF NOT EXISTS ${table} (tenant_id text NOT NULL, ${columns.join(", ")}, _revision bigint NOT NULL, _groups text[] NOT NULL DEFAULT '{}', PRIMARY KEY (tenant_id, id))`,
+      `CREATE TABLE IF NOT EXISTS ${table} (tenant_id text NOT NULL, ${columns.join(", ")}, _revision bigint NOT NULL, _groups text[] NOT NULL DEFAULT '{}', _field_readers jsonb NOT NULL DEFAULT '{}', PRIMARY KEY (tenant_id, id))`,
+      `ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS _field_readers jsonb NOT NULL DEFAULT '{}'`,
       `CREATE INDEX IF NOT EXISTS ${quote(`m_${meta.name}_groups`)} ON ${table} USING gin (_groups)`,
     );
+    if (meta.restrictedFields.length) statements.push(`CREATE INDEX IF NOT EXISTS ${quote(`m_${meta.name}_field_readers`)} ON ${table} USING gin (_field_readers)`);
     for (const field of meta.fieldNames) {
       if (meta.fields[field]!.unique) statements.push(`CREATE UNIQUE INDEX IF NOT EXISTS ${quote(`m_${meta.name}_${field}_unique`)} ON ${table} (tenant_id, ${quote(field)})`);
     }

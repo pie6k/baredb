@@ -292,8 +292,10 @@ describePg("ShareKit on Prisma-managed tables", () => {
     await appWrite((tx) => tx.upload.update({ where: { id: upload }, data: { uploaderEmail: "new@example.com" } }));
     await vi_waitFor(() => alice.db.upload.get(upload)?.uploaderEmail === "new@example.com");
     expect(bob.db.upload.get(upload)!.uploaderEmail).toBeUndefined();
-    const stored = await pool.query(`SELECT groups FROM clientdb_row WHERE model = 'upload' AND id = $1`, [upload]);
-    expect((stored.rows[0].groups as string[]).some((tag) => tag.startsWith("@uploaderEmail@"))).toBe(true);
+    // Row groups say who reads the row; field_readers who reads its restricted fields.
+    const stored = await pool.query(`SELECT groups, field_readers FROM clientdb_row WHERE model = 'upload' AND id = $1`, [upload]);
+    expect(stored.rows[0].groups).toEqual([`team.member|${team1}`]);
+    expect(stored.rows[0].field_readers).toEqual({ [`team.admin|${team1}`]: ["uploaderEmail"] });
     await appWrite((tx) => tx.teamMember.update({ where: { id: membership }, data: { role: "ADMIN" } }));
     await vi_waitFor(() => bob.db.upload.get(upload)?.uploaderEmail === "new@example.com");
     await appWrite((tx) => tx.teamMember.update({ where: { id: membership }, data: { role: "MEMBER" } }));

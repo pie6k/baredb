@@ -57,5 +57,5 @@ export const ledger = {
 export const invoicesSql = [
   `CREATE SEQUENCE invoice_reference`,
   `CREATE TABLE "Invoice" (id text PRIMARY KEY, number serial NOT NULL, reference text NOT NULL DEFAULT 'R-' || nextval('invoice_reference'), total numeric(10, 2) NOT NULL, code text NOT NULL UNIQUE)`,
-  `CREATE TABLE clientdb_row (tenant_id text NOT NULL, model text NOT NULL, id text NOT NULL, revision bigint NOT NULL, groups text[] NOT NULL, data jsonb NOT NULL, PRIMARY KEY (tenant_id, model, id))`,
+  `CREATE TABLE clientdb_row (tenant_id text NOT NULL, model text NOT NULL, id text NOT NULL, revision bigint NOT NULL, groups text[] NOT NULL, field_readers jsonb NOT NULL DEFAULT '{}', data jsonb NOT NULL, PRIMARY KEY (tenant_id, model, id))`,
 ];

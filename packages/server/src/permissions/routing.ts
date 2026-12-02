@@ -9,60 +9,70 @@ export function groupKey(kind: string, anchor: string): string {
 }
 
 const DENY = 33; /* ! */
-const FIELD = 64; /* @ */
 
 /**
- * A restricted field's routing travels with the row's tags: `@<field>@<group>` (a deny tag `@<field>@!<group>`)
- * for each group whose viewers read the field.
+ * Which groups read which restricted fields of a row: `{ group: [field, …] }`, a deny group as `!group`. Keyed
+ * by group, so the rows whose fields newly granted groups reveal are found through an index.
  */
-export function fieldTag(field: string, group: string): string {
-  return `@${field}@${group}`;
+export type FieldReaders = Readonly<Record<string, readonly string[]>>;
+
+/** Where a row is routed: its groups (deny groups as `!group`) and the readers of its restricted fields. */
+export interface Routing {
+  readonly groups: readonly string[];
+  readonly fieldReaders: FieldReaders;
 }
 
-/** The row's tags without its field tags. */
-export function rowTags(tags: readonly string[]): string[] {
-  return tags.filter((tag) => tag.charCodeAt(0) !== FIELD);
+/** The routing of rows created before they are routed, and of rows of models clients never receive. */
+export const UNROUTED: Routing = { groups: [], fieldReaders: {} };
+
+/** Whether two sorted lists hold the same entries. */
+export function sameGroups(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((group, index) => group === right[index]);
 }
 
-function visibleIn(tags: Iterable<string>, viewerGroups: ReadonlySet<string>): boolean {
+/** Whether two routings (as `Router.route` returns them: sorted) are the same. */
+export function sameRouting(left: Routing, right: Routing): boolean {
+  if (!sameGroups(left.groups, right.groups)) return false;
+  const readers = Object.keys(left.fieldReaders);
+  if (readers.length !== Object.keys(right.fieldReaders).length) return false;
+  return readers.every((group) => {
+    const fields = right.fieldReaders[group];
+    return fields !== undefined && sameGroups(left.fieldReaders[group]!, fields);
+  });
+}
+
+/** Row groups starting with `!` are deny groups: a viewer holding the denied group must not see the row. */
+export function isVisible(rowGroups: readonly string[], viewerGroups: ReadonlySet<string>): boolean {
   let allowed = false;
-  for (const g of tags) {
-    const first = g.charCodeAt(0);
-    if (first === FIELD) continue;
-    if (first === DENY) {
-      if (viewerGroups.has(g.slice(1))) return false;
-    } else if (!allowed && viewerGroups.has(g)) allowed = true;
+  for (const group of rowGroups) {
+    if (group.charCodeAt(0) === DENY) {
+      if (viewerGroups.has(group.slice(1))) return false;
+    } else if (!allowed && viewerGroups.has(group)) allowed = true;
   }
   return allowed;
 }
 
-/** Row tags starting with `!` are deny tags: a viewer holding the denied group must not see the row. */
-export function isVisible(rowGroups: readonly string[], viewerGroups: ReadonlySet<string>): boolean {
-  return visibleIn(rowGroups, viewerGroups);
-}
-
-/** The row's allow tags the viewer holds (what the client stores for eviction). */
+/** The row's allow groups the viewer holds (what the client stores for eviction). */
 export function visibleGroups(rowGroups: readonly string[], viewerGroups: ReadonlySet<string>): string[] {
-  return rowGroups.filter((g) => g.charCodeAt(0) !== DENY && g.charCodeAt(0) !== FIELD && viewerGroups.has(g));
+  return rowGroups.filter((group) => group.charCodeAt(0) !== DENY && viewerGroups.has(group));
 }
 
 /**
- * The restricted fields of a row the viewer reads, each with the allow groups through which it does (what the
+ * The restricted fields of a row the viewer reads, each with the allow groups through which they do (what the
  * client stores to hide the field again when it loses them). Assumes the row itself is visible.
  */
-export function visibleFields(rowGroups: readonly string[], viewerGroups: ReadonlySet<string>): Record<string, string[]> {
-  const byField = new Map<string, string[]>();
-  for (const tag of rowGroups) {
-    if (tag.charCodeAt(0) !== FIELD) continue;
-    const split = tag.indexOf("@", 1);
-    const field = tag.slice(1, split);
-    let tags = byField.get(field);
-    if (!tags) byField.set(field, (tags = []));
-    tags.push(tag.slice(split + 1));
+export function visibleFields(fieldReaders: FieldReaders, viewerGroups: ReadonlySet<string>): Record<string, string[]> {
+  const allowed: Record<string, string[]> = {};
+  const denied = new Set<string>();
+  for (const [group, fields] of Object.entries(fieldReaders)) {
+    if (group.charCodeAt(0) === DENY) {
+      if (viewerGroups.has(group.slice(1))) for (const field of fields) denied.add(field);
+    } else if (viewerGroups.has(group)) {
+      for (const field of fields) (allowed[field] ??= []).push(group);
+    }
   }
-  const out: Record<string, string[]> = {};
-  for (const [field, tags] of byField) if (visibleIn(tags, viewerGroups)) out[field] = visibleGroups(tags, viewerGroups);
-  return out;
+  for (const field of denied) delete allowed[field];
+  return allowed;
 }
 
 /** The groups of the claims a session holds: one global group per claim the read rules use. */
@@ -90,16 +100,22 @@ export class Router {
     this.interpreter = new RuleInterpreter(permissions, db);
   }
 
-  /** The row's tags: its groups, deny tags, and the field tags of its restricted fields. */
-  async rowGroups(model: string, row: RowObject): Promise<string[]> {
+  /** Where the row is routed: its groups, and the groups that read each of its restricted fields. */
+  async route(model: string, row: RowObject): Promise<Routing> {
     const routes = this.plan.routes[model];
-    if (!routes) return [];
-    const out = new Set<string>();
-    await this.routeGroups(model, row, routes, (tag) => out.add(tag));
+    if (!routes) return UNROUTED;
+    const groups = new Set<string>();
+    await this.routeGroups(model, row, routes, (group) => groups.add(group));
+    const fieldReaders: Record<string, string[]> = {};
     for (const [field, fieldRoutes] of Object.entries(this.plan.fieldRoutes[model] ?? {})) {
-      await this.routeGroups(model, row, fieldRoutes, (tag) => out.add(fieldTag(field, tag)));
+      await this.routeGroups(model, row, fieldRoutes, (group) => {
+        const fields = (fieldReaders[group] ??= []);
+        if (!fields.includes(field)) fields.push(field);
+      });
     }
-    return [...out].sort();
+    const sortedReaders: Record<string, string[]> = {};
+    for (const group of Object.keys(fieldReaders).sort()) sortedReaders[group] = fieldReaders[group]!.sort();
+    return { groups: [...groups].sort(), fieldReaders: sortedReaders };
   }
 
   private async routeGroups(model: string, row: RowObject, routes: readonly Route[], add: (tag: string) => void): Promise<void> {

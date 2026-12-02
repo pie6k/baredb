@@ -37,9 +37,9 @@ describePg("field options on Prisma-managed tables", () => {
     const schema = fromPrisma(invoices);
     const tables = new ExternalTables(schema, storageOf(schema) as ExternalMapping);
     const id = generateId();
-    const stored = await tables.insert(client, "default", "invoice", { id, number: null, reference: null, total: "49", code: "A-1" }, 1, ["g"]);
+    const stored = await tables.insert(client, "default", "invoice", { id, number: null, reference: null, total: "49", code: "A-1" }, 1, { groups: ["g"], fieldReaders: {} });
     expect(stored).toEqual({ id, number: 1, reference: "R-1", total: "49.00", code: "A-1" });
-    const second = await tables.insert(client, "default", "invoice", { id: generateId(), number: null, reference: null, total: "0.1", code: "A-2" }, 2, ["g"]);
+    const second = await tables.insert(client, "default", "invoice", { id: generateId(), number: null, reference: null, total: "0.1", code: "A-2" }, 2, { groups: ["g"], fieldReaders: {} });
     expect(second).toMatchObject({ number: 2, reference: "R-2", total: "0.10" });
     expect((await tables.snapshot(client, "default", "invoice", id))?.row).toEqual(stored);
     expect((await tables.selectByGroups(client, "default", "invoice", ["g"], { field: "code", values: ["A-2"] })).map((record) => record.row.number)).toEqual([2]);
@@ -51,9 +51,9 @@ describePg("field options on Prisma-managed tables", () => {
     const tables = new ExternalTables(schema, storageOf(schema) as ExternalMapping);
     let revision = 10;
     for (const [code, total] of [["50%_off", "9.5"], ["50 percent", "10"], ["a_b", "100"], ["AxB", "2.25"], ["Ann", "10.00"], ["ann-2", "75"], ["ANNE", "0.5"]] as const) {
-      await tables.insert(client, "default", "invoice", { id: generateId(), number: null, reference: null, total, code }, revision++, ["g"]);
+      await tables.insert(client, "default", "invoice", { id: generateId(), number: null, reference: null, total, code }, revision++, { groups: ["g"], fieldReaders: {} });
     }
-    await tables.insert(client, "default", "invoice", { id: generateId(), number: null, reference: null, total: "1", code: "elsewhere-ann" }, revision++, ["other"]);
+    await tables.insert(client, "default", "invoice", { id: generateId(), number: null, reference: null, total: "1", code: "elsewhere-ann" }, revision++, { groups: ["other"], fieldReaders: {} });
     const visible = (await tables.selectByGroups(client, "default", "invoice", ["g"])).map((record) => record.row);
     const conditions: QueryCondition[][] = [
       [{ field: "code", op: "contains", value: "%" }],

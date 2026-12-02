@@ -1,14 +1,7 @@
-import type { AnySchema, ModelMeta } from "@clientdb/schema";
+import type { AnySchema } from "@clientdb/schema";
 import type { DataAccess, RowObject } from "../permissions/interpret";
+import type { Routing } from "../permissions/routing";
 import { NativeTables, type Queryable, type StoredRecord, type Tables } from "./tables";
-
-export type StoredRow = StoredRecord;
-
-function fromDb(meta: ModelMeta, record: Record<string, unknown>): RowObject {
-  const row: RowObject = {};
-  for (const field of meta.fieldNames) row[field] = record[field] ?? null;
-  return row;
-}
 
 /**
  * Data access inside one transaction, scoped to a tenant. Reads take `FOR SHARE` locks when `lockReads`
@@ -44,13 +37,13 @@ export class PgAccess implements DataAccess {
     return rows;
   }
 
-  getStored(model: string, id: string, forUpdate: boolean): Promise<StoredRow | null> {
+  getStored(model: string, id: string, forUpdate: boolean): Promise<StoredRecord | null> {
     return this.tables.get(this.client, this.tenantId, model, id, forUpdate ? "update" : null);
   }
 
   /** Returns the row as stored, with the values the database generated. */
-  async insert(model: string, row: RowObject, revision: number, groups: string[]): Promise<RowObject> {
-    const stored = await this.tables.insert(this.client, this.tenantId, model, row, revision, groups);
+  async insert(model: string, row: RowObject, revision: number, routing: Routing): Promise<RowObject> {
+    const stored = await this.tables.insert(this.client, this.tenantId, model, row, revision, routing);
     this.cache.set(`${model}:${stored.id}`, { ...stored });
     return stored;
   }
@@ -60,8 +53,8 @@ export class PgAccess implements DataAccess {
     this.cache.delete(`${model}:${id}`);
   }
 
-  async setGroups(model: string, id: string, groups: string[], revision: number, row: RowObject) {
-    await this.tables.setMeta(this.client, this.tenantId, model, id, row, revision, groups);
+  async setRouting(model: string, id: string, routing: Routing, revision: number, row: RowObject) {
+    await this.tables.setMeta(this.client, this.tenantId, model, id, row, revision, routing);
   }
 
   async delete(model: string, id: string) {
@@ -73,5 +66,3 @@ export class PgAccess implements DataAccess {
     return this.tables.nextRevisions(this.client, count);
   }
 }
-
-export { fromDb };
