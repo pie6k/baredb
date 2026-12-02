@@ -191,4 +191,9 @@ export type ServerMessage =
   | { readonly t: "packet"; readonly packet: SyncPacket }
   /** Answers the client's `sync` barrier: every packet it needed came before this message. */
   | { readonly t: "synced"; readonly id: string }
+  /**
+   * Answers a `hello` the server can't catch up (it pruned its log past `since`, or `since` is ahead of it), then
+   * closes the socket: the client loads afresh, keeping its outbox, and reconnects.
+   */
+  | { readonly t: "reset"; readonly reason: string }
   | { readonly t: "error"; readonly code: string; readonly message: string };

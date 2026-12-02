@@ -98,4 +98,5 @@ export { RowLoader, type CascadeRoots, type EagerChild, type LoadedRow, type Row
 export { migration, reroute, recomputeViewers, runMigrations, type MigrateResult, type Migration, type MigrationContext } from "./migrations";
 export { createFetchHandler, type CorsOptions, type FetchHandlerOptions, type SessionOptions, type PartialRequestBody, type PullRequestBody, type PushRequestBody } from "./fetch";
 export { clientdbHandler, type ClientdbHandlerOptions } from "./next";
-export { projectFor, type PullMessage, type PushResult } from "./engine";
+export { projectFor, ResetRequired, type PullMessage, type PushResult } from "./engine";
+export type { PruneResult, RetentionOptions, RetentionPeriod } from "./retention";

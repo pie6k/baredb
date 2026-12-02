@@ -15,12 +15,12 @@ JSON everywhere; streams are NDJSON (one JSON value per line). Message shapes ar
 | Request | Response |
 |---|---|
 | `GET /bootstrap[?models=a,b][?load=lazy]` | NDJSON: `meta`; then per `eager` model, `rows`* and `done`; then the eager-relation cascade under those rows (`rows`* per model, without `done`) and one `covered` with its load keys; then `end`. With `models`, only those models are sent (a client refetching models whose hash changed), without a cascade. With `load=lazy`, only `meta` and `end` (a client that loads every model when it is read). |
-| `POST /pull`, body `PullRequest` | NDJSON: `meta`; `actions`* (group delta, rows of newly granted groups with their eager-relation cascade, the log range compacted to the latest action per row; the first `actions` line carries the cascade's `covered`); `end` with `syncId`, `confirmed`, `rejected`. Or `reset` when the client's `since` is ahead of the server (start over with a bootstrap). Pushed `transactions` are applied before pulling. |
+| `POST /pull`, body `PullRequest` | NDJSON: `meta`; `actions`* (group delta, rows of newly granted groups with their eager-relation cascade, the log range compacted to the latest action per row; the first `actions` line carries the cascade's `covered`); `end` with `syncId`, `confirmed`, `rejected`. Or `reset` when the server can't catch the client up from `since` (see [Starting over](#starting-over)). Pushed `transactions` are applied before pulling. |
 | `POST /push`, body `{ clientId, transactions }` | `{ results: [{ clientTransactionId, ok, duplicate?, rejection? }] }` |
 | `GET /partial?model=&field=&key=` | `LoadResult` JSON `{ actions, covered }`: `upsert` actions for the visible rows of `(model, field = key)` (or the whole model without `field`) and the eager-relation cascade under them; `covered` lists the load keys the response delivered completely (see below). `field` must be one of the model's `loadKeys`; other loads return nothing. |
 | `POST /partial`, body `{ loads: [{ model, field, key }] }` | The same for several loads at once (a client's reads in one tick), rows deduplicated; one cascade row limit for the whole response |
 | `POST /query`, body `QueryRequest` | `QueryResult` JSON `{ actions, covered, ids, cursor }`: one page of a server query (see below). Outside the model's query rules: 403 `{ t: "error", code: "Forbidden", message }`; malformed or over `maxLimit`: 400 with `code: "Validation"`. |
-| `WS /live` | client sends `hello` (a `Hello`), then `transactions`, `token` to renew a sync token, and `sync` barriers; server sends `hello` (the verified session) first, then `packet`, `session`, `synced` and `error` |
+| `WS /live` | client sends `hello` (a `Hello`), then `transactions`, `token` to renew a sync token, and `sync` barriers; server sends `hello` (the verified session) first, then `packet`, `session`, `synced` and `error`; or, after its `hello`, `reset` and closes the socket (see [Starting over](#starting-over)) |
 | `GET /token` | `{ token, expiresAt }`: a short-lived sync token carrying the verified session (servers with `tokens`) |
 
 With inline sequencing (the default for HTTP servers), bootstraps, pulls, partial loads and queries first sequence pending changes (capture triggers and external tables), so a server without a background sequencer still answers from current data.
@@ -42,6 +42,10 @@ Every packet the barrier covers therefore arrives before `synced`. A barrier sen
 - `readOnly`: the server refuses the session's writes. Anonymous sessions are always read-only.
 
 Clients never send their viewer; stored local data belongs to the viewer it was stored for, and a client that sees another viewer deletes it. A client refuses writes locally while its session is read-only.
+
+### Starting over
+
+The server catches a client up from its `since` through the log. It can't when `since` is ahead of the log's head (a restored database) or older than the oldest log entry it keeps (`retention.log` pruned the entries in between). It then answers a pull with a single `reset` line, and a socket's `hello` with `reset` before closing the socket. The client starts over: it bootstraps again, replaces the server state of the models it bootstrapped and reloads the loaded parts of the others, then pulls or reconnects from the new `syncId`. Its unsent and unconfirmed transactions stay in the outbox and are sent afterwards. A resent transaction the server applied before its id was pruned (`retention.log` also bounds how long applied transaction ids are kept) applies again.
 
 ## Sessions
 

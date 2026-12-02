@@ -28,7 +28,19 @@ import { PgAccess } from "./pg/access";
 import { ExternalTables, NativeTables, type Queryable, type StoredRecord, type Tables } from "./pg/tables";
 import { isPool, looksPooled, openDatabase } from "./database";
 import pg from "pg";
+import { parseRetention, pruneLog, pruneTransactions, purgeArchived, type PruneResult, type Retention, type RetentionOptions } from "./retention";
 import type { SnapshotStore } from "./snapshots";
+
+/**
+ * The server can't catch a client up from its position (`since`): it pruned the log past it (`retention.log`), or
+ * the position is ahead of the server (a restore). The client loads afresh, keeping its unsent changes.
+ */
+export class ResetRequired extends Error {
+  constructor(readonly reason: string) {
+    super(reason);
+    this.name = "ResetRequired";
+  }
+}
 
 /** A server query outside the model's `query` rules (`Forbidden`, HTTP 403) or malformed (`Validation`, HTTP 400). */
 export class QueryError extends Error {
@@ -174,6 +186,11 @@ export interface EngineOptions<S extends AnySchema = AnySchema> {
   readonly bootstrapRowWarning?: number | false;
   /** Called on refused writes and removed access, with no row data (safe to log). */
   readonly hooks?: EngineHooks;
+  /**
+   * How long the sync log and archived rows are kept, e.g. `{ log: "30d", archived: "90d" }` (default: forever).
+   * `engine.prune()` applies it; `start()` runs it hourly and `clientdb migrate` on every deploy.
+   */
+  readonly retention?: RetentionOptions;
   /** Test hook: observe every packet delivered to every connection. */
   readonly onDeliver?: (connection: Connection, packet: SyncPacket) => void;
 }
@@ -189,6 +206,8 @@ class Rejection extends Error {
 }
 
 const RETRYABLE = new Set(["40P01", "40001"]);
+/** How often the background loop of `start()` prunes (see `retention`). */
+const PRUNE_INTERVAL = 3_600_000;
 
 /* ------------------------------------------------------------------------------------------------
  * Write transaction
@@ -702,9 +721,14 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   private readonly eagerChildren = new Map<string, EagerChild[]>();
   /** Viewers (`tenant\0viewer`) already warned about a large bootstrap. */
   private readonly warnedBootstraps = new Set<string>();
+  /** `options.retention` in milliseconds; null keeps forever. */
+  readonly retention: Retention;
+  private lastPrune = 0;
+  private pruning: Promise<unknown> | null = null;
 
   constructor(readonly options: EngineOptions<S>) {
     this.schema = engineSchema(options);
+    this.retention = parseRetention(options.retention);
     this.permissions = options.permissions;
     this.plan = compileAccess(options.permissions);
     const storage = storageOf(this.schema);
@@ -838,6 +862,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     this.running = false;
     if (this.timer) clearInterval(this.timer);
     await this.passRunning;
+    await this.pruning;
     await this.fanoutQueue;
     if (this.leaseClient) {
       if (this.leader) await this.leaseClient.query(`SELECT pg_advisory_unlock(hashtext('clientdb_sequencer'))`);
@@ -849,6 +874,13 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   /** Wakeup hint after commits (out-of-band; a lost hint only adds poll latency). */
   wake() {
     if (!this.running) return;
+    if (this.leader && !this.pruning && Date.now() - this.lastPrune >= PRUNE_INTERVAL && (this.retention.log !== null || this.retention.archived !== null)) {
+      this.pruning = this.prune()
+        .catch((error: Error) => console.warn("clientdb: pruning failed", error.message))
+        .finally(() => {
+          this.pruning = null;
+        });
+    }
     if (this.passRunning) {
       this.wakeRequested = true;
       return;
@@ -1211,9 +1243,14 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     return session.claims.length ? [...groups, ...claimGroups(this.plan, session.claims)].sort() : groups;
   }
 
+  /**
+   * Connects a live client. Resuming (`since`) from a position the server can't catch up from throws
+   * `ResetRequired`: the client loads afresh and connects again.
+   */
   async connect(options: ConnectOptions): Promise<Connection> {
     const connection = new Connection(this, options);
     this.connections.add(connection);
+    let reset: string | null = null;
     await connection.enqueue(async () => {
       const session = connection.session;
       const client = await this.pool.connect();
@@ -1221,6 +1258,11 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
         await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [session.tenant]);
         const head = Number((await client.query(`SELECT head FROM clientdb_head WHERE id = 1`)).rows[0].head);
+        reset = options.since == null ? null : await this.resumeProblem(client, options.since, head);
+        if (reset) {
+          await client.query("COMMIT");
+          return;
+        }
         const groups = await this.sessionGroups(session, client);
         connection.groups = new Set(groups);
         const caught = await this.catchUp(client, {
@@ -1239,7 +1281,22 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         client.release();
       }
     });
+    if (reset) {
+      connection.close();
+      throw new ResetRequired(reset);
+    }
     return connection;
+  }
+
+  /**
+   * Null when the log holds every entry after `since` (inside the caller's snapshot, at `head`); otherwise why the
+   * client must load afresh. The log is a contiguous range ending at `head` (`pruneLog` deletes from the oldest on).
+   */
+  private async resumeProblem(client: PoolClient, since: number, head: number): Promise<string | null> {
+    if (since > head) return "the client is ahead of the server log (a restore?)";
+    const oldest = (await client.query(`SELECT min(sync_id) AS oldest FROM clientdb_log`)).rows[0].oldest;
+    const resumableFrom = oldest === null ? head : Number(oldest) - 1;
+    return since < resumableFrom ? "the server pruned its log past the client's position (retention.log)" : null;
   }
 
   /**
@@ -1313,7 +1370,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   /**
    * HTTP pull (socket-free mode): optional pushes first, inline sequencing, then a streamed catch-up from
    * `since`. Messages: `meta`, `actions` chunks, `end` (with sync id, confirmations, rejections), or `reset`
-   * when the client's position is ahead of the server (restore) and it must bootstrap again.
+   * when the server can't catch the client up (see `ResetRequired`) and it must bootstrap again.
    */
   async *pull(input: {
     session: Session;
@@ -1339,9 +1396,10 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
       await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [input.session.tenant]);
       const head = Number((await client.query(`SELECT head FROM clientdb_head WHERE id = 1`)).rows[0].head);
-      if (input.since > head) {
+      const reset = await this.resumeProblem(client, input.since, head);
+      if (reset) {
         await client.query("COMMIT");
-        yield { t: "reset", reason: "client is ahead of the server log" };
+        yield { t: "reset", reason: reset };
         return;
       }
       const groups = await this.sessionGroups(input.session, client);
@@ -1605,6 +1663,22 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     if (!result.ok) throw new Error(`${result.rejection.code}: ${result.rejection.message}`);
   }
 
+  /**
+   * Applies `retention`: deletes sync-log entries and transaction ids older than `retention.log`, and rows archived
+   * longer than `retention.archived` (system deletes that sync). `start()` runs it hourly and `clientdb migrate` on
+   * every deploy; call it from a cron job on deployments without either.
+   */
+  async prune(): Promise<PruneResult> {
+    await this.pruning;
+    this.lastPrune = Date.now();
+    const { log, archived } = this.retention;
+    const publishedThrough = this.running ? this.lastPublished : null;
+    const logEntries = log === null ? 0 : await pruneLog(this as unknown as SyncEngine, log, publishedThrough);
+    const transactions = log === null ? 0 : await pruneTransactions(this as unknown as SyncEngine, log);
+    const purged = archived === null ? { archived: {}, archivedKept: {} } : await purgeArchived(this as unknown as SyncEngine, archived);
+    return { logEntries, transactions, ...purged };
+  }
+
   /** Applies pending migrations and re-routes models whose access plan changed (see `migrations.ts`). */
   async migrate() {
     const { runMigrations } = await import("./migrations");
@@ -1777,6 +1851,7 @@ export function createEngine<S extends AnySchema>(options: EngineOptions<S>): Sy
       resyncInvalidateThreshold: options.resyncInvalidateThreshold,
       cascadeRowLimit: options.cascadeRowLimit,
       bootstrapRowWarning: options.bootstrapRowWarning,
+      retention: options.retention,
     }),
   );
   const cache = ((globalThis as Record<symbol, unknown>)[DEV_ENGINES] ??= new Map()) as Map<string, { version: string; engine: SyncEngine<AnySchema> }>;

@@ -39,11 +39,12 @@ model ClientdbOutbox {
 }
 
 model ClientdbLog {
-  syncId     BigInt  @id @map("sync_id")
-  tenantId   String  @map("tenant_id")
-  clientId   String? @map("client_id")
-  clientTransactionId String? @map("client_transaction_id")
-  actions    Json
+  syncId              BigInt   @id @map("sync_id")
+  tenantId            String   @map("tenant_id")
+  clientId            String?  @map("client_id")
+  clientTransactionId String?  @map("client_transaction_id")
+  actions             Json
+  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
   @@index([tenantId, syncId], map: "clientdb_log_tenant")
   @@map("clientdb_log")

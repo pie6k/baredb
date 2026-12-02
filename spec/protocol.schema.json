@@ -246,6 +246,7 @@
         },
         { "type": "object", "required": ["t", "packet"], "properties": { "t": { "const": "packet" }, "packet": { "$ref": "#/$defs/SyncPacket" } }, "additionalProperties": false },
         { "type": "object", "description": "Answers the client's sync barrier with its id.", "required": ["t", "id"], "properties": { "t": { "const": "synced" }, "id": { "type": "string" } }, "additionalProperties": false },
+        { "type": "object", "description": "Instead of the hello's catch-up: the server can't catch the client up from its position; the client starts over with a bootstrap, then reconnects. The server closes the socket.", "required": ["t", "reason"], "properties": { "t": { "const": "reset" }, "reason": { "type": "string" } }, "additionalProperties": false },
         { "type": "object", "required": ["t", "code", "message"], "properties": { "t": { "const": "error" }, "code": { "type": "string" }, "message": { "type": "string" } }, "additionalProperties": false }
       ]
     },

@@ -3,7 +3,7 @@ import type { Http2ServerRequest, Http2ServerResponse } from "node:http2";
 import { Readable, type Duplex } from "node:stream";
 import { WebSocketServer, type WebSocket } from "ws";
 import { PROTOCOL_VERSION, type ClientMessage, type ServerMessage } from "@clientdb/core";
-import type { Connection, SyncEngine } from "./engine";
+import { ResetRequired, type Connection, type SyncEngine } from "./engine";
 import { DEFAULT_TOKEN_TTL_SECONDS, requestToken, resolveSession, verifySyncToken, type Session } from "./auth";
 import { createFetchHandler, DEFAULT_BODY_LIMIT, originAllowed, type CorsOptions, type SessionOptions } from "./fetch";
 
@@ -372,14 +372,21 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
           return;
         }
         send({ t: "hello", ...engine.sessionState(current) });
-        connection = await engine.connect({
-          session: current,
-          clientId: message.clientId,
-          since: message.since === null ? null : Number(message.since),
-          knownGroups: message.knownGroups,
-          clientIds: message.clientIds,
-          send: (packet) => send({ t: "packet", packet }),
-        });
+        try {
+          connection = await engine.connect({
+            session: current,
+            clientId: message.clientId,
+            since: message.since === null ? null : Number(message.since),
+            knownGroups: message.knownGroups,
+            clientIds: message.clientIds,
+            send: (packet) => send({ t: "packet", packet }),
+          });
+        } catch (error) {
+          if (!(error instanceof ResetRequired)) throw error;
+          send({ t: "reset", reason: error.reason });
+          ws.close();
+          return;
+        }
         if (connection.session !== current) await engine.updateSession(connection, current);
         for (const queued of pending.splice(0)) handle(connection, queued);
         return;

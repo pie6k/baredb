@@ -71,6 +71,8 @@ export interface Tables {
    */
   page(q: Queryable, model: string, after: { tenantId: string; id: string } | null, limit: number, options: { tenantId?: string; forUpdate?: boolean; untracked?: boolean }): Promise<PagedRecord[]>;
   countByTenant(q: Queryable, model: string, tenantId?: string): Promise<{ tenantId: string; n: number }[]>;
+  /** Rows of an archivable model archived before `before` (epoch ms), in keyset pages after `after`. */
+  archivedBefore(q: Queryable, model: string, before: number, after: { tenantId: string; id: string } | null, limit: number): Promise<{ tenantId: string; id: string }[]>;
   /** Rows without sync metadata: inserted outside the engine and never tracked (always 0 for native tables). */
   countUntracked(q: Queryable, model: string): Promise<number>;
   ids(q: Queryable, tenantId: string, model: string): Promise<string[]>;
@@ -235,6 +237,14 @@ export class NativeTables implements Tables {
     return 0;
   }
 
+  async archivedBefore(q: Queryable, model: string, before: number, after: { tenantId: string; id: string } | null, limit: number) {
+    const result = await q.query(
+      `SELECT tenant_id, id FROM ${tableName(model)} WHERE "archivedAt" < $1 AND (tenant_id, id) > ($2, $3) ORDER BY tenant_id, id LIMIT $4`,
+      [before, after?.tenantId ?? "", after?.id ?? "", limit],
+    );
+    return result.rows.map((r) => ({ tenantId: r.tenant_id as string, id: r.id as string }));
+  }
+
   async ids(q: Queryable, tenantId: string, model: string) {
     return (await q.query(`SELECT id FROM ${tableName(model)} WHERE tenant_id = $1`, [tenantId])).rows.map((r) => r.id as string);
   }
@@ -374,6 +384,8 @@ export class ExternalTables implements Tables {
       const exists = await q.query(`SELECT to_regclass($1) AS t`, [`public.${quote(table)}`]);
       if (!exists.rows[0].t) throw new Error(`Table ${table} is missing: add the clientdb models to schema.prisma (\`npx clientdb-prisma models\`) and run prisma migrate`);
     }
+    const logCreatedAt = await q.query(`SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'clientdb_log' AND column_name = 'created_at'`);
+    if (logCreatedAt.rows.length === 0) throw new Error("clientdb_log has no created_at column: replace the clientdb models in schema.prisma with the current `npx clientdb-prisma models` and run prisma migrate");
     await q.query(`INSERT INTO clientdb_head (id, head) VALUES (1, 0) ON CONFLICT DO NOTHING`);
   }
 
@@ -584,6 +596,11 @@ export class ExternalTables implements Tables {
       [this.tenantId, model],
     );
     return Number(result.rows[0].n);
+  }
+
+  /** Archivable models live in engine-owned tables (`fromPrisma` maps none), so there is nothing to purge here. */
+  async archivedBefore() {
+    return [];
   }
 
   async ids(q: Queryable, _tenantId: string, model: string) {

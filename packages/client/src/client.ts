@@ -25,7 +25,7 @@ import {
   parseWhere,
   isOrderable,
 } from "@clientdb/core";
-import { generateId, type AnySchema, type ModelNames } from "@clientdb/schema";
+import { generateId, type AnySchema, type ModelMeta, type ModelNames } from "@clientdb/schema";
 import { EntityBase, instantiate, Model, type EntityHost } from "./entity";
 import { narrowSpec, Query, specKey, type QueryHost, type QuerySpec } from "./query";
 import { signals, type ReactiveAtom, type Reactivity } from "./reactivity";
@@ -952,6 +952,22 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
     await this.fetchLoads(loads);
     this.replica.finishReload(model, generation);
     this.flushChanges();
+  }
+
+  /**
+   * Replaces what the server sent before with what `bootstrap` delivers (the server can't catch this client up:
+   * it pruned its log past the client's position, or was restored from a backup). Rows of the models it delivers
+   * that it doesn't deliver again are dropped, the other models reload their complete loads, and pending
+   * transactions stay.
+   */
+  async replaceServerState(bootstrap: () => Promise<void>, delivers: (meta: ModelMeta) => boolean): Promise<void> {
+    const metas = Object.values(this.schema.meta).filter((meta) => !meta.serverOnly);
+    const delivered = metas.filter(delivers);
+    const generations = new Map(delivered.map((meta) => [meta.name, this.replica.startReload(meta.name)]));
+    await bootstrap();
+    for (const [model, generation] of generations) this.replica.finishReload(model, generation);
+    this.flushChanges();
+    await Promise.all(metas.filter((meta) => !generations.has(meta.name)).map((meta) => this.reloadModel(meta.name)));
   }
 
   /** Restores persisted state (rows, groups, sync id, outbox) and resends the outbox. */

@@ -477,6 +477,8 @@ function createDriver(host: DriverHost): Driver {
   let liveSocket: WebSocket | null = null;
   const barriers = new Map<string, (answered: boolean) => void>();
   let connecting: Promise<void> | null = null;
+  /** A fresh load after the server answered `reset` (see `startOver`). */
+  let starting: Promise<void> | null = null;
   let pushScheduled = false;
   /** The session the stored data belongs to (undefined: nothing stored or never verified). */
   let storedSession: SessionState | undefined;
@@ -577,11 +579,25 @@ function createDriver(host: DriverHost): Driver {
         await verifiedSession(sessionOf(message), false);
         if (models) continue;
         syncId = message.syncId;
-        view.receive({ syncId: null, actions: [{ type: "groups", add: message.groups, remove: [] }] });
+        const granted = new Set(message.groups);
+        view.receive({ syncId: null, actions: [{ type: "groups", add: message.groups, remove: [...view.replica.groups].filter((group) => !granted.has(group)) }] });
       } else if (message.t === "rows") view.ingest(message.model, message.rows);
       else if (message.t === "covered") view.markLoaded(message.covered);
       else if (message.t === "end" && !models) view.receive({ syncId, actions: [] });
     }
+  }
+
+  /**
+   * The server can't catch this client up (it pruned its log past our position, or was restored from a backup):
+   * loads afresh, dropping rows the server no longer sends, keeping unsent changes.
+   */
+  function startOver(): Promise<void> {
+    starting ??= view
+      .replaceServerState(() => bootstrap(), (meta) => !view.replica.isLazy(meta))
+      .finally(() => {
+        starting = null;
+      });
+    return starting;
   }
 
   function schedulePush() {
@@ -610,8 +626,9 @@ function createDriver(host: DriverHost): Driver {
         else if (message.t === "actions") onServerPacket({ syncId: null, actions: message.actions, ...(message.covered ? { covered: message.covered } : {}) });
         else if (message.t === "end") onServerPacket({ syncId: message.syncId ?? null, actions: [], confirmed: message.confirmed ?? [], rejected: message.rejected ?? [] });
         else if (message.t === "reset") {
-          // The server's log is behind our position (e.g. a database restore): start over.
-          await bootstrap();
+          await startOver();
+          // The outbox stays: send it now, so its confirmations come from the new position.
+          return pullOnce();
         }
       }
     } catch (error) {
@@ -734,6 +751,7 @@ function createDriver(host: DriverHost): Driver {
     if (socket || closed || offline || role !== "leader") return Promise.resolve();
     connecting = (async () => {
       try {
+        if (starting) await starting;
         if (view.replica.syncId === null) await bootstrap();
         await open();
       } catch (error) {
@@ -818,7 +836,10 @@ function createDriver(host: DriverHost): Driver {
     ws.onmessage = (event) => {
       const message = JSON.parse(String(event.data)) as ServerMessage;
       if (message.t === "packet") onServerPacket(message.packet);
-      else if (message.t === "synced") {
+      else if (message.t === "reset") {
+        // The server closes the socket; the reconnect resumes from where the fresh load ends.
+        void startOver().catch(report);
+      } else if (message.t === "synced") {
         barriers.get(message.id)?.(true);
         barriers.delete(message.id);
       } else if (message.t === "hello" || message.t === "session") {
