@@ -1,7 +1,7 @@
 import type { AnyField, FieldConfig, FieldIsOptionalOnInsert, FieldValue } from "./fields";
 import { hashString, stableStringify } from "./hash";
-import type { AnyModel, LoadStrategy } from "./model";
-import { createRelationBuilder, type AnyEdge, type Edge, type OnDelete, type RelationBuilder, type ValidateEdges } from "./relations";
+import type { AnyModel, AnyModelInput, Columns, LoadStrategy, ModelDef, ModelFields, ModelServerOnly } from "./model";
+import type { AnyEdge, BelongsTo, Edge, KeyColumn, OnDelete } from "./relations";
 
 export interface ForwardRelationMeta {
   readonly name: string;
@@ -10,6 +10,8 @@ export interface ForwardRelationMeta {
   readonly nullable: boolean;
   readonly owned: boolean;
   readonly onDelete: OnDelete;
+  /** Rows of this model come along whenever their target row arrives on a device. */
+  readonly eager: boolean;
 }
 
 export interface InverseRelationMeta {
@@ -63,6 +65,17 @@ export interface Schema<
 
 export type AnySchema = Schema<Record<string, AnyModel>, readonly AnyEdge[], string>;
 
+/**
+ * The type of a built schema, to name it once so editor hovers stay short:
+ *
+ * ```ts
+ * const builtSchema = createSchema({ user, todo });
+ * export interface Schema extends InferSchema<typeof builtSchema> {}
+ * export const schema: Schema = builtSchema;
+ * ```
+ */
+export type InferSchema<S extends AnySchema> = S;
+
 /** The viewer model of a schema (`never` when it has none). */
 export type ViewerModel<S extends AnySchema> = S extends Schema<any, any, infer V> ? (string extends V ? never : V) : never;
 
@@ -74,20 +87,82 @@ export interface SchemaOptions<M> {
   readonly viewer?: keyof M & string;
 }
 
-type ModelMap<M> = { [K in keyof M]: M[K] extends AnyModel ? (M[K]["name"] extends K ? M[K] : never) : never };
+/* ------------------------------------------------------------------------------------------------
+ * createSchema(): names the models, derives the relations, reports cross-model mistakes on the model's key
+ * ---------------------------------------------------------------------------------------------- */
 
-export function schema<M extends Record<string, AnyModel> & ModelMap<M>, const E extends readonly AnyEdge[] = [], const O extends SchemaOptions<M> = {}>(
-  models: M,
-  relations?: (r: RelationBuilder<M>) => E & ValidateEdges<M, E>,
+export type NamedModels<M extends Record<string, AnyModelInput>> = {
+  [K in keyof M & string]: ModelDef<K, ModelFields<M[K]>, ModelServerOnly<M[K]>, M[K]["declared"]>;
+};
+
+type EdgesOfModel<Name extends string, D> = {
+  [R in keyof D & string]: D[R] extends BelongsTo<infer Target, infer Inverse, infer Key, infer Nullable, infer Owned, any>
+    ? Edge<Name, KeyColumn<R, Key>, Target, R, Inverse, Nullable, Owned>
+    : never;
+}[keyof D & string];
+
+export type EdgesOf<M extends Record<string, AnyModelInput>> = { [K in keyof M & string]: EdgesOfModel<K, M[K]["declared"]> }[keyof M & string];
+
+/** Every property of a model: fields, key columns, relations. */
+type PropertiesOf<Model extends AnyModelInput> = keyof Model["declared"] | keyof Columns<Model["declared"]> | "id" | "archivedAt" | "archivedBy";
+
+type IsUnion<T, U = T> = T extends unknown ? ([U] extends [T] ? false : true) : never;
+
+type SchemaCheck<M extends Record<string, AnyModelInput>, E = EdgesOf<M>> = {
+  [K in keyof M]: {
+    declared: {
+      [R in keyof M[K]["declared"]]: M[K]["declared"][R] extends BelongsTo<infer Target, infer Inverse, any, any, any, any>
+        ? Target extends keyof M
+          ? Inverse extends PropertiesOf<M[Target]>
+            ? `inverse "${Inverse}" collides with the property ${Target}.${Inverse}`
+            : true extends IsUnion<Extract<E, { parent: Target; inverse: Inverse }>>
+              ? `two relations add "${Inverse}" to ${Target}: rename one inverse`
+              : unknown
+          : `unknown model "${Target}"`
+        : unknown;
+    };
+  };
+};
+
+/**
+ * The schema: every model under its name. Relations name their target by this key
+ * (`t.belongsTo("user", …)`), and the viewer model is `user` unless `{ viewer }` names another.
+ */
+export function createSchema<const M extends Record<string, AnyModelInput>, const O extends SchemaOptions<M> = {}>(
+  models: M & SchemaCheck<M>,
   options?: O,
-): Schema<M, E, DefaultViewer<M, O>> {
-  const edges = (relations ? relations(createRelationBuilder<M>()) : []) as E;
-  const meta = buildMeta(models, edges);
+): Schema<NamedModels<M>, readonly EdgesOf<M>[], DefaultViewer<M, O>> {
+  const named: Record<string, AnyModel> = {};
+  const edges: AnyEdge[] = [];
+  for (const [name, input] of Object.entries(models as Record<string, AnyModelInput>)) {
+    if (input?.kind !== "model") throw new Error(`createSchema: "${name}" is not a model`);
+    named[name] = { kind: "model", name, fields: input.columns, serverOnly: input.options.serverOnly === true, options: input.options, declared: input.declared };
+    for (const relation of input.relations) {
+      const { config } = relation;
+      const nullable = config.nullable;
+      edges.push({
+        kind: "belongsTo",
+        child: name,
+        fk: relation.key,
+        parent: config.target,
+        as: relation.name,
+        inverse: config.inverse,
+        nullable,
+        owned: config.owned,
+        onDelete: config.owned ? "cascade" : (config.onDelete ?? (nullable ? "setNull" : "restrict")),
+        eager: config.eager,
+      });
+    }
+  }
+  for (const edge of edges) {
+    if (!named[edge.parent]) throw new Error(`createSchema: ${edge.child}.${edge.as} belongs to "${edge.parent}", which is not a model of this schema`);
+  }
+  const meta = buildMeta(named, edges);
   const hash = hashString(stableStringify(Object.values(meta).map((m) => [m.name, m.hash])));
   const viewer = options?.viewer ?? (meta.user && !meta.user.serverOnly ? "user" : null);
-  if (viewer !== null && !meta[viewer]) throw new Error(`schema: unknown viewer model "${viewer}"`);
-  if (viewer !== null && meta[viewer]!.serverOnly) throw new Error(`schema: the viewer model "${viewer}" can't be serverOnly`);
-  return { models, edges, meta: meta as Schema<M, E>["meta"], hash, viewer: viewer as never };
+  if (viewer !== null && !meta[viewer]) throw new Error(`createSchema: unknown viewer model "${viewer}"`);
+  if (viewer !== null && meta[viewer]!.serverOnly) throw new Error(`createSchema: the viewer model "${viewer}" can't be serverOnly`);
+  return { models: named, edges, meta, hash, viewer } as never;
 }
 
 function fieldSignature(config: FieldConfig) {
@@ -99,7 +174,6 @@ function buildMeta(models: Record<string, AnyModel>, edges: readonly AnyEdge[]):
   const props = new Map<string, string>();
 
   for (const [key, def] of Object.entries(models)) {
-    if (key !== def.name) throw new Error(`Schema key "${key}" must match model name "${def.name}"`);
     for (const field of Object.keys(def.fields)) props.set(`${key}.${field}`, "field");
   }
 
@@ -112,7 +186,6 @@ function buildMeta(models: Record<string, AnyModel>, edges: readonly AnyEdge[]):
   const forward: Record<string, Record<string, ForwardRelationMeta>> = {};
   const inverse: Record<string, Record<string, InverseRelationMeta>> = {};
   for (const edge of edges) {
-    if (!models[edge.child] || !models[edge.parent]) throw new Error(`Relation "${edge.as}" references a model outside this schema`);
     claim(edge.child, edge.as, "relation");
     claim(edge.parent, edge.inverse, "inverse");
     (forward[edge.child] ??= {})[edge.as] = {
@@ -122,6 +195,7 @@ function buildMeta(models: Record<string, AnyModel>, edges: readonly AnyEdge[]):
       nullable: edge.nullable,
       owned: edge.owned,
       onDelete: edge.onDelete,
+      eager: edge.eager,
     };
     (inverse[edge.parent] ??= {})[edge.inverse] = { name: edge.inverse, source: edge.child, fk: edge.fk, owned: edge.owned };
   }
@@ -138,12 +212,17 @@ function buildMeta(models: Record<string, AnyModel>, edges: readonly AnyEdge[]):
     const indexed = fieldNames.filter((f) => fields[f]!.indexed && f !== "id").map((f) => [f]);
     const indexes = dedupeIndexes([...fkIndexes, ...declared, ...indexed]);
     const fieldHashes = Object.fromEntries(fieldNames.map((f) => [f, hashString(stableStringify(fieldSignature(fields[f]!)))]));
-    // The fifth slot was `inheritAccess` (always equal to `owned` unless disabled); kept so hashes stay stable.
-    const relationsSignature = Object.values(modelForward).map((r) => [r.name, r.fk, r.target, r.owned, r.owned]);
+    const relationsSignature = Object.values(modelForward).map((r) => [r.name, r.fk, r.target, r.owned]);
     const shapeHash = hashString(stableStringify({ fieldNames, fieldHashes, relationsSignature }));
     const load = def.options.load ?? "eager";
     const hash = hashString(
-      stableStringify({ shape: shapeHash, load, onDelete: Object.values(modelForward).map((r) => [r.name, r.onDelete]), serverOnly: def.serverOnly === true || undefined }),
+      stableStringify({
+        shape: shapeHash,
+        load,
+        onDelete: Object.values(modelForward).map((r) => [r.name, r.onDelete]),
+        eager: Object.values(modelForward).filter((r) => r.eager).map((r) => r.name),
+        serverOnly: def.serverOnly === true || undefined,
+      }),
     );
     const loadKeys = load === "partial" ? [...new Set(Object.values(modelForward).map((r) => r.fk))] : [];
     if (load === "partial" && loadKeys.length === 0) {
@@ -207,20 +286,28 @@ export type Update<S extends AnySchema, N extends ModelNames<S>> = Partial<Omit<
 
 type Simplify<T> = { [K in keyof T]: T[K] } & {};
 
-type EdgesOf<S extends AnySchema> = S["edges"][number];
+type SchemaEdges<S extends AnySchema> = S["edges"][number];
 
-/** `child[as]` relations of model N: name → target model and nullability. */
+/** Model N as written; mapping over it keeps each property's declaration (go to definition, doc comments). */
+type DeclaredOf<S extends AnySchema, N extends string> = N extends keyof S["models"] ? S["models"][N]["declared"] : {};
+
+/** `child[as]` relations of model N: name → target model, nullability and key column. */
 export type ForwardRelations<S extends AnySchema, N extends string> = {
-  [E in Extract<EdgesOf<S>, Edge<N, any, any, any, any, any, any>> as E["as"]]: {
-    target: E["parent"];
-    nullable: E["nullable"];
-    fk: E["fk"];
-  };
+  [K in keyof DeclaredOf<S, N> as DeclaredOf<S, N>[K] extends { readonly __relation: unknown } ? K : never]: DeclaredOf<S, N>[K] extends BelongsTo<
+    infer Target,
+    any,
+    infer Key,
+    infer Nullable,
+    any,
+    any
+  >
+    ? { target: Target; nullable: Nullable; fk: KeyColumn<K & string, Key> }
+    : never;
 };
 
 /** `parent[inverse]` collections of model N: name → source model. */
 export type InverseRelations<S extends AnySchema, N extends string> = {
-  [E in Extract<EdgesOf<S>, Edge<any, any, N, any, any, any, any>> as E["inverse"]]: {
+  [E in Extract<SchemaEdges<S>, Edge<any, any, N, any, any, any, any>> as E["inverse"]]: {
     source: E["child"];
     fk: E["fk"];
   };

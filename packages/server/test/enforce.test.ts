@@ -1,11 +1,11 @@
 import { afterEach, expect, it } from "vitest";
-import { generateId, model, schema, t } from "@clientdb/schema";
+import { createSchema, generateId, model, t } from "@clientdb/schema";
 import { connectClient, defineModelRules, definePermissions } from "@clientdb/server";
 import { describePg, freshEngine } from "./pg";
 
-const user = model("user", { id: t.id(), name: t.string() });
-const todo = model("todo", { id: t.id(), authorId: t.uuid(), title: t.string(), status: t.enum(["open", "done"]) });
-const todoSchema = schema({ user, todo }, (relations) => [relations.belongsTo(todo, "authorId", user, { as: "author", inverse: "todos" })]);
+const user = model({ name: t.string() });
+const todo = model({ author: t.belongsTo("user", { inverse: "todos" }), title: t.string(), status: t.enum(["open", "done"]) });
+const todoSchema = createSchema({ user, todo });
 
 const permissions = definePermissions(todoSchema, [
   defineModelRules(todoSchema, "user", { read: (_user, $) => $.authenticated }),

@@ -2,12 +2,12 @@ import pg from "pg";
 import { afterEach, expect, it } from "vitest";
 import { defineModelRules, definePermissions } from "@clientdb/server";
 import { testEngine } from "@clientdb/server/testing";
-import { model, schema, t } from "@clientdb/schema";
+import { createSchema, model, t } from "@clientdb/schema";
 import { describePg, PG_URL } from "./pg";
 
-const user = model("user", { id: t.id(), name: t.string() });
-const note = model("note", { id: t.id(), authorId: t.uuid(), title: t.string(), updatedAt: t.timestamp().updatedAt() });
-const notesSchema = schema({ user, note }, (relations) => [relations.belongsTo(note, "authorId", user, { as: "author", inverse: "notes" })]);
+const user = model({ name: t.string() });
+const note = model({ author: t.belongsTo("user", { inverse: "notes" }), title: t.string(), updatedAt: t.timestamp().updatedAt() });
+const notesSchema = createSchema({ user, note });
 
 const notesPermissions = definePermissions(notesSchema, [
   defineModelRules(notesSchema, "user", {

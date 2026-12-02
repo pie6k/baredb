@@ -1,9 +1,9 @@
 export { Field, t, resolveDefault, type AnyField, type FieldConfig, type FieldKind, type FieldValue } from "./fields";
-export { model, type AnyModel, type LoadStrategy, type ModelDef, type ModelOptions } from "./model";
-export { type AnyEdge, type BelongsToOptions, type Edge, type OnDelete, type RelationBuilder } from "./relations";
+export { model, type AnyModel, type Columns, type LoadStrategy, type Model, type ModelDef, type ModelOptions } from "./model";
+export { BelongsTo, type AnyEdge, type BelongsToOptions, type Edge, type OnDelete } from "./relations";
 export {
+  createSchema,
   diffSnapshots,
-  schema,
   schemaSnapshot,
   snapshotShapeHash,
   type AnySchema,
@@ -11,6 +11,7 @@ export {
   type FieldsOf,
   type ForwardRelationMeta,
   type ForwardRelations,
+  type InferSchema,
   type Insert,
   type InverseRelationMeta,
   type InverseRelations,

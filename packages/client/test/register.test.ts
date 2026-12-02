@@ -1,10 +1,10 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
 import { createDatabaseClient, Model } from "@clientdb/client";
-import { model, schema, t } from "@clientdb/schema";
+import { createSchema, model, t } from "@clientdb/schema";
 
-const note = model("note", { id: t.id(), title: t.string() });
-const tag = model("tag", { id: t.id(), noteId: t.uuid(), label: t.string() });
-const registeredSchema = schema({ note, tag }, (relations) => [relations.belongsTo(tag, "noteId", note, { as: "note", inverse: "tags" })]);
+const note = model({ title: t.string() });
+const tag = model({ note: t.belongsTo("note", { inverse: "tags" }), label: t.string() });
+const registeredSchema = createSchema({ note, tag });
 
 class Note extends Model(registeredSchema, "note") {
   get heading() {

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { issuesSchema } from "@clientdb/fixtures";
 import { completeRow, completeUpdate, CoreError, Replica, toRowArray } from "@clientdb/core";
-import { model, schema, t } from "@clientdb/schema";
+import { createSchema, model, t } from "@clientdb/schema";
 
 const env = { now: () => 1234, newId: () => "generated" };
 const issue = (id: string, extra: Record<string, unknown> = {}) => ({ id, teamId: "t1", title: id, hidden: false, assigneeId: null, updatedAt: 1, archivedAt: null, archivedBy: null, ...extra });
@@ -15,15 +15,14 @@ describe("Replica", () => {
   });
 
   it("stamps updatedAt fields on updates that change something, unless the update sets them", () => {
-    const note = model("note", { id: t.id(), title: t.string(), editedAt: t.timestamp().updatedAt() });
-    const meta = schema({ note }).meta.note;
+    const note = model({ title: t.string(), editedAt: t.timestamp().updatedAt() });
+    const meta = createSchema({ note }).meta.note;
     expect(meta.updatedAtFields).toEqual(["editedAt"]);
     const current = { id: "n1", title: "a", editedAt: 1 };
     expect(completeUpdate(meta, { title: "b" }, current, env)).toEqual({ title: "b", editedAt: 1234 });
     expect(completeUpdate(meta, { title: "a" }, current, env)).toEqual({ title: "a" });
     expect(completeUpdate(meta, { title: "b", editedAt: 5 }, current, env)).toEqual({ title: "b", editedAt: 5 });
     expect(completeRow(meta, { title: "x" }, env)).toEqual({ id: "generated", title: "x", editedAt: 1234 });
-    expect(() => model("old", { id: t.id(), at: t.timestamp() }, { updatedAt: ["at"] } as never)).toThrow(/field modifier/);
   });
 
   it("reports row changes once per change set with the state before it", () => {

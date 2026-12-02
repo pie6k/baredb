@@ -1,7 +1,7 @@
 import { t, type AnyField, type FieldConfig, type FieldKind } from "./fields";
-import { model, type AnyModel, type LoadStrategy } from "./model";
-import type { OnDelete } from "./relations";
-import { schema, type AnySchema } from "./schema";
+import { model, type AnyModelInput, type LoadStrategy } from "./model";
+import type { AnyBelongsTo, OnDelete } from "./relations";
+import { createSchema, type AnySchema } from "./schema";
 
 /**
  * The language-neutral schema (`clientdb.schema.json`): what every client implementation and code
@@ -133,14 +133,25 @@ function fieldFromIR(f: FieldIR, updatedAt: boolean): AnyField {
 
 /** Rebuilds a runtime schema from its IR (same field order, relations and hashes). */
 export function schemaFromIR(ir: SchemaIR): AnySchema {
-  const models: Record<string, AnyModel> = {};
+  const models: Record<string, AnyModelInput> = {};
   for (const m of ir.models) {
-    const fields: Record<string, AnyField> = {};
+    const relations = new Map(ir.relations.filter((relation) => relation.child === m.name).map((relation) => [relation.fk, relation]));
+    const declared: Record<string, AnyField | AnyBelongsTo> = {};
     for (const f of m.fields) {
-      if (m.archivable && (f.name === "archivedAt" || f.name === "archivedBy")) continue;
-      fields[f.name] = fieldFromIR(f, m.updatedAt.includes(f.name));
+      if (f.kind === "id" || (m.archivable && (f.name === "archivedAt" || f.name === "archivedBy"))) continue;
+      const relation = relations.get(f.name);
+      if (!relation) {
+        declared[f.name] = fieldFromIR(f, m.updatedAt.includes(f.name));
+        continue;
+      }
+      const belongsTo = t.belongsTo(relation.parent, {
+        inverse: relation.inverse,
+        foreignKey: relation.fk,
+        ...(relation.owned ? { owned: true } : { onDelete: relation.onDelete }),
+      } as never);
+      declared[relation.as] = relation.nullable ? belongsTo.nullable() : belongsTo;
     }
-    models[m.name] = model(m.name, fields as never, {
+    models[m.name] = model(declared as never, {
       load: m.load,
       serverOnly: m.serverOnly,
       ...(m.archivable ? { archivable: true } : {}),
@@ -148,15 +159,7 @@ export function schemaFromIR(ir: SchemaIR): AnySchema {
       ...(m.indexes.length ? { indexes: m.indexes } : {}),
     } as never);
   }
-  const built = schema(models as never, (r) =>
-    ir.relations.map((e) =>
-      r.belongsTo(models[e.child] as never, e.fk as never, models[e.parent] as never, {
-        as: e.as,
-        inverse: e.inverse,
-        ...(e.owned ? { owned: true } : { onDelete: e.onDelete }),
-      } as never),
-    ) as never,
-  ) as AnySchema;
+  const built = createSchema(models as never) as AnySchema;
   if (built.hash !== ir.hash) throw new Error(`Schema IR hash mismatch: ${built.hash} vs ${ir.hash}`);
   return built;
 }

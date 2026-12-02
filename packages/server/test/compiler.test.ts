@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { agencySchema, issuesSchema } from "@clientdb/fixtures";
-import { model, schema, t, type ClientModelNames } from "@clientdb/schema";
+import { createSchema, model, t, type ClientModelNames } from "@clientdb/schema";
 import {
   AccessCompileError,
   compileAccess,
@@ -76,7 +76,7 @@ describe("access compiler", () => {
   it("combines rule sets and refuses two rule sets for one model or pieces from another schema", () => {
     const userRules = rules("user", { read: (u, $) => u.id.is($.viewer.id) });
     expect(() => definePermissions(issuesSchema, [userRules, rules("user", { read: (u, $) => u.id.is($.viewer.id) })])).toThrow(/"user" has rules in two rule sets/);
-    const otherSchema = schema({ user: model("user", { id: t.id() }), team: model("team", { id: t.id() }) }, () => [], { viewer: "user" });
+    const otherSchema = createSchema({ user: model({}), team: model({}) }, { viewer: "user" });
     const otherTeam = defineModelRules(otherSchema, "team", { read: (_team, $) => $.authenticated });
     // @ts-expect-error a rule set from another schema
     expect(() => definePermissions(issuesSchema, [userRules, otherTeam])).toThrow(/"team" were built from a different schema/);
@@ -111,7 +111,7 @@ describe("access compiler", () => {
     expect(Object.keys(permissions.read)).toEqual(["user"]);
     const agencyMember = defineModelRules(agencySchema, "member", { read: (member, $) => member.id.is($.viewer.id) });
     expect(definePermissions(agencySchema, [agencyMember], { strict: false }).viewerModel).toBe("member");
-    const noUser = schema({ team: model("team", { id: t.id() }) });
+    const noUser = createSchema({ team: model({}) });
     expect(noUser.viewer).toBeNull();
     expect(() => defineModelRules(noUser, "team", { read: () => true })).toThrow(/has no viewer model/);
     expect(() => definePermissions(noUser, [])).toThrow(/has no viewer model/);
@@ -125,13 +125,16 @@ describe("access compiler", () => {
   });
 
   it("serverOnly models need no rules, take none, and rules can still read them", () => {
-    const user = model("user", { id: t.id(), name: t.string() });
-    const team = model("team", { id: t.id(), name: t.string() });
-    const membership = model("membership", { id: t.id(), userId: t.uuid(), teamId: t.uuid() }, { serverOnly: true });
-    const s = schema({ user, team, membership }, (r) => [
-      r.belongsTo(membership, "userId", user, { as: "user", inverse: "memberships" }),
-      r.belongsTo(membership, "teamId", team, { as: "team", inverse: "memberships" }),
-    ]);
+    const user = model({ name: t.string() });
+    const team = model({ name: t.string() });
+    const membership = model(
+      {
+        user: t.belongsTo("user", { inverse: "memberships" }),
+        team: t.belongsTo("team", { inverse: "memberships" }),
+      },
+      { serverOnly: true },
+    );
+    const s = createSchema({ user, team, membership });
     const permissions = definePermissions(s, [
       defineModelRules(s, "user", { read: (u, $) => u.id.is($.viewer.id) }),
       defineModelRules(s, "team", { read: (t, $) => t.memberships.some((m) => m.userId.is($.viewer.id)) }),

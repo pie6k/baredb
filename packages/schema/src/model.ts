@@ -1,4 +1,5 @@
 import { Field, t, type AnyField } from "./fields";
+import { BelongsTo, type AnyBelongsTo, type KeyColumn, type RelationConfig } from "./relations";
 
 /**
  * `"partial"`: rows load per parent, the first time a parent's collection is read. Every foreign key of the
@@ -23,6 +24,36 @@ export interface ModelOptions<F> {
   readonly idFrom?: readonly (keyof F & string)[];
 }
 
+/**
+ * What a model is written with: fields, and relations declared with `t.belongsTo`. Constrained structurally
+ * (`__relation`), never by `BelongsTo` itself: a wide `BelongsTo` here would become the expected type of every
+ * `t.belongsTo(…)` call and widen its inferred key and flags.
+ */
+export type ModelShape = Record<string, AnyField | { readonly __relation: unknown }>;
+
+/** The stored columns of a model as written: its fields, with each relation replaced by its key column, in place. */
+export type Columns<D> = {
+  [K in keyof D & string as ColumnName<K, D[K]>]: D[K] extends BelongsTo<any, any, any, infer Nullable, any, any> ? Field<string, Nullable, false> : D[K];
+};
+
+/** A separate alias: written inline in `as`, the conditional makes `keyof Columns<{}>` a string index. */
+type ColumnName<K extends string, V> = V extends BelongsTo<any, any, infer Key, any, any, any> ? KeyColumn<K, Key> : K;
+
+/** Mistakes visible in one model, reported on the offending property. */
+type ModelCheck<D> = {
+  [K in keyof D & string]: D[K] extends BelongsTo<any, any, infer Key, infer Nullable, infer Owned, infer Delete>
+    ? KeyColumn<K, Key> extends keyof D
+      ? `"${KeyColumn<K, Key>}" is the key column of "${K}": remove it, or pass another foreignKey`
+      : [Owned, Nullable] extends [true, true]
+        ? "an owned relation can't be nullable: remove .nullable() or owned"
+        : [Owned, Delete] extends [true, never]
+          ? "owned relations always cascade: remove onDelete"
+          : [Delete, Nullable] extends ["setNull", false]
+            ? `onDelete "setNull" needs .nullable()`
+            : unknown
+    : unknown;
+};
+
 export type ArchiveFields = {
   archivedAt: Field<number, true, true>;
   archivedBy: Field<string, true, true>;
@@ -30,46 +61,89 @@ export type ArchiveFields = {
 
 export type FieldsWithArchive<F, O> = O extends { archivable: true } ? F & ArchiveFields : F;
 
-/** Every model has `id: t.id()`; declaring it is optional. */
+/** Every model has `id`; declaring it is optional. */
 export type FieldsWithId<F> = "id" extends keyof F ? F : { id: Field<string, false, true> } & F;
 
-export interface ModelDef<Name extends string = string, F extends Record<string, AnyField> = Record<string, AnyField>, ServerOnly extends boolean = boolean> {
+/** A relation of a model, with its key column resolved. */
+export interface ModelRelation {
+  readonly name: string;
+  readonly key: string;
+  readonly config: RelationConfig;
+}
+
+/** A model as `model()` returns it; it gets its name from its key in `createSchema({ … })`. */
+export interface Model<D = ModelShape, O = ModelOptions<Record<string, AnyField>>> {
+  readonly kind: "model";
+  /** The fields and relations as written. */
+  readonly declared: D;
+  readonly options: O;
+  /** Stored columns in wire order: `id`, then the fields as written (a relation's key column in its place), then archive fields. */
+  readonly columns: Readonly<Record<string, AnyField>>;
+  readonly relations: readonly ModelRelation[];
+}
+
+export type AnyModelInput = Model<ModelShape, ModelOptions<any>>;
+
+/** The column fields of a model (`id`, key columns and archive fields included). */
+export type ModelFields<M> = M extends Model<infer D, infer O> ? FieldsWithArchive<FieldsWithId<Columns<D>>, O> : never;
+export type ModelServerOnly<M> = M extends Model<any, infer O> ? (O extends { serverOnly: true } ? true : false) : never;
+
+/** A model inside a schema, under its name. */
+export interface ModelDef<
+  Name extends string = string,
+  F extends Record<string, AnyField> = Record<string, AnyField>,
+  ServerOnly extends boolean = boolean,
+  Declared = ModelShape,
+> {
   readonly kind: "model";
   readonly name: Name;
   readonly fields: F;
   readonly serverOnly: ServerOnly;
   readonly options: ModelOptions<Record<string, AnyField>>;
+  /** The fields and relations as written (client and permission types map over it, keeping each property's declaration). */
+  readonly declared: Declared;
 }
 
-export type AnyModel = ModelDef<string, Record<string, AnyField>, boolean>;
+export type AnyModel = ModelDef<string, Record<string, AnyField>, boolean, any>;
 
-export function model<
-  const Name extends string,
-  F extends { id?: Field<string, false, true> } & Record<string, AnyField>,
-  const O extends ModelOptions<F> = {},
->(name: Name, fields: F, options?: O): ModelDef<Name, FieldsWithArchive<FieldsWithId<F>, O>, O extends { serverOnly: true } ? true : false> {
-  const allFields: Record<string, AnyField> = { id: t.id(), ...fields };
+/**
+ * A model: its fields and its relations to other models, which are named by their key in `createSchema`.
+ * (`NoInfer` in the return type: inside `createSchema({ … })` the expected model type must not become an
+ * inference source for the shape or the options.)
+ *
+ * ```ts
+ * export const todo = model({
+ *   author: t.belongsTo("user", { inverse: "todos" }),
+ *   title: t.string(),
+ * });
+ * ```
+ */
+export function model<D extends ModelShape, const O extends ModelOptions<FieldsWithId<Columns<D>>> = {}>(fields: D & ModelCheck<D>, options?: O): Model<NoInfer<D>, NoInfer<O>> {
+  const declared = fields as D;
+  const columns: Record<string, AnyField> = { id: t.id() };
+  const relations: ModelRelation[] = [];
+  for (const [name, value] of Object.entries(declared as Record<string, AnyField | AnyBelongsTo>)) {
+    if (!(value instanceof BelongsTo)) {
+      if (name in columns && name !== "id") throw new Error(`model(): "${name}" is also the key column of a relation`);
+      columns[name] = value;
+      continue;
+    }
+    const { config } = value;
+    const key = config.foreignKey ?? `${name}Id`;
+    if (key in declared || key in columns) throw new Error(`model(): "${key}" is the key column of "${name}": remove it, or pass another foreignKey`);
+    if (config.owned && config.nullable) throw new Error(`model(): "${name}" is owned, so it can't be nullable`);
+    if (config.owned && config.onDelete !== undefined) throw new Error(`model(): "${name}" is owned, so it always cascades; remove onDelete: "${config.onDelete}"`);
+    if (config.onDelete === "setNull" && !config.nullable) throw new Error(`model(): "${name}" has onDelete: "setNull" but isn't nullable`);
+    columns[key] = config.nullable ? t.uuid().nullable() : t.uuid();
+    relations.push({ name, key, config });
+  }
   if (options?.archivable !== undefined && typeof options.archivable !== "boolean") {
-    throw new Error(`Model "${name}": archivable takes true or false (archived rows are kept; there is no retention setting)`);
+    throw new Error(`model(): archivable takes true or false (archived rows are kept; there is no retention setting)`);
   }
   if (options?.archivable) {
-    allFields.archivedAt = t.timestamp().nullable().default(null as never);
-    allFields.archivedBy = t.uuid().nullable().default(null as never);
+    columns.archivedAt = t.timestamp().nullable().default(null as never);
+    columns.archivedBy = t.uuid().nullable().default(null as never);
   }
-  const load: unknown = options?.load;
-  if (typeof load === "object" && load !== null) {
-    throw new Error(`Model "${name}": \`load: { partial: [...] }\` was replaced by \`load: "partial"\` (every relation's foreign key is a load key)`);
-  }
-  if (load === "onDemand") throw new Error(`Model "${name}": \`load: "onDemand"\` was removed; use \`load: "lazy"\` (they behaved the same)`);
-  if (load === "local") throw new Error(`Model "${name}": \`load: "local"\` was removed; use \`serverOnly: true\` for models that never reach clients`);
-  if ((options as { updatedAt?: unknown } | undefined)?.updatedAt !== undefined) {
-    throw new Error(`Model "${name}": the \`updatedAt\` model option was replaced by the field modifier: \`updatedAt: t.timestamp().updatedAt()\``);
-  }
-  if ((options as { sync?: unknown } | undefined)?.sync !== undefined) {
-    throw new Error(`Model "${name}": \`sync: false\` was replaced by \`serverOnly: true\``);
-  }
-  if (!("id" in allFields) || allFields.id!.config.kind !== "id") {
-    throw new Error(`Model "${name}": "id" must be t.id() (or left out; every model gets one)`);
-  }
-  return { kind: "model", name, fields: allFields as never, serverOnly: (options?.serverOnly === true) as never, options: (options ?? {}) as never };
+  if (columns.id!.config.kind !== "id") throw new Error(`model(): "id" must be t.id() (or left out; every model gets one)`);
+  return { kind: "model", declared, options: (options ?? {}) as O, columns, relations };
 }

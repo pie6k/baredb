@@ -1,22 +1,22 @@
 import fc from "fast-check";
 import { afterEach, describe, expect, it } from "vitest";
-import { generateId, model, schema, t } from "@clientdb/schema";
+import { createSchema, generateId, model, t } from "@clientdb/schema";
 import { compileAccess, connectClient, defineModelRules, definePermissions, defineRule, MemoryData, Router, RuleInterpreter } from "@clientdb/server";
 import { describePg, freshEngine } from "./pg";
 
 /** A small domain exercising deny groups (blocked users) and an explicit group (auditors). */
-const user = model("user", { id: t.id(), name: t.string(), auditor: t.boolean().default(false) });
-const team = model("team", { id: t.id(), name: t.string() });
-const teamMember = model("teamMember", { id: t.id(), teamId: t.uuid(), userId: t.uuid() });
-const doc = model("doc", { id: t.id(), teamId: t.uuid(), title: t.string(), audited: t.boolean().default(false) });
-const docBlock = model("docBlock", { id: t.id(), docId: t.uuid(), userId: t.uuid() });
-const docsSchema = schema({ user, team, teamMember, doc, docBlock }, (r) => [
-  r.belongsTo(teamMember, "teamId", team, { as: "team", inverse: "members" }),
-  r.belongsTo(teamMember, "userId", user, { as: "user", inverse: "memberships" }),
-  r.belongsTo(doc, "teamId", team, { as: "team", inverse: "docs" }),
-  r.belongsTo(docBlock, "docId", doc, { as: "doc", inverse: "blocks", owned: true }),
-  r.belongsTo(docBlock, "userId", user, { as: "user", inverse: "blocks" }),
-]);
+const user = model({ name: t.string(), auditor: t.boolean().default(false) });
+const team = model({ name: t.string() });
+const teamMember = model({
+  team: t.belongsTo("team", { inverse: "members" }),
+  user: t.belongsTo("user", { inverse: "memberships" }),
+});
+const doc = model({ team: t.belongsTo("team", { inverse: "docs" }), title: t.string(), audited: t.boolean().default(false) });
+const docBlock = model({
+  doc: t.belongsTo("doc", { inverse: "blocks", owned: true }),
+  user: t.belongsTo("user", { inverse: "blocks" }),
+});
+const docsSchema = createSchema({ user, team, teamMember, doc, docBlock });
 
 const memberOf = defineRule(docsSchema, "team", (team, $) => team.members.some((m) => m.userId.is($.viewer.id)));
 

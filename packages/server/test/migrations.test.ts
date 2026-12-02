@@ -1,6 +1,6 @@
 import { afterEach, expect, it } from "vitest";
-import { agencySchema, issuesSchema } from "@clientdb/fixtures";
-import { generateId, model, schema, t } from "@clientdb/schema";
+import { agencySchema, issuesModels, issuesSchema } from "@clientdb/fixtures";
+import { createSchema, generateId, model, t } from "@clientdb/schema";
 import { connectClient, createFetchHandler, defineModelRules, definePermissions, MemoryData, migration, RuleInterpreter, type SyncEngine } from "@clientdb/server";
 import { makeAgencyPermissions } from "./agency";
 import { issuesPermissions } from "./issuesPermissions";
@@ -52,7 +52,7 @@ describePg("migrations", () => {
     const env = await freshEngine(issuesSchema, issuesPermissions);
     cleanups.push(env.close);
     await env.engine.migrate();
-    const changed = schema({ ...issuesSchema.models, user: model("user", { id: t.id(), name: t.string(), avatar: t.string().nullable() }) }, () => issuesSchema.edges as never) as unknown as typeof issuesSchema;
+    const changed = createSchema({ ...issuesModels, user: model({ name: t.string(), avatar: t.string().nullable() }) }) as unknown as typeof issuesSchema;
     const { createEngine, defineModelRules, definePermissions } = await import("@clientdb/server");
     // A deploy rebuilds the rules from the new schema; the engine takes its schema from them.
     const permissions = definePermissions(changed, [defineModelRules(changed, "user", { read: (user, $) => user.id.is($.viewer.id) })], { strict: false });

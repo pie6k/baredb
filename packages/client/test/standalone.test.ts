@@ -4,7 +4,7 @@ import { computed, createDatabaseClient, effect } from "@clientdb/client";
 import { issuesSchema } from "@clientdb/fixtures";
 import { computed as mobxComputed, effect as mobxEffect, mobxReactivity } from "@clientdb/mobx";
 import { expectTypeOf } from "expect-type";
-import { generateId, model, schema, t } from "@clientdb/schema";
+import { generateId } from "@clientdb/schema";
 
 function seeded(reactivity?: ReturnType<typeof mobxReactivity>) {
   const db = createDatabaseClient({ schema: issuesSchema, network: false, ...(reactivity ? { reactivity } : {}) });

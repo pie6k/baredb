@@ -1,4 +1,5 @@
 import { generateId } from "./id";
+import { belongsTo } from "./relations";
 export type FieldKind = "id" | "string" | "uuid" | "number" | "boolean" | "timestamp" | "enum" | "json";
 
 export interface FieldConfig {
@@ -86,6 +87,12 @@ export const t = {
   timestamp: () => field<number>("timestamp"),
   enum: <const V extends readonly [string, ...string[]]>(values: V) => field<V[number]>("enum", { values }),
   json: <T>() => field<T>("json"),
+  /**
+   * A to-one relation, declared on the model that holds the key, under the relation's name. The target is
+   * named by its key in `createSchema`: `author: t.belongsTo("user", { inverse: "todos" })` adds the key column
+   * `authorId`, `todo.author` and `user.todos`.
+   */
+  belongsTo,
 };
 
 export function resolveDefault(config: FieldConfig, environment: { now(): number; newId(): string } = defaultEnvironment): unknown {

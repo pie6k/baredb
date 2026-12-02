@@ -1,5 +1,18 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
-import { diffSnapshots, generateId, model, schema, schemaSnapshot, t, type Insert, type InverseRelations, type ForwardRelations, type Row, type Update } from "@clientdb/schema";
+import {
+  createSchema,
+  diffSnapshots,
+  generateId,
+  model,
+  schemaSnapshot,
+  t,
+  type ForwardRelations,
+  type InferSchema,
+  type Insert,
+  type InverseRelations,
+  type Row,
+  type Update,
+} from "@clientdb/schema";
 import { agencySchema, issuesSchema, type IssuesSchema } from "@clientdb/fixtures";
 
 describe("schema runtime metadata", () => {
@@ -17,39 +30,11 @@ describe("schema runtime metadata", () => {
   });
 
   it("records forward, inverse and ownership relations", () => {
-    expect(issuesSchema.meta.issue.forward.team).toMatchObject({ fk: "teamId", target: "team", nullable: false, owned: false, onDelete: "restrict" });
+    expect(issuesSchema.meta.issue.forward.team).toMatchObject({ fk: "teamId", target: "team", nullable: false, owned: false, onDelete: "restrict", eager: false });
     expect(issuesSchema.meta.issue.forward.assignee).toMatchObject({ nullable: true, onDelete: "setNull" });
     expect(issuesSchema.meta.team.inverse.issues).toMatchObject({ source: "issue", fk: "teamId" });
     expect(issuesSchema.meta.comment.owner).toMatchObject({ target: "issue", owned: true, onDelete: "cascade" });
     expect(issuesSchema.meta.issue.ownedChildren.map((c) => c.source)).toEqual(["comment"]);
-  });
-
-  it("refuses onDelete next to owned, which always cascades", () => {
-    const parent = model("parent", { id: t.id() });
-    const child = model("child", { id: t.id(), parentId: t.uuid() });
-    // @ts-expect-error owned relations take no onDelete
-    expect(() => schema({ parent, child }, (r) => [r.belongsTo(child, "parentId", parent, { as: "parent", inverse: "children", owned: true, onDelete: "restrict" })])).toThrow(
-      /always cascade; remove onDelete: "restrict"/,
-    );
-  });
-
-  it("refuses the removed owned: { inheritAccess } form", () => {
-    const parent = model("parent", { id: t.id() });
-    const child = model("child", { id: t.id(), parentId: t.uuid() });
-    expect(() =>
-      schema({ parent, child }, (r) => [r.belongsTo(child, "parentId", parent, { as: "parent", inverse: "children", owned: { inheritAccess: false } as never })]),
-    ).toThrow(/was removed; use `owned: true`/);
-  });
-
-  it("rejects relation names that collide with fields or other relations at runtime", () => {
-    const a = model("a", { id: t.id(), bId: t.uuid(), name: t.string() });
-    const b = model("b", { id: t.id() });
-    expect(() =>
-      schema({ a, b }, (r) => [r.belongsTo(a, "bId", b, { as: "name", inverse: "as" })] as never),
-    ).toThrow(/collides/);
-    expect(() =>
-      schema({ a, b }, (r) => [r.belongsTo(a, "bId", b, { as: "b", inverse: "as" }), r.belongsTo(a, "bId", b, { as: "b2", inverse: "as" })] as never),
-    ).toThrow(/inverse "as" on "b" collides/);
   });
 
   it("makes every relation's foreign key a load key of a partial model", () => {
@@ -59,21 +44,14 @@ describe("schema runtime metadata", () => {
     expect(agencySchema.meta.task.loadKeys).toEqual([]);
   });
 
-  it("rejects partial models without a relation to load by, and the 0.3 `{ partial: [...] }` shape", () => {
-    expect(() => schema({ a: model("a", { id: t.id() }, { load: "partial" }) })).toThrow(/no relation to a parent/);
-    expect(() => model("a", { id: t.id(), bId: t.uuid() }, { load: { partial: ["bId"] } as never })).toThrow(/replaced by `load: "partial"`/);
-  });
-
-  it("rejects owned relations on nullable foreign keys", () => {
-    const a = model("a", { id: t.id(), bId: t.uuid().nullable() });
-    const b = model("b", { id: t.id() });
-    expect(() => schema({ a, b }, (r) => [r.belongsTo(a, "bId", b, { as: "b", inverse: "as", owned: true as never })])).toThrow(/non-null/);
+  it("rejects partial models without a relation to load by", () => {
+    expect(() => createSchema({ a: model({}, { load: "partial" }) })).toThrow(/no relation to a parent/);
   });
 
   it("produces stable hashes and diffs snapshots", () => {
-    const v1 = schema({ a: model("a", { id: t.id(), name: t.string() }) });
-    const v1Again = schema({ a: model("a", { id: t.id(), name: t.string() }) });
-    const v2 = schema({ a: model("a", { id: t.id(), name: t.string().nullable(), priority: t.number().default(0) }), b: model("b", { id: t.id() }) });
+    const v1 = createSchema({ a: model({ name: t.string() }) });
+    const v1Again = createSchema({ a: model({ name: t.string() }) });
+    const v2 = createSchema({ a: model({ name: t.string().nullable(), priority: t.number().default(0) }), b: model({}) });
     expect(v1.hash).toBe(v1Again.hash);
     expect(v1.hash).not.toBe(v2.hash);
     expect(diffSnapshots(schemaSnapshot(v1), schemaSnapshot(v2))).toEqual([
@@ -83,23 +61,20 @@ describe("schema runtime metadata", () => {
     ]);
   });
 
-  it("hashes load and onDelete for clients, but not into the stored shape migrations compare", () => {
-    const build = (load: "eager" | "partial", onDelete: "restrict" | "cascade") => {
-      const parent = model("parent", { id: t.id() });
-      const child = model("child", { id: t.id(), parentId: t.uuid() }, { load });
-      return schema({ parent, child }, (r) => [r.belongsTo(child, "parentId", parent, { as: "parent", inverse: "children", onDelete })]);
+  it("hashes load, onDelete and eager for clients, but not into the stored shape migrations compare", () => {
+    const build = (load: "eager" | "partial", onDelete: "restrict" | "cascade", eager = false) => {
+      const parent = model({});
+      const child = model({ parent: t.belongsTo("parent", { inverse: "children", onDelete, eager }) }, { load });
+      return createSchema({ parent, child });
     };
     const base = build("eager", "restrict");
-    for (const changed of [build("partial", "restrict"), build("eager", "cascade")]) {
+    expect(build("eager", "restrict", true).meta.child.forward.parent!.eager).toBe(true);
+    for (const changed of [build("partial", "restrict"), build("eager", "cascade"), build("eager", "restrict", true)]) {
       expect(changed.hash).not.toBe(base.hash);
       expect(changed.meta.child.hash).not.toBe(base.meta.child.hash);
       expect(changed.meta.child.shapeHash).toBe(base.meta.child.shapeHash);
       expect(diffSnapshots(schemaSnapshot(base), schemaSnapshot(changed))).toEqual([]);
     }
-    // Snapshots stored before 0.4 have no `shapeHash`; their `hash` was the shape hash.
-    const legacy = schemaSnapshot(base);
-    const stored = { ...legacy, models: Object.fromEntries(Object.entries(legacy.models).map(([k, m]) => [k, { hash: m.shapeHash!, fieldHashes: m.fieldHashes, fields: m.fields }])) };
-    expect(diffSnapshots(stored, schemaSnapshot(build("partial", "cascade")))).toEqual([]);
   });
 
   it("generates time-ordered UUIDv7 ids", () => {
@@ -107,6 +82,91 @@ describe("schema runtime metadata", () => {
     expect(new Set(ids).size).toBe(1000);
     expect([...ids].sort()).toEqual(ids);
     expect(ids[0]).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  });
+});
+
+describe("t.belongsTo", () => {
+  const team = model({ name: t.string() });
+
+  it("adds the key column in the relation's position, the relation and its inverse", () => {
+    const issue = model({
+      title: t.string(),
+      team: t.belongsTo("team", { inverse: "issues" }),
+      reviewer: t.belongsTo("team", { inverse: "reviews", foreignKey: "reviewingTeam" }).nullable(),
+      done: t.boolean(),
+    });
+    const s = createSchema({ team, issue });
+    expect(s.meta.issue.fieldNames).toEqual(["id", "title", "teamId", "reviewingTeam", "done"]);
+    expect(s.meta.issue.forward.team).toMatchObject({ fk: "teamId", target: "team", nullable: false, onDelete: "restrict" });
+    expect(s.meta.issue.forward.reviewer).toMatchObject({ fk: "reviewingTeam", nullable: true, onDelete: "setNull" });
+    expect(s.meta.team.inverse.reviews).toMatchObject({ source: "issue", fk: "reviewingTeam" });
+    expect(s.edges.map((edge) => [edge.as, edge.fk])).toEqual([
+      ["team", "teamId"],
+      ["reviewer", "reviewingTeam"],
+    ]);
+    expectTypeOf<Row<typeof s, "issue">>().toEqualTypeOf<{ id: string; title: string; teamId: string; reviewingTeam: string | null; done: boolean }>();
+    expectTypeOf<ForwardRelations<typeof s, "issue">>().toEqualTypeOf<{
+      team: { target: "team"; nullable: false; fk: "teamId" };
+      reviewer: { target: "team"; nullable: true; fk: "reviewingTeam" };
+    }>();
+    expectTypeOf<keyof InverseRelations<typeof s, "team">>().toEqualTypeOf<"issues" | "reviews">();
+  });
+
+  it("refuses mistakes visible in one model, on the property and at runtime", () => {
+    const typeOnly = () => {
+      model({
+        // @ts-expect-error an owned relation can't be nullable
+        team: t.belongsTo("team", { inverse: "issues", owned: true }).nullable(),
+      });
+      model({
+        // @ts-expect-error setNull needs a nullable relation
+        team: t.belongsTo("team", { inverse: "issues", onDelete: "setNull" }),
+      });
+      model({
+        teamId: t.uuid(),
+        // @ts-expect-error the key column is written as well
+        team: t.belongsTo("team", { inverse: "issues" }),
+      });
+      model({
+        // @ts-expect-error owned relations always cascade
+        team: t.belongsTo("team", { inverse: "issues", owned: true, onDelete: "restrict" }),
+      });
+    };
+    expect(typeof typeOnly).toBe("function");
+    expect(() => model({ team: t.belongsTo("team", { inverse: "issues", owned: true }).nullable() } as never)).toThrow(/owned, so it can't be nullable/);
+    expect(() => model({ team: t.belongsTo("team", { inverse: "issues", onDelete: "setNull" }) } as never)).toThrow(/"setNull" but isn't nullable/);
+    expect(() => model({ teamId: t.uuid(), team: t.belongsTo("team", { inverse: "issues" }) } as never)).toThrow(/"teamId" is the key column of "team"/);
+    expect(() => model({ team: t.belongsTo("team", { inverse: "issues", owned: true, onDelete: "restrict" as never }) } as never)).toThrow(/always cascades/);
+  });
+
+  it("refuses mistakes across models in createSchema, on the model's key and at runtime", () => {
+    const issue = model({ team: t.belongsTo("team", { inverse: "issues" }) });
+    const typo = model({ team: t.belongsTo("teem", { inverse: "issues" }) });
+    const collides = model({ team: t.belongsTo("team", { inverse: "name" }) });
+    const twice = model({ team: t.belongsTo("team", { inverse: "issues" }), other: t.belongsTo("team", { inverse: "issues", foreignKey: "otherTeam" }) });
+    const owners = model({ team: t.belongsTo("team", { inverse: "a", owned: true }), other: t.belongsTo("team", { inverse: "b", owned: true, foreignKey: "otherTeam" }) });
+    createSchema({ team, issue });
+    const typeOnly = () => {
+      // @ts-expect-error unknown target model
+      createSchema({ team, typo });
+      // @ts-expect-error the inverse collides with a field of the target
+      createSchema({ team, collides });
+      // @ts-expect-error two relations add the same inverse
+      createSchema({ team, twice });
+      // @ts-expect-error unknown viewer model
+      createSchema({ team }, { viewer: "member" });
+    };
+    expect(typeof typeOnly).toBe("function");
+    expect(() => createSchema({ team, typo } as never)).toThrow(/typo.team belongs to "teem", which is not a model of this schema/);
+    expect(() => createSchema({ team, collides } as never)).toThrow(/inverse "name" on "team" collides/);
+    expect(() => createSchema({ team, twice } as never)).toThrow(/inverse "issues" on "team" collides/);
+    expect(() => createSchema({ team, owners })).toThrow(/more than one owner relation/);
+    expect(() => createSchema({ team, user: { name: "user" } } as never)).toThrow(/"user" is not a model/);
+  });
+
+  it("stores eager in the relation's metadata", () => {
+    const issue = model({ team: t.belongsTo("team", { inverse: "issues", eager: true }) });
+    expect(createSchema({ team, issue }).edges[0]!.eager).toBe(true);
   });
 });
 
@@ -129,58 +189,29 @@ describe("schema types", () => {
     expectTypeOf<InverseRelations<IssuesSchema, "team">>().toHaveProperty("members");
   });
 
-  it("rejects invalid edges at compile time", () => {
-    const a = model("a", { id: t.id(), bId: t.uuid(), name: t.string(), count: t.number(), maybeB: t.uuid().nullable() });
-    const b = model("b", { id: t.id() });
-    const other = model("other", { id: t.id() });
-    // Valid baseline.
-    schema({ a, b }, (r) => [r.belongsTo(a, "bId", b, { as: "b", inverse: "as" })]);
-    // The invalid cases below are type-level only; they would also throw at runtime.
-    const typeOnly = () => {
-    // @ts-expect-error unknown foreign key field
-    schema({ a, b }, (r) => [r.belongsTo(a, "nope", b, { as: "b", inverse: "as" })]);
-    // @ts-expect-error foreign key must be a string field
-    schema({ a, b }, (r) => [r.belongsTo(a, "count", b, { as: "b", inverse: "as" })]);
-    // @ts-expect-error target model is not part of this schema
-    schema({ a, b }, (r) => [r.belongsTo(a, "bId", other, { as: "b", inverse: "as" })]);
-    // @ts-expect-error relation name collides with a field
-    schema({ a, b }, (r) => [r.belongsTo(a, "bId", b, { as: "name", inverse: "as" })]);
-    // @ts-expect-error two inverses with the same name on b
-    schema({ a, b }, (r) => [r.belongsTo(a, "bId", b, { as: "b", inverse: "as" }), r.belongsTo(a, "maybeB", b, { as: "b2", inverse: "as" })]);
-    // @ts-expect-error owned requires a non-null foreign key
-    schema({ a, b }, (r) => [r.belongsTo(a, "maybeB", b, { as: "b", inverse: "as", owned: true })]);
-    // @ts-expect-error schema keys must match model names
-    schema({ x: a, b });
-    };
-    expect(typeof typeOnly).toBe("function");
+  it("names the schema type with InferSchema", () => {
+    const builtSchema = createSchema({ note: model({ title: t.string() }) });
+    interface NotesSchema extends InferSchema<typeof builtSchema> {}
+    const notesSchema: NotesSchema = builtSchema;
+    expectTypeOf<Row<NotesSchema, "note">>().toEqualTypeOf<{ id: string; title: string }>();
+    expect(notesSchema.meta.note.fieldNames).toEqual(["id", "title"]);
   });
-});
 
-describe("relation names", () => {
-  it("default `as` to the foreign key without Id, and require it otherwise", () => {
-    const team = model("team", { id: t.id() });
-    const issue = model("issue", { id: t.id(), teamId: t.uuid(), owner: t.uuid() });
-    const s = schema({ team, issue }, (r) => [r.belongsTo(issue, "teamId", team, { inverse: "issues" })]);
-    expect(s.meta.issue.forward.team).toMatchObject({ fk: "teamId", target: "team" });
-    expectTypeOf<keyof ForwardRelations<typeof s, "issue">>().toEqualTypeOf<"team">();
-    const comment = model("comment", { id: t.id(), issueId: t.uuid() });
-    const owned = schema({ issue, comment }, (r) => [r.belongsTo(comment, "issueId", issue, { inverse: "comments", owned: true })]);
-    expect(owned.meta.comment.owner).toMatchObject({ name: "issue", owned: true });
-    expectTypeOf<(typeof owned)["edges"][0]["owned"]>().toEqualTypeOf<true>();
-    // @ts-expect-error "owner" isn't named …Id, so it has no default `as`
-    expect(() => schema({ team, issue }, (r) => [r.belongsTo(issue, "owner", team, { inverse: "owned" })])).toThrow(/pass `as`/);
+  it("defaults the viewer to the user model", () => {
+    expect(createSchema({ user: model({}) }).viewer).toBe("user");
+    expect(createSchema({ member: model({}) }).viewer).toBeNull();
+    expect(createSchema({ user: model({}), member: model({}) }, { viewer: "member" }).viewer).toBe("member");
+    expect(() => createSchema({ user: model({}, { serverOnly: true }) }, { viewer: "user" })).toThrow(/can't be serverOnly/);
   });
 });
 
 describe("ids", () => {
   it("are implicit: every model gets id: t.id() unless it declares one", () => {
-    const note = model("note", { title: t.string() });
-    const s = schema({ note });
+    const s = createSchema({ note: model({ title: t.string() }) });
     expect(s.meta.note.fieldNames).toEqual(["id", "title"]);
     expect(s.meta.note.fields.id).toMatchObject({ kind: "id" });
     expectTypeOf<Row<typeof s, "note">>().toEqualTypeOf<{ id: string; title: string }>();
     expectTypeOf<Insert<typeof s, "note">>().toEqualTypeOf<{ title: string; id?: string }>();
-    expect(() => model("bad", { id: t.string() } as never)).toThrow(/"id" must be t.id\(\)/);
+    expect(() => model({ id: t.string() } as never)).toThrow(/"id" must be t.id\(\)/);
   });
 });
-

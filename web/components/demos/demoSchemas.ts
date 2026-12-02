@@ -1,33 +1,29 @@
-import { model, schema, t } from "@clientdb/schema";
+import { createSchema, model, t } from "@clientdb/schema";
 
 /** The two-device demo: a shared task list. */
-export const task = model("task", {
-  id: t.id(),
+export const task = model({
   title: t.string(),
   done: t.boolean().default(false),
   createdAt: t.timestamp().defaultNow(),
 });
 
-export const tasksSchema = schema({ task });
+export const tasksSchema = createSchema({ task });
 
 /** The "How it works" preview: the todos component from the code tab. */
-export const todo = model("todo", {
-  id: t.id(),
+export const todo = model({
   title: t.string(),
   done: t.boolean().default(false),
   createdAt: t.timestamp().defaultNow(),
 });
 
-export const todosSchema = schema({ todo });
+export const todosSchema = createSchema({ todo });
 
 /** The 100k demo: a big issue tracker. */
 export const STATUSES = ["backlog", "todo", "in progress", "done"] as const;
 export const ASSIGNEES = ["Alice", "Bob", "Carmen", "Dmitri", "Eve", "Farid", "Grace", "Hiro"] as const;
 
 export const bigIssue = model(
-  "issue",
   {
-    id: t.id(),
     number: t.number(),
     title: t.string(),
     status: t.enum(STATUSES),
@@ -38,4 +34,4 @@ export const bigIssue = model(
   { indexes: [["status", "updatedAt"], ["assignee"]] },
 );
 
-export const bigSchema = schema({ issue: bigIssue });
+export const bigSchema = createSchema({ issue: bigIssue });

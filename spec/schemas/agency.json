@@ -1,11 +1,11 @@
 {
   "format": "clientdb.schema",
   "version": 1,
-  "hash": "40b14cdf",
+  "hash": "cc8781ae",
   "models": [
     {
       "name": "member",
-      "hash": "64a4be93",
+      "hash": "c29b9dea",
       "load": "eager:critical",
       "serverOnly": false,
       "archivable": false,
@@ -70,7 +70,7 @@
     },
     {
       "name": "memberPrivate",
-      "hash": "9113b809",
+      "hash": "90b4e05d",
       "load": "eager",
       "serverOnly": false,
       "archivable": false,
@@ -106,7 +106,7 @@
     },
     {
       "name": "clientOrg",
-      "hash": "cc4a78db",
+      "hash": "d5f46755",
       "load": "eager:critical",
       "serverOnly": false,
       "archivable": false,
@@ -134,7 +134,7 @@
     },
     {
       "name": "team",
-      "hash": "7a292153",
+      "hash": "0df6ed35",
       "load": "eager:critical",
       "serverOnly": false,
       "archivable": false,
@@ -177,7 +177,7 @@
     },
     {
       "name": "teamMembership",
-      "hash": "327d2fb2",
+      "hash": "6ace5258",
       "load": "eager",
       "serverOnly": false,
       "archivable": false,
@@ -228,7 +228,7 @@
     },
     {
       "name": "project",
-      "hash": "3dd037a7",
+      "hash": "fd516e9e",
       "load": "eager",
       "serverOnly": false,
       "archivable": true,
@@ -297,7 +297,7 @@
     },
     {
       "name": "projectShare",
-      "hash": "c7e9d5cb",
+      "hash": "026410e2",
       "load": "eager",
       "serverOnly": false,
       "archivable": false,
@@ -333,7 +333,7 @@
     },
     {
       "name": "task",
-      "hash": "24e511e8",
+      "hash": "2810ca39",
       "load": "eager",
       "serverOnly": false,
       "archivable": true,
@@ -443,7 +443,7 @@
     },
     {
       "name": "taskWatcher",
-      "hash": "42ecece1",
+      "hash": "99d71db3",
       "load": "eager",
       "serverOnly": false,
       "archivable": false,
@@ -479,7 +479,7 @@
     },
     {
       "name": "comment",
-      "hash": "adc2b13a",
+      "hash": "d4e91b02",
       "load": "partial",
       "serverOnly": false,
       "archivable": false,
@@ -534,7 +534,7 @@
     },
     {
       "name": "attachment",
-      "hash": "3b0e3a4f",
+      "hash": "d992a0c8",
       "load": "partial",
       "serverOnly": false,
       "archivable": false,
@@ -570,7 +570,7 @@
     },
     {
       "name": "timeEntry",
-      "hash": "2f16ee10",
+      "hash": "5df94cd1",
       "load": "eager",
       "serverOnly": false,
       "archivable": false,
@@ -614,7 +614,7 @@
     },
     {
       "name": "timeRate",
-      "hash": "c9a2bf6d",
+      "hash": "c4219daf",
       "load": "eager",
       "serverOnly": false,
       "archivable": false,

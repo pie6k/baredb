@@ -3,7 +3,7 @@ import type { AddressInfo } from "node:net";
 import { afterEach, expect, it } from "vitest";
 import { createDatabaseClient, SchemaOutdatedError } from "@clientdb/client";
 import { issuesSchema } from "@clientdb/fixtures";
-import { generateId, model, schema, t } from "@clientdb/schema";
+import { createSchema, generateId, model, t } from "@clientdb/schema";
 import { createSyncServer, MemorySnapshotStore, requestToken, type SyncEngine } from "@clientdb/server";
 import { issuesPermissions } from "./issuesPermissions";
 import { describePg, freshEngine } from "./pg";
@@ -133,7 +133,7 @@ describePg("HTTP + WebSocket transport", () => {
     const anonymous = await fetch(`${url}/bootstrap`);
     expect(anonymous.status).toBe(200);
     expect(JSON.parse((await anonymous.text()).split("\n")[0]!)).toMatchObject({ t: "meta", viewer: null });
-    const otherSchema = schema({ user: model("user", { id: t.id(), name: t.string(), extra: t.string() }) });
+    const otherSchema = createSchema({ user: model({ name: t.string(), extra: t.string() }) });
     const outdated = client(ids.alice, otherSchema as never);
     await expect(outdated.$ready()).rejects.toBeInstanceOf(SchemaOutdatedError);
     expect(outdated.$status).toBe("outdated");

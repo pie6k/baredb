@@ -1,11 +1,11 @@
 {
   "format": "clientdb.schema",
   "version": 1,
-  "hash": "dd563412",
+  "hash": "b7d32449",
   "models": [
     {
       "name": "user",
-      "hash": "cc4a78db",
+      "hash": "d5f46755",
       "load": "eager:critical",
       "serverOnly": false,
       "archivable": false,
@@ -33,7 +33,7 @@
     },
     {
       "name": "team",
-      "hash": "cc4a78db",
+      "hash": "d5f46755",
       "load": "eager:critical",
       "serverOnly": false,
       "archivable": false,
@@ -61,7 +61,7 @@
     },
     {
       "name": "teamMember",
-      "hash": "39a9159d",
+      "hash": "570fc10d",
       "load": "eager",
       "serverOnly": false,
       "archivable": false,
@@ -112,7 +112,7 @@
     },
     {
       "name": "issue",
-      "hash": "68f26961",
+      "hash": "4b3b6922",
       "load": "eager",
       "serverOnly": false,
       "archivable": true,
@@ -204,7 +204,7 @@
     },
     {
       "name": "comment",
-      "hash": "66982916",
+      "hash": "a0fc7a7d",
       "load": "partial",
       "serverOnly": false,
       "archivable": false,

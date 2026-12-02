@@ -120,7 +120,6 @@ describe("fromPrisma (ShareKit schema)", () => {
     expectTypeOf<typeof schema.models.teamInvite.serverOnly>().toEqualTypeOf<true>();
     expectTypeOf<typeof schema.models.team.serverOnly>().toEqualTypeOf<false>();
     expect(() => fromPrisma(datamodel, { serverOnly: ["TeamInvite"], exclude: ["TeamInvite"], omit: SECRETS, notSecret: NOT_SECRET })).toThrow(/also excluded/);
-    expect(() => fromPrisma(datamodel, { omit: SECRETS, sync: NOT_SECRET } as never)).toThrow(/renamed to `notSecret`/);
   });
 
   it("keeps columns marked `/// @clientdb.omit` in schema.prisma off clients, in types and at runtime", () => {

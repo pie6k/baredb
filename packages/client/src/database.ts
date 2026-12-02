@@ -776,7 +776,6 @@ const autoStart = typeof window !== "undefined" && typeof document !== "undefine
  * ```
  */
 export function createDatabaseClient<S extends AnySchema, const M extends ModelsOption<S> = {}>(options: DatabaseClientOptions<S, M> & RegisterCheck<S, M>): ClientDb<S, M> {
-  if ((options as { sync?: unknown }).sync !== undefined) throw new Error("createDatabaseClient: `sync: false` was renamed to `network: false`");
   const networked = options.network !== false && !options.transport;
   if (networked && options.multiTab && !options.storage) throw new Error("multiTab needs storage: tabs share the outbox through it");
   const http = networked ? new HttpTransport(options, options.schema.hash) : null;
