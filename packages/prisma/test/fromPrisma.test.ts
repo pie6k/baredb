@@ -93,14 +93,6 @@ describe("fromPrisma (ShareKit schema)", () => {
     expect(mapping.revSequence).toBe("clientdb_revision_id_seq");
   });
 
-  it("leaves viewerFields out of create input (filled from the signed-in viewer)", () => {
-    const withViewer = fromPrisma(datamodel, { exclude: ["OutboundEmail"], omit: SECRETS, sync: SYNC, viewerFields: ["UploadLink.createdByUserId"] });
-    expect(withViewer.meta.uploadLink.fields.createdByUserId).toMatchObject({ defaultKind: "viewer", hasDefault: true });
-    expectTypeOf<"createdByUserId" extends keyof Insert<typeof withViewer, "uploadLink"> ? true : false>().toEqualTypeOf<false>();
-    expectTypeOf<"createdByUserId" extends keyof Insert<SharekitSchema, "uploadLink"> ? true : false>().toEqualTypeOf<true>();
-    expect(() => fromPrisma(datamodel, { omit: SECRETS, sync: SYNC, viewerFields: ["Team.plan"] })).toThrow(/not a String field/);
-  });
-
   it("refuses secret-looking columns until each is omitted or allowed, and excludes auth models by default", () => {
     // @ts-expect-error the type names the undecided columns
     expect(() => fromPrisma(datamodel, { omit: { TeamInvite: ["tokenHash"], Upload: ["uploadTokenHash", "ipHash"] } })).toThrow(

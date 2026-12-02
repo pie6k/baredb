@@ -235,17 +235,6 @@ public final class ClientDB {
 
   func createOp(_ model: String, _ input: RowData) throws -> (WriteOperation, String) {
     guard let meta = schema[model] else { throw CoreError(.validation, "Unknown model \(model)") }
-    var input = input
-    // `.viewer` fields hold the signed-in viewer's id; the server sets the same value.
-    for field in meta.fields where field.defaultValue == .viewer {
-      if let viewer {
-        input[field.name] = .string(viewer.id)
-      } else if field.nullable {
-        input[field.name] = .null
-      } else {
-        throw CoreError(.validation, "\"\(field.name)\" of \(model) is set from the signed-in viewer, but no viewer is known yet")
-      }
-    }
     var data = try completeRow(meta, input, environment: environment)
     let id = data["id"]!.stringValue!
     data["id"] = nil

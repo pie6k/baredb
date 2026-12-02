@@ -7,7 +7,7 @@ export interface FieldConfig {
   readonly hasDefault: boolean;
   readonly defaultValue?: unknown;
   /** Portable default computed at insert time (exported to the schema IR; any client can compute it). */
-  readonly defaultKind?: "now" | "uuid" | "viewer";
+  readonly defaultKind?: "now" | "uuid";
   readonly values?: readonly string[];
   readonly indexed: boolean;
 }
@@ -16,11 +16,10 @@ export interface FieldConfig {
  * Field definitions carry their value type and flags in phantom type parameters so models, rows,
  * inserts and permission proxies can all be inferred from a single schema value.
  */
-export class Field<T, Nullable extends boolean = false, HasDefault extends boolean = false, Viewer extends boolean = false> {
+export class Field<T, Nullable extends boolean = false, HasDefault extends boolean = false> {
   declare readonly __type: T;
   declare readonly __nullable: Nullable;
   declare readonly __hasDefault: HasDefault;
-  declare readonly __viewer: Viewer;
 
   constructor(readonly config: FieldConfig) {}
 
@@ -42,27 +41,16 @@ export class Field<T, Nullable extends boolean = false, HasDefault extends boole
     return new Field({ ...this.config, hasDefault: true, defaultValue: undefined, defaultKind: "uuid" });
   }
 
-  /**
-   * Holds the signed-in viewer's id, set by clientdb rather than by the app: it is left out of `create`
-   * input, the client fills it optimistically from the session's viewer and the server from the verified
-   * one. Pair it with `enforce: { authorId: $.viewer.id }` in the rules.
-   */
-  viewer(this: Field<string, Nullable, HasDefault>): Field<string, Nullable, true, true> {
-    return new Field({ ...this.config, hasDefault: true, defaultValue: undefined, defaultKind: "viewer" });
-  }
-
   indexed(): Field<T, Nullable, HasDefault> {
     return new Field({ ...this.config, indexed: true });
   }
 }
 
-export type AnyField = Field<any, boolean, boolean, boolean>;
+export type AnyField = Field<any, boolean, boolean>;
 
-export type FieldValue<F> = F extends Field<infer T, infer N, any, any> ? (N extends true ? T | null : T) : never;
-/** Fields set from the signed-in viewer (`.viewer()`): not part of `create` input. */
-export type FieldIsViewer<F> = F extends Field<any, any, any, infer V> ? V : false;
+export type FieldValue<F> = F extends Field<infer T, infer N, any> ? (N extends true ? T | null : T) : never;
 
-export type FieldIsOptionalOnInsert<F> = F extends Field<any, infer N, infer D, any>
+export type FieldIsOptionalOnInsert<F> = F extends Field<any, infer N, infer D>
   ? N extends true
     ? true
     : D extends true
@@ -90,9 +78,8 @@ export const t = {
   json: <T>() => field<T>("json"),
 };
 
-export function resolveDefault(config: FieldConfig, environment: { now(): number; newId(): string; viewer?(): string | null } = defaultEnvironment): unknown {
+export function resolveDefault(config: FieldConfig, environment: { now(): number; newId(): string } = defaultEnvironment): unknown {
   if (config.defaultKind === "now") return environment.now();
-  if (config.defaultKind === "viewer") return environment.viewer?.() ?? null;
   if (config.defaultKind === "uuid") return environment.newId();
   const value = config.defaultValue;
   return typeof value === "function" ? (value as () => unknown)() : value;

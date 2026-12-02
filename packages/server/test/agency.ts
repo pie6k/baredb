@@ -94,7 +94,7 @@ export const makeAgencyPermissions = (options: { restrictedVisibleToTeam?: boole
     }),
     rules("comment", {
       read: (c) => or(and(not(c.internal), c.task.canRead()), and(c.internal, c.task.canRead({ except: ["org.guest", "public"] }))),
-      create: { when: (c) => and(c.task.canRead(), c.authorId.is(viewer.id), active), enforce: { authorId: viewer.id } },
+      create: { when: (c) => and(c.task.canRead(), active, or(c.authorId.is(viewer.id), admin)) },
       update: { when: (c) => c.authorId.is(viewer.id), fields: ["body", "internal"] },
       delete: { when: (c) => or(c.authorId.is(viewer.id), admin) },
     }),
@@ -104,7 +104,7 @@ export const makeAgencyPermissions = (options: { restrictedVisibleToTeam?: boole
     }),
     rules("timeEntry", {
       read: (e) => or(and(active, e.memberId.is(viewer.id)), teamLead(e.task.project.team), admin),
-      create: { when: (e) => and(e.memberId.is(viewer.id), e.task.canRead(), staff), enforce: { memberId: viewer.id } },
+      create: { when: (e) => and(e.task.canRead(), staff, or(e.memberId.is(viewer.id), admin)) },
     }),
     rules("timeRate", {
       read: () => admin,

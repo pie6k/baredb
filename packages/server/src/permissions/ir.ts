@@ -155,7 +155,10 @@ type Enforced<S extends AnySchema, N extends ModelNames<S>> = { [F in keyof Row<
 
 export interface ModelPermissions<S extends AnySchema, N extends ModelNames<S>> {
   readonly read?: Rule<S, N>;
-  /** `enforce` sets fields on every row the viewer creates, on the server, whatever the client sent. */
+  /**
+   * `enforce`: fields that must equal the given value (`$.viewer.id` or a literal) on every row the viewer
+   * creates, and on updates that change them. A write with another value is rejected; nothing is filled in.
+   */
   readonly create?: { readonly when: Rule<S, N>; readonly enforce?: Enforced<S, N> };
   readonly update?: {
     readonly when: Rule<S, N>;
@@ -321,7 +324,7 @@ export interface Permissions<S extends AnySchema = AnySchema> {
   validator(model: string): ModelPermissions<AnySchema, string>["validate"] | undefined;
   rule(model: string, kind: "create" | "update" | "delete" | "archive"): Expr | null;
   fieldRule(model: string, field: string): Expr | null | "forbidden";
-  enforced(model: string): Record<string, Value>;
+  enforced(model: string): Readonly<Record<string, Value>>;
 }
 
 /** Labels of the top-level `$.anyOf` branches of a rule (for rejection messages), or none. */

@@ -61,12 +61,12 @@ public func completeRow(_ meta: ModelMeta, _ input: RowData, environment: Client
       out[field.name] = value
     } else if meta.updatedAtFields.contains(field.name) {
       out[field.name] = .number(now)
-    } else if let d = field.defaultValue, d != .computed, d != .viewer {
+    } else if let d = field.defaultValue, d != .computed {
       switch d {
       case .now: out[field.name] = .number(now)
       case .uuid: out[field.name] = .string(environment.newId())
       case .value(let v): out[field.name] = v
-      case .computed, .viewer: break
+      case .computed: break
       }
     } else if field.nullable {
       out[field.name] = .null

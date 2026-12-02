@@ -41,12 +41,6 @@ export interface FromPrismaOptions<D extends PrismaDatamodel> {
    */
   readonly owned?: readonly OwnedKey<D>[];
   readonly load?: { readonly [N in PrismaModelName<D>]?: LoadStrategy };
-  /**
-   * Fields (`"Model.field"`) holding the signed-in viewer's id, e.g. `"Todo.authorId"`: left out of client
-   * `create` input and filled from the viewer (see `t.uuid().viewer()`). Pair them with
-   * `enforce: { authorId: $.viewer.id }` in the rules.
-   */
-  readonly viewerFields?: readonly ScalarKey<D>[];
 }
 
 /** Auth-library models that never sync unless `include` names them. */
@@ -92,16 +86,12 @@ type FieldFor<D extends PrismaDatamodel, F extends PrismaField> = Field<
   F["hasDefaultValue"] extends true ? true : F["isUpdatedAt"] extends true ? true : false
 >;
 
-type FieldsFor<D extends PrismaDatamodel, M extends PrismaModel, Omitted, ViewerFields> = {
-  [F in Exclude<ScalarFields<M>, { readonly name: Omitted | "id" }> as F["name"]]: F["name"] extends ViewerFields
-    ? Field<ScalarType<D, F>, F["isRequired"] extends true ? false : true, true, true>
-    : FieldFor<D, F>;
+type FieldsFor<D extends PrismaDatamodel, M extends PrismaModel, Omitted> = {
+  [F in Exclude<ScalarFields<M>, { readonly name: Omitted | "id" }> as F["name"]]: FieldFor<D, F>;
 } & { id: Field<string, false, true> };
 
-type ViewerFieldsOf<O, N extends string> = O extends { readonly viewerFields: readonly (infer X)[] } ? (X extends `${N}.${infer F}` ? F : never) : never;
-
 type ModelsFor<D extends PrismaDatamodel, O> = {
-  [N in Kept<D, O> as Uncapitalize<N>]: ModelDef<Uncapitalize<N>, FieldsFor<D, ModelNamed<D, N>, OmittedOf<O, N, ModelNamed<D, N>>, ViewerFieldsOf<O, N>>>;
+  [N in Kept<D, O> as Uncapitalize<N>]: ModelDef<Uncapitalize<N>, FieldsFor<D, ModelNamed<D, N>, OmittedOf<O, N, ModelNamed<D, N>>>>;
 };
 
 type BackRelation<D extends PrismaDatamodel, R extends PrismaField> = Extract<
@@ -208,12 +198,6 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
   const owned = new Set<string>(options?.owned ?? []);
   const omit = (options?.omit ?? {}) as Record<string, readonly string[] | undefined>;
   const load = (options?.load ?? {}) as Record<string, LoadStrategy | undefined>;
-  const viewerDefaults = new Set<string>(options?.viewerFields ?? []);
-  for (const key of viewerDefaults) {
-    const [modelName, field] = key.split(".");
-    const f = datamodel.models.find((m) => m.name === modelName)?.fields.find((x) => x.name === field);
-    if (!f || f.kind !== "scalar" || f.type !== "String") throw new Error(`viewerFields: "${key}" is not a String field`);
-  }
   for (const name of excluded) if (!datamodel.models.some((m) => m.name === name)) throw new Error(`exclude: unknown model "${name}"`);
   const kept = datamodel.models.filter((m) => !isEngineModel(m) && !excluded.has(m.name));
   for (const key of owned) {
@@ -229,8 +213,7 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
     const fields: Record<string, AnyField> = { id: t.id() };
     for (const f of m.fields) {
       if ((f.kind !== "scalar" && f.kind !== "enum") || f.name === "id" || omitted.has(f.name)) continue;
-      const field = scalarField(datamodel, m, f);
-      fields[f.name] = viewerDefaults.has(`${m.name}.${f.name}`) ? (field as Field<string>).viewer() : field;
+      fields[f.name] = scalarField(datamodel, m, f);
     }
     for (const k of idFrom ?? []) if (!(k in fields)) throw new Error(`omit: ${m.name}.${k} is part of the primary key`);
     const updatedAt = m.fields.filter((f) => f.isUpdatedAt && f.name in fields).map((f) => f.name);

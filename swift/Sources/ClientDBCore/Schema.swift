@@ -45,8 +45,6 @@ public enum FieldKind: String, Sendable {
 public enum FieldDefault: Sendable, Hashable {
   case now
   case uuid
-  /// The signed-in viewer's id, set by the client (`ClientDB.viewer`) and the server, never by the app.
-  case viewer
   case computed
   case value(JSONValue)
 }
@@ -70,7 +68,6 @@ public struct FieldMeta: Sendable {
     switch json["default"]?["kind"]?.stringValue {
     case "now": defaultValue = .now
     case "uuid": defaultValue = .uuid
-    case "viewer": defaultValue = .viewer
     case "computed": defaultValue = .computed
     case "value": defaultValue = .value(json["default"]?["value"] ?? .null)
     default: defaultValue = nil

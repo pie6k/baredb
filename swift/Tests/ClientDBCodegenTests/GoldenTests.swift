@@ -43,17 +43,4 @@ struct GoldenTests {
     #expect(code.contains("case _2nd = \"2nd\""))
     #expect(code.contains("var `default`: String?"))
   }
-
-  @Test func viewerFieldsAreNotPartOfInsert() throws {
-    let json = """
-      {"format":"clientdb.schema","version":1,"hash":"h","models":[{"name":"note","hash":"m","load":"eager","sync":true,"archivable":null,"idFrom":null,"updatedAt":[],"indexes":[],
-      "fields":[{"name":"id","kind":"id","nullable":false,"default":null,"indexed":false,"hash":"a"},
-      {"name":"authorId","kind":"uuid","nullable":false,"default":{"kind":"viewer"},"indexed":true,"hash":"b"},
-      {"name":"body","kind":"string","nullable":false,"default":null,"indexed":false,"hash":"c"}]}],"relations":[]}
-      """
-    let code = try Generator(schemaJSON: json).generate()
-    #expect(code.contains("var authorId: String"))
-    #expect(code.contains("init(id: String? = nil, body: String)"))
-    #expect(!code.contains("self.authorId = authorId"))
-  }
 }

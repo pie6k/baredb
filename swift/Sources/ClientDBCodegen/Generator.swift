@@ -147,8 +147,7 @@ public struct Generator {
     }
 
     // Insert
-    // `.viewer` fields hold the signed-in viewer's id: ClientDB fills them, so they are not part of Insert.
-    let insertFields = model.fields.filter { $0.name != "id" && !archiveFields.contains($0.name) && $0.defaultValue != .viewer }
+    let insertFields = model.fields.filter { $0.name != "id" && !archiveFields.contains($0.name) }
     func optionalOnInsert(_ f: FieldMeta) -> Bool {
       f.nullable || model.updatedAtFields.contains(f.name) || (f.defaultValue != nil && f.defaultValue != .computed)
     }

@@ -173,8 +173,19 @@ class TxWriter {
     if (error) throw new Rejection("Validation", error);
   }
 
-  private enforcedValue(value: Value): unknown {
-    return value.t === "viewerId" ? this.viewerId : value.v;
+  /** `enforce` only checks: each listed field must already hold the enforced value. */
+  private checkEnforced(model: string, row: RowObject, fields: Iterable<string>) {
+    if (this.system) return;
+    const enforced = this.engine.permissions.enforced(model);
+    for (const field of fields) {
+      const value = enforced[field];
+      if (!value) continue;
+      const expected = value.t === "viewerId" ? this.viewerId : value.v;
+      if (!Object.is(row[field], expected)) {
+        const described = value.t === "viewerId" ? "the viewer's id" : JSON.stringify(value.v);
+        throw new Rejection("Forbidden", `${model}.${field} must equal ${described} (got ${JSON.stringify(row[field] ?? null)})`);
+      }
+    }
   }
 
   private assertModel(model: string) {
@@ -234,20 +245,18 @@ class TxWriter {
     for (const name of Object.keys(data)) if (!(name in meta.fields)) throw new Rejection("Validation", `Unknown field "${name}" on ${model}`);
     for (const name of meta.fieldNames) {
       const config = meta.fields[name]!;
-      // `.viewer()` fields hold the verified viewer, whatever the client sent (system writes pass them).
-      if (config.defaultKind === "viewer" && !this.system && this.viewerId !== null) row[name] = this.viewerId;
-      else if (data[name] !== undefined) row[name] = data[name];
-      else if (config.hasDefault && name !== "id" && config.defaultKind !== "viewer") row[name] = resolveDefault(config);
+      if (data[name] !== undefined) row[name] = data[name];
+      else if (config.hasDefault && name !== "id") row[name] = resolveDefault(config);
       else if (config.nullable) row[name] = null;
       else throw new Rejection("Validation", `Missing field "${name}" on ${model}`);
     }
-    if (!this.system) for (const [field, value] of Object.entries(this.engine.permissions.enforced(model))) row[field] = this.enforcedValue(value);
     if (meta.idFrom) {
       const derived = meta.idFrom.map((f) => String(row[f])).join("|");
       if (data.id !== undefined && data.id !== derived) throw new Rejection("Validation", `${model} id must be ${meta.idFrom.join(" | ")}`);
       row.id = derived;
     }
     if (await this.db.getStored(model, row.id as string, false)) throw new Rejection("Conflict", `${model} ${row.id} already exists`);
+    this.checkEnforced(model, row, Object.keys(this.engine.permissions.enforced(model)));
     await this.allow(model, "create", row);
     await this.validate(model, "create", null, row);
     const [revision] = await this.db.nextRevisions(1);
@@ -270,6 +279,7 @@ class TxWriter {
     if (kind === "update") {
       await this.allow(model, "update", before);
       if (!this.system) {
+        this.checkEnforced(model, after, Object.keys(patch));
         for (const field of Object.keys(patch)) {
           const fieldRule = this.engine.permissions.fieldRule(model, field);
           if (fieldRule === "forbidden") throw new Rejection("Forbidden", `Field "${field}" of ${model} is not writable`);

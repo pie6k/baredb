@@ -1,4 +1,4 @@
-import type { AnyField, FieldConfig, FieldIsOptionalOnInsert, FieldIsViewer, FieldValue } from "./fields";
+import type { AnyField, FieldConfig, FieldIsOptionalOnInsert, FieldValue } from "./fields";
 import { hashString, stableStringify } from "./hash";
 import type { AnyModel, ArchivableOptions, LoadStrategy } from "./model";
 import { createRelationBuilder, type AnyEdge, type Edge, type OnDelete, type RelationBuilder, type ValidateEdges } from "./relations";
@@ -162,9 +162,9 @@ export type Row<S extends AnySchema, N extends ModelNames<S>> = {
 };
 
 type InsertOfFields<F extends Record<string, AnyField>> = {
-  [K in keyof F as FieldIsViewer<F[K]> extends true ? never : FieldIsOptionalOnInsert<F[K]> extends true ? never : K]: FieldValue<F[K]>;
+  [K in keyof F as FieldIsOptionalOnInsert<F[K]> extends true ? never : K]: FieldValue<F[K]>;
 } & {
-  [K in keyof F as FieldIsViewer<F[K]> extends true ? never : FieldIsOptionalOnInsert<F[K]> extends true ? K : never]?: FieldValue<F[K]>;
+  [K in keyof F as FieldIsOptionalOnInsert<F[K]> extends true ? K : never]?: FieldValue<F[K]>;
 };
 
 export type Insert<S extends AnySchema, N extends ModelNames<S>> = Simplify<InsertOfFields<FieldsOf<S, N>>>;
