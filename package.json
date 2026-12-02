@@ -28,7 +28,7 @@
     "web": "yarn workspace @clientdb/web",
     "build": "yarn workspaces foreach --all --no-private --topological run build",
     "changeset": "changeset",
-    "release": "yarn build && yarn workspaces foreach --all --no-private --topological npm publish --access public --tolerate-republish && changeset tag"
+    "release": "yarn build && yarn workspaces foreach --all --no-private --topological npm publish --access public --tolerate-republish"
   },
   "devDependencies": {
     "@changesets/cli": "^3.1.0",

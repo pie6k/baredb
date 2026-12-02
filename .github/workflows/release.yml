@@ -28,6 +28,7 @@ jobs:
       # With pending changesets: opens or updates the "Version packages" PR.
       # When that PR is merged (no changesets left): builds and publishes every package whose version isn't on npm yet.
       - uses: changesets/action@v1
+        id: changesets
         with:
           version: yarn changeset version
           publish: yarn release
@@ -37,3 +38,26 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           YARN_NPM_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           YARN_NPM_PUBLISH_PROVENANCE: "true"
+      # After publishing (no changesets left): a @clientdb/<pkg>@<version> tag per package and one GitHub
+      # release per version. Both skip what already exists, so re-runs are safe.
+      - name: Tag and release
+        if: steps.changesets.outputs.hasChangesets == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch --tags --force --quiet
+          yarn changeset git-tag
+          git push origin --tags
+          version=$(node -p "require('./packages/client/package.json').version")
+          if ! gh release view "v$version" >/dev/null 2>&1; then
+            {
+              printf 'Published to npm:\n\n'
+              for tag in $(git tag --list "@clientdb/*@$version"); do
+                package=${tag%@*}
+                printf -- '- [%s](https://www.npmjs.com/package/%s/v/%s)\n' "$package" "$package" "$version"
+              done
+            } > release-notes.md
+            gh release create "v$version" --target "$GITHUB_SHA" --title "v$version" --notes-file release-notes.md
+          fi
