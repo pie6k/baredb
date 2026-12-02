@@ -51,9 +51,10 @@ const QUESTIONS: { question: string; answer: ReactNode }[] = [
     question: "What if a user has too much data to load up front?",
     answer: (
       <>
-        Only models marked eager load up front. The others, like comments or an audit log, load per parent (a todo&rsquo;s comments, an author&rsquo;s comments), or all at once, the
-        first time they&rsquo;re needed, and stay up to date after that.{" "}
-        <Link href="/docs/client/queries#partial-and-lazy-models">Lazy loading</Link>
+        Only models marked eager load up front. The others, like comments or an audit log, load per parent (a
+        todo&rsquo;s comments, an author&rsquo;s comments), or all at once, the first time they&rsquo;re needed, and
+        stay up to date after that. Server queries search rows that aren&rsquo;t on the device, and eviction caps how
+        many stay in memory. <Link href="/docs/client/queries#lazy-models-load-when-read">Lazy loading</Link>
       </>
     ),
   },
@@ -63,7 +64,8 @@ const QUESTIONS: { question: string; answer: ReactNode }[] = [
       <>
         Yes. Your existing routes and server actions keep working for things like aggregates, emails or payments, and
         their writes reach devices through the triggers. <code>db.$action</code> calls one and waits until its changes
-        are on the device, optionally showing the outcome at once. <Link href="/docs/quick-start#5-install-the-change-triggers">Server actions</Link>
+        are on the device, optionally showing the outcome at once.{" "}
+        <Link href="/docs/client/mutations#server-logic-with-action">Server logic</Link>
       </>
     ),
   },
@@ -71,9 +73,9 @@ const QUESTIONS: { question: string; answer: ReactNode }[] = [
     question: "How do I change my schema later?",
     answer: (
       <>
-        Change your Prisma schema and migrate as usual, then run <code>engine.migrate()</code> when you deploy. When you add a synced model, regenerate the
-        triggers migration too. Devices
-        running an older version of your app notice the change and reload, so nobody is ever on an outdated schema.{" "}
+        Change your Prisma schema and migrate as usual, then run <code>clientdb migrate</code> when you deploy. When you
+        add or remove a synced model, generate the triggers migration again too. Devices running an older version of
+        your app notice the change and reload, so nobody is ever on an outdated schema.{" "}
         <Link href="/docs/server/migrations">Migrations</Link>
       </>
     ),
@@ -82,8 +84,9 @@ const QUESTIONS: { question: string; answer: ReactNode }[] = [
     question: "Can I hide one column, like an email or a password hash?",
     answer: (
       <>
-        Yes. Columns listed in <code>omit</code> never leave your server. Read permissions apply to whole rows, so for
-        data only some users may see, put it in its own model with its own rule.
+        Yes. Columns listed in <code>omit</code> never leave your server. A column marked restricted reaches only the
+        users its own read rule allows; everyone else gets the row without it.{" "}
+        <Link href="/docs/guides/permission-recipes#fields-only-some-users-may-see">Restricted fields</Link>
       </>
     ),
   },

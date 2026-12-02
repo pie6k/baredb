@@ -73,8 +73,13 @@ import { prismaModels } from "@/generated/clientdb"; // written by the generator
 
 // Auth models (Session, Account, …) never sync. Columns that look secret need a decision:
 export const schema = fromPrisma(prismaModels, {
-  omit: { User: ["passwordHash"] },  // stays on the server
+  omit: { User: ["passwordHash"] }, // stays on the server
   models: {
+    // loaded when the app starts; other models load when something reads them
+    User: { load: "eager" },
+    Project: { load: "eager" },
+    Member: { load: "eager" },
+    Todo: { load: "eager" },
     // comments belong to their todo: deleted with it, readable when it is
     Comment: { relations: { todo: { owned: true } } },
   },
@@ -87,22 +92,29 @@ export type Schema = typeof schema;`,
     code: `
 import { createSchema, model, t } from "@clientdb/schema";
 
-// Each model gets an id. t.belongsTo adds the key column (member.user → member.userId) and both sides of the relation
-const user = model({ name: t.string() });
-const project = model({ name: t.string() });
-const member = model({
-  user: t.belongsTo("user", { inverse: "memberships" }),
-  project: t.belongsTo("project", { inverse: "members" }),
-  role: t.enum(["member", "admin"]).default("member"),
-});
-const todo = model({
-  project: t.belongsTo("project", { inverse: "todos" }),
-  author: t.belongsTo("user", { inverse: "todos" }),
-  title: t.string(),
-  done: t.boolean().default(false),
-  isPrivate: t.boolean().default(false),
-  createdAt: t.timestamp().defaultNow(),
-});
+// Each model gets an id. t.belongsTo adds the key column (member.user → member.userId) and both sides of the relation.
+// Eager models load when the app starts; the others when something reads them.
+const user = model({ name: t.string() }, { load: "eager" });
+const project = model({ name: t.string() }, { load: "eager" });
+const member = model(
+  {
+    user: t.belongsTo("user", { inverse: "memberships" }),
+    project: t.belongsTo("project", { inverse: "members" }),
+    role: t.enum(["member", "admin"]).default("member"),
+  },
+  { load: "eager" },
+);
+const todo = model(
+  {
+    project: t.belongsTo("project", { inverse: "todos" }),
+    author: t.belongsTo("user", { inverse: "todos" }),
+    title: t.string(),
+    done: t.boolean().default(false),
+    isPrivate: t.boolean().default(false),
+    createdAt: t.timestamp().defaultNow(),
+  },
+  { load: "eager" },
+);
 const comment = model({
   // comments belong to their todo: deleted with it, readable when it is
   todo: t.belongsTo("todo", { inverse: "comments", owned: true }),
@@ -200,7 +212,10 @@ export const { GET, POST } = clientdbHandler(engine, {
   // Who is asking: the signed-in user, or null
   session: async (request) => {
     const session = await getSession(request);
-    return session ? { viewer: session.userId } : null;
+    if (!session) {
+      return null;
+    }
+    return { viewer: session.userId };
   },
 });`,
   },
@@ -234,12 +249,14 @@ export const Todos = live(({ projectId }: { projectId: string }) => {
   const todos = db.todo.where({ projectId }).orderBy("createdAt").all;
   return (
     <ul>
-      {todos.map((todo) => (
-        <li key={todo.id}>
-          <input type="checkbox" checked={todo.done} onChange={() => todo.update({ done: !todo.done })} />
-          {todo.title}
-        </li>
-      ))}
+      {todos.map((todo) => {
+        return (
+          <li key={todo.id}>
+            <input type="checkbox" checked={todo.done} onChange={() => { todo.update({ done: !todo.done }); }} />
+            {todo.title}
+          </li>
+        );
+      })}
     </ul>
   );
 });`,
@@ -253,17 +270,27 @@ import { db, type Todo } from "@/sync/db";
 
 // useLive() re-renders the component when the value it returns changes
 export function Todos({ projectId }: { projectId: string }) {
-  const todos = useLive(() => db.todo.where({ projectId }).orderBy("createdAt").all);
-  return <ul>{todos.map((todo) => <TodoRow key={todo.id} todo={todo} />)}</ul>;
+  const todos = useLive(() => {
+    return db.todo.where({ projectId }).orderBy("createdAt").all;
+  });
+  return (
+    <ul>
+      {todos.map((todo) => {
+        return <TodoRow key={todo.id} todo={todo} />;
+      })}
+    </ul>
+  );
 }
 
 // Rows read several fields: live() tracks them all
-const TodoRow = live(({ todo }: { todo: Todo }) => (
-  <li>
-    <input type="checkbox" checked={todo.done} onChange={() => todo.update({ done: !todo.done })} />
-    {todo.title}
-  </li>
-));`,
+const TodoRow = live(({ todo }: { todo: Todo }) => {
+  return (
+    <li>
+      <input type="checkbox" checked={todo.done} onChange={() => { todo.update({ done: !todo.done }); }} />
+      {todo.title}
+    </li>
+  );
+});`,
   },
 
   normalQuery: {
@@ -356,6 +383,7 @@ export const schema = fromPrisma(prismaModels, {
   models: {
     User: { load: "eager" },
     Project: { load: "eager" },
+    Member: { load: "eager" },
     Todo: { load: "eager" },
     // too many to load up front: fetched per todo, the first time they are read
     Comment: { relations: { todo: { owned: true } } },
@@ -419,8 +447,14 @@ import { Spinner } from "@/components/ui";
 
 export function Comments({ todo }: { todo: Todo }) {
   // The first read fetches this todo's comments
-  const bodies = useLive(() => todo.comments.all.map((comment) => comment.body));
-  const isLoading = useLive(() => todo.comments.isLoading);
+  const bodies = useLive(() => {
+    return todo.comments.all.map((comment) => {
+      return comment.body;
+    });
+  });
+  const isLoading = useLive(() => {
+    return todo.comments.isLoading;
+  });
 
   if (isLoading) {
     return <Spinner />;
@@ -488,18 +522,22 @@ declare module "@clientdb/client" {
 import { live } from "@clientdb/react";
 import type { Project } from "@/sync/models";
 
-export const ProjectCard = live(({ project }: { project: Project }) => (
-  <section>
-    <h2>
-      {project.name} · {Math.round(project.progress * 100)}% done
-    </h2>
-    {project.openTodos.all.map((todo) => (
-      <button key={todo.id} onClick={() => todo.toggle()}>
-        {todo.title}
-      </button>
-    ))}
-  </section>
-));`,
+export const ProjectCard = live(({ project }: { project: Project }) => {
+  return (
+    <section>
+      <h2>
+        {project.name} · {Math.round(project.progress * 100)}% done
+      </h2>
+      {project.openTodos.all.map((todo) => {
+        return (
+          <button key={todo.id} onClick={() => { todo.toggle(); }}>
+            {todo.title}
+          </button>
+        );
+      })}
+    </section>
+  );
+});`,
   },
   modelsUseLive: {
     title: "src/app/ProjectCard.tsx · useLive()",
@@ -509,23 +547,31 @@ import { live, useLive } from "@clientdb/react";
 import type { Project, Todo } from "@/sync/models";
 
 export function ProjectCard({ project }: { project: Project }) {
-  const name = useLive(() => project.name);
-  const progress = useLive(() => project.progress);
-  const openTodos = useLive(() => project.openTodos.all);
+  const name = useLive(() => {
+    return project.name;
+  });
+  const progress = useLive(() => {
+    return project.progress;
+  });
+  const openTodos = useLive(() => {
+    return project.openTodos.all;
+  });
 
   return (
     <section>
       <h2>
         {name} · {Math.round(progress * 100)}% done
       </h2>
-      {openTodos.map((todo) => <OpenTodo key={todo.id} todo={todo} />)}
+      {openTodos.map((todo) => {
+        return <OpenTodo key={todo.id} todo={todo} />;
+      })}
     </section>
   );
 }
 
-const OpenTodo = live(({ todo }: { todo: Todo }) => (
-  <button onClick={() => todo.toggle()}>{todo.title}</button>
-));`,
+const OpenTodo = live(({ todo }: { todo: Todo }) => {
+  return <button onClick={() => { todo.toggle(); }}>{todo.title}</button>;
+});`,
   },
 
   libReact: {
@@ -536,14 +582,18 @@ import { live, useLive } from "@clientdb/react";
 import type { Project } from "@/sync/db";
 
 // With live(): re-renders when anything the component read changes
-export const Progress = live(({ project }: { project: Project }) => (
-  <progress value={project.todos.where({ done: true }).count} max={project.todos.count} />
-));
+export const Progress = live(({ project }: { project: Project }) => {
+  return <progress value={project.todos.where({ done: true }).count} max={project.todos.count} />;
+});
 
 // Or with the useLive() hook: re-renders when the returned value changes
 export function ProgressWithHook({ project }: { project: Project }) {
-  const done = useLive(() => project.todos.where({ done: true }).count);
-  const total = useLive(() => project.todos.count);
+  const done = useLive(() => {
+    return project.todos.where({ done: true }).count;
+  });
+  const total = useLive(() => {
+    return project.todos.count;
+  });
   return <progress value={done} max={total} />;
 }`,
   },
@@ -566,13 +616,16 @@ class ProjectStats {
     makeAutoObservable(this);
   }
 
-  get progress() { // a normal MobX computed, over clientdb data
+  // a normal MobX computed, over clientdb data
+  get progress() {
     const { todos } = this.project;
     return todos.count ? todos.where({ done: true }).count / todos.count : 0;
   }
 }
 
-export const Progress = observer(({ stats }: { stats: ProjectStats }) => <progress value={stats.progress} />);`,
+export const Progress = observer(({ stats }: { stats: ProjectStats }) => {
+  return <progress value={stats.progress} />;
+});`,
   },
   libVue: {
     title: "src/components/Todos.vue",
@@ -584,7 +637,9 @@ import { useLive } from "@clientdb/vue";
 import type { Project } from "@/sync/db";
 
 const props = defineProps<{ project: Project }>();
-const todos = useLive(() => props.project.todos.orderBy("createdAt").all);
+const todos = useLive(() => {
+  return props.project.todos.orderBy("createdAt").all;
+});
 </script>
 
 <template>
@@ -604,12 +659,14 @@ const todos = useLive(() => props.project.todos.orderBy("createdAt").all);
   import type { Project } from "$lib/sync/db";
 
   let { project }: { project: Project } = $props();
-  const todos = live(() => project.todos.orderBy("createdAt").all);
+  const todos = live(() => {
+    return project.todos.orderBy("createdAt").all;
+  });
 </script>
 
 {#each todos.current as todo (todo.id)}
   <label>
-    <input type="checkbox" checked={todo.done} onchange={() => todo.update({ done: !todo.done })} />
+    <input type="checkbox" checked={todo.done} onchange={() => { todo.update({ done: !todo.done }); }} />
     {todo.title}
   </label>
 {/each}`,
@@ -632,7 +689,7 @@ export function Todos(props: { project: Project }) {
     <For each={props.project.todos.orderBy("createdAt").all}>
       {(todo) => (
         <label>
-          <input type="checkbox" checked={todo.done} onChange={() => todo.update({ done: !todo.done })} />
+          <input type="checkbox" checked={todo.done} onChange={() => { todo.update({ done: !todo.done }); }} />
           {todo.title}
         </label>
       )}
@@ -679,19 +736,23 @@ import { live, useLive } from "@clientdb/react";
 import type { Todo } from "@/sync/db";
 
 // With live()
-export const TodoRow = live(({ todo }: { todo: Todo }) => (
-  <label>
-    <input type="checkbox" checked={todo.done} onChange={() => todo.update({ done: !todo.done })} />
-    {todo.title}
-  </label>
-));
+export const TodoRow = live(({ todo }: { todo: Todo }) => {
+  return (
+    <label>
+      <input type="checkbox" checked={todo.done} onChange={() => { todo.update({ done: !todo.done }); }} />
+      {todo.title}
+    </label>
+  );
+});
 
 // Or with the useLive() hook
 export function TodoRowWithHook({ todo }: { todo: Todo }) {
-  const { done, title } = useLive(() => ({ done: todo.done, title: todo.title }));
+  const { done, title } = useLive(() => {
+    return { done: todo.done, title: todo.title };
+  });
   return (
     <label>
-      <input type="checkbox" checked={done} onChange={() => todo.update({ done: !done })} />
+      <input type="checkbox" checked={done} onChange={() => { todo.update({ done: !done }); }} />
       {title}
     </label>
   );

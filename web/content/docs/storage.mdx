@@ -17,15 +17,15 @@ export const db = createDatabaseClient({
 });
 ```
 
-`indexedDb()` needs no options. Each signed-in user gets their own copy automatically: the client stores the viewer the server last verified next to the data. If the server later reports a different viewer, the client deletes the local data and loads the new user's.
+`indexedDb()` needs no options. Each signed-in user gets their own copy automatically: the client stores the session the server last verified (viewer, claims, read-only) next to the data. If the server later reports a different viewer, the client deletes the local data and loads the new user's. A change of claims keeps the data: the server's next sync removes the rows the session can no longer read.
 
 On sign-out, call `await db.$clear()`. It deletes the local data and pending writes, so the next person on a shared computer doesn't inherit them.
 
-**What's stored:** the user's data as last confirmed by the server, how far it has synced, and every change not yet confirmed (so nothing is lost if the tab closes).
+**What's stored:** every row on the device as last confirmed by the server (the eager models, and the lazy rows loaded so far), how far it has synced, and every change not yet confirmed (so nothing is lost if the tab closes). Rows evicted from memory by [`eviction`](/docs/client/queries#keeping-memory-in-check-eviction) are removed from storage too.
 
 **On reload:**
 
-- the client starts offline-first: `db.$ready()` resolves from disk, before any network request;
+- the client starts offline-first: `db.$ready()` resolves from disk, before any network request, and lazy rows loaded before are there without a round trip;
 - it resumes from its stored sync id;
 - unsent writes are re-applied and resent, and the server deduplicates them.
 
@@ -38,6 +38,8 @@ On sign-out, call `await db.$clear()`. It deletes the local data and pending wri
 Multiple tabs work automatically whenever `storage` is set; there's no option for it.
 
 ```ts
+import { db } from "@/sync/db";
+
 db.$role; // "leader" | "follower"
 ```
 
@@ -50,7 +52,7 @@ How it works:
 
 ## Offline behaviour
 
-- Reads always work: they come from memory.
-- Writes always work: they apply locally and wait until the network is back.
+- Reads of rows on the device always work: they come from memory. A lazy model's rows that were never loaded stay `loading` until the network is back.
+- Writes always work: they apply locally and wait until the network is back. (On a [read-only client](/docs/client/mutations#read-only-clients) they throw, online or not.)
 - `db.$status` is `offline` while the network is down; the client retries with backoff and reports errors through `onError`.
 - When access is lost while offline, pending writes on rows that are evicted on reconnect are rejected with `AccessLost`.

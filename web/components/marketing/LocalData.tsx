@@ -11,7 +11,7 @@ import type { HighlightedSnippets } from "./snippets";
 const STORY: { title: string; text: string; picture: ReactNode }[] = [
   {
     title: "Load everything once",
-    text: "When Maya opens the app, her device downloads every row she may see and saves it. Next time it starts from that copy, and only fetches what changed.",
+    text: "When Maya opens the app, her device downloads every project and todo she may see, and saves them. Next time it starts from that copy, and only fetches what changed.",
     picture: <LoadPicture />,
   },
   {
