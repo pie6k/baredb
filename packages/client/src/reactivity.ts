@@ -27,6 +27,16 @@ export interface Reactivity {
   isTracking(): boolean;
   /** Runs `fn` now and again whenever its dependencies change. Returns a disposer. */
   effect(fn: () => void): () => void;
+  /**
+   * Tracks what `track(fn)` reads and calls `onInvalidate` when any of it changes, without running `fn` again.
+   * The reads stay observed until the next `track` or `dispose` (renderers re-track on their own schedule).
+   */
+  reaction(onInvalidate: () => void): ReactiveReaction;
+}
+
+export interface ReactiveReaction {
+  track<T>(fn: () => T): T;
+  dispose(): void;
 }
 
 /* ------------------------------------------------------------------------------------------------
@@ -55,7 +65,7 @@ interface Derivation {
 
 let currentDerivation: Derivation | null = null;
 let batchDepth = 0;
-const pendingEffects = new Set<EffectNode>();
+const pendingEffects = new Set<{ runIfNeeded(): void }>();
 
 function track(source: Source) {
   const d = currentDerivation;
@@ -213,6 +223,37 @@ class EffectNode implements Derivation {
   }
 }
 
+class ReactionNode implements Derivation, ReactiveReaction {
+  state = UP_TO_DATE;
+  sources = new Map<Source, number>();
+  newSources: Map<Source, number> | null = null;
+  private disposed = false;
+
+  constructor(private readonly onInvalidate: () => void) {}
+
+  markStale(level: number) {
+    if (this.disposed) return;
+    if (level > this.state) this.state = level;
+    pendingEffects.add(this);
+  }
+  runIfNeeded() {
+    if (this.disposed || this.state === UP_TO_DATE) return;
+    const changed = this.state === STALE || sourcesChanged(this);
+    this.state = UP_TO_DATE;
+    if (changed) this.onInvalidate();
+  }
+  track<T>(fn: () => T): T {
+    this.state = UP_TO_DATE;
+    return runTracked(this, fn);
+  }
+  dispose() {
+    this.disposed = true;
+    pendingEffects.delete(this);
+    for (const source of this.sources.keys()) source.removeObserver(this);
+    this.sources.clear();
+  }
+}
+
 export const signals: Reactivity = {
   name: "signals",
   atom: (_name, hooks) => new AtomNode(hooks),
@@ -240,6 +281,7 @@ export const signals: Reactivity = {
     node.run();
     return () => node.dispose();
   },
+  reaction: (onInvalidate) => new ReactionNode(onInvalidate),
 };
 
 /**

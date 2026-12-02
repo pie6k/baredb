@@ -78,4 +78,65 @@ describe("built-in signals", () => {
     dispose2();
     expect(events).toEqual(["observed", "unobserved"]);
   });
+
+  it("reactions report changes without re-running, and keep their reads observed until re-tracked or disposed", () => {
+    const events: string[] = [];
+    const first = signals.atom("first", { onObserved: () => events.push("first observed"), onUnobserved: () => events.push("first unobserved") });
+    const second = signals.atom("second", { onObserved: () => events.push("second observed"), onUnobserved: () => events.push("second unobserved") });
+    let invalidations = 0;
+    let runs = 0;
+    const reaction = signals.reaction(() => {
+      invalidations++;
+    });
+    const value = reaction.track(() => {
+      runs++;
+      first.report();
+      return "rendered";
+    });
+    expect(value).toBe("rendered");
+    first.changed();
+    first.changed();
+    expect({ invalidations, runs }).toEqual({ invalidations: 2, runs: 1 });
+    expect(events).toEqual(["first observed"]);
+    reaction.track(() => {
+      first.report();
+      second.report();
+    });
+    reaction.track(() => {
+      second.report();
+    });
+    expect(events).toEqual(["first observed", "second observed", "first unobserved"]);
+    reaction.dispose();
+    second.changed();
+    expect(invalidations).toBe(2);
+    expect(events).toEqual(["first observed", "second observed", "first unobserved", "second unobserved"]);
+  });
+
+  it("reactions through a computed are invalidated only when its value changes, and rethrow what they track", () => {
+    const atom = signals.atom();
+    let value = 1;
+    const parity = signals.computed(() => {
+      atom.report();
+      return value % 2;
+    });
+    let invalidations = 0;
+    const reaction = signals.reaction(() => {
+      invalidations++;
+    });
+    reaction.track(() => parity.get());
+    value = 3;
+    atom.changed();
+    expect(invalidations).toBe(0);
+    value = 4;
+    atom.changed();
+    expect(invalidations).toBe(1);
+    expect(() =>
+      reaction.track(() => {
+        atom.report();
+        throw new Error("render failed");
+      }),
+    ).toThrow("render failed");
+    atom.changed();
+    expect(invalidations).toBe(2);
+  });
 });

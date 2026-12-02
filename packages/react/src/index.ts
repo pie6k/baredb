@@ -92,25 +92,22 @@ export function useLive<T>(fn: () => T, _deps?: readonly unknown[]): T {
   }
   const [, rerender] = useReducer((n: number) => n + 1, 0);
   const subscription = useRef<{ dispose: (() => void) | null; unmounted: boolean }>({ dispose: null, unmounted: false });
-  // This render's `fn` (with this render's props) replaces the previous subscription.
-  subscription.current.dispose?.();
+  // This render's `fn` (with this render's props) replaces the previous subscription, which is disposed only
+  // after the new one subscribed: data read by both never becomes unobserved (that would revalidate server queries).
+  const previous = subscription.current.dispose;
   const computed: ReactiveComputed<T> = reactivity.computed(fn);
-  let first = true;
-  let value!: T;
-  let failure: { error: unknown } | null = null;
-  const stop = reactivity.effect(() => {
-    if (!first) return rerender();
-    first = false;
-    try {
-      value = computed.get();
-    } catch (error) {
-      failure = { error };
-    }
-  });
+  const reaction = reactivity.reaction(rerender);
   subscription.current.dispose = () => {
-    stop();
+    reaction.dispose();
     computed.dispose();
   };
+  let result: { value: T } | { error: unknown };
+  try {
+    result = { value: reaction.track(() => computed.get()) };
+  } catch (error) {
+    result = { error };
+  }
+  previous?.();
   useEffect(() => {
     const current = subscription.current;
     // StrictMode re-mounts after an unmount that disposed the subscription: render again to re-subscribe.
@@ -124,8 +121,8 @@ export function useLive<T>(fn: () => T, _deps?: readonly unknown[]): T {
       current.unmounted = true;
     };
   }, []);
-  if (failure) throw (failure as { error: unknown }).error;
-  return value;
+  if ("error" in result) throw result.error;
+  return result.value;
 }
 
 /**
@@ -142,20 +139,17 @@ export function live<P extends object>(component: (props: P) => ReactNode): Name
     const reactivity = useContext(ReactivityContext);
     const [, rerender] = useReducer((n: number) => n + 1, 0);
     const subscription = useRef<{ dispose: (() => void) | null; unmounted: boolean }>({ dispose: null, unmounted: false });
-    // Track this render's reads; the previous render's subscription is replaced.
-    subscription.current.dispose?.();
-    let first = true;
-    let output: ReactNode = null;
-    let failure: { error: unknown } | null = null;
-    subscription.current.dispose = reactivity.effect(() => {
-      if (!first) return rerender();
-      first = false;
-      try {
-        output = component(props);
-      } catch (error) {
-        failure = { error };
-      }
-    });
+    // Track this render's reads; the previous render's subscription is disposed after, as in useLive.
+    const previous = subscription.current.dispose;
+    const reaction = reactivity.reaction(rerender);
+    subscription.current.dispose = () => reaction.dispose();
+    let result: { output: ReactNode } | { error: unknown };
+    try {
+      result = { output: reaction.track(() => component(props)) };
+    } catch (error) {
+      result = { error };
+    }
+    previous?.();
     useEffect(() => {
       const current = subscription.current;
       // StrictMode re-mounts after an unmount that disposed the subscription: render again to re-subscribe.
@@ -169,8 +163,8 @@ export function live<P extends object>(component: (props: P) => ReactNode): Name
         current.unmounted = true;
       };
     }, []);
-    if (failure) throw (failure as { error: unknown }).error;
-    return output;
+    if ("error" in result) throw result.error;
+    return result.output;
   }
   const name = (component as FunctionComponent).displayName || component.name || "Component";
   Live.displayName = `live(${name})`;

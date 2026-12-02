@@ -9,6 +9,7 @@ export interface MobxModule {
   runInAction<T>(fn: () => T): T;
   untracked<T>(fn: () => T): T;
   autorun(fn: () => void): () => void;
+  Reaction: new (name: string, onInvalidate: () => void) => { track(fn: () => void): void; dispose(): void };
   _getGlobalState?: () => { trackingDerivation: unknown };
 }
 
@@ -37,6 +38,25 @@ export function mobxReactivity(mobx: MobxModule = mobxModule as unknown as MobxM
     untracked: (fn) => mobx.untracked(fn),
     isTracking: globalState ? () => globalState.trackingDerivation != null : () => true,
     effect: (fn) => mobx.autorun(fn),
+    reaction(onInvalidate) {
+      const reaction = new mobx.Reaction("clientdb", onInvalidate);
+      return {
+        track<T>(fn: () => T): T {
+          // MobX logs and swallows what the tracked function throws; callers need it rethrown.
+          let outcome!: { value: T } | { error: unknown };
+          reaction.track(() => {
+            try {
+              outcome = { value: fn() };
+            } catch (error) {
+              outcome = { error };
+            }
+          });
+          if ("error" in outcome) throw outcome.error;
+          return outcome.value;
+        },
+        dispose: () => reaction.dispose(),
+      };
+    },
   };
 }
 
