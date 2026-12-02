@@ -8,7 +8,7 @@ Every entity field, relation, collection, load status and dirty flag is reactive
 
 ## Built-in signals (default)
 
-With no options, the client uses its own fine-grained signals. `@baredb/react` gives you two ways to subscribe a component:
+With no options, the client uses its own fine-grained signals. `@clientdb/react` gives you two ways to subscribe a component:
 
 | | Tracks | Use it for |
 |---|---|---|
@@ -18,7 +18,7 @@ With no options, the client uses its own fine-grained signals. `@baredb/react` g
 ### `useLive`
 
 ```tsx
-import { useLive } from "@baredb/react";
+import { useLive } from "@clientdb/react";
 
 function TeamIssues({ team }: { team: Team }) {
   const issues = useLive(() => team.issues.where({ hidden: false }).orderBy("updatedAt", "desc").all);
@@ -39,8 +39,8 @@ function TeamIssues({ team }: { team: Team }) {
 `useLive` tracks what its function reads, not what the component reads afterwards from the returned entities. Rendering `issue.title` or `issue.comments.count` from a `useLive` result in the same component is a read nobody observes: the component keeps showing the first value. Wrap such components in `live()`:
 
 ```tsx
-import { live, useLive } from "@baredb/react";
-import type { EntityOf } from "@baredb/client";
+import { live, useLive } from "@clientdb/react";
+import type { EntityOf } from "@clientdb/client";
 import { db } from "@/sync/db";
 
 type Issue = EntityOf<Schema, "issue">;
@@ -64,7 +64,7 @@ function IssueList({ teamId }: { teamId: string }) {
 In development, reading an entity field or relation during render outside `useLive` and `live()` logs a one-time warning per `model.property`:
 
 ```text
-baredb: upload.files read during render outside useLive()/live(); this component won't update when it changes. Read it inside useLive(() => …), or wrap the component in live() (observer() with MobX).
+clientdb: upload.files read during render outside useLive()/live(); this component won't update when it changes. Read it inside useLive(() => …), or wrap the component in live() (observer() with MobX).
 ```
 
 Fix it by moving the read into `useLive`, or wrapping the component in `live()`.
@@ -77,8 +77,8 @@ Pass the MobX adapter, and everything becomes MobX-observable. Wrap components i
 // src/sync/db.ts
 "use client";
 import * as mobx from "mobx";
-import { createDatabaseClient } from "@baredb/client";
-import { mobxReactivity } from "@baredb/mobx";
+import { createDatabaseClient } from "@clientdb/client";
+import { mobxReactivity } from "@clientdb/mobx";
 import { schema } from "./schema";
 
 export const db = createDatabaseClient({ schema, reactivity: mobxReactivity(mobx) });
@@ -103,7 +103,7 @@ Wrap your app in `DatabaseProvider` once. With a `ready` prop, it renders `fallb
 ```tsx
 // src/app/providers.tsx
 "use client";
-import { DatabaseProvider } from "@baredb/react";
+import { DatabaseProvider } from "@clientdb/react";
 import { Spinner } from "@/components/spinner";
 import { db } from "@/sync/db";
 
@@ -118,10 +118,10 @@ export function Providers({ children }: { children: React.ReactNode }) {
 
 ## Outside React
 
-`computed` and `effect` work anywhere. Import them from `@baredb/client` with the default signals:
+`computed` and `effect` work anywhere. Import them from `@clientdb/client` with the default signals:
 
 ```ts
-import { computed, effect } from "@baredb/client";
+import { computed, effect } from "@clientdb/client";
 import { db } from "@/sync/db";
 
 const titles = computed(() => {
@@ -132,7 +132,7 @@ const stop = effect(() => {
 });
 ```
 
-With a MobX client, import the same names from `@baredb/mobx` (or use MobX's own `computed` and `autorun`). In development, using the functions that don't match the client's reactivity logs a warning once.
+With a MobX client, import the same names from `@clientdb/mobx` (or use MobX's own `computed` and `autorun`). In development, using the functions that don't match the client's reactivity logs a warning once.
 
 ## Performance notes
 

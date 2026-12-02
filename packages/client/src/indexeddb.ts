@@ -1,10 +1,10 @@
-import type { PersistDelta, PersistRow, SessionViewer, WireRow, WireTransaction } from "@baredb/core";
-import type { AnySchema } from "@baredb/schema";
+import type { PersistDelta, PersistRow, SessionViewer, WireRow, WireTransaction } from "@clientdb/core";
+import type { AnySchema } from "@clientdb/schema";
 import type { ClientStorage, StoredState } from "./storage";
 
 export interface IndexedDbOptions {
   /**
-   * Database name (default `"baredb"`). Stored data remembers which viewer it belongs to; when the server
+   * Database name (default `"clientdb"`). Stored data remembers which viewer it belongs to; when the server
    * reports another viewer, the client deletes it and loads that viewer's data.
    */
   readonly name?: string;
@@ -71,7 +71,7 @@ export function indexedDb(options: IndexedDbOptions = {}): (schema: AnySchema) =
 }
 
 function indexedDbStorage(schema: AnySchema, options: IndexedDbOptions): IndexedDbStorage {
-  const name = options.name ?? "baredb";
+  const name = options.name ?? "clientdb";
   const factory = options.indexedDB ?? globalThis.indexedDB;
   const models = Object.values(schema.meta).filter((m) => m.sync !== false);
   let viewer: SessionViewer | undefined;

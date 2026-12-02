@@ -1,7 +1,7 @@
 # Legacy core baseline
 
 `legacy-core.results.ndjson` was produced by `legacy-core.bench.ts` against the MobX-based
-`@baredb/core` at `main@4bbf58b` (Node 22, plain Node with no jsdom, `--expose-gc`).
+`@clientdb/core` at `main@4bbf58b` (Node 22, plain Node with no jsdom, `--expose-gc`).
 
 | Rows | Create µs/row | Heap bytes/row | First indexed query | 100 indexed queries | 100 updates |
 |---|---|---|---|---|---|

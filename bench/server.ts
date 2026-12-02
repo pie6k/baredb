@@ -1,20 +1,20 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import pg from "pg";
-import { issuesSchema } from "@baredb/fixtures";
-import { generateId } from "@baredb/schema";
+import { issuesSchema } from "@clientdb/fixtures";
+import { generateId } from "@clientdb/schema";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { createDatabaseClient } from "@baredb/client";
-import { PROTOCOL_VERSION } from "@baredb/core";
-import { connectClient, createEngine, createFetchHandler, createSyncServer, createRules, definePermissions, MemorySnapshotStore, requestToken } from "@baredb/server";
+import { createDatabaseClient } from "@clientdb/client";
+import { PROTOCOL_VERSION } from "@clientdb/core";
+import { connectClient, createEngine, createFetchHandler, createSyncServer, createRules, definePermissions, MemorySnapshotStore, requestToken } from "@clientdb/server";
 
 /**
  * Server benchmark on the issues example (design doc §3.5): one team, VISIBLE + HIDDEN issues.
- * Requires BAREDB_TEST_PG (a Postgres URL with CREATE DATABASE rights).
+ * Requires CLIENTDB_TEST_PG (a Postgres URL with CREATE DATABASE rights).
  */
-const PG_URL = process.env.BAREDB_TEST_PG;
-if (!PG_URL) throw new Error("Set BAREDB_TEST_PG");
+const PG_URL = process.env.CLIENTDB_TEST_PG;
+if (!PG_URL) throw new Error("Set CLIENTDB_TEST_PG");
 const VISIBLE = Number(process.env.VISIBLE ?? 20_000);
 const HIDDEN = Number(process.env.HIDDEN ?? 5_000);
 
@@ -39,7 +39,7 @@ const percentile = (values: number[], p: number) => {
 };
 
 async function main() {
-  const name = `baredb_bench_${Date.now()}`;
+  const name = `clientdb_bench_${Date.now()}`;
   const admin = new pg.Client({ connectionString: PG_URL });
   await admin.connect();
   await admin.query(`CREATE DATABASE ${name}`);
@@ -207,7 +207,7 @@ async function main() {
       if (!response.ok) throw new Error(`${path}: ${response.status} ${await response.text()}`);
       return response.text();
     };
-    const headNow = async () => Number((await pool.query(`SELECT head FROM baredb_head WHERE id = 1`)).rows[0].head);
+    const headNow = async () => Number((await pool.query(`SELECT head FROM clientdb_head WHERE id = 1`)).rows[0].head);
     // Like a real client, send the groups we already hold (otherwise every pull re-sends a full snapshot).
     const groups = JSON.parse((await call("pull", { clientId: "bench-http", since: await headNow(), knownGroups: [] })).split("\n")[0]!).groups as string[];
     const pushTimes: number[] = [];

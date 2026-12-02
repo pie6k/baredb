@@ -1,7 +1,7 @@
 import type { Pool } from "pg";
-import type { Insert, ModelNames, Row, Update, AnySchema } from "@baredb/schema";
-import { generateId } from "@baredb/schema";
-import type { Operation } from "@baredb/core";
+import type { Insert, ModelNames, Row, Update, AnySchema } from "@clientdb/schema";
+import { generateId } from "@clientdb/schema";
+import type { Operation } from "@clientdb/core";
 import { createEngine, type EngineOptions, type SyncEngine } from "./engine";
 import { connectClient, type ConnectedClient } from "./testing";
 

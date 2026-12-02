@@ -1,8 +1,8 @@
 "use client";
 
-import { createDatabaseClient, type BareDb, type Collection, type EntityOf } from "@baredb/client";
-import { LoopbackServer } from "@baredb/client/testing";
-import { live, useLive } from "@baredb/react";
+import { createDatabaseClient, type ClientDb, type Collection, type EntityOf } from "@clientdb/client";
+import { LoopbackServer } from "@clientdb/client/testing";
+import { live, useLive } from "@clientdb/react";
 import { ChevronDownIcon, SearchIcon, ZapIcon } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import styled from "styled-components";
@@ -10,7 +10,7 @@ import { Button } from "../../ui/components/Button";
 import { theme } from "../../ui/theme";
 import { ASSIGNEES, bigSchema, STATUSES } from "./demoSchemas";
 
-type BigDb = BareDb<typeof bigSchema>;
+type BigDb = ClientDb<typeof bigSchema>;
 type Issue = EntityOf<typeof bigSchema, "issue">;
 type Status = (typeof STATUSES)[number];
 
@@ -35,7 +35,7 @@ type SortKey = keyof typeof SORTS;
 
 /**
  * Plain lowercase titles for substring search. Scanning them is a few milliseconds; the matching ids then go to
- * baredb as an indexed `id: [...]` filter, so the 100k-row scan never runs inside reactive tracking.
+ * clientdb as an indexed `id: [...]` filter, so the 100k-row scan never runs inside reactive tracking.
  */
 type TitleIndex = Map<string, string>;
 
@@ -207,7 +207,7 @@ function Explorer({ demo: { db, titles, loadMs } }: { demo: Demo }) {
         </tbody>
       </Table>
       <Footer>
-        <span>The real baredb client, running in this tab. Search, filter or edit a row: the list updates instantly.</span>
+        <span>The real clientdb client, running in this tab. Search, filter or edit a row: the list updates instantly.</span>
         <Button size="xs" variant="outline" onClick={editRandom}>
           Edit a random row
         </Button>

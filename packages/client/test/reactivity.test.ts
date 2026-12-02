@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { signals } from "@baredb/client";
+import { signals } from "@clientdb/client";
 
 describe("built-in signals", () => {
   it("caches computeds and recomputes only when a source changes", () => {

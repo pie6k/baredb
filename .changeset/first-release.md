@@ -1,11 +1,11 @@
 ---
-"@baredb/schema": minor
-"@baredb/core": minor
-"@baredb/client": minor
-"@baredb/react": minor
-"@baredb/mobx": minor
-"@baredb/server": minor
-"@baredb/prisma": minor
+"@clientdb/schema": minor
+"@clientdb/core": minor
+"@clientdb/client": minor
+"@clientdb/react": minor
+"@clientdb/mobx": minor
+"@clientdb/server": minor
+"@clientdb/prisma": minor
 ---
 
 First public release.

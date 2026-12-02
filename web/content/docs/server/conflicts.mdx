@@ -5,7 +5,7 @@ description: "Pending writes are rebased onto newer server state; conflicts reso
 ---
 
 <Callout type="note" title="Under the hood">
-You don't need this page to use baredb. It explains how things work inside, for when you're curious or debugging. The short version is [How it works, in 5 pictures](/docs/how-it-works).
+You don't need this page to use clientdb. It explains how things work inside, for when you're curious or debugging. The short version is [How it works, in 5 pictures](/docs/how-it-works).
 </Callout>
 
 ## The model: base plus pending
@@ -39,7 +39,7 @@ Conflicts resolve **per field, in the server's commit order**: the last committe
 
 ## Exactly-once delivery
 
-Unconfirmed transactions are kept and resent after reconnects, and across reloads with IndexedDB. The server deduplicates them by `(clientId, clientTransactionId)` in `baredb_transactions`, so each one applies exactly once. A resend of an already applied transaction is confirmed without effect.
+Unconfirmed transactions are kept and resent after reconnects, and across reloads with IndexedDB. The server deduplicates them by `(clientId, clientTransactionId)` in `clientdb_transactions`, so each one applies exactly once. A resend of an already applied transaction is confirmed without effect.
 
 ## Rejections
 

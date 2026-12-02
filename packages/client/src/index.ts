@@ -3,7 +3,7 @@ export {
   createDatabaseClient,
   createMemoryLocks,
   SchemaOutdatedError,
-  type BareDb,
+  type ClientDb,
   type DatabaseApi,
   type DatabaseClientOptions,
   type MultiTabOptions,
@@ -13,7 +13,7 @@ export {
 export { onUntrackedRead, type ModelClass } from "./entity";
 export { computed, effect, signals, type AtomHooks, type ReactiveAtom, type ReactiveComputed, type Reactivity } from "./reactivity";
 export type { Operation, RowData, SyncAction, SyncPacket, Transport, TransactionRejection, WireTransaction } from "./protocol";
-export type { SessionViewer } from "@baredb/core";
+export type { SessionViewer } from "@clientdb/core";
 export type {
   BaseEntity,
   Collection,
@@ -30,4 +30,4 @@ export type {
 } from "./types";
 export type { ClientStorage, StorageFactory, StoredState } from "./storage";
 export { indexedDb, type IndexedDbOptions, type IndexedDbStorage } from "./indexeddb";
-export type { PersistDelta, PersistRow } from "@baredb/core";
+export type { PersistDelta, PersistRow } from "@clientdb/core";

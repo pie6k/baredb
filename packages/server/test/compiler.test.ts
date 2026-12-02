@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { agencySchema, issuesSchema } from "@baredb/fixtures";
-import { AccessCompileError, compileAccess, createRules, definePermissions, MemoryData, Router, RuleInterpreter, type RowRef, type Rule, type RuleSet } from "@baredb/server";
+import { agencySchema, issuesSchema } from "@clientdb/fixtures";
+import { AccessCompileError, compileAccess, createRules, definePermissions, MemoryData, Router, RuleInterpreter, type RowRef, type Rule, type RuleSet } from "@clientdb/server";
 import { agencyPermissions } from "./agency";
 import { buildWorld, worldShape } from "./world";
 

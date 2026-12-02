@@ -12,7 +12,7 @@ const POINTS: { icon: LucideIcon; title: string; text: string }[] = [
   {
     icon: FileCheckIcon,
     title: "One set of rules instead of many endpoints",
-    text: "Every endpoint normally repeats the same checks: who is this user, which project are they in, are they an admin. baredb replaces all of that code with one set of permission rules, one small file per model.",
+    text: "Every endpoint normally repeats the same checks: who is this user, which project are they in, are they an admin. clientdb replaces all of that code with one set of permission rules, one small file per model.",
   },
   {
     icon: ShieldCheckIcon,
@@ -22,7 +22,7 @@ const POINTS: { icon: LucideIcon; title: string; text: string }[] = [
   {
     icon: ZapIcon,
     title: "Fetched once, used by every screen",
-    text: "Normally two screens that show the same todos each call the server and each show a spinner. With baredb the data is fetched once, and every screen queries it on the device, instantly.",
+    text: "Normally two screens that show the same todos each call the server and each show a spinner. With clientdb the data is fetched once, and every screen queries it on the device, instantly.",
   },
   {
     icon: LayersIcon,
@@ -39,7 +39,7 @@ export function RemoveEndpoints({ snippets }: { snippets: HighlightedSnippets })
           id="endpoints-title"
           eyebrow="Less code"
           title="Remove all your endpoints."
-          lead="Normally, every endpoint checks permissions on its own, and every screen fetches, waits and refetches. With baredb, permissions are defined once, and screens read data that's already on the device."
+          lead="Normally, every endpoint checks permissions on its own, and every screen fetches, waits and refetches. With clientdb, permissions are defined once, and screens read data that's already on the device."
         />
         <Points>
           {POINTS.map(({ icon: Icon, title, text }) => (
@@ -54,7 +54,7 @@ export function RemoveEndpoints({ snippets }: { snippets: HighlightedSnippets })
           <TabRow>
             <TabsList>
               <TabsTrigger value="normal">Normal backend</TabsTrigger>
-              <TabsTrigger value="baredb">baredb</TabsTrigger>
+              <TabsTrigger value="clientdb">clientdb</TabsTrigger>
             </TabsList>
           </TabRow>
           <TabsContent value="normal">
@@ -85,9 +85,9 @@ export function RemoveEndpoints({ snippets }: { snippets: HighlightedSnippets })
               ]}
             />
           </TabsContent>
-          <TabsContent value="baredb">
+          <TabsContent value="clientdb">
             <CodeTabs
-              label="baredb files"
+              label="clientdb files"
               snippets={snippets}
               tabs={[
                 {

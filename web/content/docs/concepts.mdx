@@ -1,11 +1,11 @@
 ---
 title: "The sync model"
 navTitle: "The sync model"
-description: "How baredb keeps every device's copy correct: one ordered log of changes, access groups, versions per row, and pending local changes."
+description: "How clientdb keeps every device's copy correct: one ordered log of changes, access groups, versions per row, and pending local changes."
 ---
 
 <Callout type="note" title="Under the hood">
-You don't need this page to use baredb. It explains how things work inside, for when you're curious or debugging. The short version is [How it works, in 5 pictures](/docs/how-it-works).
+You don't need this page to use clientdb. It explains how things work inside, for when you're curious or debugging. The short version is [How it works, in 5 pictures](/docs/how-it-works).
 </Callout>
 
 ## The architecture in one picture
@@ -15,8 +15,8 @@ You don't need this page to use baredb. It explains how things work inside, for 
 ┌───────────────────────────┐  pull/push  ┌─────────────────────────────────────┐  ┌──────────────────────────┐
 │ db.issue.where(…)  (live) │ ──────────▶ │ permissions → compiled access plan  │  │ app tables (yours/Prisma)│
 │ optimistic tx, undo       │  or WS live │ write: check rules, route rows to   │─▶│ routing metadata         │
-│ IndexedDB, multi-tab      │ ◀────────── │   groups, append to outbox          │  │ baredb_outbox → _log     │
-└───────────────────────────┘  per-viewer │ sequencer: outbox → ordered log     │  │ baredb_viewer_groups …   │
+│ IndexedDB, multi-tab      │ ◀────────── │   groups, append to outbox          │  │ clientdb_outbox → _log   │
+└───────────────────────────┘  per-viewer │ sequencer: outbox → ordered log     │  │ clientdb_viewer_groups … │
                                  deltas    │ fanout: project log onto viewers    │  └──────────────────────────┘
                                            └─────────────────────────────────────┘
 ```
@@ -30,7 +30,7 @@ A write travels like this:
 
 ## Sync log and sync ids
 
-Every change becomes part of one append-only, gap-free log (`baredb_log`). Entries are numbered by a monotonically increasing **sync id**, one entry per write transaction. Sync ids follow commit order, so "everything after sync id N" is always well defined. A client stores the last sync id it applied (`db.$lastSyncId`), and resuming means asking for everything after it.
+Every change becomes part of one append-only, gap-free log (`clientdb_log`). Entries are numbered by a monotonically increasing **sync id**, one entry per write transaction. Sync ids follow commit order, so "everything after sync id N" is always well defined. A client stores the last sync id it applied (`db.$lastSyncId`), and resuming means asking for everything after it.
 
 ## Groups and routing
 
@@ -72,8 +72,8 @@ The schema has a stable hash (also per model and per field). A client whose hash
 
 ## The layers of the client
 
-- **`Replica`** (`@baredb/core`): pure and deterministic. It takes local transactions and server packets and returns change sets. No IO, no reactivity. Specified in [the protocol and spec](/docs/reference/protocol).
-- **`ClientView`** (`@baredb/client`): entities, live queries and reactive atoms, updated from change sets.
+- **`Replica`** (`@clientdb/core`): pure and deterministic. It takes local transactions and server packets and returns change sets. No IO, no reactivity. Specified in [the protocol and spec](/docs/reference/protocol).
+- **`ClientView`** (`@clientdb/client`): entities, live queries and reactive atoms, updated from change sets.
 - **Drivers**: the sync client (HTTP and WebSocket), IndexedDB storage and multi-tab coordination.
 
 The Swift client follows the same split.

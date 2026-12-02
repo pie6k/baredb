@@ -1,8 +1,8 @@
 "use client";
 
-import type { EntityOf } from "@baredb/client";
-import { createTestClient } from "@baredb/client/testing";
-import { live, useLive } from "@baredb/react";
+import type { EntityOf } from "@clientdb/client";
+import { createTestClient } from "@clientdb/client/testing";
+import { live, useLive } from "@clientdb/react";
 import { CheckIcon } from "lucide-react";
 import { useState } from "react";
 import styled from "styled-components";
@@ -21,7 +21,7 @@ function createDemo() {
   return createTestClient(todosSchema, { seed: { todo: SEED }, latencyMs: 300 }).db;
 }
 
-/** The `Todos` component from the code tab, running on a real baredb client with a simulated 300 ms server. */
+/** The `Todos` component from the code tab, running on a real clientdb client with a simulated 300 ms server. */
 export function TodosPreview() {
   const [db] = useState(createDemo);
   const todos = useLive(() => db.todo.orderBy("createdAt").all);

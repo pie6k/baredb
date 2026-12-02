@@ -8,7 +8,7 @@ description: "The whole idea in two minutes. No sync theory needed."
 
 <Picture n={1} />
 
-Your data stays in your Postgres, as it is today. When someone opens your app, baredb downloads the rows **they are allowed to see** into their browser (or iPhone) and keeps them there, saved to disk so the next visit starts instantly, even offline.
+Your data stays in your Postgres, as it is today. When someone opens your app, clientdb downloads the rows **they are allowed to see** into their browser (or iPhone) and keeps them there, saved to disk so the next visit starts instantly, even offline.
 
 Alice and Bob get different copies: each one only ever receives what your permissions say they may read.
 
@@ -42,7 +42,7 @@ This is why you don't need API routes per feature: one route serves everything, 
 
 <Picture n={4} />
 
-Once a change is saved, baredb sends it to every other device that is allowed to see it. Open tabs pick it up on their next sync (on load, on focus and after each write), or within milliseconds with live updates turned on. A device that was offline catches up when it reconnects, getting only what changed while it was away.
+Once a change is saved, clientdb sends it to every other device that is allowed to see it. Open tabs pick it up on their next sync (on load, on focus and after each write), or within milliseconds with live updates turned on. A device that was offline catches up when it reconnects, getting only what changed while it was away.
 
 Changes your own server code makes with Prisma or SQL sync the same way: small database triggers notice them, so that code doesn't change.
 
@@ -50,13 +50,13 @@ Changes your own server code makes with Prisma or SQL sync the same way: small d
 
 <Picture n={5} />
 
-Permissions aren't fixed. People get promoted, removed from projects, todos get marked private. When that happens, baredb works out who just gained access and who just lost it, sends the newly visible rows to the first group and tells the second to remove theirs. You write no code for this; it follows from the same permissions file.
+Permissions aren't fixed. People get promoted, removed from projects, todos get marked private. When that happens, clientdb works out who just gained access and who just lost it, sends the newly visible rows to the first group and tells the second to remove theirs. You write no code for this; it follows from the same permissions file.
 
 ## That's the whole model
 
 - **Your Postgres** is the source of truth, unchanged.
 - **One permissions file** decides what each user can read and write.
 - **Each device** holds a copy of its user's data, reads it instantly and writes to it instantly.
-- **baredb** keeps every copy in sync and correct.
+- **clientdb** keeps every copy in sync and correct.
 
 Ready to try it on your app? Go to the [quick start](/docs/quick-start). Curious how it works inside? See [Under the hood](/docs/concepts).

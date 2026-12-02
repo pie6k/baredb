@@ -46,7 +46,7 @@ const pictures = (): Record<1 | 2 | 3 | 4 | 5, ReactNode> => ({
         <Step>Spinner, then data</Step>
       </Lane>
       <Lane data-kind="good">
-        <LaneTitle>With baredb</LaneTitle>
+        <LaneTitle>With clientdb</LaneTitle>
         <Step>Component asks for data</Step>
         <Down />
         <Step data-kind="fast">Read from the copy in memory · under 1 ms</Step>

@@ -1,5 +1,5 @@
 {
-  "name": "@baredb/prisma",
+  "name": "@clientdb/prisma",
   "version": "0.0.0",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
@@ -14,7 +14,7 @@
     ".": "./src/index.ts"
   },
   "bin": {
-    "baredb-prisma": "./bin/baredb-prisma.mjs"
+    "clientdb-prisma": "./bin/clientdb-prisma.mjs"
   },
   "files": [
     "dist",
@@ -29,7 +29,7 @@
       }
     },
     "bin": {
-      "baredb-prisma": "./dist/cli.js"
+      "clientdb-prisma": "./dist/cli.js"
     }
   },
   "scripts": {
@@ -37,12 +37,12 @@
     "build": "tsdown"
   },
   "dependencies": {
-    "@baredb/schema": "workspace:*",
-    "@baredb/server": "workspace:*",
+    "@clientdb/schema": "workspace:*",
+    "@clientdb/server": "workspace:*",
     "@prisma/generator-helper": "^7.10.1"
   },
   "devDependencies": {
-    "@baredb/client": "workspace:*",
+    "@clientdb/client": "workspace:*",
     "@prisma/adapter-pg": "^7.10.1",
     "@prisma/client": "^7.10.1",
     "pg": "^8.23.1",

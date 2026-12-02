@@ -30,184 +30,6 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@baredb/client@workspace:*, @baredb/client@workspace:packages/client":
-  version: 0.0.0-use.local
-  resolution: "@baredb/client@workspace:packages/client"
-  dependencies:
-    "@baredb/core": "workspace:*"
-    "@baredb/fixtures": "workspace:*"
-    "@baredb/mobx": "workspace:*"
-    "@baredb/schema": "workspace:*"
-    fake-indexeddb: "npm:^6.2.8"
-    mobx: "npm:^7.1.8"
-  languageName: unknown
-  linkType: soft
-
-"@baredb/core@workspace:*, @baredb/core@workspace:packages/core":
-  version: 0.0.0-use.local
-  resolution: "@baredb/core@workspace:packages/core"
-  dependencies:
-    "@baredb/schema": "workspace:*"
-  languageName: unknown
-  linkType: soft
-
-"@baredb/fixtures@workspace:*, @baredb/fixtures@workspace:packages/fixtures":
-  version: 0.0.0-use.local
-  resolution: "@baredb/fixtures@workspace:packages/fixtures"
-  dependencies:
-    "@baredb/schema": "workspace:*"
-  languageName: unknown
-  linkType: soft
-
-"@baredb/mobx@workspace:*, @baredb/mobx@workspace:packages/mobx":
-  version: 0.0.0-use.local
-  resolution: "@baredb/mobx@workspace:packages/mobx"
-  dependencies:
-    "@baredb/client": "workspace:*"
-    "@baredb/fixtures": "workspace:*"
-    "@baredb/schema": "workspace:*"
-    mobx: "npm:^7.1.8"
-  peerDependencies:
-    mobx: ">=6.10"
-  languageName: unknown
-  linkType: soft
-
-"@baredb/prisma@workspace:*, @baredb/prisma@workspace:packages/prisma":
-  version: 0.0.0-use.local
-  resolution: "@baredb/prisma@workspace:packages/prisma"
-  dependencies:
-    "@baredb/client": "workspace:*"
-    "@baredb/schema": "workspace:*"
-    "@baredb/server": "workspace:*"
-    "@prisma/adapter-pg": "npm:^7.10.1"
-    "@prisma/client": "npm:^7.10.1"
-    "@prisma/generator-helper": "npm:^7.10.1"
-    pg: "npm:^8.23.1"
-    prisma: "npm:^7.10.1"
-    tsx: "npm:^4.23.15"
-  bin:
-    baredb-prisma: ./bin/baredb-prisma.mjs
-  languageName: unknown
-  linkType: soft
-
-"@baredb/react@workspace:*, @baredb/react@workspace:packages/react":
-  version: 0.0.0-use.local
-  resolution: "@baredb/react@workspace:packages/react"
-  dependencies:
-    "@baredb/client": "workspace:*"
-    "@baredb/fixtures": "workspace:*"
-    "@baredb/mobx": "workspace:*"
-    "@baredb/schema": "workspace:*"
-    "@testing-library/dom": "npm:^10.4.2"
-    "@testing-library/react": "npm:^16.3.3"
-    "@types/react": "npm:^19"
-    jsdom: "npm:^31.0.1"
-    mobx: "npm:^7.1.8"
-    mobx-react-lite: "npm:^5.1.4"
-    react: "npm:^19.3.1"
-    react-dom: "npm:^19.3.1"
-  peerDependencies:
-    react: ">=18"
-  languageName: unknown
-  linkType: soft
-
-"@baredb/root@workspace:.":
-  version: 0.0.0-use.local
-  resolution: "@baredb/root@workspace:."
-  dependencies:
-    "@baredb/client": "workspace:*"
-    "@baredb/core": "workspace:*"
-    "@baredb/fixtures": "workspace:*"
-    "@baredb/mobx": "workspace:*"
-    "@baredb/prisma": "workspace:*"
-    "@baredb/schema": "workspace:*"
-    "@baredb/server": "workspace:*"
-    "@changesets/cli": "npm:^3.1.0"
-    "@prisma/adapter-pg": "npm:^7.10.1"
-    "@types/node": "npm:^26.6.11"
-    "@types/pg": "npm:^8.23.1"
-    "@typescript/native-preview": "npm:^7.0.0-dev.20260707.2"
-    ajv: "npm:^8.20.0"
-    expect-type: "npm:^1.4.0"
-    fast-check: "npm:^4.11.0"
-    mitata: "npm:^1.0.34"
-    mobx: "npm:^7.1.8"
-    pg: "npm:^8.23.1"
-    tsdown: "npm:^0.23.7"
-    tsx: "npm:^4.23.15"
-    typescript: "npm:^7.0.2"
-    vite: "npm:^8.4.0"
-    vitest: "npm:^5.1.2"
-  dependenciesMeta:
-    "@prisma/engines":
-      built: true
-    esbuild:
-      built: true
-    prisma:
-      built: true
-  languageName: unknown
-  linkType: soft
-
-"@baredb/schema@workspace:*, @baredb/schema@workspace:packages/schema":
-  version: 0.0.0-use.local
-  resolution: "@baredb/schema@workspace:packages/schema"
-  dependencies:
-    "@baredb/fixtures": "workspace:*"
-  languageName: unknown
-  linkType: soft
-
-"@baredb/server@workspace:*, @baredb/server@workspace:packages/server":
-  version: 0.0.0-use.local
-  resolution: "@baredb/server@workspace:packages/server"
-  dependencies:
-    "@baredb/client": "workspace:*"
-    "@baredb/core": "workspace:*"
-    "@baredb/fixtures": "workspace:*"
-    "@baredb/react": "workspace:*"
-    "@baredb/schema": "workspace:*"
-    "@types/pg": "npm:^8.23.1"
-    "@types/react": "npm:^19"
-    "@types/ws": "npm:^8.18.2"
-    fake-indexeddb: "npm:^6.2.8"
-    next: "npm:^16"
-    pg: "npm:^8.23.1"
-    react: "npm:^19.3.1"
-    react-dom: "npm:^19.3.1"
-    ws: "npm:^8.23.1"
-  bin:
-    baredb: ./bin/baredb.mjs
-  languageName: unknown
-  linkType: soft
-
-"@baredb/web@workspace:web":
-  version: 0.0.0-use.local
-  resolution: "@baredb/web@workspace:web"
-  dependencies:
-    "@baredb/client": "workspace:*"
-    "@baredb/core": "workspace:*"
-    "@baredb/react": "workspace:*"
-    "@baredb/schema": "workspace:*"
-    "@mdx-js/mdx": "npm:^3.1.1"
-    "@shikijs/rehype": "npm:^4.6.0"
-    "@types/node": "npm:^26.6.11"
-    "@types/react": "npm:^19.3.3"
-    "@types/react-dom": "npm:^19.3.0"
-    cmdk: "npm:1.1.1"
-    github-slugger: "npm:^2.0.0"
-    gray-matter: "npm:^4.0.3"
-    lucide-react: "npm:^1.85.0"
-    next: "npm:16.4.6"
-    radix-ui: "npm:1.8.1"
-    react: "npm:^19.3.1"
-    react-dom: "npm:^19.3.1"
-    rehype-slug: "npm:^6.0.0"
-    remark-gfm: "npm:^4.0.1"
-    shiki: "npm:^4.6.0"
-    styled-components: "npm:^6.7.0"
-    typescript: "npm:^7.0.2"
-  languageName: unknown
-  linkType: soft
-
 "@changesets/apply-release-plan@npm:^8.2.0":
   version: 8.2.0
   resolution: "@changesets/apply-release-plan@npm:8.2.0"
@@ -412,6 +234,184 @@ __metadata:
   checksum: 10c0/3dd75b8a20bd77c10cbbc81d6d4bde3e386e6630b9e74b607560236b127af7c64490efe6270369999cdda2d05a68ab946704416ee7e106eb5a560378680bd4f1
   languageName: node
   linkType: hard
+
+"@clientdb/client@workspace:*, @clientdb/client@workspace:packages/client":
+  version: 0.0.0-use.local
+  resolution: "@clientdb/client@workspace:packages/client"
+  dependencies:
+    "@clientdb/core": "workspace:*"
+    "@clientdb/fixtures": "workspace:*"
+    "@clientdb/mobx": "workspace:*"
+    "@clientdb/schema": "workspace:*"
+    fake-indexeddb: "npm:^6.2.8"
+    mobx: "npm:^7.1.8"
+  languageName: unknown
+  linkType: soft
+
+"@clientdb/core@workspace:*, @clientdb/core@workspace:packages/core":
+  version: 0.0.0-use.local
+  resolution: "@clientdb/core@workspace:packages/core"
+  dependencies:
+    "@clientdb/schema": "workspace:*"
+  languageName: unknown
+  linkType: soft
+
+"@clientdb/fixtures@workspace:*, @clientdb/fixtures@workspace:packages/fixtures":
+  version: 0.0.0-use.local
+  resolution: "@clientdb/fixtures@workspace:packages/fixtures"
+  dependencies:
+    "@clientdb/schema": "workspace:*"
+  languageName: unknown
+  linkType: soft
+
+"@clientdb/mobx@workspace:*, @clientdb/mobx@workspace:packages/mobx":
+  version: 0.0.0-use.local
+  resolution: "@clientdb/mobx@workspace:packages/mobx"
+  dependencies:
+    "@clientdb/client": "workspace:*"
+    "@clientdb/fixtures": "workspace:*"
+    "@clientdb/schema": "workspace:*"
+    mobx: "npm:^7.1.8"
+  peerDependencies:
+    mobx: ">=6.10"
+  languageName: unknown
+  linkType: soft
+
+"@clientdb/prisma@workspace:*, @clientdb/prisma@workspace:packages/prisma":
+  version: 0.0.0-use.local
+  resolution: "@clientdb/prisma@workspace:packages/prisma"
+  dependencies:
+    "@clientdb/client": "workspace:*"
+    "@clientdb/schema": "workspace:*"
+    "@clientdb/server": "workspace:*"
+    "@prisma/adapter-pg": "npm:^7.10.1"
+    "@prisma/client": "npm:^7.10.1"
+    "@prisma/generator-helper": "npm:^7.10.1"
+    pg: "npm:^8.23.1"
+    prisma: "npm:^7.10.1"
+    tsx: "npm:^4.23.15"
+  bin:
+    clientdb-prisma: ./bin/clientdb-prisma.mjs
+  languageName: unknown
+  linkType: soft
+
+"@clientdb/react@workspace:*, @clientdb/react@workspace:packages/react":
+  version: 0.0.0-use.local
+  resolution: "@clientdb/react@workspace:packages/react"
+  dependencies:
+    "@clientdb/client": "workspace:*"
+    "@clientdb/fixtures": "workspace:*"
+    "@clientdb/mobx": "workspace:*"
+    "@clientdb/schema": "workspace:*"
+    "@testing-library/dom": "npm:^10.4.2"
+    "@testing-library/react": "npm:^16.3.3"
+    "@types/react": "npm:^19"
+    jsdom: "npm:^31.0.1"
+    mobx: "npm:^7.1.8"
+    mobx-react-lite: "npm:^5.1.4"
+    react: "npm:^19.3.1"
+    react-dom: "npm:^19.3.1"
+  peerDependencies:
+    react: ">=18"
+  languageName: unknown
+  linkType: soft
+
+"@clientdb/root@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "@clientdb/root@workspace:."
+  dependencies:
+    "@changesets/cli": "npm:^3.1.0"
+    "@clientdb/client": "workspace:*"
+    "@clientdb/core": "workspace:*"
+    "@clientdb/fixtures": "workspace:*"
+    "@clientdb/mobx": "workspace:*"
+    "@clientdb/prisma": "workspace:*"
+    "@clientdb/schema": "workspace:*"
+    "@clientdb/server": "workspace:*"
+    "@prisma/adapter-pg": "npm:^7.10.1"
+    "@types/node": "npm:^26.6.11"
+    "@types/pg": "npm:^8.23.1"
+    "@typescript/native-preview": "npm:^7.0.0-dev.20260707.2"
+    ajv: "npm:^8.20.0"
+    expect-type: "npm:^1.4.0"
+    fast-check: "npm:^4.11.0"
+    mitata: "npm:^1.0.34"
+    mobx: "npm:^7.1.8"
+    pg: "npm:^8.23.1"
+    tsdown: "npm:^0.23.7"
+    tsx: "npm:^4.23.15"
+    typescript: "npm:^7.0.2"
+    vite: "npm:^8.4.0"
+    vitest: "npm:^5.1.2"
+  dependenciesMeta:
+    "@prisma/engines":
+      built: true
+    esbuild:
+      built: true
+    prisma:
+      built: true
+  languageName: unknown
+  linkType: soft
+
+"@clientdb/schema@workspace:*, @clientdb/schema@workspace:packages/schema":
+  version: 0.0.0-use.local
+  resolution: "@clientdb/schema@workspace:packages/schema"
+  dependencies:
+    "@clientdb/fixtures": "workspace:*"
+  languageName: unknown
+  linkType: soft
+
+"@clientdb/server@workspace:*, @clientdb/server@workspace:packages/server":
+  version: 0.0.0-use.local
+  resolution: "@clientdb/server@workspace:packages/server"
+  dependencies:
+    "@clientdb/client": "workspace:*"
+    "@clientdb/core": "workspace:*"
+    "@clientdb/fixtures": "workspace:*"
+    "@clientdb/react": "workspace:*"
+    "@clientdb/schema": "workspace:*"
+    "@types/pg": "npm:^8.23.1"
+    "@types/react": "npm:^19"
+    "@types/ws": "npm:^8.18.2"
+    fake-indexeddb: "npm:^6.2.8"
+    next: "npm:^16"
+    pg: "npm:^8.23.1"
+    react: "npm:^19.3.1"
+    react-dom: "npm:^19.3.1"
+    ws: "npm:^8.23.1"
+  bin:
+    clientdb: ./bin/clientdb.mjs
+  languageName: unknown
+  linkType: soft
+
+"@clientdb/web@workspace:web":
+  version: 0.0.0-use.local
+  resolution: "@clientdb/web@workspace:web"
+  dependencies:
+    "@clientdb/client": "workspace:*"
+    "@clientdb/core": "workspace:*"
+    "@clientdb/react": "workspace:*"
+    "@clientdb/schema": "workspace:*"
+    "@mdx-js/mdx": "npm:^3.1.1"
+    "@shikijs/rehype": "npm:^4.6.0"
+    "@types/node": "npm:^26.6.11"
+    "@types/react": "npm:^19.3.3"
+    "@types/react-dom": "npm:^19.3.0"
+    cmdk: "npm:1.1.1"
+    github-slugger: "npm:^2.0.0"
+    gray-matter: "npm:^4.0.3"
+    lucide-react: "npm:^1.85.0"
+    next: "npm:16.4.6"
+    radix-ui: "npm:1.8.1"
+    react: "npm:^19.3.1"
+    react-dom: "npm:^19.3.1"
+    rehype-slug: "npm:^6.0.0"
+    remark-gfm: "npm:^4.0.1"
+    shiki: "npm:^4.6.0"
+    styled-components: "npm:^6.7.0"
+    typescript: "npm:^7.0.2"
+  languageName: unknown
+  linkType: soft
 
 "@electric-sql/pglite-socket@npm:0.1.3":
   version: 0.1.3

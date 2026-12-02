@@ -15,7 +15,7 @@ export interface ReactiveComputed<T> {
 
 /**
  * Every reactive surface of the client goes through this interface, so the whole store can be backed
- * by the built-in signals (default) or by MobX (`@baredb/mobx`) without changing any public type.
+ * by the built-in signals (default) or by MobX (`@clientdb/mobx`) without changing any public type.
  */
 export interface Reactivity {
   readonly name: string;
@@ -243,8 +243,8 @@ export const signals: Reactivity = {
 };
 
 /**
- * A derived value over baredb data (built-in signals), recomputed lazily when what it read changes.
- * With MobX reactivity, import `computed` from `@baredb/mobx` instead.
+ * A derived value over clientdb data (built-in signals), recomputed lazily when what it read changes.
+ * With MobX reactivity, import `computed` from `@clientdb/mobx` instead.
  *
  * ```ts
  * const openCount = computed(() => db.todo.where({ done: false }).count);
@@ -256,8 +256,8 @@ export function computed<T>(fn: () => T, equals?: (a: T, b: T) => boolean): Reac
 }
 
 /**
- * Runs `fn` now and again whenever baredb data it read changes (built-in signals). Returns a disposer.
- * With MobX reactivity, import `effect` from `@baredb/mobx` instead.
+ * Runs `fn` now and again whenever clientdb data it read changes (built-in signals). Returns a disposer.
+ * With MobX reactivity, import `effect` from `@clientdb/mobx` instead.
  */
 export function effect(fn: () => void): () => void {
   return signals.effect(fn);

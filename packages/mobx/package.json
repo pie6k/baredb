@@ -1,5 +1,5 @@
 {
-  "name": "@baredb/mobx",
+  "name": "@clientdb/mobx",
   "version": "0.0.0",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
@@ -30,14 +30,14 @@
     "build": "tsdown"
   },
   "dependencies": {
-    "@baredb/client": "workspace:*"
+    "@clientdb/client": "workspace:*"
   },
   "peerDependencies": {
     "mobx": ">=6.10"
   },
   "devDependencies": {
-    "@baredb/fixtures": "workspace:*",
-    "@baredb/schema": "workspace:*",
+    "@clientdb/fixtures": "workspace:*",
+    "@clientdb/schema": "workspace:*",
     "mobx": "^7.1.8"
   }
 }

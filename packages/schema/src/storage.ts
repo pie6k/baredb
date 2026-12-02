@@ -3,7 +3,7 @@
  * mapping onto Prisma's tables here, so `createEngine({ schema })` finds it without another argument.
  * A symbol key keeps it out of the schema hash, JSON and the exported IR.
  */
-export const STORAGE: unique symbol = Symbol.for("baredb.storage") as never;
+export const STORAGE: unique symbol = Symbol.for("clientdb.storage") as never;
 
 export interface ExternalStorage {
   readonly kind: "external";

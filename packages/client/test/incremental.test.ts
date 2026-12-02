@@ -1,8 +1,8 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { generateId } from "@baredb/schema";
+import { generateId } from "@clientdb/schema";
 import { ids, setup } from "./helpers";
-import { toRowObject } from "@baredb/core";
+import { toRowObject } from "@clientdb/core";
 
 type Operation =
   | { t: "create"; team: number; hidden: boolean; updatedAt: number }

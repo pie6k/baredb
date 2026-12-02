@@ -1,5 +1,5 @@
-import { issuesSchema } from "@baredb/fixtures";
-import { createRules, definePermissions } from "@baredb/server";
+import { issuesSchema } from "@clientdb/fixtures";
+import { createRules, definePermissions } from "@clientdb/server";
 
 /** Permissions for the issues example (design doc §3.5). */
 export const { $, rules } = createRules(issuesSchema, { viewer: "user" });

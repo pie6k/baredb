@@ -1,17 +1,15 @@
-# baredb v2
+# clientdb v2
 
-**baredb: your Postgres, right in the client. Instant, and safe by one permissions file.** Docs: [baredb.dev](https://baredb.dev).
-
-*Formerly clientdb.*
+**clientdb: your Postgres, right in the client. Instant, and safe by one permissions file.** Docs: [baredb.dev](https://baredb.dev).
 
 A type-safe sync engine for Postgres apps. Clients hold a fast, reactive, offline-capable copy of exactly the rows they may read. The server derives what each client receives from one typed permissions definition. There are no per-endpoint queries and no hand-written invalidation.
 
-- **Client** (`@baredb/client`): an in-memory store with typed entities, relations, live collections, optimistic transactions, undo/redo, archive and hard delete, IndexedDB persistence and multi-tab support. It is reactive with built-in signals, or MobX through `@baredb/mobx`, and React through `@baredb/react`.
-- **Server** (`@baredb/server`): a permission compiler, routing, a transactional outbox with a sequencer, and the sync endpoints. Clients connect over socket-free HTTP (the default) or a live WebSocket; a Next.js App Router plug-in is included.
-- **Spec and core** (`spec/`, `@baredb/core`): a language-neutral spec, and the client replica as a pure state machine (`Replica`). It covers local transactions, rebase, cascades, undo, and how server input is applied. The JS client and the Swift client (`swift/`) both implement it and pass the same conformance vectors; the server's write rules are checked against the same vectors.
-- **Prisma** (`@baredb/prisma`): derives the schema from schema.prisma, runs on Prisma-managed tables, and syncs writes made outside baredb (Prisma Client, raw SQL, other services) through generated Postgres triggers.
+- **Client** (`@clientdb/client`): an in-memory store with typed entities, relations, live collections, optimistic transactions, undo/redo, archive and hard delete, IndexedDB persistence and multi-tab support. It is reactive with built-in signals, or MobX through `@clientdb/mobx`, and React through `@clientdb/react`.
+- **Server** (`@clientdb/server`): a permission compiler, routing, a transactional outbox with a sequencer, and the sync endpoints. Clients connect over socket-free HTTP (the default) or a live WebSocket; a Next.js App Router plug-in is included.
+- **Spec and core** (`spec/`, `@clientdb/core`): a language-neutral spec, and the client replica as a pure state machine (`Replica`). It covers local transactions, rebase, cascades, undo, and how server input is applied. The JS client and the Swift client (`swift/`) both implement it and pass the same conformance vectors; the server's write rules are checked against the same vectors.
+- **Prisma** (`@clientdb/prisma`): derives the schema from schema.prisma, runs on Prisma-managed tables, and syncs writes made outside clientdb (Prisma Client, raw SQL, other services) through generated Postgres triggers.
 
-Contents: [Architecture](#architecture) · [Core concepts](#core-concepts) · [Install](#install) · [Quickstart: Next.js + Prisma](#quickstart-add-baredb-to-an-existing-nextjs--prisma-app) · [Schema](#schema-and-relations) · [Prisma](#prisma) · [Permissions](#server-engine-and-permissions) · [Client API](#client-api) · [Sync modes](#sync-modes) · [Persistence](#indexeddb-and-multi-tab) · [Postgres and Neon](#postgres-and-neon) · [Migrations](#migrations) · [Limits](#limits) · [Development](#development)
+Contents: [Architecture](#architecture) · [Core concepts](#core-concepts) · [Install](#install) · [Quickstart: Next.js + Prisma](#quickstart-add-clientdb-to-an-existing-nextjs--prisma-app) · [Schema](#schema-and-relations) · [Prisma](#prisma) · [Permissions](#server-engine-and-permissions) · [Client API](#client-api) · [Sync modes](#sync-modes) · [Persistence](#indexeddb-and-multi-tab) · [Postgres and Neon](#postgres-and-neon) · [Migrations](#migrations) · [Limits](#limits) · [Development](#development)
 
 ---
 
@@ -22,8 +20,8 @@ Contents: [Architecture](#architecture) · [Core concepts](#core-concepts) · [I
 ┌───────────────────────────┐   pull / push (HTTP)   ┌──────────────────────────────────────┐   ┌────────────────────────────┐
 │ db.todo.where(…)   (live) │ ─────────────────────▶ │ permissions → compiled access plan   │   │ app tables (yours/Prisma's)│
 │ optimistic tx, undo       │   or WebSocket live    │ write: check rules, route rows to    │──▶│ routing columns / side tbl │
-│ IndexedDB, multi-tab      │ ◀───────────────────── │   groups, append to outbox           │   │ baredb_outbox → _log       │
-└───────────────────────────┘   deltas per viewer    │ sequencer: outbox → ordered log      │   │ baredb_viewer_groups …     │
+│ IndexedDB, multi-tab      │ ◀───────────────────── │   groups, append to outbox           │   │ clientdb_outbox → _log     │
+└───────────────────────────┘   deltas per viewer    │ sequencer: outbox → ordered log      │   │ clientdb_viewer_groups …   │
                                                      │ fanout: project log onto each viewer │   └────────────────────────────┘
                                                      └──────────────────────────────────────┘
 ```
@@ -39,21 +37,21 @@ Correctness is checked by property tests. A reference interpreter of the rules a
 
 **Client layers:**
 
-- **`@baredb/core`'s `Replica`:** pure and deterministic. It takes local transactions and server packets, and returns change sets. It does no IO and has no reactivity.
-- **`ClientView`** (in `@baredb/client`): entities, live queries and reactive atoms, updated from the change sets.
+- **`@clientdb/core`'s `Replica`:** pure and deterministic. It takes local transactions and server packets, and returns change sets. It does no IO and has no reactivity.
+- **`ClientView`** (in `@clientdb/client`): entities, live queries and reactive atoms, updated from the change sets.
 - **Drivers:** the sync client (HTTP and WebSocket transports, lifecycle, triggers), storage (IndexedDB) and multi-tab coordination.
 
-The Swift client follows the same split, with SwiftPM codegen from `baredb.schema.json`, `@Observable` models and SQLite storage. `spec/replica.md` defines the semantics both clients share.
+The Swift client follows the same split, with SwiftPM codegen from `clientdb.schema.json`, `@Observable` models and SQLite storage. `spec/replica.md` defines the semantics both clients share.
 
 ---
 
 ## Core concepts
 
 ### Sync log and sync ids
-Every change becomes part of one append-only, gap-free log (`baredb_log`). Entries are numbered by a monotonically increasing **sync id**, one entry per write transaction, with its actions as JSON. Sync ids follow commit order, so "everything after sync id N" is always well defined. A client stores the last sync id it applied (`db.$lastSyncId`), and resuming means asking for everything after it.
+Every change becomes part of one append-only, gap-free log (`clientdb_log`). Entries are numbered by a monotonically increasing **sync id**, one entry per write transaction, with its actions as JSON. Sync ids follow commit order, so "everything after sync id N" is always well defined. A client stores the last sync id it applied (`db.$lastSyncId`), and resuming means asking for everything after it.
 
 ### Outbox and sequencer
-Writers don't number the log themselves: concurrent transactions can commit in a different order than they start. Each write transaction appends its actions to `baredb_outbox`, tagged with its transaction id. The **sequencer** drains only committed entries, assigns sync ids in commit order, and writes them to the log.
+Writers don't number the log themselves: concurrent transactions can commit in a different order than they start. Each write transaction appends its actions to `clientdb_outbox`, tagged with its transaction id. The **sequencer** drains only committed entries, assigns sync ids in commit order, and writes them to the log.
 
 The sequencer runs in one of two ways:
 - **In the background:** `engine.start()`, woken in-process after each write and polling every 250 ms. Other engine instances tail the log.
@@ -65,7 +63,7 @@ Inline passes from any number of serverless instances are serialized by a transa
 Read rules compile into **group kinds**, for example "members of a project" or "admins of a project" (`project.admin(projectId)`). A **group** is a group kind applied to one id, written as a key like `project.admin|<projectId>`.
 
 - Every synced row is tagged with the groups whose members may read it. These are its routing groups, stored with the row's revision.
-- Every viewer has a set of groups they belong to (`baredb_viewer_groups`).
+- Every viewer has a set of groups they belong to (`clientdb_viewer_groups`).
 - A row reaches a viewer exactly when the two intersect.
 
 Membership comes from rows. For example, a `member` row with `userId = viewer` and role `admin` puts the viewer in `project.admin|<projectId>`. So the server knows which viewers a write affects without evaluating rules per viewer. `compileAccess(permissions).explain()` prints the compiled plan.
@@ -93,7 +91,7 @@ Every row has a **revision** drawn from one database sequence, bumped on each wr
 ### Optimistic writes and rebase
 The client keeps, for each row, the **server base** (the last confirmed server state) and the stack of **pending transactions** that touch it. The visible row is the base with the pending operations replayed on top. When the server sends a newer base, pending writes are rebased onto it, so a local edit stays visible on top of other people's concurrent changes. When a transaction is confirmed it leaves the stack, and its effect is now part of the base. A transaction is stored as protocol operations. One `expand` step turns each operation into row effects (cascades, setNull, restrict) and undo steps. Reloads run the same `expand` again on the restored outbox, so pending deletes hide their subtrees again.
 
-Conflicts resolve per field, in the server's commit order: the last committed write wins. Unconfirmed transactions are kept and resent after reconnects, or across reloads with IndexedDB. The server deduplicates them by `(clientId, clientTransactionId)` in `baredb_transactions`, so each one applies exactly once.
+Conflicts resolve per field, in the server's commit order: the last committed write wins. Unconfirmed transactions are kept and resent after reconnects, or across reloads with IndexedDB. The server deduplicates them by `(clientId, clientTransactionId)` in `clientdb_transactions`, so each one applies exactly once.
 
 ### Rejections
 If the server refuses a transaction, the whole transaction is dropped from the pending stack, so its optimistic changes disappear. Then `handle.confirmed` rejects with a `TransactionError`, `onTransactionError` is called, and its undo entry is removed.
@@ -108,7 +106,7 @@ If the server refuses a transaction, the whole transaction is dropped from the p
 | `SchemaOutdated` | the client's schema hash differs from the server's |
 
 ### Snapshot cache
-Bootstrap can be served from an optional `snapshotStore` (`MemorySnapshotStore`, `FsSnapshotStore`, or your own, e.g. object storage). It holds per-(tenant, model, group) chunks shared by every member of a group. A chunk stays valid exactly until any action touches its group; the sequencer records that in `baredb_group_touch` in the same transaction as the log, so a cached snapshot is never stale.
+Bootstrap can be served from an optional `snapshotStore` (`MemorySnapshotStore`, `FsSnapshotStore`, or your own, e.g. object storage). It holds per-(tenant, model, group) chunks shared by every member of a group. A chunk stays valid exactly until any action touches its group; the sequencer records that in `clientdb_group_touch` in the same transaction as the log, so a cached snapshot is never stale.
 
 ### Schema hashes and migrations
 The schema has a stable **hash**, also computed per model and per field. Bootstrap and pull send it, and a client whose hash differs gets `SchemaOutdatedError` and must reload: by design there is no support for old clients. On the server, `engine.migrate()` compares the stored schema snapshot and access plan with the current ones:
@@ -118,7 +116,7 @@ The schema has a stable **hash**, also computed per model and per field. Bootstr
 See [Migrations](#migrations).
 
 ### Tenancy and row-level security
-Engine-owned tables are multi-tenant: every row, log entry and membership carries `tenant_id`, which comes from your `viewer` callback (`return { viewer: userId, tenant: orgId }`). With `rowLevelSecurity: true`, every engine transaction sets `baredb.tenant`, and Postgres policies keep queries inside that tenant. The engine must run as a non-superuser role, because superusers bypass RLS. `engine.withTenant(tenant, fn)` gives your own queries the same guard. On Prisma-managed tables, `viewer` returns just the user id: the engine uses a single internal tenant, and tenancy within the app comes from your rules.
+Engine-owned tables are multi-tenant: every row, log entry and membership carries `tenant_id`, which comes from your `viewer` callback (`return { viewer: userId, tenant: orgId }`). With `rowLevelSecurity: true`, every engine transaction sets `clientdb.tenant`, and Postgres policies keep queries inside that tenant. The engine must run as a non-superuser role, because superusers bypass RLS. `engine.withTenant(tenant, fn)` gives your own queries the same guard. On Prisma-managed tables, `viewer` returns just the user id: the engine uses a single internal tenant, and tenancy within the app comes from your rules.
 
 ### Archive vs hard delete
 - **Archive** (models with `archivable`) is a soft state: `archivedAt` and `archivedBy` are set, rows stay synced, and default collections hide them (`includeArchived()`, `db.x.archived`). An owned child counts as archived when an ancestor is. Archiving is governed by the `archive` rule and can be undone.
@@ -130,15 +128,15 @@ Engine-owned tables are multi-tenant: every row, log entry and membership carrie
 
 The packages are not published to npm yet; they ship TypeScript sources (`exports` point at `src/*.ts`). To use them in an app today:
 
-1. Add this repository to your monorepo, e.g. as a git submodule at `vendor/baredb`, and add `vendor/baredb/packages/*` to your workspace globs (`workspaces` in `package.json` for Yarn or npm, `pnpm-workspace.yaml` for pnpm).
-2. Depend on the packages with `workspace:*`: `@baredb/schema`, `@baredb/client`, `@baredb/server`, `@baredb/prisma`, and optionally `@baredb/react` or `@baredb/mobx`.
-3. Let your bundler compile them. For Next.js, use `transpilePackages: ["@baredb/schema", "@baredb/core", "@baredb/client", "@baredb/server", "@baredb/prisma", "@baredb/react"]` in `next.config.ts`.
+1. Add this repository to your monorepo, e.g. as a git submodule at `vendor/clientdb`, and add `vendor/clientdb/packages/*` to your workspace globs (`workspaces` in `package.json` for Yarn or npm, `pnpm-workspace.yaml` for pnpm).
+2. Depend on the packages with `workspace:*`: `@clientdb/schema`, `@clientdb/client`, `@clientdb/server`, `@clientdb/prisma`, and optionally `@clientdb/react` or `@clientdb/mobx`.
+3. Let your bundler compile them. For Next.js, use `transpilePackages: ["@clientdb/schema", "@clientdb/core", "@clientdb/client", "@clientdb/server", "@clientdb/prisma", "@clientdb/react"]` in `next.config.ts`.
 
 Requirements: Node 22+, Postgres 14+ (CI runs 16 and 17), TypeScript 5.5+ (the repo uses 7), and Prisma 7 for the Prisma integration.
 
 ---
 
-## Quickstart: add baredb to an existing Next.js + Prisma app
+## Quickstart: add clientdb to an existing Next.js + Prisma app
 
 This uses the socket-free mode (the default): no long-running process; everything runs in Next.js route handlers. The examples use a small todo app with four Prisma models: `User`, `Project`, `Member` (a user's membership in a project, with role `member` or `admin`) and `Todo` (`title`, `done`, `isPrivate`, `createdAt`, `projectId`, `authorId`).
 
@@ -147,18 +145,18 @@ This uses the socket-free mode (the default): no long-running process; everythin
 Add the generator to `prisma/schema.prisma`:
 
 ```prisma
-generator baredb {
-  provider = "baredb-prisma"
-  output   = "../src/generated/baredb"
+generator clientdb {
+  provider = "clientdb-prisma"
+  output   = "../src/generated/clientdb"
 }
 ```
 
-Append the engine's tables as Prisma models. Prisma then owns every table, and baredb never runs DDL:
+Append the engine's tables as Prisma models. Prisma then owns every table, and clientdb never runs DDL:
 
 ```bash
-npx baredb-prisma models >> prisma/schema.prisma   # or put it in prisma/schema/baredb.prisma (multi-file schema)
-npx prisma migrate dev --name baredb
-npx prisma generate                                    # writes src/generated/baredb/index.ts
+npx clientdb-prisma models >> prisma/schema.prisma   # or put it in prisma/schema/clientdb.prisma (multi-file schema)
+npx prisma migrate dev --name clientdb
+npx prisma generate                                    # writes src/generated/clientdb/index.ts
 ```
 
 The generator fails with a clear message when the engine models are missing.
@@ -167,8 +165,8 @@ The generator fails with a clear message when the engine models are missing.
 
 ```ts
 // src/sync/schema.ts
-import { fromPrisma } from "@baredb/prisma";
-import { prismaModels } from "@/generated/baredb";
+import { fromPrisma } from "@clientdb/prisma";
+import { prismaModels } from "@/generated/clientdb";
 
 export const schema = fromPrisma(prismaModels, {
   omit: { User: ["email", "passwordHash"] }, // columns that never leave the server
@@ -187,7 +185,7 @@ One file per model. A shared base file creates the typed helpers (`$` and `rules
 
 ```ts
 // src/sync/permissions/base.ts
-import { createRules } from "@baredb/server";
+import { createRules } from "@clientdb/server";
 import { schema } from "../schema";
 
 export const { $, rules } = createRules(schema); // the viewer is a row of the `user` model
@@ -319,7 +317,7 @@ export * from "./user";
 
 ```ts
 // src/sync/permissions/index.ts
-import { definePermissions } from "@baredb/server";
+import { definePermissions } from "@clientdb/server";
 import * as modelRules from "./models";
 
 export const permissions = definePermissions(modelRules);
@@ -331,7 +329,7 @@ export const permissions = definePermissions(modelRules);
 
 ```ts
 // src/sync/engine.ts (server only)
-import { createEngine } from "@baredb/server";
+import { createEngine } from "@clientdb/server";
 import { permissions } from "./permissions";
 import { schema } from "./schema";
 
@@ -342,11 +340,11 @@ The engine opens its own pool (5 connections on serverless hosts) on first use. 
 
 ```ts
 // src/app/api/sync/[...path]/route.ts
-import { baredbHandler } from "@baredb/server/next";
+import { clientdbHandler } from "@clientdb/server/next";
 import { getSession } from "@/lib/auth"; // your auth library
 import { engine } from "@/sync/engine";
 
-export const { GET, POST } = baredbHandler(engine, {
+export const { GET, POST } = clientdbHandler(engine, {
   viewer: async (request) => {
     const session = await getSession(request);
     return session?.userId ?? null; // the id of a `user` row, or null when signed out
@@ -362,17 +360,17 @@ No route segment config is needed: route handlers run on Node.js by default (Pos
 
 ```bash
 # after `prisma migrate deploy`, e.g. in your release step
-npx baredb migrate src/sync/engine.ts
+npx clientdb migrate src/sync/engine.ts
 ```
 
-`baredb migrate` imports the module, runs `engine.migrate()` and prints what it did (`baredb: migrated (applied nothing · rerouted todo · reconciled 3 todo)`). Migrations take a session-level advisory lock, so they run on a direct connection: `DIRECT_URL` when set (Prisma's convention), and a database URL that goes through a transaction pooler is refused. The handlers refuse to serve (503 `NotMigrated`) until `migrate()` has run for the current schema and rules. Every run also runs `engine.reconcile()`, which compares your tables with baredb's last synced copies and syncs any difference, such as rows inserted by seed scripts before the triggers from step 7 existed. In development, if rows written outside baredb were missed, `baredbHandler` warns on its first request: `baredb: 3 todo rows are not tracked (written outside baredb, …)`.
+`clientdb migrate` imports the module, runs `engine.migrate()` and prints what it did (`clientdb: migrated (applied nothing · rerouted todo · reconciled 3 todo)`). Migrations take a session-level advisory lock, so they run on a direct connection: `DIRECT_URL` when set (Prisma's convention), and a database URL that goes through a transaction pooler is refused. The handlers refuse to serve (503 `NotMigrated`) until `migrate()` has run for the current schema and rules. Every run also runs `engine.reconcile()`, which compares your tables with clientdb's last synced copies and syncs any difference, such as rows inserted by seed scripts before the triggers from step 7 existed. In development, if rows written outside clientdb were missed, `clientdbHandler` warns on its first request: `clientdb: 3 todo rows are not tracked (written outside clientdb, …)`.
 
 ### 6. The client
 
 ```ts
 // src/sync/db.ts
 "use client";
-import { createDatabaseClient, indexedDb } from "@baredb/client";
+import { createDatabaseClient, indexedDb } from "@clientdb/client";
 import { schema } from "./schema";
 
 export const db = createDatabaseClient({
@@ -386,7 +384,7 @@ The client syncs over HTTP against `/api/sync` (the default `url`): on load, on 
 ```tsx
 // src/app/providers.tsx
 "use client";
-import { DatabaseProvider } from "@baredb/react";
+import { DatabaseProvider } from "@clientdb/react";
 import { Spinner } from "@/components/spinner";
 import { db } from "@/sync/db";
 
@@ -404,8 +402,8 @@ With a `ready` prop, `DatabaseProvider` renders `fallback` until those models ar
 ```tsx
 // src/components/todos.tsx
 "use client";
-import { live, useLive } from "@baredb/react";
-import type { EntityOf } from "@baredb/client";
+import { live, useLive } from "@clientdb/react";
+import type { EntityOf } from "@clientdb/client";
 import { db } from "@/sync/db";
 import type { Schema } from "@/sync/schema";
 
@@ -431,7 +429,7 @@ export function Todos({ projectId }: { projectId: string }) {
 }
 ```
 
-`useLive` runs its function on every render, so it always sees the current props (no dependency array), and re-renders the component only when the result changes. It tracks only what its function reads: here, which todos are in the list. Reading `todo.title` or `todo.author.name` in `Todos` itself would not be tracked, and the row would keep showing its first value (e.g. the old title after a teammate renames the todo). Read per-row data inside a `live()` component, or inside `useLive`. In development, such untracked reads during render log a warning: `baredb: todo.author read during render outside useLive()/live(); this component won't update when it changes`.
+`useLive` runs its function on every render, so it always sees the current props (no dependency array), and re-renders the component only when the result changes. It tracks only what its function reads: here, which todos are in the list. Reading `todo.title` or `todo.author.name` in `Todos` itself would not be tracked, and the row would keep showing its first value (e.g. the old title after a teammate renames the todo). Read per-row data inside a `live()` component, or inside `useLive`. In development, such untracked reads during render log a warning: `clientdb: todo.author read during render outside useLive()/live(); this component won't update when it changes`.
 
 ```tsx
 // writes: optimistic, then confirmed by the server
@@ -440,16 +438,16 @@ await db.todo.get(todoId)!.update({ done: true }).confirmed;
 
 On sign-out, call `await db.$clear()` to delete the local data and unsent writes.
 
-### 7. Keep writes made outside baredb in sync
+### 7. Keep writes made outside clientdb in sync
 
 Server actions, tRPC routers, webhooks and scripts keep writing with Prisma (or raw SQL) as before. Add the generated Postgres triggers once, as a Prisma migration:
 
 ```bash
-npx baredb-prisma triggers > prisma/migrations/20261202_baredb_triggers/migration.sql
+npx clientdb-prisma triggers > prisma/migrations/20261202_clientdb_triggers/migration.sql
 npx prisma migrate dev
 ```
 
-The triggers record the ids of changed rows in a queue, in the same transaction as the write, so write code needs no baredb calls:
+The triggers record the ids of changed rows in a queue, in the same transaction as the write, so write code needs no clientdb calls:
 
 ```ts
 // src/app/actions.ts
@@ -488,7 +486,7 @@ Without Prisma, define the schema in TypeScript. With Prisma, `fromPrisma` build
 
 ```ts
 // src/sync/schema.ts
-import { model, schema, t } from "@baredb/schema";
+import { model, schema, t } from "@clientdb/schema";
 
 const user = model("user", { id: t.id(), name: t.string() }, { load: "eager:critical" });
 const project = model("project", { id: t.id(), name: t.string() }, { load: "eager:critical" });
@@ -544,7 +542,7 @@ Entity classes are generated at runtime from the schema, with field accessors an
 ```ts
 // src/sync/db.ts
 "use client";
-import { Model, createDatabaseClient, indexedDb } from "@baredb/client";
+import { Model, createDatabaseClient, indexedDb } from "@clientdb/client";
 import { appSchema } from "./schema";
 
 class Todo extends Model(appSchema, "todo") {
@@ -560,7 +558,7 @@ class Todo extends Model(appSchema, "todo") {
 export const db = createDatabaseClient({ schema: appSchema, storage: indexedDb(), models: { todo: Todo } });
 
 // Optional: make relations return your classes everywhere (project.todos → Todo[])
-declare module "@baredb/client" {
+declare module "@clientdb/client" {
   interface Register {
     schema: typeof appSchema;
     models: { todo: Todo };
@@ -576,11 +574,11 @@ Instances are created by the client (`db.todo.create(...)`), never with `new`. G
 
 schema.prisma stays the source of truth: models, fields, nullability, defaults, ids and relations come from it, and the tables stay Prisma's.
 
-**Why a generator.** The model metadata inside Prisma Client lacks nullability, ids, defaults, referential actions and native types, and `@prisma/internals` is a heavy, unstable dependency. The `baredb-prisma` generator runs with `prisma generate` and writes Prisma's official DMMF as plain `as const` data, exported as `prismaModels`. That data is safe to import in the browser and has literal types, so `fromPrisma` infers a fully typed schema. Nothing else is generated: entity classes are still built at runtime.
+**Why a generator.** The model metadata inside Prisma Client lacks nullability, ids, defaults, referential actions and native types, and `@prisma/internals` is a heavy, unstable dependency. The `clientdb-prisma` generator runs with `prisma generate` and writes Prisma's official DMMF as plain `as const` data, exported as `prismaModels`. That data is safe to import in the browser and has literal types, so `fromPrisma` infers a fully typed schema. Nothing else is generated: entity classes are still built at runtime.
 
 **`fromPrisma(prismaModels, options)`**
 
-| Prisma | baredb |
+| Prisma | clientdb |
 |---|---|
 | model `TodoComment` | model key `todoComment` (camelCase, like Prisma Client) |
 | `String` / `String @db.Uuid` | `string` / `uuid` |
@@ -600,35 +598,35 @@ schema.prisma stays the source of truth: models, fields, nullability, defaults, 
 Options, all typed against your Prisma models (typos are compile errors):
 
 - `exclude: ["AuditLog", …]`: models that never sync. Relations into them are dropped; the foreign key stays a plain field. Auth models (`Session`, `Account`, `Verification`, `VerificationToken`) are excluded by default; `include: ["Account"]` syncs one anyway.
-- `omit: { Model: ["field"] }`: columns that never leave the server. They keep their database defaults when clients insert. A `/// @baredb.omit` comment above a field in schema.prisma does the same.
+- `omit: { Model: ["field"] }`: columns that never leave the server. They keep their database defaults when clients insert. A `/// @clientdb.omit` comment above a field in schema.prisma does the same.
 - `sync: { Model: ["field"] }`: columns whose names look secret (they match `token`, `secret`, `hash`, `password`, `salt` or `key`) that are fine to send to clients. Every such column must be in `omit` or `sync`, otherwise `fromPrisma` fails, with a type error and at runtime, naming each one. So a new `apiToken` column never reaches browsers by accident.
 - `owned: ["Child.relation"]`: owned relations.
 - `load: { Model: strategy }`.
 
-The engine's own Prisma models (`baredb_*` tables) are always skipped.
+The engine's own Prisma models (`clientdb_*` tables) are always skipped.
 
-**Storage on Prisma's tables.** `fromPrisma` records each model's table, columns and native types inside the schema, so `createEngine({ schema, permissions, database })` needs nothing else. Client writes go straight into Prisma's tables, with typed parameter casts, `@updatedAt` and composite keys handled. Each synced row has a metadata row in `baredb_row` (revision, routing groups, last synced value); the app's tables are never altered. Tests check that `prisma migrate diff --exit-code` reports no drift after the engine has run.
+**Storage on Prisma's tables.** `fromPrisma` records each model's table, columns and native types inside the schema, so `createEngine({ schema, permissions, database })` needs nothing else. Client writes go straight into Prisma's tables, with typed parameter casts, `@updatedAt` and composite keys handled. Each synced row has a metadata row in `clientdb_row` (revision, routing groups, last synced value); the app's tables are never altered. Tests check that `prisma migrate diff --exit-code` reports no drift after the engine has run.
 
-**Writes made outside baredb.** Writes the app makes itself (Prisma Client, raw SQL, scripts, other services) reach clients in three ways:
+**Writes made outside clientdb.** Writes the app makes itself (Prisma Client, raw SQL, scripts, other services) reach clients in three ways:
 
-- **Postgres triggers (the default).** `npx baredb-prisma triggers > prisma/migrations/20261202_baredb_triggers/migration.sql`, then `npx prisma migrate dev`. Statement-level triggers on each synced table record the changed ids in a queue (`baredb_changes`), in the same transaction as the write. They catch Prisma (nested writes and `*Many` included), raw SQL, other services and `ON DELETE CASCADE`, and write code needs no baredb calls. The engine drains the queue on the next pull or push, or immediately with `engine.start()`. Prisma still runs all DDL, and `migrate diff` reports no drift. Regenerate the migration when you add a synced model.
-- **`await engine.reconcile()` (the safety net).** It compares your tables with baredb's last synced copies and syncs the differences, including inserts and deletes. `engine.migrate()` runs it on every run, and you can also run it from a cron.
-- **`await engine.changed({ project: [project.id], member: memberIds })` (explicit).** For apps that don't install the triggers. The keys are typed baredb model keys; for composite keys, pass the derived id. Called inside a transaction, it commits or rolls back with the app's write; otherwise `engine.reconcile()` catches what a crash loses.
+- **Postgres triggers (the default).** `npx clientdb-prisma triggers > prisma/migrations/20261202_clientdb_triggers/migration.sql`, then `npx prisma migrate dev`. Statement-level triggers on each synced table record the changed ids in a queue (`clientdb_changes`), in the same transaction as the write. They catch Prisma (nested writes and `*Many` included), raw SQL, other services and `ON DELETE CASCADE`, and write code needs no clientdb calls. The engine drains the queue on the next pull or push, or immediately with `engine.start()`. Prisma still runs all DDL, and `migrate diff` reports no drift. Regenerate the migration when you add a synced model.
+- **`await engine.reconcile()` (the safety net).** It compares your tables with clientdb's last synced copies and syncs the differences, including inserts and deletes. `engine.migrate()` runs it on every run, and you can also run it from a cron.
+- **`await engine.changed({ project: [project.id], member: memberIds })` (explicit).** For apps that don't install the triggers. The keys are typed clientdb model keys; for composite keys, pass the derived id. Called inside a transaction, it commits or rolls back with the app's write; otherwise `engine.reconcile()` catches what a crash loses.
 
 Either way, only ids are needed:
 
-- The "before" state comes from the last synced value in `baredb_row`, so move-ins, move-outs and membership changes are computed exactly as for client writes.
+- The "before" state comes from the last synced value in `clientdb_row`, so move-ins, move-outs and membership changes are computed exactly as for client writes.
 - When a parent is deleted, rows Postgres removed by `ON DELETE CASCADE` or nulled by `SET NULL` are found and synced too.
 - After a bulk SQL backfill above `resyncInvalidateThreshold`, clients get one `invalidate` instead of per-row actions. `engine.resync(model)` forces a full re-send of a model; `engine.resync()` without a model does it for every synced model.
-- Without triggers, rows written outside baredb stay invisible or stale until `engine.changed(...)` or `engine.reconcile()` picks them up. `engine.untracked()` lists them per model, and `baredbHandler` warns about them on its first request in development (`warnUntracked`, default on unless `NODE_ENV` is `production`).
+- Without triggers, rows written outside clientdb stay invisible or stale until `engine.changed(...)` or `engine.reconcile()` picks them up. `engine.untracked()` lists them per model, and `clientdbHandler` warns about them on its first request in development (`warnUntracked`, default on unless `NODE_ENV` is `production`).
 
 **`engine.migrate()` with Prisma**:
 
-- The first run adopts every existing row, about 2 s for 20k rows. Later runs reconcile, adopting rows written outside baredb that the triggers didn't capture (e.g. seeds run before the triggers existed); `MigrateResult.reconciled` counts them per model.
+- The first run adopts every existing row, about 2 s for 20k rows. Later runs reconcile, adopting rows written outside clientdb that the triggers didn't capture (e.g. seeds run before the triggers existed); `MigrateResult.reconciled` counts them per model.
 - Later runs re-route models whose fields (from a `prisma migrate`) or permission rules changed.
 - It runs no DDL on your tables. Clients built with the old schema get `SchemaOutdatedError`.
 - Until it has run against the current schema and rules, the sync route answers `503` with code `NotMigrated` ("refusing to serve clients … Run `await engine.migrate()` and retry"), so run it in every deploy.
-- Upgrading an existing app: re-run `npx baredb-prisma models` and migrate, to get the engine's newer tables such as `baredb_changes` (the triggers' queue).
+- Upgrading an existing app: re-run `npx clientdb-prisma models` and migrate, to get the engine's newer tables such as `clientdb_changes` (the triggers' queue).
 
 The test fixture is ShareKit's real schema, permissions and integration tests in `packages/prisma/test/sharekit`.
 
@@ -741,17 +739,17 @@ export const { $, rules } = createRules(schema, {
 Server-side helpers:
 
 - `engine.systemWrite(operations, { tenant })` writes without permission checks (seeding, jobs); `tenant` is only needed on engine-owned tables with several tenants.
-- `engine.changed({ todo: [todo.id] })` reports rows changed outside baredb, for apps without the triggers; `engine.reconcile()` finds and syncs any that were missed.
+- `engine.changed({ todo: [todo.id] })` reports rows changed outside clientdb, for apps without the triggers; `engine.reconcile()` finds and syncs any that were missed.
 - `engine.resync(model)` announces bulk SQL changes; `engine.resync()` does it for every synced model.
-- `engine.untracked()` lists rows written outside baredb that clients never receive (Prisma tables without triggers); `engine.reconcile()` and `engine.migrate()` adopt them.
+- `engine.untracked()` lists rows written outside clientdb that clients never receive (Prisma tables without triggers); `engine.reconcile()` and `engine.migrate()` adopt them.
 - `engine.idle()` waits until the outbox is drained (useful in tests).
 - `await engine.close()` stops the engine and closes the pool it opened (also `await using engine = createEngine(…)`).
-- `npx baredb migrate src/sync/engine.ts` runs `migrate()` on the module's engine, prints the result and exits.
+- `npx clientdb migrate src/sync/engine.ts` runs `migrate()` on the module's engine, prints the result and exits.
 
-**Testing.** `createTestClient(schema, { seed, latencyMs })` from `@baredb/client/testing` returns `{ db, server, setOnline }`: a client wired to an in-memory server that starts with the seeded rows, with simulated latency and offline periods for demos. `testEngine({ schema, permissions, database })` from `@baredb/server/testing` returns an engine that is migrated and started, with a tenant of its own, `connect(viewer)` for clients, and typed `system.<model>.create/update/delete` writes that resolve once connected clients received them:
+**Testing.** `createTestClient(schema, { seed, latencyMs })` from `@clientdb/client/testing` returns `{ db, server, setOnline }`: a client wired to an in-memory server that starts with the seeded rows, with simulated latency and offline periods for demos. `testEngine({ schema, permissions, database })` from `@clientdb/server/testing` returns an engine that is migrated and started, with a tenant of its own, `connect(viewer)` for clients, and typed `system.<model>.create/update/delete` writes that resolve once connected clients received them:
 
 ```ts
-import { testEngine } from "@baredb/server/testing";
+import { testEngine } from "@clientdb/server/testing";
 
 const testing = await testEngine({ schema, permissions, database: process.env.TEST_DATABASE_URL });
 const bob = await testing.connect("bob");
@@ -811,12 +809,12 @@ db.$undoGroup(() => { … });                           // several transactions 
 
 **Reactivity:**
 
-- **Default, built-in signals:** fine-grained and lazily allocated per field, collection and relation. From `@baredb/react`:
+- **Default, built-in signals:** fine-grained and lazily allocated per field, collection and relation. From `@clientdb/react`:
   - `useLive(() => …, deps)` re-renders only when the result changes. It tracks what the function reads, not what the component reads afterwards from the returned entities.
   - `live(Component)` tracks every read during the component's render (like MobX `observer`) and memoizes it on its props. Use it for components that render entity fields and relations, e.g. list rows.
   - In development, a field or relation read during render outside both logs a one-time warning, because that component won't update.
   - `DatabaseProvider` (see the [quickstart](#6-the-client)) gives `useLive` and `live` the client's reactivity; with a `ready` prop it renders `fallback` until the client is ready.
-- **Outside React:** `import { computed, effect } from "@baredb/client"`. `computed(() => { return … }).get()` reads a derived value, and `effect(() => { … })` re-runs when what it read changes and returns a stop function. With MobX, import them from `@baredb/mobx` instead; in development, mixing the two warns once.
+- **Outside React:** `import { computed, effect } from "@clientdb/client"`. `computed(() => { return … }).get()` reads a derived value, and `effect(() => { … })` re-runs when what it read changes and returns a stop function. With MobX, import them from `@clientdb/mobx` instead; in development, mixing the two warns once.
 - **MobX:** `createDatabaseClient({ schema, reactivity: mobxReactivity(mobx) })` makes every entity field, relation, collection, status and dirty flag observable. Wrap components in `observer()` and read data directly. Don't use `useLive` inside `observer` components; it throws. Types are identical with either reactivity.
 
 ---
@@ -825,7 +823,7 @@ db.$undoGroup(() => { … });                           // several transactions 
 
 | | Socket-free (default) | Live (`live: true`) |
 |---|---|---|
-| Server | `baredbHandler` in Next.js, or `createFetchHandler(engine, { viewer })` on any fetch-standard runtime; no `engine.start()` | `createSyncServer(engine, { viewer })` on Node (HTTP + WebSocket `/live`); it starts the engine (`start: false` to do it yourself) |
+| Server | `clientdbHandler` in Next.js, or `createFetchHandler(engine, { viewer })` on any fetch-standard runtime; no `engine.start()` | `createSyncServer(engine, { viewer })` on Node (HTTP + WebSocket `/live`); it starts the engine (`start: false` to do it yourself) |
 | Delivery | on load, focus/visibility/online, after writes, every 30 s while the tab is visible (`syncIntervalMs`), `await db.$sync()`, or `db.$action(fn)` | pushed instantly; catch-up on reconnect |
 | Writes | `POST …/pull` carries pending writes and pulls in one round trip | over the socket, resent after reconnect |
 
@@ -834,8 +832,8 @@ Both modes share the same log, so mixed deployments work (e.g. a WebSocket serve
 **Credentials.** The server always gets the viewer from its `viewer` callback; the client never sends an id. There are three ways to authenticate requests:
 
 - **Session cookie (default):** same-origin requests carry your auth library's cookie, and `viewer(request)` asks the library who it belongs to. The client needs no options.
-- **Bearer token** (native apps, another domain): the client passes `token: () => { return getToken(); }`, and the server verifies it with `viewer: verifyJwt({ jwks, issuer, viewer: (claims) => { return claims.sub; } })` from `@baredb/server`.
-- **Short-lived sync tokens** (a live server on another host): the handler option `tokens: { secret: process.env.BAREDB_SECRET }` adds `GET …/token`, and a client with `live: { url: "wss://…" }` fetches and refreshes the token by itself.
+- **Bearer token** (native apps, another domain): the client passes `token: () => { return getToken(); }`, and the server verifies it with `viewer: verifyJwt({ jwks, issuer, viewer: (claims) => { return claims.sub; } })` from `@clientdb/server`.
+- **Short-lived sync tokens** (a live server on another host): the handler option `tokens: { secret: process.env.CLIENTDB_SECRET }` adds `GET …/token`, and a client with `live: { url: "wss://…" }` fetches and refreshes the token by itself.
 
 **Endpoints:**
 
@@ -882,7 +880,7 @@ Rows travel as arrays in schema field order; the full message catalogue is `spec
   - Use the Node.js runtime (the default for route handlers; `pg` needs TCP). The engine sizes its pool for serverless (5 connections) when it opens one from a URL.
   - Request-time locks are transaction-scoped, so a transaction-mode pooler (Neon's pooled URL, PgBouncer) works.
   - `engine.migrate()` (session advisory lock) uses `DIRECT_URL`, and refuses a pooled URL. Run long-running WebSocket servers over a direct connection too.
-- **Cost per write transaction:** the app's rows plus one outbox row, moved to the log by the sequencer. On Prisma tables, there is also one `baredb_row` upsert per synced row, and writes made outside baredb add roughly one `baredb_changes` insert per changed row (done per statement by the triggers).
+- **Cost per write transaction:** the app's rows plus one outbox row, moved to the log by the sequencer. On Prisma tables, there is also one `clientdb_row` upsert per synced row, and writes made outside clientdb add roughly one `clientdb_changes` insert per changed row (done per statement by the triggers).
 
 ## Migrations
 
@@ -894,7 +892,7 @@ Rows travel as arrays in schema field order; the full message catalogue is `spec
 - Changed permission rules re-route the affected models online, and viewer memberships are recomputed when group kinds change.
 - Clients with the old schema hash must reload.
 
-**Prisma tables:** use `prisma migrate` for all DDL, including the generated triggers migration (regenerate it with `npx baredb-prisma triggers` when you add a synced model). Then run `engine.migrate()`, which reconciles rows, re-routes changed models and applies any data-only baredb migrations.
+**Prisma tables:** use `prisma migrate` for all DDL, including the generated triggers migration (regenerate it with `npx clientdb-prisma triggers` when you add a synced model). Then run `engine.migrate()`, which reconciles rows, re-routes changed models and applies any data-only clientdb migrations.
 
 ---
 
@@ -909,7 +907,7 @@ Rows travel as arrays in schema field order; the full message catalogue is `spec
   - `Bytes` and unsupported types (omit them);
   - database-computed defaults (`autoincrement()`, `dbgenerated()`) on fields clients create. Omit the field, or exclude the model.
 - **`fromPrisma` has no `archivable` option.** With Prisma, model soft deletes as normal fields (e.g. `deletedAt`).
-- **Without the triggers migration, writes made outside baredb don't sync** until `engine.changed(...)` reports them or `engine.reconcile()` (also run by `engine.migrate()`) finds them; `baredbHandler` warns about them in development.
+- **Without the triggers migration, writes made outside clientdb don't sync** until `engine.changed(...)` reports them or `engine.reconcile()` (also run by `engine.migrate()`) finds them; `clientdbHandler` warns about them in development.
 - **BigInt** values beyond 2^53 lose precision on clients.
 - **Field-level read permissions don't exist.** Read rules are per row; put sensitive fields in their own model, or `omit` them with Prisma. Write rules can be per field.
 - **Mutators are server-side only,** with no optimistic client preview.
@@ -928,21 +926,21 @@ Single-node performance is in `bench/RESULTS.md`, e.g. mutation p50 1.3 ms, comm
 
 | Package | Purpose |
 |---|---|
-| `@baredb/schema` | Models, relation edges, schema metadata, hashes, snapshots and diffs, schema IR (`exportSchema`, `schemaFromIR`) |
-| `@baredb/core` | Protocol v2 types, the pure `Replica` state machine, `completeRow`, the conformance runner |
-| `@baredb/client` | `ClientView` (entities, live queries, transactions, undo), sync client, IndexedDB, multi-tab |
-| `@baredb/mobx` / `@baredb/react` | Reactivity adapters |
-| `@baredb/server` | Permissions, compiler, engine, sequencer, Node/fetch/Next.js endpoints, migrations |
-| `@baredb/prisma` | Generator, `fromPrisma`, Prisma table mapping, `prismaExecutor` |
-| `@baredb/fixtures` | Test schemas: the agency validation domain and the issues example |
+| `@clientdb/schema` | Models, relation edges, schema metadata, hashes, snapshots and diffs, schema IR (`exportSchema`, `schemaFromIR`) |
+| `@clientdb/core` | Protocol v2 types, the pure `Replica` state machine, `completeRow`, the conformance runner |
+| `@clientdb/client` | `ClientView` (entities, live queries, transactions, undo), sync client, IndexedDB, multi-tab |
+| `@clientdb/mobx` / `@clientdb/react` | Reactivity adapters |
+| `@clientdb/server` | Permissions, compiler, engine, sequencer, Node/fetch/Next.js endpoints, migrations |
+| `@clientdb/prisma` | Generator, `fromPrisma`, Prisma table mapping, `prismaExecutor` |
+| `@clientdb/fixtures` | Test schemas: the agency validation domain and the issues example |
 
 ```bash
 corepack enable    # once; uses the Yarn version pinned in package.json
 yarn install
 yarn spec:generate # regenerate spec/schemas and spec/vectors from the reference core (CI checks they are current)
-yarn workspace @baredb/prisma generate # Prisma fixture client + prismaModels (needed by typecheck, prisma tests, bench:prisma)
+yarn workspace @clientdb/prisma generate # Prisma fixture client + prismaModels (needed by typecheck, prisma tests, bench:prisma)
 yarn typecheck
-yarn test          # server and Prisma tests need Postgres: BAREDB_TEST_PG=postgres://… (skipped when unset)
+yarn test          # server and Prisma tests need Postgres: CLIENTDB_TEST_PG=postgres://… (skipped when unset)
 yarn bench         # client benchmarks; compare with bench/baseline/legacy-core.results.ndjson
 yarn bench:server  # server benchmarks (Postgres)
 yarn bench:prisma  # ShareKit schema: engine-owned tables vs Prisma-managed tables

@@ -1,5 +1,5 @@
 import { autorun, computed as mobxComputed } from "mobx";
-import type { ReactiveComputed, Reactivity } from "@baredb/client";
+import type { ReactiveComputed, Reactivity } from "@clientdb/client";
 
 /** The subset of the `mobx` module the adapter needs; pass the module itself: `mobxReactivity(mobx)`. */
 export interface MobxModule {
@@ -20,7 +20,7 @@ export function mobxReactivity(mobx: MobxModule): Reactivity {
   const globalState = mobx._getGlobalState?.();
   return {
     name: "mobx",
-    atom(name = "baredb", hooks) {
+    atom(name = "clientdb", hooks) {
       const atom = mobx.createAtom(name, hooks?.onObserved, hooks?.onUnobserved);
       return {
         report: () => void atom.reportObserved(),
@@ -39,7 +39,7 @@ export function mobxReactivity(mobx: MobxModule): Reactivity {
 }
 
 /**
- * A derived value over baredb data for clients using MobX reactivity (the same as MobX's `computed`).
+ * A derived value over clientdb data for clients using MobX reactivity (the same as MobX's `computed`).
  *
  * ```ts
  * const openCount = computed(() => db.todo.where({ done: false }).count);
@@ -50,7 +50,7 @@ export function computed<T>(fn: () => T, equals?: (a: T, b: T) => boolean): Reac
   return { get: () => value.get(), dispose() {} };
 }
 
-/** Runs `fn` now and whenever MobX-observable baredb data it read changes (MobX's `autorun`). Returns a disposer. */
+/** Runs `fn` now and whenever MobX-observable clientdb data it read changes (MobX's `autorun`). Returns a disposer. */
 export function effect(fn: () => void): () => void {
   return autorun(fn);
 }

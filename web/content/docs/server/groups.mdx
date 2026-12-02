@@ -5,7 +5,7 @@ description: "How read rules compile into groups, how rows and viewers are tagge
 ---
 
 <Callout type="note" title="Under the hood">
-You don't need this page to use baredb. It explains how things work inside, for when you're curious or debugging. The short version is [How it works, in 5 pictures](/docs/how-it-works).
+You don't need this page to use clientdb. It explains how things work inside, for when you're curious or debugging. The short version is [How it works, in 5 pictures](/docs/how-it-works).
 </Callout>
 
 The engine never evaluates read rules per viewer. Instead, when the engine is created, the permission compiler turns every read rule into three things:
@@ -34,7 +34,7 @@ Bob    (teamMember: member)                ──member──▶ { user|bob,   t
 Print the compiled plan with:
 
 ```ts
-import { compileAccess } from "@baredb/server";
+import { compileAccess } from "@clientdb/server";
 import { permissions } from "./permissions";
 
 console.log(compileAccess(permissions).explain());
@@ -46,7 +46,7 @@ Every group kind has an id, and every row and viewer is tagged with keys built f
 
 - **Without a name**, the compiler derives the id from the condition's shape, for example `team.members{role∈["admin"]}`. Identical conditions get the same id, so they are shared, wherever you wrote them.
 - **With a name**, `rules.fn("team", (team) => { … }, { name: "team.admin" })` uses `team.admin` as the id. It is readable in `explain()`, in errors and in the client's `db.$groups`, and it doesn't show rule details such as role names to the client.
-- **Ids are stored**: in `baredb_row`, in viewer memberships, in the snapshot cache and in each client's IndexedDB. Renaming a name, or changing the shape of an unnamed condition, counts as a new group kind on the next `engine.migrate()`, which recomputes every viewer's groups and re-routes the affected models. That runs online, but it isn't free. A fixed name protects you from this when you only refactor how a rule is written.
+- **Ids are stored**: in `clientdb_row`, in viewer memberships, in the snapshot cache and in each client's IndexedDB. Renaming a name, or changing the shape of an unnamed condition, counts as a new group kind on the next `engine.migrate()`, which recomputes every viewer's groups and re-routes the affected models. That runs online, but it isn't free. A fixed name protects you from this when you only refactor how a rule is written.
 
 Names are optional. Set one for conditions that many models share, like team membership and admin roles.
 
@@ -75,7 +75,7 @@ This compiles to a per-user deny tag: the row is withheld from blocked users eve
 For logic outside the routable language, declare a group with your own membership function:
 
 ```ts title="sync/permissions/base.ts"
-import { createRules } from "@baredb/server";
+import { createRules } from "@clientdb/server";
 import { schema } from "../schema";
 
 export const { $, rules } = createRules(schema, {

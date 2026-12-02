@@ -1,7 +1,7 @@
 // The README quickstart's route handler, built with `cacheComponents` on (see the CI "Next.js quickstart" step).
-import { issuesSchema } from "@baredb/fixtures";
-import { baredbHandler } from "@baredb/server/next";
-import { createEngine, createRules, definePermissions } from "@baredb/server";
+import { issuesSchema } from "@clientdb/fixtures";
+import { clientdbHandler } from "@clientdb/server/next";
+import { createEngine, createRules, definePermissions } from "@clientdb/server";
 
 const { $, rules } = createRules(issuesSchema, { viewer: "user" });
 const permissions = definePermissions([
@@ -13,7 +13,7 @@ const permissions = definePermissions([
 ]);
 const engine = createEngine({ schema: issuesSchema, permissions, database: process.env.DATABASE_URL });
 
-export const { GET, POST } = baredbHandler(engine, {
+export const { GET, POST } = clientdbHandler(engine, {
   viewer: (request) => {
     // Test auth: the bearer token is the viewer id. Real apps read their auth library's session here.
     return request.headers.get("authorization")?.replace("Bearer ", "") ?? null;

@@ -1,4 +1,4 @@
-import type { AnySchema } from "@baredb/schema";
+import type { AnySchema } from "@clientdb/schema";
 import type { Expr, PathRef, Permissions, Value } from "./ir";
 
 /* ------------------------------------------------------------------------------------------------

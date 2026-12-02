@@ -1,22 +1,22 @@
-# baredb for Swift
+# clientdb for Swift
 
-The Swift client for baredb (wire protocol v2). iOS 17 / macOS 14+, Swift 6. Linux builds and tests everything except the SwiftUI helpers.
+The Swift client for clientdb (wire protocol v2). iOS 17 / macOS 14+, Swift 6. Linux builds and tests everything except the SwiftUI helpers.
 
 | Module | What |
 |---|---|
-| `BareDBCore` | The pure `Replica` (`spec/replica.md`): rows, overlay, `expand`, drafts, undo, server input. Passes every vector in `spec/vectors/`. |
-| `BareDB` | The app-facing store: typed entities, live queries, mutations, undo, sync (HTTP and WebSocket). Observation-based. |
-| `BareDBSQLite` | SQLite storage on GRDB: `rows`, `meta`, and an `outbox` journal with one record per transaction. |
-| `BareDBPlugin` | SwiftPM build-tool plugin: generates the model classes from `baredb.schema.json`. |
+| `ClientDBCore` | The pure `Replica` (`spec/replica.md`): rows, overlay, `expand`, drafts, undo, server input. Passes every vector in `spec/vectors/`. |
+| `ClientDB` | The app-facing store: typed entities, live queries, mutations, undo, sync (HTTP and WebSocket). Observation-based. |
+| `ClientDBSQLite` | SQLite storage on GRDB: `rows`, `meta`, and an `outbox` journal with one record per transaction. |
+| `ClientDBPlugin` | SwiftPM build-tool plugin: generates the model classes from `clientdb.schema.json`. |
 
 ## Setup
 
-1. Export the schema from the server project: `writeFileSync("baredb.schema.json", JSON.stringify(exportSchema(schema)))` (from `@baredb/schema`; the Prisma generator emits it too).
-2. Put `baredb.schema.json` in your app target's sources and add the plugin:
+1. Export the schema from the server project: `writeFileSync("clientdb.schema.json", JSON.stringify(exportSchema(schema)))` (from `@clientdb/schema`; the Prisma generator emits it too).
+2. Put `clientdb.schema.json` in your app target's sources and add the plugin:
 
 ```swift
-.target(name: "App", dependencies: [.product(name: "BareDB", package: "baredb"), .product(name: "BareDBSQLite", package: "baredb")],
-        plugins: [.plugin(name: "BareDBPlugin", package: "baredb")])
+.target(name: "App", dependencies: [.product(name: "ClientDB", package: "clientdb"), .product(name: "ClientDBSQLite", package: "clientdb")],
+        plugins: [.plugin(name: "ClientDBPlugin", package: "clientdb")])
 ```
 
 In an Xcode project, add the package and enable the plugin under the target's Build Phases → Run Build Tool Plug-ins.
@@ -33,9 +33,9 @@ extension Issue {
 ## Use
 
 ```swift
-let db = try await BareDB.open(
+let db = try await ClientDB.open(
   schema: .generated,
-  storage: SQLiteStorage(applicationSupport: "baredb-\(userId).sqlite"),
+  storage: SQLiteStorage(applicationSupport: "clientdb-\(userId).sqlite"),
   sync: SyncOptions(url: URL(string: "https://app.example.com/api/sync")!, realtime: true, token: { await session.token() }))
 try await db.ready(.critical)   // critical models usable, from storage or the network (`.all` waits for everything)
 db.viewerId                     // the signed-in user, as the server verified it from the token
@@ -85,8 +85,8 @@ Fields declared with `.viewer()` (e.g. `authorId`) are not part of `Insert`: the
 
 ```sh
 swift test                         # vectors, codegen golden files, client, storage, sync (fake server)
-BAREDB_TEST_PG=postgres://… swift/E2E/run.sh   # against the real server (needs `corepack enable && yarn install` at the repo root)
-BAREDB_UPDATE_GOLDEN=1 swift test --filter Golden   # after a generator change
+CLIENTDB_TEST_PG=postgres://… swift/E2E/run.sh   # against the real server (needs `corepack enable && yarn install` at the repo root)
+CLIENTDB_UPDATE_GOLDEN=1 swift test --filter Golden   # after a generator change
 ```
 
 On Linux, `URLSession` WebSockets need a libcurl built with WebSocket support (Ubuntu's is not); without one, realtime falls back to polling. CI builds one so the e2e job covers the live path.

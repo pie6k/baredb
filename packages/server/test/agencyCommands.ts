@@ -1,9 +1,9 @@
-import type { BareDb } from "@baredb/client";
-import { agencySchema, type AgencySchema } from "@baredb/fixtures";
-import { generateId } from "@baredb/schema";
-import { MemoryData, type ConnectedClient, type RowObject, type SyncEngine } from "@baredb/server";
+import type { ClientDb } from "@clientdb/client";
+import { agencySchema, type AgencySchema } from "@clientdb/fixtures";
+import { generateId } from "@clientdb/schema";
+import { MemoryData, type ConnectedClient, type RowObject, type SyncEngine } from "@clientdb/server";
 import type { World } from "./world";
-import { toRowObject } from "@baredb/core";
+import { toRowObject } from "@clientdb/core";
 
 export const tenant = "prop";
 export const MODELS = Object.keys(agencySchema.meta);
@@ -155,14 +155,14 @@ export interface Viewer {
   online: boolean;
 }
 
-export function localRows(db: BareDb<AgencySchema>, model: string): Map<string, RowObject> {
+export function localRows(db: ClientDb<AgencySchema>, model: string): Map<string, RowObject> {
   const store = db.$view.replica.tables[model]!;
   const out = new Map<string, RowObject>();
   for (const row of store.rows.values()) if (row.visible) out.set(row.id, toRowObject(store.meta, row.data));
   return out;
 }
 
-export async function loadPartials(db: BareDb<AgencySchema>) {
+export async function loadPartials(db: ClientDb<AgencySchema>) {
   for (const task of db.task.includeArchived().all) await task.comments.preload();
   for (const comment of db.comment.includeArchived().all) await comment.attachments.preload();
 }

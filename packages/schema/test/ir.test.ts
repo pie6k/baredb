@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { agencySchema, issuesSchema } from "@baredb/fixtures";
-import { exportSchema, schemaFromIR } from "@baredb/schema";
+import { agencySchema, issuesSchema } from "@clientdb/fixtures";
+import { exportSchema, schemaFromIR } from "@clientdb/schema";
 
 describe("schema IR", () => {
   for (const [name, s] of [["issues", issuesSchema], ["agency", agencySchema]] as const) {

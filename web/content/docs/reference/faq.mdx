@@ -1,7 +1,7 @@
 ---
 title: "FAQ and limits"
 navTitle: "FAQ"
-description: "Common questions, and what baredb deliberately doesn't do (yet)."
+description: "Common questions, and what clientdb deliberately doesn't do (yet)."
 ---
 
 ## Do I need WebSockets?
@@ -14,13 +14,13 @@ Yes. Route handlers run on Node.js by default (no `runtime` export needed); use 
 
 ## Do I have to move my data?
 
-No. With Prisma, rows stay in Prisma's tables; the engine keeps its metadata in a side table and runs no DDL. `engine.migrate()` adopts existing rows (about 2 s per 20,000), and on every later run adopts rows written outside baredb since.
+No. With Prisma, rows stay in Prisma's tables; the engine keeps its metadata in a side table and runs no DDL. `engine.migrate()` adopts existing rows (about 2 s per 20,000), and on every later run adopts rows written outside clientdb since.
 
 ## What if my server code writes with Prisma directly?
 
-That works without any baredb calls in your write code. Install the triggers migration once (`npx baredb-prisma triggers`), and Postgres records the ids of every changed row: Prisma writes (nested and `*Many` included), raw SQL, other services and `ON DELETE CASCADE`. The engine syncs them on the next pull or push, or immediately when `engine.start()` runs. Regenerate the migration when you add a synced model.
+That works without any clientdb calls in your write code. Install the triggers migration once (`npx clientdb-prisma triggers`), and Postgres records the ids of every changed row: Prisma writes (nested and `*Many` included), raw SQL, other services and `ON DELETE CASCADE`. The engine syncs them on the next pull or push, or immediately when `engine.start()` runs. Regenerate the migration when you add a synced model.
 
-As a safety net, `await engine.reconcile()` compares your tables with baredb's last synced copies and syncs the differences; it also runs inside `engine.migrate()`, and you can run it from a cron. If you'd rather not use triggers, pass the changed ids yourself with `await engine.changed({ project: [project.id] })`, inside the write's transaction to make it atomic. See [Untracked rows](/docs/guides/untracked-rows).
+As a safety net, `await engine.reconcile()` compares your tables with clientdb's last synced copies and syncs the differences; it also runs inside `engine.migrate()`, and you can run it from a cron. If you'd rather not use triggers, pass the changed ids yourself with `await engine.changed({ project: [project.id] })`, inside the write's transaction to make it atomic. See [Untracked rows](/docs/guides/untracked-rows).
 
 ## How is this different from caching API responses?
 
@@ -40,7 +40,7 @@ They reload. A schema hash mismatch puts the client in `outdated` state. There a
 
 ## My component doesn't update when data changes
 
-`useLive` tracks only what its function reads. Fields and relations you read from its result while rendering aren't tracked; wrap that component in `live()`. In development, baredb logs a warning naming the read. See [Reactivity](/docs/client/reactivity#live).
+`useLive` tracks only what its function reads. Fields and relations you read from its result while rendering aren't tracked; wrap that component in `live()`. In development, clientdb logs a warning naming the read. See [Reactivity](/docs/client/reactivity#live).
 
 ## My read rule fails with AccessCompileError
 
@@ -48,12 +48,12 @@ Every read branch needs a viewer condition. For data every signed-in user may re
 
 ## Can I use it without React?
 
-Yes. Reads and writes are plain synchronous calls, and `computed` and `effect` from `@baredb/client` work anywhere (from `@baredb/mobx` with a MobX client). With MobX, every surface is observable. See [Outside React](/docs/client/reactivity#outside-react).
+Yes. Reads and writes are plain synchronous calls, and `computed` and `effect` from `@clientdb/client` work anywhere (from `@clientdb/mobx` with a MobX client). With MobX, every surface is observable. See [Outside React](/docs/client/reactivity#outside-react).
 
 ## Limits
 
 - **Not on npm yet.** Consume from source; see [Installation](/docs/installation). The license is not decided yet.
-- **Writes made outside baredb need the triggers migration.** Without it, they sync only after `engine.reconcile()` or `engine.changed()` (the handlers warn about them in development).
+- **Writes made outside clientdb need the triggers migration.** Without it, they sync only after `engine.reconcile()` or `engine.changed()` (the handlers warn about them in development).
 - **One tenant on Prisma tables.** Tenancy inside the app comes from your rules. Row-level security applies to engine-owned tables only.
 - **`fromPrisma` rejects** non-String ids, composite foreign keys, `@map` on enum values, `Bytes` and other unsupported types, and database-computed defaults (`autoincrement()`, `dbgenerated()`) on fields clients create.
 - **No `archivable` option with Prisma.** Model soft deletes as normal fields.

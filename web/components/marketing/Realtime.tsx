@@ -34,11 +34,11 @@ export function Realtime({ snippets }: { snippets: HighlightedSnippets }) {
           id="realtime-title"
           eyebrow="Live updates"
           title="Realtime: every change shows up on every screen."
-          lead="When someone changes something, everyone who can see it gets the change, without refreshing. Nothing to build: it's how baredb syncs."
+          lead="When someone changes something, everyone who can see it gets the change, without refreshing. Nothing to build: it's how clientdb syncs."
         />
         <DemoArea>
           <DemoLabel>
-            <LiveDot aria-hidden /> Try it: this is the real baredb client running in your browser. Check a task on one
+            <LiveDot aria-hidden /> Try it: this is the real clientdb client running in your browser. Check a task on one
             device and watch the other.
           </DemoLabel>
           <TwoDevicesDemo />

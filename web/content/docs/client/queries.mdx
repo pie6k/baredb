@@ -78,7 +78,7 @@ team.issues.where({ hidden: false }).orderBy("updatedAt", "desc").all;
 Models loaded `{ partial: ["issueId"] }` fetch per key; `lazy` and `onDemand` models fetch as a whole. You don't fetch them yourself: reading a collection (`.all`, `.count`, `.first` and so on) fetches whatever it's missing. Reads made in the same tick are batched into one request, and each set of rows is fetched only once.
 
 ```tsx title="src/app/Comments.tsx"
-import { live } from "@baredb/react";
+import { live } from "@clientdb/react";
 import { Spinner } from "@/components/ui";
 import type { Issue } from "@/sync/db";
 

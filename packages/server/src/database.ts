@@ -25,7 +25,7 @@ export function openDatabase(database: string | Pool | undefined): { pool: Pool;
     if (!url) throw new Error("createEngine: pass `database` (a Postgres URL or a pg.Pool), or set DATABASE_URL");
     if (!reported) {
       reported = true;
-      console.info("baredb: connecting to the database in DATABASE_URL");
+      console.info("clientdb: connecting to the database in DATABASE_URL");
     }
   }
   return { pool: new pg.Pool({ connectionString: url, max: serverless() ? 5 : 10 }), owned: true, url };

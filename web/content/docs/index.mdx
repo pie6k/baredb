@@ -1,21 +1,21 @@
 ---
-title: "What is baredb?"
+title: "What is clientdb?"
 navTitle: "Introduction"
 description: "A data layer that makes your app feel instant, and lets you delete most of your API code."
 ---
 
-baredb keeps each user's data **in their browser**, and keeps it **in sync with your Postgres**.
+clientdb keeps each user's data **in their browser**, and keeps it **in sync with your Postgres**.
 
 That one idea changes how you build an app:
 
 - **Your UI reads data like local variables.** There's nothing to fetch and nothing to wait for, so there are no loading spinners. Lists, filters and counts are instant, even with 100,000 items.
 - **Your UI writes data like local variables.** A change shows on screen immediately and is saved in the background. Undo comes for free.
-- **Your backend shrinks to one file.** Instead of an API route for every read and write, you describe who may see and change what, once. baredb enforces it on the server for every request.
+- **Your backend shrinks to one file.** Instead of an API route for every read and write, you describe who may see and change what, once. clientdb enforces it on the server for every request.
 - **Everyone stays up to date.** When someone changes something, everyone else who can see it gets the change, in every open tab and device. When someone loses access, the data disappears from their devices too.
 
 ```tsx title="A component, start to finish"
-import type { EntityOf } from "@baredb/client";
-import { live, useLive } from "@baredb/react";
+import type { EntityOf } from "@clientdb/client";
+import { live, useLive } from "@clientdb/react";
 import { db } from "@/sync/db";
 import type { Schema } from "@/sync/schema";
 
@@ -45,15 +45,15 @@ No `fetch`, no API route, no cache keys. The rename is checked against your perm
 ## It works with what you have
 
 - **Postgres**, any provider (Neon, Supabase, RDS, local). Your data stays in your tables.
-- **Prisma**: your `schema.prisma` stays the source of truth. baredb reads your models from it.
+- **Prisma**: your `schema.prisma` stays the source of truth. clientdb reads your models from it.
 - **Next.js**: one route handler serves everything. It runs on serverless hosts like Vercel with no background process.
 - **React** (with or without MobX), and a native **Swift** client for iPhone and Mac.
 
-There's no hosted service and nothing to sign up for. baredb is a library that runs in your app.
+There's no hosted service and nothing to sign up for. clientdb is a library that runs in your app.
 
 ## When it's a good fit
 
-baredb shines in apps where people work with their own or their team's data and expect it to feel fast: project tools, CRMs, dashboards, editors, internal tools. The approach is inspired by apps like Linear, which feel instant because the data is already on your device.
+clientdb shines in apps where people work with their own or their team's data and expect it to feel fast: project tools, CRMs, dashboards, editors, internal tools. The approach is inspired by apps like Linear, which feel instant because the data is already on your device.
 
 It's less of a fit for public, content-heavy sites (a blog, a store catalogue) where every visitor sees the same pages and there's nothing personal to keep locally.
 
@@ -61,7 +61,7 @@ It's less of a fit for public, content-heavy sites (a blog, a store catalogue) w
 
 <Cards>
   <Card href="/docs/how-it-works" title="How it works, in 5 pictures">The whole model in two minutes.</Card>
-  <Card href="/docs/quick-start" title="Quick start">Add baredb to your existing Next.js + Prisma app.</Card>
+  <Card href="/docs/quick-start" title="Quick start">Add clientdb to your existing Next.js + Prisma app.</Card>
   <Card href="/docs/server/permissions" title="Permissions">Who may see and change what.</Card>
   <Card href="/docs/client/queries" title="Reading data">Queries, relations and live updates in React.</Card>
 </Cards>

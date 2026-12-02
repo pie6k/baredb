@@ -1,4 +1,4 @@
-import { model, schema, t, withStorage, type AnyField, type AnyModel, type Edge, type Field, type LoadStrategy, type ModelDef, type OnDelete, type Schema } from "@baredb/schema";
+import { model, schema, t, withStorage, type AnyField, type AnyModel, type Edge, type Field, type LoadStrategy, type ModelDef, type OnDelete, type Schema } from "@clientdb/schema";
 import type { PrismaDatamodel, PrismaField, PrismaModel } from "./dmmf";
 import { idFromOf, isEngineModel, modelKey } from "./keys";
 import { prismaMapping } from "./mapping";
@@ -6,12 +6,12 @@ import { prismaMapping } from "./mapping";
 export { idFromOf, modelKey };
 
 /* ------------------------------------------------------------------------------------------------
- * Types: the baredb schema inferred from the `as const` datamodel
+ * Types: the clientdb schema inferred from the `as const` datamodel
  * ---------------------------------------------------------------------------------------------- */
 
 type ModelsOf<D extends PrismaDatamodel> = D["models"][number];
 type ModelNamed<D extends PrismaDatamodel, N> = Extract<ModelsOf<D>, { readonly name: N }>;
-type EngineTable = `baredb_${string}`;
+type EngineTable = `clientdb_${string}`;
 
 /** App models (the engine's own Prisma models are never synced). */
 export type PrismaModelName<D extends PrismaDatamodel> = Exclude<ModelsOf<D>, { readonly dbName: EngineTable }>["name"];
@@ -54,8 +54,8 @@ export const AUTH_MODELS = ["Session", "Account", "Verification", "VerificationT
 type IncludedOf<O> = O extends { readonly include: readonly (infer X)[] } ? X : never;
 type ExcludedOf<O> = (O extends { readonly exclude: readonly (infer X)[] } ? X : never) | Exclude<(typeof AUTH_MODELS)[number], IncludedOf<O>>;
 type ListedOf<O, Key extends string, N> = O extends { readonly [K in Key]: infer Om } ? (N extends keyof Om ? (Om[N] extends readonly (infer F)[] | undefined ? F : never) : never) : never;
-/** Fields with a `/// @baredb.omit` comment in schema.prisma. */
-type CommentOmitted<M extends PrismaModel> = Extract<M["fields"][number], { readonly documentation: `${string}@baredb.omit${string}` }>["name"];
+/** Fields with a `/// @clientdb.omit` comment in schema.prisma. */
+type CommentOmitted<M extends PrismaModel> = Extract<M["fields"][number], { readonly documentation: `${string}@clientdb.omit${string}` }>["name"];
 type OmittedOf<O, N, M extends PrismaModel = PrismaModel> = ListedOf<O, "omit", N> | CommentOmitted<M>;
 
 type SecretWord = "token" | "secret" | "hash" | "password" | "salt" | "key";
@@ -197,7 +197,7 @@ function scalarField(dm: PrismaDatamodel, model: PrismaModel, f: PrismaField): A
 const SECRET = /token|secret|hash|password|salt|key/i;
 
 /**
- * The baredb schema of a Prisma datamodel: models (camelCase keys, like Prisma Client), fields with their
+ * The clientdb schema of a Prisma datamodel: models (camelCase keys, like Prisma Client), fields with their
  * nullability and defaults, ids (composite keys become a virtual `id`), and relations from foreign keys with
  * their back-relations as inverses and Prisma's referential actions as `onDelete`.
  */
@@ -223,7 +223,7 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
 
   const models: Record<string, AnyModel> = {};
   for (const m of kept) {
-    const omitted = new Set([...(omit[m.name] ?? []), ...m.fields.filter((f) => f.documentation?.includes("@baredb.omit")).map((f) => f.name)]);
+    const omitted = new Set([...(omit[m.name] ?? []), ...m.fields.filter((f) => f.documentation?.includes("@clientdb.omit")).map((f) => f.name)]);
     for (const name of omitted) if (!m.fields.some((f) => f.name === name)) throw new Error(`omit: ${m.name} has no field "${name}"`);
     const idFrom = idFromOf(m);
     const fields: Record<string, AnyField> = { id: t.id() };
@@ -246,14 +246,14 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
   for (const m of kept) {
     for (const f of m.fields) {
       if ((f.kind !== "scalar" && f.kind !== "enum") || f.name === "id" || !SECRET.test(f.name)) continue;
-      if (omit[m.name]?.includes(f.name) || allowed[m.name]?.includes(f.name) || f.documentation?.includes("@baredb.omit")) continue;
+      if (omit[m.name]?.includes(f.name) || allowed[m.name]?.includes(f.name) || f.documentation?.includes("@clientdb.omit")) continue;
       undecided.push(`${m.name}.${f.name}`);
     }
   }
   if (undecided.length) {
     throw new Error(
       `fromPrisma: ${undecided.join(", ")} ${undecided.length === 1 ? "looks" : "look"} secret (the name matches ${SECRET}). ` +
-        `Add ${undecided.length === 1 ? "it" : "each"} to \`omit\` to keep it on the server, or to \`sync\` to send it to clients (or add \`/// @baredb.omit\` above it in schema.prisma).`,
+        `Add ${undecided.length === 1 ? "it" : "each"} to \`omit\` to keep it on the server, or to \`sync\` to send it to clients (or add \`/// @clientdb.omit\` above it in schema.prisma).`,
     );
   }
 

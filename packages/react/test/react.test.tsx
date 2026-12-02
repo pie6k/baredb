@@ -4,11 +4,11 @@ import { observer } from "mobx-react-lite";
 import * as mobx from "mobx";
 import { StrictMode, useState } from "react";
 import { describe, expect, it } from "vitest";
-import { createDatabaseClient, type Reactivity } from "@baredb/client";
-import { issuesSchema, type IssuesSchema } from "@baredb/fixtures";
-import { mobxReactivity } from "@baredb/mobx";
-import { DatabaseProvider, live, useDatabase, useLive } from "@baredb/react";
-import { generateId } from "@baredb/schema";
+import { createDatabaseClient, type Reactivity } from "@clientdb/client";
+import { issuesSchema, type IssuesSchema } from "@clientdb/fixtures";
+import { mobxReactivity } from "@clientdb/mobx";
+import { DatabaseProvider, live, useDatabase, useLive } from "@clientdb/react";
+import { generateId } from "@clientdb/schema";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -141,7 +141,7 @@ describe("live() components", () => {
       const view = render(<Teams />);
       act(() => addIssues(teams[0]!, 3));
       expect(view.container.textContent).toBe("0 issues0 issues");
-      expect(warnings).toEqual([expect.stringMatching(/^baredb: team\.issues read during render outside useLive\(\)\/live\(\); this component won't update/)]);
+      expect(warnings).toEqual([expect.stringMatching(/^clientdb: team\.issues read during render outside useLive\(\)\/live\(\); this component won't update/)]);
       // Outside render (event handlers, effects, tests) reads are fine.
       void db.team.get(teams[0]!)!.name;
       expect(warnings).toHaveLength(1);

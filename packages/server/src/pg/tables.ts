@@ -1,4 +1,4 @@
-import type { AnySchema, ModelMeta } from "@baredb/schema";
+import type { AnySchema, ModelMeta } from "@clientdb/schema";
 import type { RowObject } from "../permissions/interpret";
 import { quote, schemaDDL, tableName } from "./ddl";
 
@@ -88,19 +88,19 @@ export class NativeTables implements Tables {
   async install(q: Queryable, options: { rowLevelSecurity?: boolean }) {
     for (const statement of schemaDDL(this.schema)) await q.query(statement);
     if (!options.rowLevelSecurity) return;
-    const tables = [...Object.keys(this.schema.meta).map((model) => tableName(model)), "baredb_viewer_groups"];
-    const check = `current_setting('baredb.tenant', true) IN (tenant_id, '*')`;
+    const tables = [...Object.keys(this.schema.meta).map((model) => tableName(model)), "clientdb_viewer_groups"];
+    const check = `current_setting('clientdb.tenant', true) IN (tenant_id, '*')`;
     for (const table of tables) {
       await q.query(`ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`);
       await q.query(`ALTER TABLE ${table} FORCE ROW LEVEL SECURITY`);
-      await q.query(`DROP POLICY IF EXISTS baredb_tenant ON ${table}`);
-      await q.query(`CREATE POLICY baredb_tenant ON ${table} USING (${check}) WITH CHECK (${check})`);
+      await q.query(`DROP POLICY IF EXISTS clientdb_tenant ON ${table}`);
+      await q.query(`CREATE POLICY clientdb_tenant ON ${table} USING (${check}) WITH CHECK (${check})`);
     }
   }
 
   async nextRevisions(q: Queryable, count: number) {
     if (count === 0) return [];
-    const result = await q.query(`SELECT nextval('baredb_revision') AS revision FROM generate_series(1, $1)`, [count]);
+    const result = await q.query(`SELECT nextval('clientdb_revision') AS revision FROM generate_series(1, $1)`, [count]);
     return result.rows.map((r) => Number(r.revision));
   }
 
@@ -158,15 +158,15 @@ export class NativeTables implements Tables {
   }
 
   async *scanByGroups(q: Queryable, tenantId: string, model: string, groups: readonly string[], batchSize: number) {
-    await q.query(`DECLARE baredb_scan NO SCROLL CURSOR FOR SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND _groups && $2`, [tenantId, groups]);
+    await q.query(`DECLARE clientdb_scan NO SCROLL CURSOR FOR SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND _groups && $2`, [tenantId, groups]);
     try {
       for (;;) {
-        const batch = await q.query(`FETCH ${batchSize} FROM baredb_scan`);
+        const batch = await q.query(`FETCH ${batchSize} FROM clientdb_scan`);
         if (batch.rows.length === 0) break;
         yield batch.rows.map((r) => this.record(model, r));
       }
     } finally {
-      await q.query(`CLOSE baredb_scan`);
+      await q.query(`CLOSE clientdb_scan`);
     }
   }
 
@@ -195,7 +195,7 @@ export class NativeTables implements Tables {
     const table = tableName(model);
     const result = await q.query(
       `WITH old AS (SELECT id, _groups FROM ${table} WHERE tenant_id = $1 AND ${quote(fk)} = ANY($2) FOR UPDATE)
-       UPDATE ${table} AS c SET _groups = $3, _revision = nextval('baredb_revision') FROM old
+       UPDATE ${table} AS c SET _groups = $3, _revision = nextval('clientdb_revision') FROM old
        WHERE c.tenant_id = $1 AND c.id = old.id AND old._groups IS DISTINCT FROM $3::text[]
        RETURNING c.*, old._groups AS old_groups`,
       [tenantId, parentIds, groups],
@@ -205,10 +205,10 @@ export class NativeTables implements Tables {
 }
 
 /* ------------------------------------------------------------------------------------------------
- * External: existing tables (e.g. Prisma-managed) + `baredb_row` side table for metadata
+ * External: existing tables (e.g. Prisma-managed) + `clientdb_row` side table for metadata
  * ---------------------------------------------------------------------------------------------- */
 
-/** How a stored column is converted between Postgres and baredb values. */
+/** How a stored column is converted between Postgres and clientdb values. */
 export type ColumnConversion = "plain" | "timestamp" | "bigint" | "json" | "decimal";
 
 export interface ExternalColumn {
@@ -230,12 +230,12 @@ export interface ExternalModel {
 
 export interface ExternalMapping {
   readonly models: Readonly<Record<string, ExternalModel>>;
-  /** Sequence for revisions (Prisma: the autoincrement sequence of `baredb_revision`). */
+  /** Sequence for revisions (Prisma: the autoincrement sequence of `clientdb_revision`). */
   readonly revSequence: string;
 }
 
-const META = "baredb_row";
-const INFRA = ["baredb_outbox", "baredb_log", "baredb_head", "baredb_viewer_groups", "baredb_group_touch", "baredb_transactions", "baredb_changes", META];
+const META = "clientdb_row";
+const INFRA = ["clientdb_outbox", "clientdb_log", "clientdb_head", "clientdb_viewer_groups", "clientdb_group_touch", "clientdb_transactions", "clientdb_changes", META];
 
 export class ExternalTables implements Tables {
   readonly kind = "external" as const;
@@ -324,9 +324,9 @@ export class ExternalTables implements Tables {
   async install(q: Queryable) {
     for (const table of INFRA) {
       const exists = await q.query(`SELECT to_regclass($1) AS t`, [`public.${quote(table)}`]);
-      if (!exists.rows[0].t) throw new Error(`Table ${table} is missing: add the baredb models to schema.prisma (\`npx baredb-prisma models\`) and run prisma migrate`);
+      if (!exists.rows[0].t) throw new Error(`Table ${table} is missing: add the clientdb models to schema.prisma (\`npx clientdb-prisma models\`) and run prisma migrate`);
     }
-    await q.query(`INSERT INTO baredb_head (id, head) VALUES (1, 0) ON CONFLICT DO NOTHING`);
+    await q.query(`INSERT INTO clientdb_head (id, head) VALUES (1, 0) ON CONFLICT DO NOTHING`);
   }
 
   async nextRevisions(q: Queryable, count: number) {
@@ -433,15 +433,15 @@ export class ExternalTables implements Tables {
 
   async *scanByGroups(q: Queryable, tenantId: string, model: string, groups: readonly string[], batchSize: number) {
     const params: unknown[] = [tenantId, model, groups];
-    await q.query(`DECLARE baredb_scan NO SCROLL CURSOR FOR ${this.visibleQuery(model, undefined, params)}`, params);
+    await q.query(`DECLARE clientdb_scan NO SCROLL CURSOR FOR ${this.visibleQuery(model, undefined, params)}`, params);
     try {
       for (;;) {
-        const batch = await q.query(`FETCH ${batchSize} FROM baredb_scan`);
+        const batch = await q.query(`FETCH ${batchSize} FROM clientdb_scan`);
         if (batch.rows.length === 0) break;
         yield batch.rows.map((r) => this.record(model, r));
       }
     } finally {
-      await q.query(`CLOSE baredb_scan`);
+      await q.query(`CLOSE clientdb_scan`);
     }
   }
 

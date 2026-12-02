@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Starts the real server (swift/E2E/server.ts) and runs the Swift end-to-end tests against it.
-# Needs Postgres (BAREDB_TEST_PG) and `corepack enable && yarn install` at the repo root.
+# Needs Postgres (CLIENTDB_TEST_PG) and `corepack enable && yarn install` at the repo root.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 log=$(mktemp)
@@ -16,4 +16,4 @@ port=$(grep '^READY' "$log" | awk '{print $2}')
 [ -n "$port" ] || { cat "$log"; exit 1; }
 echo "server on port $port"
 cd swift
-BAREDB_E2E_URL="http://127.0.0.1:$port/sync" swift test --filter "${E2E_FILTER:-E2E}" "$@"
+CLIENTDB_E2E_URL="http://127.0.0.1:$port/sync" swift test --filter "${E2E_FILTER:-E2E}" "$@"

@@ -5,18 +5,18 @@ import { fileURLToPath } from "node:url";
 import { performance } from "node:perf_hooks";
 import pg from "pg";
 import { PrismaPg } from "@prisma/adapter-pg";
-import { generateId } from "@baredb/schema";
-import { prismaExecutor } from "@baredb/prisma";
-import { connectClient, createEngine, NativeTables, type SyncEngine } from "@baredb/server";
+import { generateId } from "@clientdb/schema";
+import { prismaExecutor } from "@clientdb/prisma";
+import { connectClient, createEngine, NativeTables, type SyncEngine } from "@clientdb/server";
 import { PrismaClient } from "../packages/prisma/test/sharekit/generated/prisma/client";
 import { sharekitPermissions, sharekitSchema } from "../packages/prisma/test/sharekit/sharekit";
 
 /**
  * ShareKit's schema on engine-owned tables vs Prisma-managed tables (the mapping `fromPrisma` attaches).
- * Requires BAREDB_TEST_PG and `yarn workspace @baredb/prisma generate`.
+ * Requires CLIENTDB_TEST_PG and `yarn workspace @clientdb/prisma generate`.
  */
-const PG_URL = process.env.BAREDB_TEST_PG;
-if (!PG_URL) throw new Error("Set BAREDB_TEST_PG");
+const PG_URL = process.env.CLIENTDB_TEST_PG;
+if (!PG_URL) throw new Error("Set CLIENTDB_TEST_PG");
 const UPLOADS = Number(process.env.UPLOADS ?? 10_000);
 const ROUNDS = 200;
 const SHAREKIT = fileURLToPath(new URL("../packages/prisma/test/sharekit/", import.meta.url));
@@ -85,7 +85,7 @@ async function main() {
 
   // Engine-owned tables.
   {
-    const db = await database("baredb_bench_native");
+    const db = await database("clientdb_bench_native");
     const pool = new pg.Pool({ connectionString: db.url, max: 20 });
     const engine = createEngine({ schema: sharekitSchema, permissions: sharekitPermissions, database: pool, tables: new NativeTables(sharekitSchema) });
     await engine.migrate();
@@ -120,7 +120,7 @@ async function main() {
 
   // Prisma-managed tables: schema from `prisma migrate diff`, data written by Prisma, then adopted.
   {
-    const db = await database("baredb_bench_prisma");
+    const db = await database("clientdb_bench_prisma");
     const ddl = execFileSync(process.execPath, [PRISMA_CLI, "migrate", "diff", "--from-empty", "--to-schema", "schema.prisma", "--script"], {
       cwd: SHAREKIT,
       env: { ...process.env, PRISMA_HIDE_UPDATE_MESSAGE: "1" },

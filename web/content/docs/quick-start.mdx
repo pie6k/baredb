@@ -1,7 +1,7 @@
 ---
 title: "Quick start: Next.js + Prisma"
 navTitle: "Quick start"
-description: "Add baredb to the Next.js + Prisma app you already have. Everything runs inside your app; nothing else to host."
+description: "Add clientdb to the Next.js + Prisma app you already have. Everything runs inside your app; nothing else to host."
 ---
 
 By the end of this page, your existing app's data will be available in the browser, instantly readable and writable, and kept in sync with Postgres. Nothing new to host: it all runs in a Next.js route handler, so it works on Vercel and Neon as is.
@@ -12,12 +12,12 @@ Here's what you'll add, and why:
 
 | Step | What | Why |
 |---|---|---|
-| 1 | A Prisma generator and a few bookkeeping tables | baredb reads your models from `schema.prisma` and needs a place to track what it has synced |
+| 1 | A Prisma generator and a few bookkeeping tables | clientdb reads your models from `schema.prisma` and needs a place to track what it has synced |
 | 2 | `schema.ts` | picks which models and columns go to browsers |
 | 3 | a `permissions/` folder, one file per model | says who may read and write what (this replaces your API checks) |
 | 4 | the engine and a route handler | the one endpoint browsers talk to |
 | 5 | a triggers migration | so changes your server makes with Prisma (or SQL) reach browsers too, without changing that code |
-| 6 | a deploy step | lets baredb pick up rows that existed before it |
+| 6 | a deploy step | lets clientdb pick up rows that existed before it |
 | 7 | the client | reads and writes from React |
 
 New to the idea? Read [How it works, in 5 pictures](/docs/how-it-works) first; it takes two minutes.
@@ -26,23 +26,23 @@ New to the idea? Read [How it works, in 5 pictures](/docs/how-it-works) first; i
 Install the packages first; see [Installation](/docs/installation).
 </Callout>
 
-## 1. Add the generator and baredb's tables
+## 1. Add the generator and clientdb's tables
 
 Add the generator to `prisma/schema.prisma`:
 
 ```prisma title="prisma/schema.prisma"
-generator baredb {
-  provider = "baredb-prisma"
-  output   = "../src/generated/baredb"
+generator clientdb {
+  provider = "clientdb-prisma"
+  output   = "../src/generated/clientdb"
 }
 ```
 
-Append the engine's own tables as Prisma models. Prisma then owns every table, and baredb never runs DDL:
+Append the engine's own tables as Prisma models. Prisma then owns every table, and clientdb never runs DDL:
 
 ```bash
-npx baredb-prisma models >> prisma/schema.prisma   # or a separate file in a multi-file schema
-npx prisma migrate dev --name baredb
-npx prisma generate                                    # writes src/generated/baredb/index.ts
+npx clientdb-prisma models >> prisma/schema.prisma   # or a separate file in a multi-file schema
+npx prisma migrate dev --name clientdb
+npx prisma generate                                    # writes src/generated/clientdb/index.ts
 ```
 
 The generator fails with a clear message when the engine models are missing.
@@ -50,8 +50,8 @@ The generator fails with a clear message when the engine models are missing.
 ## 2. The schema, shared by server and browser
 
 ```ts title="src/sync/schema.ts"
-import { fromPrisma } from "@baredb/prisma";
-import { prismaModels } from "../generated/baredb";
+import { fromPrisma } from "@clientdb/prisma";
+import { prismaModels } from "../generated/clientdb";
 
 export const schema = fromPrisma(prismaModels, {
   omit: { User: ["passwordHash"] }, // stays on the server
@@ -68,7 +68,7 @@ Everything is typed against your Prisma models: a misspelled model or field is a
 Start with a base file. `createRules` gives you `$`, the permission helpers (such as `$.viewer.id`, the signed-in user), and `rules`, typed against your schema. Conditions you use in several models go here as rule functions:
 
 ```ts title="src/sync/permissions/base.ts"
-import { createRules } from "@baredb/server";
+import { createRules } from "@clientdb/server";
 import { schema } from "../schema";
 
 export const { $, rules } = createRules(schema);
@@ -193,7 +193,7 @@ export * from "./user";
 ```
 
 ```ts title="src/sync/permissions/index.ts"
-import { definePermissions } from "@baredb/server";
+import { definePermissions } from "@clientdb/server";
 import * as modelRules from "./models";
 
 export const permissions = definePermissions(modelRules);
@@ -204,7 +204,7 @@ In development a model without rules is an error that names it; write `rules("au
 ## 4. The engine and the route handler
 
 ```ts title="src/sync/engine.ts"
-import { createEngine } from "@baredb/server";
+import { createEngine } from "@clientdb/server";
 import { permissions } from "./permissions";
 import { schema } from "./schema";
 
@@ -212,11 +212,11 @@ export const engine = createEngine({ schema, permissions, database: process.env.
 ```
 
 ```ts title="src/app/api/sync/[...path]/route.ts"
-import { baredbHandler } from "@baredb/server/next";
+import { clientdbHandler } from "@clientdb/server/next";
 import { auth } from "@/lib/auth"; // e.g. Better Auth
 import { engine } from "@/sync/engine";
 
-export const { GET, POST } = baredbHandler(engine, {
+export const { GET, POST } = clientdbHandler(engine, {
   viewer: async (request) => {
     const session = await auth.api.getSession({ headers: request.headers });
     return session?.user.id ?? null; // the id of a `user` row, or null when signed out
@@ -224,20 +224,20 @@ export const { GET, POST } = baredbHandler(engine, {
 });
 ```
 
-`viewer(request)` is the only place baredb learns who is signed in: the browser never says who it is, your server does. Returning `null` answers 401. The handler serves `GET …/bootstrap`, `POST …/pull`, `POST …/push` and `GET …/partial`. Same-origin requests carry the session cookie.
+`viewer(request)` is the only place clientdb learns who is signed in: the browser never says who it is, your server does. Returning `null` answers 401. The handler serves `GET …/bootstrap`, `POST …/pull`, `POST …/push` and `GET …/partial`. Same-origin requests carry the session cookie.
 
 No route segment config is needed: route handlers run on Node.js by default (Postgres needs TCP), and a handler that reads the request is always dynamic. Don't add `export const runtime` or `export const dynamic`: Next 16 rejects both when `cacheComponents` is on, which `create-next-app` enables by default.
 
 ## 5. Install the change triggers
 
-Your app keeps writing with Prisma in tRPC routers, server actions and webhooks. For browsers to see those changes, baredb ships Postgres triggers that note which rows changed. They come as a regular Prisma migration:
+Your app keeps writing with Prisma in tRPC routers, server actions and webhooks. For browsers to see those changes, clientdb ships Postgres triggers that note which rows changed. They come as a regular Prisma migration:
 
 ```bash
-npx baredb-prisma triggers > prisma/migrations/20261202_baredb_triggers/migration.sql
+npx clientdb-prisma triggers > prisma/migrations/20261202_clientdb_triggers/migration.sql
 npx prisma migrate dev
 ```
 
-After that, your write code needs no baredb calls at all:
+After that, your write code needs no clientdb calls at all:
 
 ```ts title="src/app/projects/actions.ts"
 "use server";
@@ -262,13 +262,13 @@ export function AddTodo({ projectId, userId }: { projectId: string; userId: stri
 }
 ```
 
-As a safety net, `await engine.reconcile()` compares your tables with what baredb last synced and sends any differences. `engine.migrate()` runs it too (next step), and you can also run it from a cron job. See [Prisma](/docs/schema/prisma#syncing-writes-your-app-makes).
+As a safety net, `await engine.reconcile()` compares your tables with what clientdb last synced and sends any differences. `engine.migrate()` runs it too (next step), and you can also run it from a cron job. See [Prisma](/docs/schema/prisma#syncing-writes-your-app-makes).
 
 ## 6. Adopt existing rows, once per deploy
 
 ```bash
 # after `prisma migrate deploy`, e.g. in your release step
-npx baredb migrate src/sync/engine.ts
+npx clientdb migrate src/sync/engine.ts
 ```
 
 It runs `engine.migrate()` on your engine, prints what it did and exits. Until it has run for the current schema and rules, the route handler refuses to serve (`503 NotMigrated`) and logs why.
@@ -276,14 +276,14 @@ It runs `engine.migrate()` on your engine, prints what it did and exits. Until i
 <Callout type="warning">
 Migrations take a session-level advisory lock, so they need a direct (non-pooled) connection: set `DIRECT_URL` when `DATABASE_URL` goes through a pooler (a pooler URL is refused).
 
-The first run adopts every row that existed before baredb. Every later run also reconciles your tables with baredb's copies, so anything written before the triggers were installed is picked up. See [Untracked rows](/docs/guides/untracked-rows).
+The first run adopts every row that existed before clientdb. Every later run also reconciles your tables with clientdb's copies, so anything written before the triggers were installed is picked up. See [Untracked rows](/docs/guides/untracked-rows).
 </Callout>
 
 ## 7. The client
 
 ```ts title="src/sync/db.ts"
 "use client";
-import { createDatabaseClient, indexedDb } from "@baredb/client";
+import { createDatabaseClient, indexedDb } from "@clientdb/client";
 import { schema } from "./schema";
 
 export const db = createDatabaseClient({
@@ -298,7 +298,7 @@ Wrap your app in `DatabaseProvider`. It waits until the critical models are load
 
 ```tsx title="src/app/providers.tsx"
 "use client";
-import { DatabaseProvider } from "@baredb/react";
+import { DatabaseProvider } from "@clientdb/react";
 import { Spinner } from "@/components/spinner";
 import { db } from "@/sync/db";
 
@@ -315,8 +315,8 @@ Then read models straight from `db` in any component:
 
 ```tsx title="src/app/projects/[projectId]/todos.tsx"
 "use client";
-import type { EntityOf } from "@baredb/client";
-import { live, useLive } from "@baredb/react";
+import type { EntityOf } from "@clientdb/client";
+import { live, useLive } from "@clientdb/react";
 import { db } from "@/sync/db";
 import type { Schema } from "@/sync/schema";
 

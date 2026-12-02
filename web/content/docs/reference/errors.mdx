@@ -1,6 +1,6 @@
 ---
 title: "Errors and warnings"
-description: "Every error code and development warning baredb produces, what it means and how to fix it."
+description: "Every error code and development warning clientdb produces, what it means and how to fix it."
 ---
 
 ## Transaction rejections
@@ -32,7 +32,7 @@ A refused transaction is dropped from the pending stack (its optimistic changes 
 | `AccessCompileError` | a read rule can't be routed, at engine creation | see [what the compiler rejects](/docs/server/groups#what-the-compiler-rejects) |
 | `AccessCompileError` (no viewer condition) | a read branch like `issue.hidden.is(false)` would expose rows to every signed-in user | write `$.all($.authenticated, …)`, or `$.public` for anonymous access |
 | `401 unauthorized` | your handler's `viewer` function returned `null` (and `anonymous: true` is not set) | check the session cookie or bearer token |
-| `503` with code `NotMigrated` | `baredb: refusing to serve clients: …. Run \`await engine.migrate()\` (e.g. in your deploy step) and retry.` The sync route refuses to serve until `engine.migrate()` has run against the current schema and rules | run `engine.migrate()` in your deploy step; when upgrading an existing app, re-run `npx baredb-prisma models` and migrate first, to add the newer engine tables such as `baredb_changes` |
+| `503` with code `NotMigrated` | `clientdb: refusing to serve clients: …. Run \`await engine.migrate()\` (e.g. in your deploy step) and retry.` The sync route refuses to serve until `engine.migrate()` has run against the current schema and rules | run `engine.migrate()` in your deploy step; when upgrading an existing app, re-run `npx clientdb-prisma models` and migrate first, to add the newer engine tables such as `clientdb_changes` |
 | `fromPrisma: User.apiToken looks secret …` | a synced column's name contains token, secret, hash, password, salt or key, and it is in neither `omit` nor `sync` (also a type error) | add it to `omit` to keep it on the server, or to `sync` if clients may see it |
 | `definePermissions: no rules for …` | outside production, a synced model has no rule set | add `rules("model", { read: … })`, or `rules("model", "server-only")` if it never syncs |
 | `engine.migrate() needs a direct database connection` | the database URL goes through a transaction pooler and `DIRECT_URL` isn't set | set `DIRECT_URL` (or the `directUrl` option) to the direct URL |
@@ -44,31 +44,31 @@ A refused transaction is dropped from the pending stack (its optimistic changes 
 **Unhandled rejections** (every rejection nobody handles; in production only `Forbidden` and `Validation`):
 
 ```text
-baredb: the server rejected a transaction (Forbidden: todo.update (author: no, editor: no)); its optimistic changes were undone.
+clientdb: the server rejected a transaction (Forbidden: todo.update (author: no, editor: no)); its optimistic changes were undone.
 ```
 
 Handle them with `useTransactionErrors`, `db.$onTransactionError` or the `onTransactionError` option, or await `confirmed`. See [Transactions](/docs/client/transactions#rejections).
 
-**Untracked reads during render** (`@baredb/react`, once per `model.property`):
+**Untracked reads during render** (`@clientdb/react`, once per `model.property`):
 
 ```text
-baredb: upload.files read during render outside useLive()/live(); this component won't update when it changes. Read it inside useLive(() => …), or wrap the component in live() (observer() with MobX).
+clientdb: upload.files read during render outside useLive()/live(); this component won't update when it changes. Read it inside useLive(() => …), or wrap the component in live() (observer() with MobX).
 ```
 
 See [Reactivity](/docs/client/reactivity#the-untracked-read-warning).
 
-**Mismatched `computed` / `effect`** (once): an `effect` or `computed` from `@baredb/client` read data of a client that uses MobX reactivity.
+**Mismatched `computed` / `effect`** (once): an `effect` or `computed` from `@clientdb/client` read data of a client that uses MobX reactivity.
 
 ```text
-baredb: an effect() or computed() from @baredb/client read data of a client that uses mobx reactivity, so it won't re-run when that data changes. Import computed and effect from @baredb/mobx instead.
+clientdb: an effect() or computed() from @clientdb/client read data of a client that uses mobx reactivity, so it won't re-run when that data changes. Import computed and effect from @clientdb/mobx instead.
 ```
 
 See [Reactivity](/docs/client/reactivity#outside-react).
 
-**Untracked rows** (`baredbHandler` / `createFetchHandler`, first request, unless `NODE_ENV` is `production` or `warnUntracked: false`). With the triggers migration installed this doesn't occur:
+**Untracked rows** (`clientdbHandler` / `createFetchHandler`, first request, unless `NODE_ENV` is `production` or `warnUntracked: false`). With the triggers migration installed this doesn't occur:
 
 ```text
-baredb: 3 uploadLink rows are not tracked (written outside baredb, e.g. by a seed script), so clients never receive them. Run engine.migrate() (or engine.reconcile()) to sync them, and capture future writes with the triggers from `npx baredb-prisma triggers`.
+clientdb: 3 uploadLink rows are not tracked (written outside clientdb, e.g. by a seed script), so clients never receive them. Run engine.migrate() (or engine.reconcile()) to sync them, and capture future writes with the triggers from `npx clientdb-prisma triggers`.
 ```
 
 See [Untracked rows](/docs/guides/untracked-rows).

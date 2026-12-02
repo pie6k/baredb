@@ -8,7 +8,7 @@ description: "Keep the data and unsaved changes in the browser, so the app opens
 
 ```ts title="src/sync/db.ts"
 "use client";
-import { createDatabaseClient, indexedDb } from "@baredb/client";
+import { createDatabaseClient, indexedDb } from "@clientdb/client";
 import { schema } from "./schema";
 
 export const db = createDatabaseClient({

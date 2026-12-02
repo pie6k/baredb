@@ -3,11 +3,11 @@ title: "Permissions"
 description: "One file per model that says who may see and change what. It replaces the permission checks in your API routes."
 ---
 
-In a usual app, every API route checks permissions on its own: "is this user a member of this team?", "only admins may hide issues". With baredb there are no per-feature routes, so those checks live in one place instead: a `permissions` folder with one file per model.
+In a usual app, every API route checks permissions on its own: "is this user a member of this team?", "only admins may hide issues". With clientdb there are no per-feature routes, so those checks live in one place instead: a `permissions` folder with one file per model.
 
 It answers two questions for each model:
 
-- **Who may read it?** Each user's device only ever receives the rows their `read` rule allows. If the answer changes (someone is promoted, an issue is hidden), baredb adds or removes rows on their devices to match.
+- **Who may read it?** Each user's device only ever receives the rows their `read` rule allows. If the answer changes (someone is promoted, an issue is hidden), clientdb adds or removes rows on their devices to match.
 - **Who may change it, and how?** Every write from a browser is checked on your server against `create`, `update`, `delete` and `archive` rules before it's saved. A refused write is undone on the user's screen.
 
 Rules are written in TypeScript, typed against your models and relations, so `issue.team.members` autocompletes and a typo is a compile error.
@@ -15,7 +15,7 @@ Rules are written in TypeScript, typed against your models and relations, so `is
 Start with a small file that creates the helpers once. `rules.fn` defines a condition you reuse across models; the parameter type comes from the model name.
 
 ```ts title="sync/permissions/base.ts"
-import { createRules } from "@baredb/server";
+import { createRules } from "@clientdb/server";
 import { schema } from "../schema";
 
 export const { $, rules } = createRules(schema);
@@ -145,7 +145,7 @@ export * from "./user";
 ```
 
 ```ts title="sync/permissions/index.ts"
-import { definePermissions } from "@baredb/server";
+import { definePermissions } from "@clientdb/server";
 import * as modelRules from "./models";
 
 export const permissions = definePermissions(modelRules);
@@ -205,11 +205,11 @@ Forbidden: teamMember.delete (admin: no, self: no)
 
 ## Why some read rules are rejected
 
-baredb has to know, for every change, which users should receive it, without re-running your rules for every user. So read rules must describe access in terms of **who the user is related to**: a team they're a member of, a project they own, their own user row. Rules shaped like that are checked when the server starts; a rule that can't be turned into "these users may see this row" fails right away with `AccessCompileError` and a message explaining why, instead of leaking data later.
+clientdb has to know, for every change, which users should receive it, without re-running your rules for every user. So read rules must describe access in terms of **who the user is related to**: a team they're a member of, a project they own, their own user row. Rules shaped like that are checked when the server starts; a rule that can't be turned into "these users may see this row" fails right away with `AccessCompileError` and a message explaining why, instead of leaking data later.
 
 Write rules have no such limit: they run on the server for each write, so they can check anything.
 
-The full list of rejected shapes, and how baredb turns rules into deliveries, is in [Under the hood: groups and routing](/docs/server/groups).
+The full list of rejected shapes, and how clientdb turns rules into deliveries, is in [Under the hood: groups and routing](/docs/server/groups).
 
 ## Every signed-in user: `$.authenticated`
 
@@ -255,4 +255,4 @@ There isn't any: read rules are per row. Put sensitive fields in their own model
 
 ## Testing your rules
 
-`compileAccess(permissions).explain()` prints how baredb understood your rules, branch labels included. To check what each user actually receives, see [Testing](/docs/guides/testing). baredb's own test suite checks the engine against a reference implementation of the rules: after any sequence of changes, every simulated user must hold exactly what the rules allow.
+`compileAccess(permissions).explain()` prints how clientdb understood your rules, branch labels included. To check what each user actually receives, see [Testing](/docs/guides/testing). clientdb's own test suite checks the engine against a reference implementation of the rules: after any sequence of changes, every simulated user must hold exactly what the rules allow.

@@ -1,7 +1,7 @@
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocketServer, type WebSocket } from "ws";
-import { PROTOCOL_VERSION, type ClientMessage, type ServerMessage } from "@baredb/core";
+import { PROTOCOL_VERSION, type ClientMessage, type ServerMessage } from "@clientdb/core";
 import { Readable } from "node:stream";
 import type { Connection, SyncEngine } from "./engine";
 import { authContext, requestToken, verifyJwtToken, type AuthContext, type SyncTokenOptions, type ViewerFn } from "./auth";
@@ -42,7 +42,7 @@ export type { ClientMessage, ServerMessage };
  */
 export function createSyncServer(engine: SyncEngine, options: SyncServerOptions) {
   const base = options.basePath ?? "/sync";
-  if (options.start !== false) void engine.start().catch((error: Error) => console.error("baredb: engine.start() failed", error));
+  if (options.start !== false) void engine.start().catch((error: Error) => console.error("clientdb: engine.start() failed", error));
   const wss = new WebSocketServer({ noServer: true });
   const sockets = new Set<WebSocket>();
 

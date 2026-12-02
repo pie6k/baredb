@@ -1,4 +1,4 @@
-import { diffSnapshots, hashString, schemaSnapshot, stableStringify, type SchemaSnapshot } from "@baredb/schema";
+import { diffSnapshots, hashString, schemaSnapshot, stableStringify, type SchemaSnapshot } from "@clientdb/schema";
 import type { PoolClient } from "pg";
 import type { LogAction, SyncEngine } from "./engine";
 import { Router } from "./permissions/routing";
@@ -28,7 +28,7 @@ export interface MigrateResult {
   readonly applied: number[];
   readonly rerouted: string[];
   /**
-   * Rows per model this run synced because they were written outside baredb and never captured: adopted
+   * Rows per model this run synced because they were written outside clientdb and never captured: adopted
    * (no sync metadata yet) or changed/deleted since (see `engine.reconcile()`). Always `{}` on engine-owned tables.
    */
   readonly reconciled: Readonly<Record<string, number>>;
@@ -56,9 +56,9 @@ export function planFingerprint(engine: SyncEngine) {
  * Serving an unmigrated plan would compute viewer groups that no stored row carries yet.
  */
 export async function migrationProblem(engine: SyncEngine): Promise<string | null> {
-  const exists = await engine.pool.query(`SELECT to_regclass('baredb_schema') AS t`);
+  const exists = await engine.pool.query(`SELECT to_regclass('clientdb_schema') AS t`);
   if (!exists.rows[0].t) return "engine.migrate() has never run on this database";
-  const stored = (await engine.pool.query(`SELECT snapshot, plan FROM baredb_schema WHERE id = 1`)).rows[0] as { snapshot: SchemaSnapshot; plan: ReturnType<typeof planFingerprint> } | undefined;
+  const stored = (await engine.pool.query(`SELECT snapshot, plan FROM clientdb_schema WHERE id = 1`)).rows[0] as { snapshot: SchemaSnapshot; plan: ReturnType<typeof planFingerprint> } | undefined;
   if (!stored) return "engine.migrate() has never run on this database";
   const plan = planFingerprint(engine);
   const models = Object.keys(plan.models).filter((model) => stored.plan.models?.[model] !== plan.models[model]);
@@ -72,7 +72,7 @@ export async function migrationProblem(engine: SyncEngine): Promise<string | nul
 
 async function emit(client: PoolClient, engine: SyncEngine, tenantId: string, actions: LogAction[]) {
   if (actions.length === 0) return;
-  await client.query(`INSERT INTO baredb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, NULL, NULL, $2)`, [tenantId, JSON.stringify(actions)]);
+  await client.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, NULL, NULL, $2)`, [tenantId, JSON.stringify(actions)]);
 }
 
 /**
@@ -83,10 +83,10 @@ export async function runMigrations(engine: SyncEngine, migrations: readonly Mig
   await engine.install();
   const lock = await engine.pool.connect();
   try {
-    await lock.query(`SELECT pg_advisory_lock(hashtext('baredb_migrate'))`);
-    await lock.query(`CREATE TABLE IF NOT EXISTS baredb_migrations (version int PRIMARY KEY, name text, applied_at timestamptz NOT NULL DEFAULT now())`);
-    await lock.query(`CREATE TABLE IF NOT EXISTS baredb_schema (id int PRIMARY KEY, snapshot jsonb NOT NULL, plan jsonb NOT NULL)`);
-    const done = new Set((await lock.query(`SELECT version FROM baredb_migrations`)).rows.map((r) => Number(r.version)));
+    await lock.query(`SELECT pg_advisory_lock(hashtext('clientdb_migrate'))`);
+    await lock.query(`CREATE TABLE IF NOT EXISTS clientdb_migrations (version int PRIMARY KEY, name text, applied_at timestamptz NOT NULL DEFAULT now())`);
+    await lock.query(`CREATE TABLE IF NOT EXISTS clientdb_schema (id int PRIMARY KEY, snapshot jsonb NOT NULL, plan jsonb NOT NULL)`);
+    const done = new Set((await lock.query(`SELECT version FROM clientdb_migrations`)).rows.map((r) => Number(r.version)));
     const applied: number[] = [];
     const resyncModels = new Set<string>();
     for (const m of [...migrations].sort((a, b) => a.version - b.version)) {
@@ -94,10 +94,10 @@ export async function runMigrations(engine: SyncEngine, migrations: readonly Mig
       const client = await engine.pool.connect();
       try {
         await client.query("BEGIN");
-        await client.query(`SELECT set_config('baredb.tenant', '*', true)`);
+        await client.query(`SELECT set_config('clientdb.tenant', '*', true)`);
         for (const statement of typeof m.sql === "string" ? [m.sql] : (m.sql ?? [])) await client.query(statement);
         await m.run?.({ client, engine });
-        await client.query(`INSERT INTO baredb_migrations (version, name) VALUES ($1, $2)`, [m.version, m.name ?? null]);
+        await client.query(`INSERT INTO clientdb_migrations (version, name) VALUES ($1, $2)`, [m.version, m.name ?? null]);
         await client.query("COMMIT");
       } catch (error) {
         await client.query("ROLLBACK").catch(() => {});
@@ -109,7 +109,7 @@ export async function runMigrations(engine: SyncEngine, migrations: readonly Mig
       for (const model of m.resync ?? []) resyncModels.add(model);
     }
 
-    const stored = (await lock.query(`SELECT snapshot, plan FROM baredb_schema WHERE id = 1`)).rows[0] as { snapshot: SchemaSnapshot; plan: ReturnType<typeof planFingerprint> } | undefined;
+    const stored = (await lock.query(`SELECT snapshot, plan FROM clientdb_schema WHERE id = 1`)).rows[0] as { snapshot: SchemaSnapshot; plan: ReturnType<typeof planFingerprint> } | undefined;
     const snapshot = schemaSnapshot(engine.schema);
     const plan = planFingerprint(engine);
     // With external tables the schema belongs to the app's migrations (e.g. `prisma migrate`), not to ours.
@@ -137,17 +137,17 @@ export async function runMigrations(engine: SyncEngine, migrations: readonly Mig
     const viewersRecomputed = !!stored && stored.plan.kinds !== plan.kinds;
     for (const model of rerouted) await reroute(engine, model);
     for (const model of Object.keys(adopted)) if (!rerouted.includes(model)) await reroute(engine, model, 500, { untracked: true });
-    if (external && (rerouted.length || Object.keys(adopted).length)) await engine.pool.query(`ANALYZE baredb_row`);
+    if (external && (rerouted.length || Object.keys(adopted).length)) await engine.pool.query(`ANALYZE clientdb_row`);
     if (viewersRecomputed) await recomputeViewers(engine);
     for (const model of resyncModels) await engine.resync(model);
-    await lock.query(`INSERT INTO baredb_schema (id, snapshot, plan) VALUES (1, $1, $2) ON CONFLICT (id) DO UPDATE SET snapshot = EXCLUDED.snapshot, plan = EXCLUDED.plan`, [JSON.stringify(snapshot), JSON.stringify(plan)]);
+    await lock.query(`INSERT INTO clientdb_schema (id, snapshot, plan) VALUES (1, $1, $2) ON CONFLICT (id) DO UPDATE SET snapshot = EXCLUDED.snapshot, plan = EXCLUDED.plan`, [JSON.stringify(snapshot), JSON.stringify(plan)]);
     engine.markMigrated();
     engine.wake();
     const reconciled: Record<string, number> = { ...adopted };
     if (external) for (const [model, n] of Object.entries(await engine.reconcile())) reconciled[model] = (reconciled[model] ?? 0) + n;
     return { applied, rerouted, reconciled, viewersRecomputed };
   } finally {
-    await lock.query(`SELECT pg_advisory_unlock(hashtext('baredb_migrate'))`).catch(() => {});
+    await lock.query(`SELECT pg_advisory_unlock(hashtext('clientdb_migrate'))`).catch(() => {});
     lock.release();
   }
 }
@@ -163,7 +163,7 @@ export async function reroute(engine: SyncEngine, model: string, batchSize = 500
     const client = await engine.pool.connect();
     try {
       await client.query("BEGIN");
-      await client.query(`SELECT set_config('baredb.tenant', '*', true)`);
+      await client.query(`SELECT set_config('clientdb.tenant', '*', true)`);
       const page = await engine.tables.page(client, model, after, batchSize, { forUpdate: true, untracked: options.untracked });
       if (page.length === 0) {
         await client.query("COMMIT");
@@ -216,7 +216,7 @@ export async function recomputeViewers(engine: SyncEngine): Promise<void> {
   const client = await engine.pool.connect();
   try {
     await client.query("BEGIN");
-    await client.query(`SELECT set_config('baredb.tenant', '*', true)`);
+    await client.query(`SELECT set_config('clientdb.tenant', '*', true)`);
     const viewers: { tenantId: string; id: string }[] = [];
     let after: { tenantId: string; id: string } | null = null;
     for (;;) {
@@ -228,15 +228,15 @@ export async function recomputeViewers(engine: SyncEngine): Promise<void> {
     await client.query("COMMIT");
     for (const { tenantId, id } of viewers) {
       await client.query("BEGIN");
-      await client.query(`SELECT set_config('baredb.tenant', '*', true)`);
+      await client.query(`SELECT set_config('clientdb.tenant', '*', true)`);
       const router = new Router(engine.permissions, engine.plan, new PgAccess(client, engine.schema, tenantId, false, engine.tables));
-      const lock = await client.query(`SELECT groups FROM baredb_viewer_groups WHERE tenant_id = $1 AND viewer_id = $2 FOR UPDATE`, [tenantId, id]);
+      const lock = await client.query(`SELECT groups FROM clientdb_viewer_groups WHERE tenant_id = $1 AND viewer_id = $2 FOR UPDATE`, [tenantId, id]);
       const old = new Set<string>((lock.rows[0]?.groups as string[] | undefined) ?? []);
       const next = new Set(await router.viewerGroups(id));
       const add = [...next].filter((g) => !old.has(g));
       const remove = [...old].filter((g) => !next.has(g));
       if (add.length || remove.length) {
-        await client.query(`INSERT INTO baredb_viewer_groups (tenant_id, viewer_id, groups) VALUES ($1, $2, $3) ON CONFLICT (tenant_id, viewer_id) DO UPDATE SET groups = EXCLUDED.groups`, [tenantId, id, [...next].sort()]);
+        await client.query(`INSERT INTO clientdb_viewer_groups (tenant_id, viewer_id, groups) VALUES ($1, $2, $3) ON CONFLICT (tenant_id, viewer_id) DO UPDATE SET groups = EXCLUDED.groups`, [tenantId, id, [...next].sort()]);
         await emit(client, engine, tenantId, [{ kind: "groups", viewerId: id, add, remove }]);
       }
       await client.query("COMMIT");

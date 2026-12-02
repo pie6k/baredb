@@ -1,5 +1,5 @@
 {
-  "name": "@baredb/client",
+  "name": "@clientdb/client",
   "version": "0.0.0",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
@@ -35,12 +35,12 @@
     "build": "tsdown"
   },
   "dependencies": {
-    "@baredb/core": "workspace:*",
-    "@baredb/schema": "workspace:*"
+    "@clientdb/core": "workspace:*",
+    "@clientdb/schema": "workspace:*"
   },
   "devDependencies": {
-    "@baredb/fixtures": "workspace:*",
-    "@baredb/mobx": "workspace:*",
+    "@clientdb/fixtures": "workspace:*",
+    "@clientdb/mobx": "workspace:*",
     "fake-indexeddb": "^6.2.8",
     "mobx": "^7.1.8"
   }

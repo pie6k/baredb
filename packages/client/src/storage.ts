@@ -1,5 +1,5 @@
-import type { PersistDelta, PersistRow, SessionViewer, WireRow, WireTransaction } from "@baredb/core";
-import type { AnySchema } from "@baredb/schema";
+import type { PersistDelta, PersistRow, SessionViewer, WireRow, WireTransaction } from "@clientdb/core";
+import type { AnySchema } from "@clientdb/schema";
 
 /** What a client restores at startup. */
 export interface StoredState {

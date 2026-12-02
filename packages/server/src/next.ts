@@ -1,13 +1,13 @@
 import type { SyncEngine } from "./engine";
 import { createFetchHandler, type FetchHandlerOptions } from "./fetch";
 
-export type BaredbHandlerOptions = FetchHandlerOptions;
+export type ClientdbHandlerOptions = FetchHandlerOptions;
 
 /**
  * Next.js App Router plug-in. In `app/api/sync/[...path]/route.ts`:
  *
  * ```ts
- * export const { GET, POST } = baredbHandler(engine, {
+ * export const { GET, POST } = clientdbHandler(engine, {
  *   viewer: async () => {
  *     const session = await auth();
  *     return session?.user?.id ?? null;
@@ -21,7 +21,7 @@ export type BaredbHandlerOptions = FetchHandlerOptions;
  * Serves `…/bootstrap`, `…/pull`, `…/push`, `…/partial` (and `…/token` with `tokens`). Pair it with
  * `createDatabaseClient({ schema })`, whose default url is `/api/sync`.
  */
-export function baredbHandler(engine: SyncEngine, options: BaredbHandlerOptions) {
+export function clientdbHandler(engine: SyncEngine, options: ClientdbHandlerOptions) {
   const handler = createFetchHandler(engine, options);
   const route = (request: Request, _context?: unknown) => handler(request);
   return { GET: route, POST: route };

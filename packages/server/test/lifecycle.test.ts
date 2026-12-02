@@ -3,8 +3,8 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import pg from "pg";
 import { afterEach, expect, it, vi } from "vitest";
-import { issuesSchema } from "@baredb/fixtures";
-import { createEngine } from "@baredb/server";
+import { issuesSchema } from "@clientdb/fixtures";
+import { createEngine } from "@clientdb/server";
 import { issuesPermissions } from "./issuesPermissions";
 import { describePg, PG_URL } from "./pg";
 
@@ -15,7 +15,7 @@ afterEach(async () => {
 });
 
 async function freshDatabase(): Promise<string> {
-  const name = `baredb_lc_${Math.random().toString(36).slice(2, 10)}`;
+  const name = `clientdb_lc_${Math.random().toString(36).slice(2, 10)}`;
   const admin = new pg.Client({ connectionString: PG_URL });
   await admin.connect();
   await admin.query(`CREATE DATABASE ${name}`);
@@ -68,17 +68,17 @@ describePg("engine lifecycle", () => {
     }
   });
 
-  it("`baredb migrate <module>` migrates the module's engine, prints the result and exits", async () => {
+  it("`clientdb migrate <module>` migrates the module's engine, prints the result and exits", async () => {
     const database = await freshDatabase();
     const root = fileURLToPath(new URL("../../..", import.meta.url));
-    const { stdout } = await run(process.execPath, ["packages/server/bin/baredb.mjs", "migrate", "packages/server/test/fixtures/cliEngine.ts"], {
+    const { stdout } = await run(process.execPath, ["packages/server/bin/clientdb.mjs", "migrate", "packages/server/test/fixtures/cliEngine.ts"], {
       cwd: root,
-      env: { ...process.env, BAREDB_CLI_DATABASE: database, NODE_ENV: "production" },
+      env: { ...process.env, CLIENTDB_CLI_DATABASE: database, NODE_ENV: "production" },
     });
-    expect(stdout).toMatch(/baredb: migrated \(applied nothing · rerouted nothing · reconciled nothing\)/);
+    expect(stdout).toMatch(/clientdb: migrated \(applied nothing · rerouted nothing · reconciled nothing\)/);
     const client = new pg.Client({ connectionString: database });
     await client.connect();
-    expect((await client.query(`SELECT count(*)::int AS n FROM baredb_schema`)).rows[0].n).toBe(1);
+    expect((await client.query(`SELECT count(*)::int AS n FROM clientdb_schema`)).rows[0].n).toBe(1);
     await client.end();
   });
 });

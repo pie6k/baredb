@@ -1,8 +1,8 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { expect, it } from "vitest";
-import { issuesSchema } from "@baredb/fixtures";
-import { toRowObject, type Operation, type Vector } from "@baredb/core";
-import { createRules, definePermissions } from "@baredb/server";
+import { issuesSchema } from "@clientdb/fixtures";
+import { toRowObject, type Operation, type Vector } from "@clientdb/core";
+import { createRules, definePermissions } from "@clientdb/server";
 import { describePg, freshEngine } from "./pg";
 
 /**

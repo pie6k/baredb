@@ -1,5 +1,5 @@
-import { PROTOCOL_VERSION, type TransactionRejection, type ServerMessage, type SessionViewer, type StreamMessage, type SyncAction, type SyncPacket, type WireRow, type WireTransaction } from "@baredb/core";
-import type { AnySchema, ModelNames } from "@baredb/schema";
+import { PROTOCOL_VERSION, type TransactionRejection, type ServerMessage, type SessionViewer, type StreamMessage, type SyncAction, type SyncPacket, type WireRow, type WireTransaction } from "@clientdb/core";
+import type { AnySchema, ModelNames } from "@clientdb/schema";
 import { ClientView, sameViewer, type ClientOptions, type CoverageLoad } from "./client";
 import type { ReactiveAtom, Reactivity } from "./reactivity";
 import type { ClientStorage, StorageFactory } from "./storage";
@@ -134,7 +134,7 @@ export interface DatabaseApi<S extends AnySchema> {
   readonly $view: ClientView;
 }
 
-export type BareDb<S extends AnySchema, M = {}> = DatabaseApi<S> & ModelAccessors<S, M>;
+export type ClientDb<S extends AnySchema, M = {}> = DatabaseApi<S> & ModelAccessors<S, M>;
 
 class Deferred {
   readonly promise: Promise<void>;
@@ -328,7 +328,7 @@ function createDriver(host: DriverHost): Driver {
   const { view, http, storage, options } = host;
   const realtime = !!options.live;
   const multiTab = storage && options.multiTab !== false ? { ...(typeof options.multiTab === "object" ? options.multiTab : {}) } : null;
-  const tabName = multiTab ? (multiTab.name ?? `baredb-tabs:${(storage as { name?: string }).name ?? "default"}`) : "";
+  const tabName = multiTab ? (multiTab.name ?? `clientdb-tabs:${(storage as { name?: string }).name ?? "default"}`) : "";
   const critical = new Deferred();
   const all = new Deferred();
   const closedSignal = new Deferred();
@@ -764,7 +764,7 @@ const autoStart = typeof window !== "undefined" && typeof document !== "undefine
  * const todos = db.todo.where({ projectId }).all;
  * ```
  */
-export function createDatabaseClient<S extends AnySchema, const M extends ModelsOption<S> = {}>(options: DatabaseClientOptions<S, M>): BareDb<S, M> {
+export function createDatabaseClient<S extends AnySchema, const M extends ModelsOption<S> = {}>(options: DatabaseClientOptions<S, M>): ClientDb<S, M> {
   const networked = options.sync !== false && !options.transport;
   if (networked && options.multiTab && !options.storage) throw new Error("multiTab needs storage: tabs share the outbox through it");
   const http = networked ? new HttpTransport(options, options.schema.hash) : null;
@@ -890,7 +890,7 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
     Object.defineProperty(accessor, "archived", { get: () => (use(), view.allQuery(name, "only")) });
     api[name] = accessor;
   }
-  return api as unknown as BareDb<S, M>;
+  return api as unknown as ClientDb<S, M>;
 }
 
 /** In-process `TabLocks` for tests and environments without Web Locks. */

@@ -1,4 +1,4 @@
-import type { Queryable } from "@baredb/server";
+import type { Queryable } from "@clientdb/server";
 
 /** Minimal surface of a Prisma Client or interactive-transaction client. */
 export interface PrismaRawClient {

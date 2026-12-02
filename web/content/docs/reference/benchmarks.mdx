@@ -7,7 +7,7 @@ Everything runs on one machine with no network latency, so the numbers measure e
 
 ## Server
 
-`BAREDB_TEST_PG=… yarn bench:server`: the issues example with 20,000 visible and 5,000 hidden issues in one team. One admin and one member client are connected.
+`CLIENTDB_TEST_PG=… yarn bench:server`: the issues example with 20,000 visible and 5,000 hidden issues in one team. One admin and one member client are connected.
 
 | Metric | Result |
 |---|---|
@@ -73,6 +73,6 @@ On Prisma tables each write also updates a side-table row and each read joins it
 
 ```bash
 yarn bench                                  # client
-BAREDB_TEST_PG=postgres://… yarn bench:server
-BAREDB_TEST_PG=postgres://… yarn bench:prisma
+CLIENTDB_TEST_PG=postgres://… yarn bench:server
+CLIENTDB_TEST_PG=postgres://… yarn bench:prisma
 ```

@@ -8,7 +8,7 @@ Each recipe is a `rules("model", { … })` call that lives in that model's file 
 The helpers used below:
 
 ```ts title="sync/permissions/base.ts"
-import { createRules } from "@baredb/server";
+import { createRules } from "@clientdb/server";
 import { schema } from "../schema";
 
 export const { $, rules } = createRules(schema);

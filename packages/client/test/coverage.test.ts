@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { createDatabaseClient, type CoverageLoad } from "@baredb/client";
-import { issuesSchema } from "@baredb/fixtures";
+import { createDatabaseClient, type CoverageLoad } from "@clientdb/client";
+import { issuesSchema } from "@clientdb/fixtures";
 import { testReactivity } from "./helpers";
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));

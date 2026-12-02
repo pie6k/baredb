@@ -6,7 +6,7 @@ description: "createEngine wires your schema, permissions and database together.
 The engine is the server: it compiles your permissions, checks and applies writes, sequences the log, serves bootstrap and catch-up, and computes per-viewer deltas.
 
 ```ts title="sync/engine.ts"
-import { createEngine } from "@baredb/server";
+import { createEngine } from "@clientdb/server";
 import { permissions } from "./permissions";
 import { schema } from "./schema";
 
@@ -20,7 +20,7 @@ Permissions are compiled when the engine is created; a rule the engine can't rou
 ## Where rows live
 
 - **Engine-owned tables** (default): one `m_<model>` table per model with inline routing columns. Create them with `await engine.install()`, then manage changes with [migrations](/docs/server/migrations).
-- **Prisma-managed tables**: used automatically when the schema comes from `fromPrisma(prismaModels, …)`, which stores the table mapping inside the schema. Routing metadata lives in the `baredb_row` side table and your tables are never altered (the optional [change triggers](/docs/guides/untracked-rows) ship as a Prisma migration). See [Prisma](/docs/schema/prisma).
+- **Prisma-managed tables**: used automatically when the schema comes from `fromPrisma(prismaModels, …)`, which stores the table mapping inside the schema. Routing metadata lives in the `clientdb_row` side table and your tables are never altered (the optional [change triggers](/docs/guides/untracked-rows) ship as a Prisma migration). See [Prisma](/docs/schema/prisma).
 
 ## Options
 
@@ -41,9 +41,9 @@ Permissions are compiled when the engine is created; a rule the engine can't rou
 | Call | What it does |
 |---|---|
 | `engine.install()` | creates engine-owned tables (not needed with Prisma) |
-| `engine.migrate()` | applies migrations, reconciles rows written outside baredb (every run), re-routes changed models; on a direct connection (`DIRECT_URL`), and a pooler URL is refused |
-| `npx baredb migrate src/sync/engine.ts` | the same from your deploy step: imports the module, migrates, prints the result, closes the pool |
-| `engine.reconcile()` | compares Prisma tables with baredb's last synced copies and syncs the differences (also safe from a cron) |
+| `engine.migrate()` | applies migrations, reconciles rows written outside clientdb (every run), re-routes changed models; on a direct connection (`DIRECT_URL`), and a pooler URL is refused |
+| `npx clientdb migrate src/sync/engine.ts` | the same from your deploy step: imports the module, migrates, prints the result, closes the pool |
+| `engine.reconcile()` | compares Prisma tables with clientdb's last synced copies and syncs the differences (also safe from a cron) |
 | `engine.start()` / `engine.stop()` | runs the background sequencer (`createSyncServer` starts it for you) |
 | `engine.idle()` | waits until the outbox is drained (useful in tests) |
 | `engine.close()` | stops the engine and closes the pool it opened; also `await using engine = createEngine(…)` |
@@ -66,21 +66,21 @@ await engine.systemWrite([
 await engine.resync("issue");
 await engine.resync();
 
-// Prisma tables: sync rows written outside baredb that clients haven't received yet.
+// Prisma tables: sync rows written outside clientdb that clients haven't received yet.
 await engine.reconcile();
 
 // Prisma apps without the change triggers: say which rows you wrote with Prisma Client.
 await engine.changed({ upload: [upload.id] });
 ```
 
-On Prisma tables, writes made with Prisma Client, raw SQL or other services reach devices through Postgres triggers, so your write code needs no baredb calls. See [Writes made outside baredb](/docs/guides/untracked-rows).
+On Prisma tables, writes made with Prisma Client, raw SQL or other services reach devices through Postgres triggers, so your write code needs no clientdb calls. See [Writes made outside clientdb](/docs/guides/untracked-rows).
 
 ## Mutators
 
 Mutators are optional, server-side, non-optimistic operations. They run in one transaction with permission checks, and their effects arrive through sync like any other write.
 
 ```ts title="sync/engine.ts"
-import { createEngine } from "@baredb/server";
+import { createEngine } from "@clientdb/server";
 import { permissions } from "./permissions";
 import { schema } from "./schema";
 
@@ -110,7 +110,7 @@ The mutator API has `get(model, id)`, `find(model, field, value)`, `apply(operat
 ## Inspecting the compiled plan
 
 ```ts
-import { compileAccess } from "@baredb/server";
+import { compileAccess } from "@clientdb/server";
 import { permissions } from "./permissions";
 
 console.log(compileAccess(permissions).explain());
@@ -120,5 +120,5 @@ This prints every group kind, how each model is routed, and which rows decide me
 
 ## Serving it
 
-- [HTTP and Next.js](/docs/transports/http): `baredbHandler` or `createFetchHandler`.
+- [HTTP and Next.js](/docs/transports/http): `clientdbHandler` or `createFetchHandler`.
 - [WebSocket](/docs/transports/websocket): `createSyncServer` on Node.

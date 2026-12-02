@@ -1,5 +1,5 @@
 {
-  "format": "baredb.schema",
+  "format": "clientdb.schema",
   "version": 1,
   "hash": "91719d99",
   "models": [

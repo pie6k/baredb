@@ -14,22 +14,22 @@ function schemaFiles(cwd: string): string[] {
 }
 
 /**
- * Finds `triggers.sql`, written by the baredb generator next to its `index.ts`: from `--generated <dir>`,
- * or from the `output` of the `generator baredb` block of schema.prisma.
+ * Finds `triggers.sql`, written by the clientdb generator next to its `index.ts`: from `--generated <dir>`,
+ * or from the `output` of the `generator clientdb` block of schema.prisma.
  */
 export function findTriggersSql(argv: readonly string[], cwd = process.cwd()): string {
   const flag = argv.indexOf("--generated");
   if (flag >= 0 && argv[flag + 1]) return join(resolve(cwd, argv[flag + 1]!), "triggers.sql");
   for (const file of schemaFiles(cwd)) {
-    const block = /generator\s+\w+\s*\{[^}]*provider\s*=\s*"[^"]*baredb-prisma[^"]*"[^}]*\}/m.exec(readFileSync(file, "utf8"))?.[0];
+    const block = /generator\s+\w+\s*\{[^}]*provider\s*=\s*"[^"]*clientdb-prisma[^"]*"[^}]*\}/m.exec(readFileSync(file, "utf8"))?.[0];
     const output = block && /output\s*=\s*"([^"]+)"/.exec(block)?.[1];
     if (output) return join(resolve(dirname(file), output), "triggers.sql");
   }
-  throw new Error("baredb-prisma triggers: no `generator baredb` block with an `output` found; pass --generated <dir>");
+  throw new Error("clientdb-prisma triggers: no `generator clientdb` block with an `output` found; pass --generated <dir>");
 }
 
 export function printTriggers(argv: readonly string[]): void {
   const path = findTriggersSql(argv);
-  if (!existsSync(path)) throw new Error(`baredb-prisma triggers: ${path} does not exist yet; run \`prisma generate\` first`);
+  if (!existsSync(path)) throw new Error(`clientdb-prisma triggers: ${path} does not exist yet; run \`prisma generate\` first`);
   process.stdout.write(readFileSync(path, "utf8"));
 }

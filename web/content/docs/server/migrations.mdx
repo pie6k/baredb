@@ -16,19 +16,19 @@ Run it at deploy time, against a direct connection (it takes a session advisory 
 - applies versioned migrations, once each, under the lock, each in its own transaction;
 - re-routes models whose rules or shape changed, online, in batches;
 - recomputes viewer memberships when group kinds change;
-- on Prisma tables, runs `engine.reconcile()`: rows written outside baredb that clients haven't received yet (seed scripts, admin tools without the change triggers) are synced.
+- on Prisma tables, runs `engine.reconcile()`: rows written outside clientdb that clients haven't received yet (seed scripts, admin tools without the change triggers) are synced.
 
 ```ts
 const { applied, rerouted, reconciled, viewersRecomputed } = await engine.migrate();
 // reconciled: { uploadLink: 3 } — rows per model this run synced (always {} on engine-owned tables)
 ```
 
-Because every run reconciles, run it again after seeding a database without triggers. See [Writes made outside baredb](/docs/guides/untracked-rows).
+Because every run reconciles, run it again after seeding a database without triggers. See [Writes made outside clientdb](/docs/guides/untracked-rows).
 
 ## Engine-owned tables
 
 ```ts
-import { createEngine, migration } from "@baredb/server";
+import { createEngine, migration } from "@clientdb/server";
 
 const engine = createEngine({
   schema,
@@ -52,17 +52,17 @@ await engine.migrate();
 
 ## Prisma tables
 
-Use `prisma migrate` for all DDL, then `engine.migrate()`, which reconciles rows written outside baredb (all of them on the first run), re-routes changed models and applies any data-only baredb migrations.
+Use `prisma migrate` for all DDL, then `engine.migrate()`, which reconciles rows written outside clientdb (all of them on the first run), re-routes changed models and applies any data-only clientdb migrations.
 
 ```bash
 npx prisma migrate deploy
-npx baredb migrate src/sync/engine.ts   # runs engine.migrate() and prints what it did
+npx clientdb migrate src/sync/engine.ts   # runs engine.migrate() and prints what it did
 ```
 
 The [change triggers](/docs/guides/untracked-rows) are a Prisma migration too. When you add a synced model, generate a new one so its table gets triggers:
 
 ```bash
-npx baredb-prisma triggers > prisma/migrations/20261202_baredb_triggers/migration.sql
+npx clientdb-prisma triggers > prisma/migrations/20261202_clientdb_triggers/migration.sql
 npx prisma migrate dev
 ```
 

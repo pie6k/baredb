@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// `baredb migrate <module>`: imports the module that creates your engine (e.g. src/sync/engine.ts), runs
+// `clientdb migrate <module>`: imports the module that creates your engine (e.g. src/sync/engine.ts), runs
 // engine.migrate() on a direct connection (DIRECT_URL when set), prints the result and closes the pool.
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 import { SyncEngine } from "./engine";
 
-const usage = "usage: baredb migrate <module that exports the engine> [--export <name>]";
+const usage = "usage: clientdb migrate <module that exports the engine> [--export <name>]";
 
 async function load(path: string): Promise<Record<string, unknown>> {
   if (/\.(c|m)?tsx?$/.test(path)) {
@@ -23,11 +23,11 @@ async function load(path: string): Promise<Record<string, unknown>> {
 function findEngine(module: Record<string, unknown>, name: string | undefined): SyncEngine {
   if (name) {
     const value = module[name];
-    if (!(value instanceof SyncEngine) && !isEngineLike(value)) throw new Error(`baredb migrate: export "${name}" is not a baredb engine`);
+    if (!(value instanceof SyncEngine) && !isEngineLike(value)) throw new Error(`clientdb migrate: export "${name}" is not a clientdb engine`);
     return value as SyncEngine;
   }
   const engines = Object.values(module).filter((value) => value instanceof SyncEngine || isEngineLike(value));
-  if (engines.length !== 1) throw new Error(`baredb migrate: found ${engines.length} engines in the module; pick one with --export <name>`);
+  if (engines.length !== 1) throw new Error(`clientdb migrate: found ${engines.length} engines in the module; pick one with --export <name>`);
   return engines[0] as SyncEngine;
 }
 
@@ -49,7 +49,7 @@ async function main(argv: readonly string[]) {
       `reconciled ${Object.keys(result.reconciled).length ? Object.entries(result.reconciled).map(([model, n]) => `${n} ${model}`).join(", ") : "nothing"}`,
       ...(result.viewersRecomputed ? ["recomputed viewer groups"] : []),
     ];
-    console.log(`baredb: migrated (${parts.join(" · ")})`);
+    console.log(`clientdb: migrated (${parts.join(" · ")})`);
   } finally {
     await engine.close();
   }

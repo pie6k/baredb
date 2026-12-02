@@ -5,10 +5,10 @@ description: "Test client code against an in-memory server with createTestClient
 
 ## Client code: `createTestClient`
 
-`createTestClient` from `@baredb/client/testing` gives you a real database client wired to an in-memory server: it applies transactions in arrival order, assigns revisions, cascades owned deletes and broadcasts full rows to every connected client, with no permissions. The client starts with the seeded rows.
+`createTestClient` from `@clientdb/client/testing` gives you a real database client wired to an in-memory server: it applies transactions in arrival order, assigns revisions, cascades owned deletes and broadcasts full rows to every connected client, with no permissions. The client starts with the seeded rows.
 
 ```ts
-import { createTestClient } from "@baredb/client/testing";
+import { createTestClient } from "@clientdb/client/testing";
 import { schema } from "../src/sync/schema";
 
 const { db, server } = createTestClient(schema, {
@@ -31,10 +31,10 @@ The server (`LoopbackServer`) can also refuse writes, to test rollbacks and `onT
 
 ## Permissions and sync: `testEngine`
 
-`testEngine` from `@baredb/server/testing` runs a real engine on a real Postgres database, with no HTTP in between, to test what each viewer receives. It migrates and starts the engine and gives the test a tenant of its own, so tests can share one database. Its writes and `connect()` resolve once connected clients received the result, so tests never wait by hand.
+`testEngine` from `@clientdb/server/testing` runs a real engine on a real Postgres database, with no HTTP in between, to test what each viewer receives. It migrates and starts the engine and gives the test a tenant of its own, so tests can share one database. Its writes and `connect()` resolve once connected clients received the result, so tests never wait by hand.
 
 ```ts
-import { testEngine } from "@baredb/server/testing";
+import { testEngine } from "@clientdb/server/testing";
 import { permissions } from "../src/sync/permissions";
 import { schema } from "../src/sync/schema";
 
@@ -56,14 +56,14 @@ await bob.reconnect(); // catch up from the last sync id
 await testing.close();
 ```
 
-`connectClient(engine, { viewer, tenant })` from `@baredb/server` is the lower-level piece `testEngine` uses: a client on an engine you set up yourself.
+`connectClient(engine, { viewer, tenant })` from `@clientdb/server` is the lower-level piece `testEngine` uses: a client on an engine you set up yourself.
 
 ## Checking rules without a database
 
 `compileAccess(permissions).explain()` prints the compiled plan; a rule that can't be routed throws `AccessCompileError` when the engine or plan is created, so a unit test that just builds the plan catches it in CI.
 
 ```ts
-import { compileAccess } from "@baredb/server";
+import { compileAccess } from "@clientdb/server";
 
 test("permissions compile", () => {
   expect(() => compileAccess(permissions)).not.toThrow();

@@ -1,7 +1,7 @@
 import pg from "pg";
 import { afterEach, expect, it } from "vitest";
-import { issuesSchema } from "@baredb/fixtures";
-import { testEngine, type TestEngine } from "@baredb/server/testing";
+import { issuesSchema } from "@clientdb/fixtures";
+import { testEngine, type TestEngine } from "@clientdb/server/testing";
 import { issuesPermissions } from "./issuesPermissions";
 import { describePg, PG_URL } from "./pg";
 
@@ -11,7 +11,7 @@ afterEach(async () => {
 });
 
 async function freshDatabase(): Promise<string> {
-  const name = `baredb_te_${Math.random().toString(36).slice(2, 10)}`;
+  const name = `clientdb_te_${Math.random().toString(36).slice(2, 10)}`;
   const admin = new pg.Client({ connectionString: PG_URL });
   await admin.connect();
   await admin.query(`CREATE DATABASE ${name}`);
@@ -54,7 +54,7 @@ describePg("testEngine", () => {
 });
 
 it("in development, reuses one engine per database across hot reloads and replaces it when the rules change", async () => {
-  const { createEngine, createRules, definePermissions } = await import("@baredb/server");
+  const { createEngine, createRules, definePermissions } = await import("@clientdb/server");
   const previous = process.env.NODE_ENV;
   (process.env as Record<string, string | undefined>).NODE_ENV = "development";
   try {

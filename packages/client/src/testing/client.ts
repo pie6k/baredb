@@ -1,5 +1,5 @@
-import type { AnySchema, ModelNames } from "@baredb/schema";
-import { createDatabaseClient, type BareDb, type DatabaseClientOptions } from "../database";
+import type { AnySchema, ModelNames } from "@clientdb/schema";
+import { createDatabaseClient, type ClientDb, type DatabaseClientOptions } from "../database";
 import type { RowData, SyncPacket, WireTransaction } from "../protocol";
 import type { ModelsOption } from "../types";
 import { LoopbackServer, type LoopbackOptions } from "./loopback";
@@ -20,7 +20,7 @@ export interface TestClientOptions<S extends AnySchema, M extends ModelsOption<S
 }
 
 export interface TestClient<S extends AnySchema, M> {
-  readonly db: BareDb<S, M>;
+  readonly db: ClientDb<S, M>;
   readonly server: LoopbackServer;
   /** Offline: writes queue up locally and server packets wait; back online, both are delivered. */
   setOnline(online: boolean): void;

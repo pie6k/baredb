@@ -6,12 +6,12 @@ import pg from "pg";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { readFile } from "node:fs/promises";
-import { prismaExecutor } from "@baredb/prisma";
-import { baredbHandler, connectClient, createEngine, type ConnectedClient, type SyncEngine } from "@baredb/server";
+import { prismaExecutor } from "@clientdb/prisma";
+import { clientdbHandler, connectClient, createEngine, type ConnectedClient, type SyncEngine } from "@clientdb/server";
 import { PrismaClient } from "./sharekit/generated/prisma/client";
 import { sharekitPermissions, sharekitSchema, type SharekitSchema } from "./sharekit/sharekit";
 
-const PG_URL = process.env.BAREDB_TEST_PG;
+const PG_URL = process.env.CLIENTDB_TEST_PG;
 const describePg = PG_URL ? describe : describe.skip;
 const run = promisify(execFile);
 const SHAREKIT = fileURLToPath(new URL("./sharekit/", import.meta.url));
@@ -32,7 +32,7 @@ type Client = ConnectedClient<SharekitSchema>;
 const GiB = 2 ** 30;
 
 describePg("ShareKit on Prisma-managed tables", () => {
-  const name = `baredb_sk_${Math.random().toString(36).slice(2, 10)}`;
+  const name = `clientdb_sk_${Math.random().toString(36).slice(2, 10)}`;
   const url = (() => {
     const u = new URL(PG_URL ?? "postgres://x@localhost/x");
     u.pathname = `/${name}`;
@@ -51,7 +51,7 @@ describePg("ShareKit on Prisma-managed tables", () => {
     clients.push(client);
     return client;
   };
-  /** An app write the way ShareKit's tRPC routers do it: plain Prisma Client, no baredb call (the triggers capture it). */
+  /** An app write the way ShareKit's tRPC routers do it: plain Prisma Client, no clientdb call (the triggers capture it). */
   const appWrite = async (write: (tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0]) => Promise<unknown>) => {
     await prisma.$transaction(async (tx) => {
       await write(tx);
@@ -71,7 +71,7 @@ describePg("ShareKit on Prisma-managed tables", () => {
     await pool.query(ddl.stdout);
     prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: url }) });
 
-    // Data that exists before baredb is added to the app.
+    // Data that exists before clientdb is added to the app.
     for (const [key, id] of Object.entries(ids)) await prisma.user.create({ data: { id, name: key, email: `${key}@example.com` } });
     team1 = (await prisma.team.create({ data: { slug: "acme", name: "Acme" } })).id;
     team2 = (await prisma.team.create({ data: { slug: "globex", name: "Globex" } })).id;
@@ -173,7 +173,7 @@ describePg("ShareKit on Prisma-managed tables", () => {
     expect((await prisma.teamMember.findUniqueOrThrow({ where: { id: bobMember } })).role).toBe("MEMBER");
   });
 
-  it("adopts rows written outside baredb after migrate (seeds, admin tools) and warns about them in development", async () => {
+  it("adopts rows written outside clientdb after migrate (seeds, admin tools) and warns about them in development", async () => {
     const seededLink = async (slug: string) =>
       (await prisma.uploadLink.create({ data: { teamId: team1, slug, title: slug, allowedMimeTypes: [], maxFileSizeBytes: BigInt(1), createdByUserId: ids.alice } })).id;
     // Before the capture triggers are installed, a seed script's Prisma writes don't sync.
@@ -184,7 +184,7 @@ describePg("ShareKit on Prisma-managed tables", () => {
     expect(fresh.db.uploadLink.get(first)).toBeUndefined();
 
     // The Next.js handler warns once, on its first request.
-    const route = baredbHandler(engine, { viewer: () => ids.alice, warnUntracked: true });
+    const route = clientdbHandler(engine, { viewer: () => ids.alice, warnUntracked: true });
     const warnings: string[] = [];
     const warn = console.warn;
     console.warn = (message: unknown) => void warnings.push(String(message));
@@ -194,8 +194,8 @@ describePg("ShareKit on Prisma-managed tables", () => {
       console.warn = warn;
     }
     expect(warnings).toEqual([
-      expect.stringContaining("baredb: 2 uploadLink rows are not tracked (written outside baredb"),
-      expect.stringMatching(/writes to user, team, .* won't reach clients: their tables have no baredb capture triggers.*npx baredb-prisma triggers/),
+      expect.stringContaining("clientdb: 2 uploadLink rows are not tracked (written outside clientdb"),
+      expect.stringMatching(/writes to user, team, .* won't reach clients: their tables have no clientdb capture triggers.*npx clientdb-prisma triggers/),
     ]);
     expect(warnings[0]).toContain("engine.migrate()");
 
@@ -220,8 +220,8 @@ describePg("ShareKit on Prisma-managed tables", () => {
   });
 
   it("syncs plain Prisma Client writes once the capture triggers are installed (nested writes, cascades, SET NULL)", async () => {
-    // The app adds the output of `npx baredb-prisma triggers` as a migration.
-    await pool.query(await readFile(new URL("./sharekit/generated/baredb/triggers.sql", import.meta.url), "utf8"));
+    // The app adds the output of `npx clientdb-prisma triggers` as a migration.
+    await pool.query(await readFile(new URL("./sharekit/generated/clientdb/triggers.sql", import.meta.url), "utf8"));
     expect(await engine.uncaptured()).toEqual([]);
 
     let fresh = "";
@@ -239,7 +239,7 @@ describePg("ShareKit on Prisma-managed tables", () => {
       await engine.changed({ teamMember: [bobMember] }, { transaction: prismaExecutor(tx) });
     });
     await engine.idle();
-    const promotions = await pool.query(`SELECT count(*)::int AS n FROM baredb_log, jsonb_array_elements(actions) a WHERE a->>'model' = 'teamMember' AND a->>'id' = $1 AND a->'data'->>'role' = 'ADMIN'`, [bobMember]);
+    const promotions = await pool.query(`SELECT count(*)::int AS n FROM clientdb_log, jsonb_array_elements(actions) a WHERE a->>'model' = 'teamMember' AND a->>'id' = $1 AND a->'data'->>'role' = 'ADMIN'`, [bobMember]);
     expect(promotions.rows[0].n).toBe(1);
     await vi_waitFor(() => bob.db.teamInvite.get(invite) !== undefined);
 

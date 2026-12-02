@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 import "fake-indexeddb/auto";
 import { afterEach, expect, it, vi } from "vitest";
-import { createDatabaseClient, indexedDb } from "@baredb/client";
-import { PROTOCOL_VERSION, type StreamMessage } from "@baredb/core";
-import { issuesSchema } from "@baredb/fixtures";
+import { createDatabaseClient, indexedDb } from "@clientdb/client";
+import { PROTOCOL_VERSION, type StreamMessage } from "@clientdb/core";
+import { issuesSchema } from "@clientdb/fixtures";
 
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => {

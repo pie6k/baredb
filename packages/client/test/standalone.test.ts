@@ -1,10 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import * as mobx from "mobx";
-import { computed, createDatabaseClient, effect } from "@baredb/client";
-import { issuesSchema } from "@baredb/fixtures";
-import { computed as mobxComputed, effect as mobxEffect, mobxReactivity } from "@baredb/mobx";
+import { computed, createDatabaseClient, effect } from "@clientdb/client";
+import { issuesSchema } from "@clientdb/fixtures";
+import { computed as mobxComputed, effect as mobxEffect, mobxReactivity } from "@clientdb/mobx";
 import { expectTypeOf } from "expect-type";
-import { generateId, model, schema, t } from "@baredb/schema";
+import { generateId, model, schema, t } from "@clientdb/schema";
 
 function seeded(reactivity?: ReturnType<typeof mobxReactivity>) {
   const db = createDatabaseClient({ schema: issuesSchema, sync: false, ...(reactivity ? { reactivity } : {}) });
@@ -25,7 +25,7 @@ describe("standalone computed() and effect()", () => {
     expect(seen).toEqual(["Team", "Renamed"]);
   });
 
-  it("track a MobX-backed client when imported from @baredb/mobx", () => {
+  it("track a MobX-backed client when imported from @clientdb/mobx", () => {
     const { db, teamId } = seeded(mobxReactivity(mobx));
     const name = mobxComputed(() => db.team.get(teamId)?.name);
     const seen: (string | undefined)[] = [];
@@ -41,7 +41,7 @@ describe("standalone computed() and effect()", () => {
     try {
       const stop = effect(() => void db.team.get(teamId)?.name);
       stop();
-      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/Import computed and effect from @baredb\/mobx/));
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/Import computed and effect from @clientdb\/mobx/));
     } finally {
       warn.mockRestore();
     }

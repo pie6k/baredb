@@ -7,8 +7,8 @@ const packages = ["schema", "core", "client", "mobx", "react", "server", "fixtur
 export default defineConfig({
   resolve: {
     alias: [
-      { find: /^@baredb\/client\/testing$/, replacement: src("client/src/testing/index.ts") },
-      ...packages.map((name) => ({ find: new RegExp(`^@baredb/${name}$`), replacement: src(`${name}/src/index.ts`) })),
+      { find: /^@clientdb\/client\/testing$/, replacement: src("client/src/testing/index.ts") },
+      ...packages.map((name) => ({ find: new RegExp(`^@clientdb/${name}$`), replacement: src(`${name}/src/index.ts`) })),
     ],
   },
   test: {
@@ -16,7 +16,7 @@ export default defineConfig({
     projects: [
       { extends: true, test: { name: "all", include: ["packages/*/test/**/*.test.{ts,tsx}"] } },
       // Reactivity conformance: the whole client suite again on the MobX adapter.
-      { extends: true, test: { name: "client-mobx", include: ["packages/client/test/**/*.test.ts"], env: { BAREDB_REACTIVITY: "mobx" } } },
+      { extends: true, test: { name: "client-mobx", include: ["packages/client/test/**/*.test.ts"], env: { CLIENTDB_REACTIVITY: "mobx" } } },
     ],
   },
 });

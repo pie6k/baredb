@@ -39,7 +39,7 @@ export function LocalData({ snippets }: { snippets: HighlightedSnippets }) {
           id="local-title"
           eyebrow="Local data"
           title="All accessible data, preloaded at once."
-          lead="This is why apps built with baredb feel instant. Here's the idea in four steps."
+          lead="This is why apps built with clientdb feel instant. Here's the idea in four steps."
         />
         <Story>
           {STORY.map((step) => (

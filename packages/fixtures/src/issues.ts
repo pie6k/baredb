@@ -1,4 +1,4 @@
-import { model, schema, t } from "@baredb/schema";
+import { model, schema, t } from "@clientdb/schema";
 
 /** The small users/teams/issues example from the design doc (§3.1, §3.5). */
 export const user = model("user", { id: t.id(), name: t.string() }, { load: "eager:critical" });

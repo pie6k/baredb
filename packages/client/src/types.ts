@@ -1,11 +1,11 @@
-import type { AnySchema, ForwardRelations, Insert, InverseRelations, ModelNames, Row, Update } from "@baredb/schema";
+import type { AnySchema, ForwardRelations, Insert, InverseRelations, ModelNames, Row, Update } from "@clientdb/schema";
 import type { TransactionRejection } from "./protocol";
 
 /**
  * Register custom model classes once so relations return them everywhere:
  *
  * ```ts
- * declare module "@baredb/client" {
+ * declare module "@clientdb/client" {
  *   interface Register { schema: typeof s; models: { issue: Issue; team: Team } }
  * }
  * ```

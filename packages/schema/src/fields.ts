@@ -43,7 +43,7 @@ export class Field<T, Nullable extends boolean = false, HasDefault extends boole
   }
 
   /**
-   * Holds the signed-in viewer's id, set by baredb rather than by the app: it is left out of `create`
+   * Holds the signed-in viewer's id, set by clientdb rather than by the app: it is left out of `create`
    * input, the client fills it optimistically from the session's viewer and the server from the verified
    * one. Pair it with `enforce: { authorId: $.viewer.id }` in the rules.
    */

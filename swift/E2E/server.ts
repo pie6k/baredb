@@ -1,17 +1,17 @@
 /**
- * The real baredb server (protocol v2) for the Swift end-to-end tests: the issues fixture schema and
+ * The real clientdb server (protocol v2) for the Swift end-to-end tests: the issues fixture schema and
  * permissions on a fresh Postgres database. The bearer token (or `?token=`) is the viewer's user id.
  * Prints `READY <port>` once listening. Run from the repo root:
- *   BAREDB_TEST_PG=postgres://… node --import tsx swift/E2E/server.ts
+ *   CLIENTDB_TEST_PG=postgres://… node --import tsx swift/E2E/server.ts
  */
 import { createServer } from "node:http";
 import pg from "pg";
-import { issuesSchema } from "@baredb/fixtures";
-import { createEngine, createSyncServer, requestToken } from "@baredb/server";
+import { issuesSchema } from "@clientdb/fixtures";
+import { createEngine, createSyncServer, requestToken } from "@clientdb/server";
 import { issuesPermissions } from "../../packages/server/test/issuesPermissions";
 
-const PG_URL = process.env.BAREDB_TEST_PG;
-if (!PG_URL) throw new Error("BAREDB_TEST_PG is required");
+const PG_URL = process.env.CLIENTDB_TEST_PG;
+if (!PG_URL) throw new Error("CLIENTDB_TEST_PG is required");
 
 export const ids = {
   alice: "00000000-0000-7000-8000-00000000000a",
@@ -21,7 +21,7 @@ export const ids = {
   hidden: "00000000-0000-7000-8000-000000000102",
 };
 
-const name = `baredb_swift_e2e_${Math.random().toString(36).slice(2, 10)}`;
+const name = `clientdb_swift_e2e_${Math.random().toString(36).slice(2, 10)}`;
 const admin = new pg.Client({ connectionString: PG_URL });
 await admin.connect();
 await admin.query(`CREATE DATABASE ${name}`);

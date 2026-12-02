@@ -1,5 +1,5 @@
 {
-  "name": "@baredb/server",
+  "name": "@clientdb/server",
   "version": "0.0.0",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
@@ -16,7 +16,7 @@
     "./testing": "./src/testingEngine.ts"
   },
   "bin": {
-    "baredb": "./bin/baredb.mjs"
+    "clientdb": "./bin/clientdb.mjs"
   },
   "files": [
     "dist",
@@ -39,7 +39,7 @@
       }
     },
     "bin": {
-      "baredb": "./dist/cli.js"
+      "clientdb": "./dist/cli.js"
     }
   },
   "scripts": {
@@ -47,16 +47,16 @@
     "build": "tsdown"
   },
   "dependencies": {
-    "@baredb/client": "workspace:*",
-    "@baredb/core": "workspace:*",
-    "@baredb/schema": "workspace:*",
+    "@clientdb/client": "workspace:*",
+    "@clientdb/core": "workspace:*",
+    "@clientdb/schema": "workspace:*",
     "@types/pg": "^8.23.1",
     "pg": "^8.23.1",
     "ws": "^8.23.1"
   },
   "devDependencies": {
-    "@baredb/fixtures": "workspace:*",
-    "@baredb/react": "workspace:*",
+    "@clientdb/fixtures": "workspace:*",
+    "@clientdb/react": "workspace:*",
     "@types/react": "^19",
     "@types/ws": "^8.18.2",
     "fake-indexeddb": "^6.2.8",

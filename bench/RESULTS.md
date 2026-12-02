@@ -1,9 +1,9 @@
 # Client benchmark results
 
 `yarn bench` (Node 22, `--expose-gc`). The workload mirrors the legacy baseline: 100 owners, N dogs
-with 4 fields, dogs indexed by `ownerId`. Legacy numbers (MobX `@baredb/core`) are in parentheses.
+with 4 fields, dogs indexed by `ownerId`. Legacy numbers (MobX `@clientdb/core`) are in parentheses.
 
-Latest run (client rebuilt on the `@baredb/core` Replica, 2026-12-01):
+Latest run (client rebuilt on the `@clientdb/core` Replica, 2026-12-01):
 
 | Backend | Rows | Ingest µs/row | Create µs/row (legacy) | Heap B/row (legacy) | Hydrate µs/entity | First indexed query ms (legacy) | 100 indexed queries ms (legacy) | 100 `update()` ms (legacy) | Observed field write µs |
 |---|---|---|---|---|---|---|---|---|---|
@@ -34,7 +34,7 @@ Column notes:
 
 # Server benchmark results
 
-`BAREDB_TEST_PG=… yarn bench:server`: the issues example (design doc §3.5) with 20,000 visible and 5,000 hidden issues in one team, on local Postgres 16 (same machine, Node 22). One admin and one member client are connected.
+`CLIENTDB_TEST_PG=… yarn bench:server`: the issues example (design doc §3.5) with 20,000 visible and 5,000 hidden issues in one team, on local Postgres 16 (same machine, Node 22). One admin and one member client are connected.
 
 | Metric | Result |
 |---|---|
@@ -67,14 +67,14 @@ Inline sequencing passes are serialized by a transaction-scoped advisory lock (t
 
 ## Prisma-managed tables (`yarn bench:prisma`, ShareKit schema)
 
-The same schema and permissions on engine-owned tables (`m_*` with inline routing columns) and on Prisma's tables (routing metadata in the `baredb_row` side table). The data is 10,000 uploads with one file each in one team.
+The same schema and permissions on engine-owned tables (`m_*` with inline routing columns) and on Prisma's tables (routing metadata in the `clientdb_row` side table). The data is 10,000 uploads with one file each in one team.
 
 | Metric | Engine-owned tables | Prisma-managed tables |
 |---|---|---|
 | Bootstrap of a team member (20,000 rows) | 148.5 ms | 153.6 ms |
 | Client update, confirmed, p50 / p99 | 1.91 / 3.76 ms | 2.45 / 4.87 ms |
 | Client create until sequenced, p50 | 1.72 ms | 2.74 ms |
-| Adopting 20,000 rows written by Prisma before baredb (`engine.migrate()`) | n/a | 1.95 s |
+| Adopting 20,000 rows written by Prisma before clientdb (`engine.migrate()`) | n/a | 1.95 s |
 | App write with Prisma (upload and file in `$transaction`), p50: plain / with `engine.track` | n/a | 1.34 / 4.67 ms |
 
 On Prisma tables, each write also updates a side-table row, and each read joins it, which costs about 0.5–1 ms per write. Adoption writes metadata with one statement per page of 500 rows and then runs `ANALYZE` on the side table. Without the `ANALYZE`, Postgres planned side-table lookups on stale statistics (5 ms per lookup instead of 0.2 ms).

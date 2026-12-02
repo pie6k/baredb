@@ -1,5 +1,5 @@
 {
-  "name": "@baredb/schema",
+  "name": "@clientdb/schema",
   "version": "0.0.0",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
@@ -30,6 +30,6 @@
     "build": "tsdown"
   },
   "devDependencies": {
-    "@baredb/fixtures": "workspace:*"
+    "@clientdb/fixtures": "workspace:*"
   }
 }

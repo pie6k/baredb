@@ -1,4 +1,4 @@
-import type { AnySchema, ModelMeta } from "@baredb/schema";
+import type { AnySchema, ModelMeta } from "@clientdb/schema";
 import type { DataAccess, RowObject } from "../permissions/interpret";
 import { NativeTables, type Queryable, type StoredRecord, type Tables } from "./tables";
 

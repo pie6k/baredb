@@ -1,4 +1,4 @@
-import { PROTOCOL_VERSION, type WireTransaction } from "@baredb/core";
+import { PROTOCOL_VERSION, type WireTransaction } from "@clientdb/core";
 import { authContext, mintSyncToken, requestToken, verifyJwtToken, type AuthContext, type SyncTokenOptions, type ViewerFn } from "./auth";
 import type { SyncEngine } from "./engine";
 
@@ -22,7 +22,7 @@ export interface FetchHandlerOptions {
    */
   readonly inlineSequencing?: boolean;
   /**
-   * On the first request, warn (`console.warn`) about rows written outside baredb that clients never
+   * On the first request, warn (`console.warn`) about rows written outside clientdb that clients never
    * receive (`engine.untracked()`) and synced tables without capture triggers (`engine.uncaptured()`).
    * Default: on unless `NODE_ENV` is `production`.
    */
@@ -36,8 +36,8 @@ function untrackedWarning(untracked: readonly { model: string; rows: number }[])
   if (untracked.length === 0) return null;
   const list = untracked.map(({ model, rows }) => `${rows} ${model} row${rows === 1 ? "" : "s"}`).join(", ");
   return (
-    `baredb: ${list} ${untracked.length === 1 && untracked[0]!.rows === 1 ? "is" : "are"} not tracked (written outside baredb, e.g. by a seed script), so clients never receive them. ` +
-    `Run engine.migrate() (or engine.reconcile()) to sync them, and capture future writes with the triggers from \`npx baredb-prisma triggers\`.`
+    `clientdb: ${list} ${untracked.length === 1 && untracked[0]!.rows === 1 ? "is" : "are"} not tracked (written outside clientdb, e.g. by a seed script), so clients never receive them. ` +
+    `Run engine.migrate() (or engine.reconcile()) to sync them, and capture future writes with the triggers from \`npx clientdb-prisma triggers\`.`
   );
 }
 
@@ -112,8 +112,8 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
         if (warning) console.warn(warning);
         if (uncaptured.length) {
           console.warn(
-            `baredb: writes to ${uncaptured.join(", ")} made outside baredb (Prisma Client, SQL) won't reach clients: their tables have no baredb capture triggers. ` +
-              `Save the output of \`npx baredb-prisma triggers\` as a migration, or call engine.changed() after such writes.`,
+            `clientdb: writes to ${uncaptured.join(", ")} made outside clientdb (Prisma Client, SQL) won't reach clients: their tables have no clientdb capture triggers. ` +
+              `Save the output of \`npx clientdb-prisma triggers\` as a migration, or call engine.changed() after such writes.`,
           );
         }
       },

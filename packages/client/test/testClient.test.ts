@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { createTestClient } from "@baredb/client/testing";
-import { issuesSchema } from "@baredb/fixtures";
+import { createTestClient } from "@clientdb/client/testing";
+import { issuesSchema } from "@clientdb/fixtures";
 import { testReactivity } from "./helpers";
 
 const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));

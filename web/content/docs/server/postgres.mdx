@@ -19,7 +19,7 @@ export const engine = createEngine({ schema, permissions, database: process.env.
 ```
 
 ```bash
-DIRECT_URL=postgres://…direct… npx baredb migrate src/sync/engine.ts
+DIRECT_URL=postgres://…direct… npx clientdb migrate src/sync/engine.ts
 ```
 
 ## Tenancy
@@ -30,7 +30,7 @@ Prisma-managed tables use a single engine tenant, and you never pass one. Teams 
 
 ## Row-level security
 
-With `rowLevelSecurity: true`, every engine transaction sets `baredb.tenant`, and Postgres policies keep queries inside that tenant, as defense in depth.
+With `rowLevelSecurity: true`, every engine transaction sets `clientdb.tenant`, and Postgres policies keep queries inside that tenant, as defense in depth.
 
 ```ts
 const engine = createEngine({ schema, permissions, database: process.env.DATABASE_URL, rowLevelSecurity: true });
@@ -50,13 +50,13 @@ Run the engine as a non-superuser role: superusers bypass RLS. RLS applies to en
 Bootstrap can be served from an optional `snapshotStore`: `MemorySnapshotStore`, `FsSnapshotStore`, or your own (for example object storage). It holds per-(tenant, model, group) chunks shared by every member of a group, valid exactly until any action touches the group.
 
 ```ts
-import { FsSnapshotStore } from "@baredb/server";
+import { FsSnapshotStore } from "@clientdb/server";
 
-const engine = createEngine({ schema, permissions, database: process.env.DATABASE_URL, snapshotStore: new FsSnapshotStore("/var/cache/baredb") });
+const engine = createEngine({ schema, permissions, database: process.env.DATABASE_URL, snapshotStore: new FsSnapshotStore("/var/cache/clientdb") });
 ```
 
 In the benchmark, an admin's 25,000-row HTTP bootstrap took 196 ms cold and 92 ms from a warm cache.
 
 ## What each write costs
 
-The app's rows, plus one outbox row, moved to the log by the sequencer. On Prisma tables there is also one `baredb_row` upsert per synced row, about 0.5 to 1 ms per write. Writes made outside baredb add one small queue row per changed row, inserted by the [change triggers](/docs/guides/untracked-rows) once per statement, so bulk updates stay set-based.
+The app's rows, plus one outbox row, moved to the log by the sequencer. On Prisma tables there is also one `clientdb_row` upsert per synced row, about 0.5 to 1 ms per write. Writes made outside clientdb add one small queue row per changed row, inserted by the [change triggers](/docs/guides/untracked-rows) once per statement, so bulk updates stay set-based.

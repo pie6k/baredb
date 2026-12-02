@@ -1,4 +1,4 @@
-import type { AnySchema, ModelMeta } from "@baredb/schema";
+import type { AnySchema, ModelMeta } from "@clientdb/schema";
 import type { Operation, RowData, SyncAction, SyncPacket, TransactionRejection, WireRow, WireTransaction } from "./protocol";
 import { CoreError, toRowArray, toRowObject } from "./rows";
 

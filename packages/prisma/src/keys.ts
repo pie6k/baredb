@@ -2,7 +2,7 @@ import type { PrismaModel } from "./dmmf";
 
 export const modelKey = (name: string) => name.charAt(0).toLowerCase() + name.slice(1);
 
-export const isEngineModel = (m: PrismaModel) => (m.dbName ?? m.name).startsWith("baredb_");
+export const isEngineModel = (m: PrismaModel) => (m.dbName ?? m.name).startsWith("clientdb_");
 
 /** Fields the virtual `id` joins when the primary key is not a single `id` column. */
 export function idFromOf(m: PrismaModel): string[] | null {

@@ -9,7 +9,7 @@ const POINTS = [
   {
     icon: DatabaseIcon,
     title: "Your tables, your schema",
-    text: "Data stays in your Postgres tables, shaped by your Prisma schema. baredb doesn't copy it anywhere else and never changes your tables.",
+    text: "Data stays in your Postgres tables, shaped by your Prisma schema. clientdb doesn't copy it anywhere else and never changes your tables.",
   },
   {
     icon: ServerOffIcon,
@@ -24,7 +24,7 @@ const POINTS = [
   {
     icon: DoorOpenIcon,
     title: "Easy to leave",
-    text: "Remove the route, the triggers and the small bookkeeping tables baredb adds, and your app's data is exactly where it always was.",
+    text: "Remove the route, the triggers and the small bookkeeping tables clientdb adds, and your app's data is exactly where it always was.",
   },
 ];
 
@@ -36,14 +36,14 @@ export function NoLockIn() {
           id="lockin-title"
           eyebrow="You own your data"
           title="No vendor lock-in: it's just your Postgres."
-          lead="baredb is a library, not a platform. All your data lives in normal tables in your own Postgres database, and you keep your hosting."
+          lead="clientdb is a library, not a platform. All your data lives in normal tables in your own Postgres database, and you keep your hosting."
         />
         <Diagram aria-hidden>
           <Box data-kind="device">Browser / iPhone</Box>
           <Arrow>⇄</Arrow>
           <Box data-kind="app">
             Your Next.js app
-            <Inner>baredb route + permissions.ts</Inner>
+            <Inner>clientdb route + permissions.ts</Inner>
           </Box>
           <Arrow>⇄</Arrow>
           <Box data-kind="db">Your Postgres</Box>
@@ -60,7 +60,7 @@ export function NoLockIn() {
         <Note>
           <InfoIcon aria-hidden />
           <p>
-            <strong>A note on bookkeeping tables.</strong> baredb adds a few tables of its own to your database. They
+            <strong>A note on bookkeeping tables.</strong> clientdb adds a few tables of its own to your database. They
             record what each device has already received and power realtime updates. It also adds small triggers to
             your synced tables that note which rows changed. Only the sync engine reads and writes its tables; your own
             tables, rows and columns are never changed.

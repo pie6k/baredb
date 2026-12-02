@@ -1,13 +1,13 @@
-import { createDatabaseClient, type DatabaseClientOptions, type ModelsOption, type Reactivity, type SyncPacket } from "@baredb/client";
-import { LoopbackServer, type LoopbackOptions } from "@baredb/client/testing";
-import { issuesSchema, type IssuesSchema } from "@baredb/fixtures";
-import { generateId } from "@baredb/schema";
-import { signals } from "@baredb/client";
-import { mobxReactivity } from "@baredb/mobx";
+import { createDatabaseClient, type DatabaseClientOptions, type ModelsOption, type Reactivity, type SyncPacket } from "@clientdb/client";
+import { LoopbackServer, type LoopbackOptions } from "@clientdb/client/testing";
+import { issuesSchema, type IssuesSchema } from "@clientdb/fixtures";
+import { generateId } from "@clientdb/schema";
+import { signals } from "@clientdb/client";
+import { mobxReactivity } from "@clientdb/mobx";
 import * as mobx from "mobx";
 
 /** The suite runs once per reactivity backend (see vitest.config.ts projects). */
-export const testReactivity: Reactivity = process.env.BAREDB_REACTIVITY === "mobx" ? mobxReactivity(mobx) : signals;
+export const testReactivity: Reactivity = process.env.CLIENTDB_REACTIVITY === "mobx" ? mobxReactivity(mobx) : signals;
 
 export const ids = {
   alice: generateId(),

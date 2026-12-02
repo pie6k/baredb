@@ -1,7 +1,7 @@
 import { afterEach, expect, it } from "vitest";
-import { agencySchema, issuesSchema } from "@baredb/fixtures";
-import { generateId, model, schema, t } from "@baredb/schema";
-import { connectClient, createFetchHandler, createRules, definePermissions, MemoryData, migration, RuleInterpreter, type SyncEngine } from "@baredb/server";
+import { agencySchema, issuesSchema } from "@clientdb/fixtures";
+import { generateId, model, schema, t } from "@clientdb/schema";
+import { connectClient, createFetchHandler, createRules, definePermissions, MemoryData, migration, RuleInterpreter, type SyncEngine } from "@clientdb/server";
 import { makeAgencyPermissions } from "./agency";
 import { issuesPermissions } from "./issuesPermissions";
 import { describePg, freshEngine } from "./pg";
@@ -53,7 +53,7 @@ describePg("migrations", () => {
     cleanups.push(env.close);
     await env.engine.migrate();
     const changed = schema({ ...issuesSchema.models, user: model("user", { id: t.id(), name: t.string(), avatar: t.string().nullable() }) }, () => issuesSchema.edges as never) as unknown as typeof issuesSchema;
-    const { createEngine } = await import("@baredb/server");
+    const { createEngine } = await import("@clientdb/server");
     const next = createEngine({ schema: changed, permissions: issuesPermissions, database: env.pool });
     await expect(next.migrate()).rejects.toThrow(/Schema changed without a migration: addField user.avatar/);
     const withMigration = createEngine({ schema: changed, permissions: issuesPermissions, database: env.pool, migrations: [migration(1, { sql: `ALTER TABLE m_user ADD COLUMN IF NOT EXISTS avatar text` })] });

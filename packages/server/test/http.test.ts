@@ -1,10 +1,10 @@
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, expect, it } from "vitest";
-import { createDatabaseClient, SchemaOutdatedError } from "@baredb/client";
-import { issuesSchema } from "@baredb/fixtures";
-import { generateId, model, schema, t } from "@baredb/schema";
-import { createSyncServer, MemorySnapshotStore, requestToken, type SyncEngine } from "@baredb/server";
+import { createDatabaseClient, SchemaOutdatedError } from "@clientdb/client";
+import { issuesSchema } from "@clientdb/fixtures";
+import { generateId, model, schema, t } from "@clientdb/schema";
+import { createSyncServer, MemorySnapshotStore, requestToken, type SyncEngine } from "@clientdb/server";
 import { issuesPermissions } from "./issuesPermissions";
 import { describePg, freshEngine } from "./pg";
 

@@ -1,8 +1,8 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import type { SyncPacket } from "@baredb/client";
-import { agencySchema } from "@baredb/fixtures";
-import { connectClient, RuleInterpreter, type Connection, type RowObject } from "@baredb/server";
+import type { SyncPacket } from "@clientdb/client";
+import { agencySchema } from "@clientdb/fixtures";
+import { connectClient, RuleInterpreter, type Connection, type RowObject } from "@clientdb/server";
 import { commandNames, commands, loadOracle, loadPartials, localRows, MODELS, tenant, type Viewer } from "./agencyCommands";
 import { agencyPermissions } from "./agency";
 import { describePg, freshEngine } from "./pg";

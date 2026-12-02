@@ -1,7 +1,7 @@
 import { afterEach, expect, it } from "vitest";
-import { issuesSchema } from "@baredb/fixtures";
-import { generateId } from "@baredb/schema";
-import { connectClient, type SyncEngine } from "@baredb/server";
+import { issuesSchema } from "@clientdb/fixtures";
+import { generateId } from "@clientdb/schema";
+import { connectClient, type SyncEngine } from "@clientdb/server";
 import { issuesPermissions as permissions } from "./issuesPermissions";
 import { describePg, freshEngine } from "./pg";
 

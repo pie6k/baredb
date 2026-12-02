@@ -1,4 +1,4 @@
-import { model, schema, t } from "@baredb/schema";
+import { model, schema, t } from "@clientdb/schema";
 
 /**
  * The agency workspace validation domain (design doc §3.13): private teams, team leads, sensitivity

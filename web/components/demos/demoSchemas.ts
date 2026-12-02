@@ -1,4 +1,4 @@
-import { model, schema, t } from "@baredb/schema";
+import { model, schema, t } from "@clientdb/schema";
 
 /** The two-device demo: a shared task list. */
 export const task = model("task", {

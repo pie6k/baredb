@@ -2,10 +2,10 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { IDBFactory } from "fake-indexeddb";
 import { afterEach, expect, it } from "vitest";
-import { createDatabaseClient, createMemoryLocks, indexedDb, type TabLocks } from "@baredb/client";
-import { issuesSchema } from "@baredb/fixtures";
-import { generateId, model, schema, t } from "@baredb/schema";
-import { createSyncServer, requestToken, type SyncEngine } from "@baredb/server";
+import { createDatabaseClient, createMemoryLocks, indexedDb, type TabLocks } from "@clientdb/client";
+import { issuesSchema } from "@clientdb/fixtures";
+import { generateId, model, schema, t } from "@clientdb/schema";
+import { createSyncServer, requestToken, type SyncEngine } from "@clientdb/server";
 import { issuesPermissions } from "./issuesPermissions";
 import { describePg, freshEngine } from "./pg";
 
@@ -59,7 +59,7 @@ describePg("IndexedDB persistence and multi-tab", () => {
         token: () => viewerId,
         fetch: countingFetch,
         reconnect: { minDelayMs: 20, maxDelayMs: 100 },
-        storage: indexedDb({ name: `baredb:${tenant}:${viewerId}`, indexedDB: idb }),
+        storage: indexedDb({ name: `clientdb:${tenant}:${viewerId}`, indexedDB: idb }),
         multiTab: extra.multiTab ?? false,
         live: extra.realtime !== false,
       });
@@ -112,7 +112,7 @@ describePg("IndexedDB persistence and multi-tab", () => {
     await first.$ready();
     await first.$close();
     // Pretend the stored `user` rows were written by an app version with another shape of `user`.
-    const database = await indexedDb({ name: `baredb:offline:${ids.bob}`, indexedDB: idb })(issuesSchema).database();
+    const database = await indexedDb({ name: `clientdb:offline:${ids.bob}`, indexedDB: idb })(issuesSchema).database();
     const tx = database.transaction("meta", "readwrite");
     const store = tx.objectStore("meta");
     const meta = await new Promise<{ modelHashes: Record<string, string> }>((resolve) => (store.get("meta").onsuccess = (e) => resolve((e.target as IDBRequest).result)));

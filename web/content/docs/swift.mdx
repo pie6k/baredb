@@ -7,10 +7,10 @@ The Swift client speaks wire protocol v2 against the same server. Its core is a 
 
 | Module | What |
 |---|---|
-| `BareDBCore` | The pure `Replica`: rows, overlay, `expand`, drafts, undo, server input |
-| `BareDB` | The app-facing store: typed entities, live queries, mutations, undo, sync over HTTP and WebSocket. Observation-based. |
-| `BareDBSQLite` | SQLite storage on GRDB: `rows`, `meta`, and an `outbox` journal with one record per transaction |
-| `BareDBPlugin` | SwiftPM build-tool plugin that generates the model classes from `baredb.schema.json` |
+| `ClientDBCore` | The pure `Replica`: rows, overlay, `expand`, drafts, undo, server input |
+| `ClientDB` | The app-facing store: typed entities, live queries, mutations, undo, sync over HTTP and WebSocket. Observation-based. |
+| `ClientDBSQLite` | SQLite storage on GRDB: `rows`, `meta`, and an `outbox` journal with one record per transaction |
+| `ClientDBPlugin` | SwiftPM build-tool plugin that generates the model classes from `clientdb.schema.json` |
 
 ## Setup
 
@@ -18,21 +18,21 @@ The Swift client speaks wire protocol v2 against the same server. Its core is a 
 
 ```ts
 import { writeFileSync } from "node:fs";
-import { exportSchema } from "@baredb/schema";
+import { exportSchema } from "@clientdb/schema";
 
-writeFileSync("baredb.schema.json", JSON.stringify(exportSchema(schema)));
+writeFileSync("clientdb.schema.json", JSON.stringify(exportSchema(schema)));
 ```
 
-2. Put `baredb.schema.json` in your app target's sources and add the plugin:
+2. Put `clientdb.schema.json` in your app target's sources and add the plugin:
 
 ```swift title="Package.swift"
 .target(
   name: "App",
   dependencies: [
-    .product(name: "BareDB", package: "baredb"),
-    .product(name: "BareDBSQLite", package: "baredb"),
+    .product(name: "ClientDB", package: "clientdb"),
+    .product(name: "ClientDBSQLite", package: "clientdb"),
   ],
-  plugins: [.plugin(name: "BareDBPlugin", package: "baredb")]
+  plugins: [.plugin(name: "ClientDBPlugin", package: "clientdb")]
 )
 ```
 
@@ -50,9 +50,9 @@ extension Issue {
 ## Open the database
 
 ```swift
-let db = try await BareDB.open(
+let db = try await ClientDB.open(
   schema: .generated,
-  storage: SQLiteStorage(applicationSupport: "baredb-\(userId).sqlite"),
+  storage: SQLiteStorage(applicationSupport: "clientdb-\(userId).sqlite"),
   sync: SyncOptions(
     url: URL(string: "https://app.example.com/api/sync")!,
     realtime: true,
@@ -137,8 +137,8 @@ The store and entities live on the main actor; network IO and JSON decoding run 
 
 ```bash
 swift test                                         # vectors, codegen golden files, client, storage, sync (fake server)
-BAREDB_TEST_PG=postgres://… swift/E2E/run.sh     # against the real server
-BAREDB_UPDATE_GOLDEN=1 swift test --filter Golden # after a generator change
+CLIENTDB_TEST_PG=postgres://… swift/E2E/run.sh     # against the real server
+CLIENTDB_UPDATE_GOLDEN=1 swift test --filter Golden # after a generator change
 ```
 
 On Linux, `URLSession` WebSockets need a libcurl built with WebSocket support (Ubuntu's isn't); without one, realtime falls back to polling. CI builds one so the end-to-end job covers the live path.

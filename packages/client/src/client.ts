@@ -14,8 +14,8 @@ import {
   type TransactionRejection,
   type WireRow,
   type WireTransaction,
-} from "@baredb/core";
-import { generateId, type AnySchema, type ModelNames } from "@baredb/schema";
+} from "@clientdb/core";
+import { generateId, type AnySchema, type ModelNames } from "@clientdb/schema";
 import { EntityBase, instantiate, Model, type EntityHost } from "./entity";
 import { Query, specKey, type QueryHost, type QuerySpec } from "./query";
 import { signals, type ReactiveAtom, type Reactivity } from "./reactivity";
@@ -283,7 +283,7 @@ export class ClientView implements EntityHost, QueryHost {
     if (this.options.onTransactionError || this.rejectionListeners.size || handle?.observed) return;
     const production = typeof process !== "undefined" && process.env?.NODE_ENV === "production";
     if (production && rejection.code !== "Forbidden" && rejection.code !== "Validation") return;
-    console.warn(`baredb: the server rejected a transaction (${rejection.code}: ${rejection.message}); its optimistic changes were undone.`);
+    console.warn(`clientdb: the server rejected a transaction (${rejection.code}: ${rejection.message}); its optimistic changes were undone.`);
   }
 
   private atomFor(row: RowState, index: number, label: string): ReactiveAtom {
@@ -781,8 +781,8 @@ function warnReactivityMismatch(name: string) {
   if (warnedMismatch || (typeof process !== "undefined" && process.env?.NODE_ENV === "production")) return;
   warnedMismatch = true;
   console.warn(
-    `baredb: an effect() or computed() from @baredb/client read data of a client that uses ${name} reactivity, so it won't re-run when that data changes. ` +
-      `Import computed and effect from @baredb/${name} instead.`,
+    `clientdb: an effect() or computed() from @clientdb/client read data of a client that uses ${name} reactivity, so it won't re-run when that data changes. ` +
+      `Import computed and effect from @clientdb/${name} instead.`,
   );
 }
 

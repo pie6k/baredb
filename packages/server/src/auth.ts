@@ -176,7 +176,7 @@ export function verifyJwt(options: VerifyJwtOptions): (request: { readonly heade
 }
 
 export interface SyncTokenOptions {
-  /** Secret used to sign sync tokens (keep it server-side, e.g. `process.env.BAREDB_SECRET`). */
+  /** Secret used to sign sync tokens (keep it server-side, e.g. `process.env.CLIENTDB_SECRET`). */
   readonly secret: string;
   /** Lifetime in seconds (default 300). The client fetches a new one before it expires. */
   readonly ttlSeconds?: number;

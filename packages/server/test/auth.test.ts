@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { issuesSchema } from "@baredb/fixtures";
-import { generateId } from "@baredb/schema";
-import { createFetchHandler, signJwt, verifyJwt } from "@baredb/server";
+import { issuesSchema } from "@clientdb/fixtures";
+import { generateId } from "@clientdb/schema";
+import { createFetchHandler, signJwt, verifyJwt } from "@clientdb/server";
 import { issuesPermissions } from "./issuesPermissions";
 import { describePg, freshEngine } from "./pg";
 

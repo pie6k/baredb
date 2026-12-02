@@ -4,7 +4,7 @@ description: "How writes get a gap-free, commit-ordered sync id without replicat
 ---
 
 <Callout type="note" title="Under the hood">
-You don't need this page to use baredb. It explains how things work inside, for when you're curious or debugging. The short version is [How it works, in 5 pictures](/docs/how-it-works).
+You don't need this page to use clientdb. It explains how things work inside, for when you're curious or debugging. The short version is [How it works, in 5 pictures](/docs/how-it-works).
 </Callout>
 
 ## The problem
@@ -13,9 +13,9 @@ If a client has applied sync id N, no action with an id below N may become visib
 
 ## The design
 
-1. **Write side.** Each write transaction appends its actions to `baredb_outbox`, tagged with its transaction id. The outbox row takes effect only if the transaction commits.
+1. **Write side.** Each write transaction appends its actions to `clientdb_outbox`, tagged with its transaction id. The outbox row takes effect only if the transaction commits.
 2. **Per-row revisions.** Every synced row gets a revision from one database sequence on each write. Concurrent writers of a row are serialized by the row lock, so a row's revisions strictly increase.
-3. **Sequencer.** It drains only *committed* outbox entries, assigns sync ids in commit order, and writes them to `baredb_log`, one log row per transaction, in one database transaction. A transaction that commits later is sequenced later, so a hole can never appear behind a reader.
+3. **Sequencer.** It drains only *committed* outbox entries, assigns sync ids in commit order, and writes them to `clientdb_log`, one log row per transaction, in one database transaction. A transaction that commits later is sequenced later, so a hole can never appear behind a reader.
 4. **Clients apply a row only if its revision is newer**, so the order of actions inside a pass doesn't matter for correctness, and re-deliveries are no-operations.
 
 ## Two ways to run it
@@ -34,9 +34,9 @@ Inline passes are serialized by the advisory lock, which caps throughput below t
 
 ## Cost
 
-Per write transaction: your rows, plus one small outbox row (sharing the commit, so no extra fsync), moved to the log by the sequencer. On Prisma tables there is also one `baredb_row` upsert per synced row. No logical replication, no `LISTEN/NOTIFY`, no extensions.
+Per write transaction: your rows, plus one small outbox row (sharing the commit, so no extra fsync), moved to the log by the sequencer. On Prisma tables there is also one `clientdb_row` upsert per synced row. No logical replication, no `LISTEN/NOTIFY`, no extensions.
 
-Writes made outside baredb take a similar path: the [change triggers](/docs/guides/untracked-rows) record the changed ids in a queue in the same transaction, and the engine drains that queue on the next pull or push (or right away with `engine.start()`), just like the outbox.
+Writes made outside clientdb take a similar path: the [change triggers](/docs/guides/untracked-rows) record the changed ids in a queue in the same transaction, and the engine drains that queue on the next pull or push (or right away with `engine.start()`), just like the outbox.
 
 ## Bootstrap splicing
 
@@ -44,7 +44,7 @@ A bootstrap first reads the current head sync id, then opens a `REPEATABLE READ`
 
 ## Snapshot cache validity
 
-With a `snapshotStore`, the sequencer records in `baredb_group_touch`, in the same transaction as the log, which groups each batch touched. A cached per-group chunk is valid exactly until any action touches its group, so a cached snapshot is never stale.
+With a `snapshotStore`, the sequencer records in `clientdb_group_touch`, in the same transaction as the log, which groups each batch touched. A cached per-group chunk is valid exactly until any action touches its group, so a cached snapshot is never stale.
 
 ## Log retention
 

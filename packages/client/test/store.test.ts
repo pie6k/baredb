@@ -1,6 +1,6 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
-import { createDatabaseClient, Model } from "@baredb/client";
-import { issuesSchema } from "@baredb/fixtures";
+import { createDatabaseClient, Model } from "@clientdb/client";
+import { issuesSchema } from "@clientdb/fixtures";
 import { ids, setup, testReactivity } from "./helpers";
 
 class Issue extends Model(issuesSchema, "issue") {

@@ -1,4 +1,4 @@
-import { resolveDefault, type ModelMeta } from "@baredb/schema";
+import { resolveDefault, type ModelMeta } from "@clientdb/schema";
 import type { RowData } from "./protocol";
 
 /** Clock and id source. Injected so the core stays deterministic (tests and conformance vectors fix them). */

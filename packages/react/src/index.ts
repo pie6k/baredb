@@ -1,6 +1,6 @@
 import * as React from "react";
 import { createContext, createElement, Fragment, memo, useContext, useEffect, useReducer, useRef, useState, type FunctionComponent, type NamedExoticComponent, type ReactNode } from "react";
-import { onUntrackedRead, signals, type ReactiveComputed, type Reactivity, type TransactionRejection } from "@baredb/client";
+import { onUntrackedRead, signals, type ReactiveComputed, type Reactivity, type TransactionRejection } from "@clientdb/client";
 
 /** The parts of a database client the React bindings use. */
 interface DatabaseLike {
@@ -205,7 +205,7 @@ if (!production && internals) {
     if (warned.has(key)) return;
     warned.add(key);
     console.warn(
-      `baredb: ${key} read during render outside useLive()/live(); this component won't update when it changes. ` +
+      `clientdb: ${key} read during render outside useLive()/live(); this component won't update when it changes. ` +
         `Read it inside useLive(() => …), or wrap the component in live() (observer() with MobX).`,
     );
   });
