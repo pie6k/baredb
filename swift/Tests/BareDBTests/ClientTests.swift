@@ -256,6 +256,7 @@ struct SyncTests {
     // Like a list whose rows each read a relation.
     let counts = db.issues.all.rows.map { $0.comments.count }
     #expect(counts == [0, 0, 0])
+    #expect(db.issues["i1"]!.comments.isLoading, "a read in this turn already counts as loading")
     await eventually { db.issues.all.rows.allSatisfy { $0.comments.status == .complete } }
     #expect(db.issues.all.rows.map { $0.comments.count } == [1, 1, 1])
     #expect(await server.partialRequests == [["comment.issueId=i1", "comment.issueId=i2", "comment.issueId=i3"]])

@@ -37,8 +37,12 @@ public final class LiveQuery<T: Entity>: AnyLiveQuery {
     return total
   }
   public private(set) var status: QueryStatus = .complete
-  /// `status == .loading`.
-  public var isLoading: Bool { status == .loading }
+  /// True while the rows are being fetched, including a fetch this turn's reads just requested.
+  public var isLoading: Bool {
+    if status == .loading { return true }
+    guard status == .partial, let db, let coverage = compiled.coverage else { return false }
+    return db.isCoveragePending(model: table.name, field: coverage.field, key: coverage.key)
+  }
 
   private var window: [T] = []
   private var total = 0

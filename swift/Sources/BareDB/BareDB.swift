@@ -420,6 +420,10 @@ public final class BareDB {
     Task { @MainActor in self.flushCoverage() }
   }
 
+  func isCoveragePending(model: String, field: String?, key: JSONValue) -> Bool {
+    pendingCoverage[coverageKey(model, field, key)] != nil
+  }
+
   /// Fetches a coverage (batched with this turn's other reads) and returns when it is on the device.
   func preload(model: String, field: String?, key: JSONValue) async throws {
     if replica.isCovered(model, field, key) { return }
