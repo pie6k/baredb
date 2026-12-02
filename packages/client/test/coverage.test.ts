@@ -110,10 +110,10 @@ describe("partially loaded collections load themselves when read", () => {
   });
 });
 
-describe("delete({ fullUndo: true })", () => {
+describe("delete({ ensureUndoable: true })", () => {
   it("fetches the owned descendants not on the device, then deletes, so undo restores the whole subtree", async () => {
     const { db, calls } = setup();
-    const result = await db.issue.get("i1")!.delete({ fullUndo: true });
+    const result = await db.issue.get("i1")!.delete({ ensureUndoable: true });
     expect(result).toMatchObject({ undoable: true, unloadedDescendants: 0 });
     expect(calls.map((batch) => batch.map((load) => load.key))).toEqual([["i1"]]);
     expect(db.issue.get("i1")).toBeUndefined();

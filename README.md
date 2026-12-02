@@ -122,7 +122,7 @@ Engine-owned tables are multi-tenant: every row, log entry and membership carrie
 
 ### Archive vs hard delete
 - **Archive** (models with `archivable`) is a soft state: `archivedAt` and `archivedBy` are set, rows stay synced, and default collections hide them (`includeArchived()`, `db.x.archived`). An owned child counts as archived when an ancestor is. Archiving is governed by the `archive` rule and can be undone.
-- **Hard delete** removes the row, cascading to owned children, and applies `onDelete` to other referencing rows. It can be undone: undo restores the subtree with the original ids. Undo is only complete if the subtree was on the device, which `delete()` reports as `undoable`; `delete({ fullUndo: true })` fetches the missing descendants first.
+- **Hard delete** removes the row, cascading to owned children, and applies `onDelete` to other referencing rows. It can be undone: undo restores the subtree with the original ids. Undo is only complete if the subtree was on the device, which `delete()` reports as `undoable`; `delete({ ensureUndoable: true })` fetches the missing descendants first.
 
 ---
 
@@ -793,7 +793,7 @@ db.$transaction(() => {                                        // one atomic ser
 });
 todo.archive(); todo.unarchive(); todo.isArchived;
 const { undoable } = todo.delete();                  // hard delete, cascades owned children
-await todo.delete({ fullUndo: true });               // first fetch owned children not on the device, so undo is complete
+await todo.delete({ ensureUndoable: true });               // first fetch owned children not on the device, so undo is complete
 await db.$action(() => createProject("Launch"));     // run a server action, then sync; resolves to its result
 
 // Undo / redo (local history of this client's transactions)
