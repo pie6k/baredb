@@ -278,6 +278,29 @@ struct SyncTests {
     await db.close()
   }
 
+  @Test func readyWaitsForDataAndKnowsTheViewer() async throws {
+    let server = FakeServer(schema: .generated)
+    await server.seed("team", ["id": "t1", "name": "Core"])
+    let db = try await open(server)
+    #expect(db.viewerId == nil)
+    try await db.ready(.critical)
+    #expect(db.teams["t1"]?.name == "Core")
+    try await db.ready()
+    #expect(db.syncStatus == .online)
+    #expect(db.viewer == SessionViewer(model: "user", id: "u-alice"))
+    #expect(db.viewerId == "u-alice")
+    // A database without sync is ready at once.
+    try await BareDB(schema: .generated).ready()
+    await db.close()
+  }
+
+  @Test func readyThrowsWhenSyncStops() async throws {
+    let server = FakeServer(schema: .generated)
+    await server.setSchemaHash("other")
+    let db = try await open(server)
+    await #expect(throws: (any Error).self) { try await db.ready() }
+  }
+
   @Test func schemaMismatchStopsSync() async throws {
     let server = FakeServer(schema: .generated)
     await server.setSchemaHash("other")

@@ -37,6 +37,8 @@ let db = try await BareDB.open(
   schema: .generated,
   storage: SQLiteStorage(applicationSupport: "baredb-\(userId).sqlite"),
   sync: SyncOptions(url: URL(string: "https://app.example.com/api/sync")!, realtime: true, token: { await session.token() }))
+try await db.ready(.critical)   // critical models usable, from storage or the network (`.all` waits for everything)
+db.viewerId                     // the signed-in user, as the server verified it from the token
 
 // Reads: entities are Observable per field, queries are maintained incrementally.
 let open = db.issues.query(.where(\.teamId == teamID, \.hidden == false).sorted(by: \.updatedAt, .descending).limit(50))
@@ -72,6 +74,8 @@ struct IssuesView: View {
   var body: some View { List(issues) { Text($0.title) } }
 }
 ```
+
+Fields declared with `.viewer()` (e.g. `authorId`) are not part of `Insert`: the database sets them to `db.viewerId`, and the server to the verified viewer.
 
 `db.syncStatus` is `bootstrapping`, `syncing`, `online`, `offline(reason)` (retried with backoff) or `outdated` (the server runs another protocol or schema version; update the app). Concurrency: the store and entities live on the main actor; network IO and JSON decoding run off it.
 

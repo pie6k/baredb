@@ -30,12 +30,12 @@ const url = new URL(PG_URL);
 url.pathname = `/${name}`;
 const pool = new pg.Pool({ connectionString: url.toString(), max: 8 });
 const engine = createEngine({ schema: issuesSchema, permissions: issuesPermissions, pool });
-await engine.install();
+await engine.migrate();
 await engine.start();
 
 const tenant = "swift-e2e";
 const issue = (id: string, extra: Record<string, unknown> = {}) => ({ id, teamId: ids.team, title: id, hidden: false, assigneeId: null, updatedAt: 1, archivedAt: null, archivedBy: null, ...extra });
-await engine.systemWrite(tenant, [
+await engine.systemWrite([
   { op: "create", model: "user", id: ids.alice, data: { id: ids.alice, name: "Alice" } },
   { op: "create", model: "user", id: ids.bob, data: { id: ids.bob, name: "Bob" } },
   { op: "create", model: "team", id: ids.team, data: { id: ids.team, name: "Core" } },
@@ -44,13 +44,13 @@ await engine.systemWrite(tenant, [
   { op: "create", model: "issue", id: ids.issue1, data: issue(ids.issue1, { title: "Seeded" }) },
   { op: "create", model: "issue", id: ids.hidden, data: issue(ids.hidden, { title: "Admins only", hidden: true }) },
   { op: "create", model: "comment", id: "c1", data: { id: "c1", issueId: ids.issue1, body: "first comment" } },
-]);
+], { tenant });
 await engine.idle();
 
 const sync = createSyncServer(engine, {
-  authenticate: (request) => {
+  viewer: (request) => {
     const token = requestToken(request);
-    return token === ids.alice || token === ids.bob ? { tenantId: tenant, viewerId: token } : null;
+    return token === ids.alice || token === ids.bob ? { viewer: token, tenant } : null;
   },
 });
 const server = createServer();

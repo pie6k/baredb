@@ -148,6 +148,7 @@ final class SyncClient {
       case .schemaOutdated, .server(code: "ProtocolMismatch", _), .server(code: "SchemaOutdated", _):
         setStatus(.outdated(error.description))
         running = false
+        db?.failReady(error)
         return false
       default: break
       }
@@ -182,17 +183,22 @@ final class SyncClient {
     guard let db else { return }
     setStatus(.bootstrapping)
     var meta: (syncId: String, groups: [String])?
+    var critical = Set(db.schema.models.filter { $0.load == .eagerCritical }.map(\.name))
     for try await message in try await transport.bootstrap(models: models) {
       switch message {
-      case .meta(let version, let syncId, let groups, let schemaHash):
+      case .meta(let version, let syncId, let groups, let schemaHash, let viewer):
         if version != protocolVersion { throw SyncError.server(code: "ProtocolMismatch", message: "server speaks protocol \(version)") }
         if schemaHash != db.schema.hash { throw SyncError.schemaOutdated(server: schemaHash, client: db.schema.hash) }
         meta = (syncId, groups)
+        db.setViewer(viewer)
       case .rows(let model, let rows):
         db.ingest(model, rows)
+      case .done(let model):
+        critical.remove(model)
+        if critical.isEmpty && models == nil { db.markReady(.critical) }
       case .error(let code, let message):
         throw SyncError.server(code: code, message: message)
-      case .done, .end, .actions, .reset:
+      case .end, .actions, .reset:
         break
       }
     }
@@ -204,6 +210,7 @@ final class SyncClient {
       SyncPacket(
         syncId: full ? meta.syncId : nil,
         actions: [.groups(add: meta.groups.filter { !known.contains($0) }, remove: full ? db.replica.groups.elements.filter { !serverGroups.contains($0) } : [])]))
+    if full { db.markReady(.critical) }
   }
 
   // MARK: Pull / push
@@ -222,6 +229,7 @@ final class SyncClient {
         try await pullOnce()
       } while pullAgain && running
       if live == nil { setStatus(.online) }
+      db?.markReady(.all)
       for w in pullWaiters { w.resume() }
       pullWaiters = []
     } catch {
@@ -241,9 +249,10 @@ final class SyncClient {
     var actions: [SyncAction] = []
     for try await message in try await transport.pull(PullRequest(hello: hello, txs: outbox, pending: outbox.map(\.clientTxId))) {
       switch message {
-      case .meta(let version, _, _, let schemaHash):
+      case .meta(let version, _, _, let schemaHash, let viewer):
         if version != protocolVersion { throw SyncError.server(code: "ProtocolMismatch", message: "server speaks protocol \(version)") }
         if schemaHash != db.schema.hash { throw SyncError.schemaOutdated(server: schemaHash, client: db.schema.hash) }
+        db.setViewer(viewer)
       case .actions(let list):
         actions.append(contentsOf: list)
       case .end(let syncId, let confirmed, let rejected):
@@ -307,6 +316,8 @@ final class SyncClient {
     await sendOutbox()
     for try await message in connection.messages {
       switch message {
+      case .hello(let viewer):
+        db.setViewer(viewer)
       case .packet(let packet):
         db.receive(packet)
       case .error(let code, let message):
