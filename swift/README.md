@@ -60,8 +60,10 @@ try db.undo()                               // reports fields someone else chang
 try issue.edit { $0.title = "Typing…" }
 try issue.save()                            // or issue.revert()
 
-// Partially loaded models (load: { partial: [...] }) fetch on first use.
-try await issue.comments.load()
+// Partially loaded models (load: { partial: [...] }) fetch when read: a list whose rows each read
+// `issue.comments.count` makes one request, and the counts fill in when the rows arrive.
+issue.comments.status                       // .partial, .loading, .complete or .failed; also `isLoading`
+try await issue.comments.preload()          // fetch without reading, e.g. before navigating
 ```
 
 SwiftUI: put the database in the environment and use `@Live`:

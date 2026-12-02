@@ -7,14 +7,17 @@ protocol AnyLiveQuery: AnyObject {
   var compiled: CompiledQuery { get }
   func apply(_ changes: ChangeSet)
   func rebuild()
-  func setCoverage(complete: Bool)
+  func setStatus(_ status: QueryStatus)
 }
 
 public enum QueryStatus: Sendable, Hashable {
   /// Every matching row is present locally.
   case complete
-  /// Part of a partially loaded model that is still being fetched.
+  /// Part of a partially loaded model that isn't on the device yet; reading the query fetches it.
+  case partial
+  /// Being fetched.
   case loading
+  /// The last fetch failed; `preload()` tries again.
   case failed(String)
 }
 
@@ -23,11 +26,22 @@ public enum QueryStatus: Sendable, Hashable {
 @MainActor
 @Observable
 public final class LiveQuery<T: Entity>: AnyLiveQuery {
-  /// Matching rows in order, limited by the query's `limit`.
-  public private(set) var rows: [T] = []
-  /// Number of matching rows, ignoring `limit`.
-  public private(set) var count = 0
-  public internal(set) var status: QueryStatus = .complete
+  /// Matching rows in order, limited by the query's `limit`. Reading it fetches rows not on the device yet.
+  public var rows: [T] {
+    ensureLoaded()
+    return window
+  }
+  /// Number of matching rows, ignoring `limit`. Reading it fetches rows not on the device yet.
+  public var count: Int {
+    ensureLoaded()
+    return total
+  }
+  public private(set) var status: QueryStatus = .complete
+  /// `status == .loading`.
+  public var isLoading: Bool { status == .loading }
+
+  private var window: [T] = []
+  private var total = 0
 
   @ObservationIgnored let compiled: CompiledQuery
   @ObservationIgnored private weak var db: BareDB?
@@ -46,15 +60,18 @@ public final class LiveQuery<T: Entity>: AnyLiveQuery {
   public var isEmpty: Bool { rows.isEmpty }
   public var first: T? { rows.first }
 
-  /// Fetches the rows of a partially loaded model; returns when the result is complete.
-  public func load() async throws {
+  /// Fetches the rows not on the device yet without reading them; returns when they arrived.
+  public func preload() async throws {
     guard let db, let coverage = compiled.coverage else { return }
-    try await db.ensureCovered(model: table.name, field: coverage.field, key: coverage.key)
+    try await db.preload(model: table.name, field: coverage.field, key: coverage.key)
   }
 
-  func setCoverage(complete: Bool) {
-    let next: QueryStatus = complete ? .complete : .loading
-    if status != next, case .failed = status, !complete { return }
+  private func ensureLoaded() {
+    guard let db, let coverage = compiled.coverage, status != .complete else { return }
+    db.requestCoverage(model: table.name, field: coverage.field, key: coverage.key)
+  }
+
+  func setStatus(_ next: QueryStatus) {
     if status != next { status = next }
   }
 
@@ -108,9 +125,9 @@ public final class LiveQuery<T: Entity>: AnyLiveQuery {
   private func publish() {
     guard let db else { return }
     let window = compiled.spec.limit.map { Array(members.prefix($0)) } ?? members
-    if window.count != rows.count || zip(window, rows).contains(where: { $0.id != $1.id }) {
-      rows = window.map { db.entity(T.self, $0) }
+    if window.count != self.window.count || zip(window, self.window).contains(where: { $0.id != $1.id }) {
+      self.window = window.map { db.entity(T.self, $0) }
     }
-    if count != members.count { count = members.count }
+    if total != members.count { total = members.count }
   }
 }

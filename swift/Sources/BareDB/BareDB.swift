@@ -45,7 +45,11 @@ public final class BareDB {
   @ObservationIgnored private var waiters: [String: [CheckedContinuation<Void, Error>]] = [:]
   @ObservationIgnored private var settledResults = OrderedDictionary<String, TxRejection?>()
   @ObservationIgnored private var storageChain: Task<Void, Never>?
-  @ObservationIgnored private var coverageTasks: [String: Task<Void, Error>] = [:]
+  @ObservationIgnored private var pendingCoverage = OrderedDictionary<String, CoverageLoad>()
+  @ObservationIgnored private var loadingCoverage = Set<String>()
+  @ObservationIgnored private var failedCoverage: [String: String] = [:]
+  @ObservationIgnored private var coverageWaiters: [String: [CheckedContinuation<Void, Error>]] = [:]
+  @ObservationIgnored private var coverageFlushScheduled = false
   @ObservationIgnored private let undoLimit: Int
   /// Called with errors from storage and sync (they also surface through `syncStatus`).
   @ObservationIgnored public var onError: (@MainActor (Error) -> Void)?
@@ -140,16 +144,7 @@ public final class BareDB {
     }
     let live = LiveQuery<T>(db: self, compiled: compiled, table: table)
     queries[query.spec] = WeakQuery(value: live)
-    if let coverage = compiled.coverage, !replica.isCovered(T.modelName, coverage.field, coverage.key) {
-      live.status = .loading
-      Task { [weak live] in
-        do {
-          try await self.ensureCovered(model: T.modelName, field: coverage.field, key: coverage.key)
-        } catch {
-          live?.status = .failed(String(describing: error))
-        }
-      }
-    }
+    if let coverage = compiled.coverage { live.setStatus(coverageStatus(model: T.modelName, field: coverage.field, key: coverage.key)) }
     return live
   }
 
@@ -329,11 +324,13 @@ public final class BareDB {
 
   private func refreshCoverage(_ query: (any AnyLiveQuery)?) {
     guard let query, let coverage = query.compiled.coverage else { return }
-    let model = query.compiled.spec.model
-    let complete = replica.isCovered(model, coverage.field, coverage.key)
-    query.setCoverage(complete: complete)
-    if !complete, sync != nil {
-      Task { try? await self.ensureCovered(model: model, field: coverage.field, key: coverage.key) }
+    query.setStatus(coverageStatus(model: query.compiled.spec.model, field: coverage.field, key: coverage.key))
+  }
+
+  private func refreshCoverage(keys: Set<String>) {
+    for (_, weak) in queries {
+      guard let query = weak.value, let coverage = query.compiled.coverage else { continue }
+      if keys.contains(coverageKey(query.compiled.spec.model, coverage.field, coverage.key)) { refreshCoverage(query) }
     }
   }
 
@@ -395,20 +392,70 @@ public final class BareDB {
   }
 
   /// Fetches `(model, field = key)` of a partially loaded model once; concurrent callers share the request.
-  func ensureCovered(model: String, field: String?, key: JSONValue) async throws {
-    if replica.isCovered(model, field, key) { return }
+  // MARK: Partially loaded collections
+
+  func coverageStatus(model: String, field: String?, key: JSONValue) -> QueryStatus {
+    if replica.isCovered(model, field, key) { return .complete }
     let k = coverageKey(model, field, key)
-    if let running = coverageTasks[k] { return try await running.value }
-    guard let sync else { throw SyncError.notConnected }
-    let task = Task { @MainActor in
-      defer { self.coverageTasks[k] = nil }
-      let actions = try await sync.partial(model: model, field: field, key: key)
-      self.replica.receive(SyncPacket(syncId: nil, actions: actions))
-      self.replica.markCovered(model, field, key)
-      self.flush()
+    if loadingCoverage.contains(k) { return .loading }
+    if let failure = failedCoverage[k] { return .failed(failure) }
+    return .partial
+  }
+
+  /// A collection that isn't fully on the device was read: fetch it. Reads of the same main-actor turn
+  /// (one SwiftUI render) go out as one request, and each coverage is fetched once (a failed one only
+  /// again through `preload()`).
+  func requestCoverage(model: String, field: String?, key: JSONValue, retry: Bool = false) {
+    guard sync != nil, !replica.isCovered(model, field, key) else { return }
+    let k = coverageKey(model, field, key)
+    if pendingCoverage[k] != nil || loadingCoverage.contains(k) { return }
+    if failedCoverage[k] != nil {
+      if !retry { return }
+      failedCoverage[k] = nil
     }
-    coverageTasks[k] = task
-    try await task.value
+    pendingCoverage[k] = CoverageLoad(model: model, field: field, key: key)
+    guard !coverageFlushScheduled else { return }
+    coverageFlushScheduled = true
+    // Reads happen while views render: fetch, and change `status`, after them.
+    Task { @MainActor in self.flushCoverage() }
+  }
+
+  /// Fetches a coverage (batched with this turn's other reads) and returns when it is on the device.
+  func preload(model: String, field: String?, key: JSONValue) async throws {
+    if replica.isCovered(model, field, key) { return }
+    guard sync != nil else { throw SyncError.notConnected }
+    requestCoverage(model: model, field: field, key: key, retry: true)
+    let k = coverageKey(model, field, key)
+    try await withCheckedThrowingContinuation { coverageWaiters[k, default: []].append($0) }
+  }
+
+  private func flushCoverage() {
+    coverageFlushScheduled = false
+    let batch = pendingCoverage
+    pendingCoverage = OrderedDictionary()
+    guard !batch.isEmpty, let sync else { return }
+    let keys = Set(batch.keys)
+    loadingCoverage.formUnion(keys)
+    refreshCoverage(keys: keys)
+    Task { @MainActor in
+      var failure: Error?
+      do {
+        let actions = try await sync.partial(Array(batch.values))
+        self.replica.receive(SyncPacket(syncId: nil, actions: actions))
+        for load in batch.values { self.replica.markCovered(load.model, load.field, load.key) }
+      } catch {
+        failure = error
+        for k in keys { self.failedCoverage[k] = String(describing: error) }
+      }
+      self.loadingCoverage.subtract(keys)
+      self.flush()
+      self.refreshCoverage(keys: keys)
+      for k in keys {
+        for waiter in self.coverageWaiters.removeValue(forKey: k) ?? [] {
+          if let failure { waiter.resume(throwing: failure) } else { waiter.resume() }
+        }
+      }
+    }
   }
 
   /// Starts over from an empty replica (the server can't resume from our sync id), keeping the outbox.

@@ -330,8 +330,8 @@ final class SyncClient {
 
   // MARK: Partial loads and reloads
 
-  func partial(model: String, field: String?, key: JSONValue) async throws -> [SyncAction] {
-    try await transport.partial(model: model, field: field, key: key)
+  func partial(_ loads: [CoverageLoad]) async throws -> [SyncAction] {
+    try await transport.partial(loads)
   }
 
   func reload(_ model: String) {
@@ -339,7 +339,7 @@ final class SyncClient {
       guard let db else { return }
       do {
         let generation = try db.replica.startReload(model)
-        let actions = try await transport.partial(model: model, field: nil, key: .null)
+        let actions = try await transport.partial([CoverageLoad(model: model, field: nil, key: .null)])
         db.replica.receive(SyncPacket(syncId: nil, actions: actions))
         try db.replica.finishReload(model, generation)
         db.flush()
