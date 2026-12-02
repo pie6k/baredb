@@ -1,0 +1,64 @@
+{
+  "format": "clientdb.schema",
+  "version": 2,
+  "hash": "15cae7b1",
+  "models": [
+    {
+      "name": "license",
+      "hash": "92159379",
+      "load": "eager",
+      "loadKeys": [
+        "id"
+      ],
+      "serverOnly": false,
+      "archivable": false,
+      "idFrom": null,
+      "updatedAt": [],
+      "indexes": [],
+      "fields": [
+        {
+          "name": "id",
+          "kind": "id",
+          "nullable": false,
+          "default": null,
+          "indexed": false,
+          "unique": false,
+          "generated": false,
+          "hash": "1286b274"
+        },
+        {
+          "name": "teamId",
+          "kind": "string",
+          "nullable": false,
+          "default": null,
+          "indexed": false,
+          "unique": false,
+          "generated": false,
+          "hash": "157896c0"
+        },
+        {
+          "name": "plan",
+          "kind": "string",
+          "nullable": false,
+          "default": null,
+          "indexed": false,
+          "unique": false,
+          "generated": false,
+          "hash": "157896c0"
+        },
+        {
+          "name": "key",
+          "kind": "string",
+          "nullable": false,
+          "default": null,
+          "indexed": false,
+          "unique": false,
+          "generated": false,
+          "restricted": true,
+          "hash": "157896c0"
+        }
+      ]
+    }
+  ],
+  "relations": []
+}

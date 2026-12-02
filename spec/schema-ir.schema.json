@@ -16,7 +16,7 @@
         "required": ["name", "hash", "load", "loadKeys", "serverOnly", "archivable", "idFrom", "updatedAt", "indexes", "fields"],
         "properties": {
           "name": { "type": "string" },
-          "hash": { "type": "string", "description": "Covers the model's fields, its relations (with onDelete and eager), load and id prefixes. Clients compare it, never recompute it." },
+          "hash": { "type": "string", "description": "Covers the model's fields, its relations (with onDelete and eager), load, id prefixes and restricted fields. Clients compare it, never recompute it." },
           "load": {
             "enum": ["eager", "lazy"],
             "description": "\"eager\": every row the session may read arrives with the bootstrap. \"lazy\": rows load when read, by one of `loadKeys`, or the whole model when a read names none of them."
@@ -52,6 +52,7 @@
                 "unique": { "type": "boolean", "description": "The field identifies one row: a load key of a lazy model." },
                 "generated": { "type": "boolean", "description": "Filled in by the database: clients never send it, and it is null until the insert is confirmed." },
                 "prefix": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9]*$", "description": "Generated uuids (the id, `uuid` defaults) are `<prefix>_<UUIDv7>`." },
+                "restricted": { "const": true, "description": "Only viewers its field read rule allows receive its value; for others it is hidden (null on the wire, undefined on clients). Never a load key." },
                 "hash": { "type": "string" }
               },
               "additionalProperties": false

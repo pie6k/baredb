@@ -15,8 +15,13 @@
     "ReadOnly": { "type": "boolean", "description": "The server refuses the session's writes (`ReadOnly`); anonymous sessions are always read-only." },
     "RowData": { "type": "object", "description": "Field name → value." },
     "Row": { "type": "array", "description": "Field values in schema field order (id first)." },
-    "WireRow": { "type": "array", "description": "[...fields, revision, groups]: a row with its revision and routing groups (null when unknown)." },
+    "WireRow": { "type": "array", "description": "[...fields, revision, groups]: a row with its revision and routing groups (null when unknown), followed by its FieldGroups for models with restricted fields." },
     "Groups": { "type": "array", "items": { "type": "string" } },
+    "FieldGroups": {
+      "type": "object",
+      "description": "The restricted fields of a row the viewer reads, each with the viewer's groups through which it does. A restricted field missing here is hidden: null in the row, undefined on the client.",
+      "additionalProperties": { "$ref": "#/$defs/Groups" }
+    },
     "Operation": {
       "oneOf": [
         { "type": "object", "required": ["type", "model", "id", "data"], "properties": { "type": { "const": "create" }, "model": { "type": "string" }, "id": { "type": "string" }, "data": { "$ref": "#/$defs/RowData" } }, "additionalProperties": false },
@@ -51,7 +56,7 @@
         {
           "type": "object",
           "required": ["type", "model", "id", "revision", "row"],
-          "properties": { "type": { "const": "upsert" }, "model": { "type": "string" }, "id": { "type": "string" }, "revision": { "type": "number" }, "row": { "$ref": "#/$defs/Row" }, "groups": { "$ref": "#/$defs/Groups" } },
+          "properties": { "type": { "const": "upsert" }, "model": { "type": "string" }, "id": { "type": "string" }, "revision": { "type": "number" }, "row": { "$ref": "#/$defs/Row" }, "groups": { "$ref": "#/$defs/Groups" }, "fieldGroups": { "$ref": "#/$defs/FieldGroups" } },
           "additionalProperties": false
         },
         {

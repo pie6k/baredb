@@ -22,6 +22,7 @@ Each known row has:
 | `base` | last server-confirmed row, or null when the server copy is unknown or gone |
 | `revision` | revision of `base` (0 when none) |
 | `groups` | routing groups the server reported for the row, or null |
+| `fieldGroups` | restricted fields the viewer reads, each with its groups (rows of models with restricted fields), or null |
 | `transactions` | pending local transactions that touch the row, in commit order |
 | `draft` | unsaved field values (field index → value), or none |
 | `data`, `visible` | the visible state, derived (§3) |
@@ -128,15 +129,16 @@ The operations are then committed as transaction `transactionId` in mode `undo`,
 
 ## 7. Server input
 
-**ingest(model, rows)** takes wire rows `[...fields, revision, groups]`; `revision` defaults to 1 and `groups` to null. For each row:
+**ingest(model, rows)** takes wire rows `[...fields, revision, groups, fieldGroups]`; `revision` defaults to 1, `groups` and `fieldGroups` to null. When `fieldGroups` is given, every restricted field it doesn't list is *hidden*: stored as undefined, whatever the slot held. For each row:
 
-- **Known row:** if `revision` > the row's `revision` → set `base`, `revision`, `groups`, then recompute. If `revision` equals the row's `revision` and groups are given → update groups only.
+- **Known row:** if `revision` > the row's `revision` → set `base`, `revision`, `groups`, `fieldGroups`, then recompute. If `revision` equals the row's `revision` and groups are given → update groups; when `fieldGroups` is given too, set it, and if the set of fields it lists changed, set `base` to the row and recompute (a re-delivery that reveals or hides restricted fields).
 - **Unknown row:** skip it if a tombstone ≥ `revision` exists. Otherwise create it visible with `base` = row. New rows are reported as a model *reset*, not per row.
 
 **receive(packet)** handles the actions in order, then `confirmed`, then `rejected`, then sets `syncId` if the packet carries one. A packet's `covered` load keys (rows of newly granted groups and their eager-relation cascade) are marked covered after its leading `groups` actions and before the rest, so the upserts that follow are kept and the coverage survives the groups change.
 
 - **groups(add, remove):** update the viewer's groups.
   - If any were removed, *evict*: every row with non-null `groups` and a `base` whose groups no longer intersect the viewer's gets `base = null` and `revision = 0`, and each of its sealed pending transactions is settled with rejection `AccessLost`.
+  - Then *hide*: in every remaining row with non-null `fieldGroups` and a `base`, each restricted field none of whose groups the viewer still holds is dropped from `fieldGroups` and hidden in `base` (undefined); the row is recomputed and persisted. The row stays.
   - If any were added or removed, drop all coverage.
 - **invalidate(model):** report `reload: [model]`. The shell then calls `startReload` (bumps the model's generation), fetches the rows (each received row is stamped with the generation) as a load (below), and calls `finishReload`, which sets `base = null, revision = 0` on rows not seen. An eager model is fetched whole; a lazy one by the coverage it has (`coveredLoads(model)`), and not at all without any.
 - **upsert(model, id, revision, row, groups?):**
@@ -144,7 +146,8 @@ The operations are then committed as transaction `transactionId` in mode `undo`,
   - skip an unknown row of a lazy model (§1) unless a coverage matches it: the whole-model coverage, or `(model, field, row[field])` for one of its `loadKeys`. While a load is in flight, a skipped upsert is kept and applied again (with the same rule) when the load finishes, as the load's coverage may now match it;
   - unknown row → create it visible;
   - known row with `revision` > its `revision` → set `base`, `revision` and `groups` (if given);
-  - known row with equal `revision` and groups given → update groups only.
+  - known row with equal `revision` and groups given → update groups, and `fieldGroups` as for **ingest**.
+  - `fieldGroups` (when given) hides the restricted fields it doesn't list, as for **ingest**.
 - **delete(model, id, revision, moved: true):** if the row is known and `revision` > its `revision`: `base = null, revision = revision`. No tombstone, no cascade.
 - **delete(model, id, revision):** tombstone = max(existing, `revision`). The row gets `base = null` and `revision = max(revision, row.revision)`, and the same applies recursively to its owned children (each also tombstoned).
 - **confirmed / rejected:** settle the transaction: remove it and its effects, and recompute the touched rows. On rejection, also drop its undo entries. Settlements are reported in order.
@@ -166,12 +169,12 @@ Each call's effects are collected until `take()`, which returns:
 - `coverage`: changed coverage keys;
 - `reload`: invalidated models;
 - `groups`: whether a `groups` action added or removed groups (the shell revalidates what it learned under the old groups, such as server query answers);
-- `persist`: server-confirmed rows (`{model, id, row: base | null, revision, groups}`) plus the current `syncId` and `groups`, or null when nothing changed that needs persisting.
+- `persist`: server-confirmed rows (`{model, id, row: base | null, revision, groups}`, plus `fieldGroups` when the row has them) plus the current `syncId` and `groups`, or null when nothing changed that needs persisting.
 
 A conformance vector (`spec/vector.schema.json`) lists steps. After each step, the implementation calls `take()` and compares this observation with `expect`, using a canonical JSON comparison with sorted keys:
 
 - `error`: the step's error code or null;
-- `visible`: visible rows per model, sorted by id; models without visible rows are omitted;
+- `visible`: visible rows per model, sorted by id, as field arrays (a hidden restricted field shows as null; `persist`'s `fieldGroups` tells it apart); models without visible rows are omitted;
 - `archived`: sorted `model:id`;
 - `drafts`: `model:id` → field → value;
 - `outbox`: wire transactions in commit order;

@@ -4,7 +4,8 @@ JSON everywhere; streams are NDJSON (one JSON value per line). Message shapes ar
 
 ## Encoding
 
-- **Rows down** (server → client) are arrays in schema field order (`clientdb.schema.json`, `id` first): `upsert.row`. Bootstrap rows are wire rows `[...fields, revision, groups]`.
+- **Rows down** (server → client) are arrays in schema field order (`clientdb.schema.json`, `id` first): `upsert.row`. Bootstrap rows are wire rows `[...fields, revision, groups]`, followed by `fieldGroups` for models with restricted fields (below).
+- **Restricted fields** (`restricted: true` in the schema) reach only the viewers their field read rule allows. Every row of a model with restricted fields carries `fieldGroups` (`upsert.fieldGroups`, or the wire row's last element): the restricted fields the viewer reads, each with the viewer's groups through which it reads it. A restricted field missing from `fieldGroups` is **hidden**: its slot in the row is null, and a client stores it as undefined (not as the value null). A row without `fieldGroups` is taken as sent.
 - **Operations up** (client → server) are keyed by field name. The server validates every name, and a client built against another schema version can't silently write the wrong column.
 - Timestamps are epoch milliseconds; decimals are strings (`"49.00"`); JSON fields carry any JSON value.
 - **Generated fields** (`generated: true` in the schema) are filled in by the database. A client's `create` carries them as null and its `update` never names them; the server refuses either otherwise (`Validation`). The upsert of the created row carries the generated values.
@@ -64,7 +65,9 @@ A rejected transaction comes back in `rejected` as `{ clientTransactionId, code,
 - `syncId` values increase in commit order, and log entries are gap-free.
 - **Exactly once:** each transaction is applied once per `(clientId, clientTransactionId)`. Resends are confirmed without effect.
 - A client's own transactions come back in `confirmed` or `rejected`, in the packet that contains (or follows) their effects. The `pending` list in a pull lets the server confirm transactions it already applied.
-- **Upserts always carry the full row.** `groups` lists the viewer-visible routing groups of the row.
+- **Upserts always carry the full row** as the viewer may read it. `groups` lists the viewer-visible routing groups of the row; `fieldGroups` the restricted fields the viewer reads, with their groups.
+- **Restricted fields follow access.** A row may arrive again with the same revision when the viewer gains a group that reveals a restricted field (with the newly granted groups' rows); the client replaces the row's values and `fieldGroups`. When a `groups` action removes every group through which the viewer reads a restricted field, the client hides the field and keeps the row. Changes of a field rule's outcome that depend on row data arrive as ordinary upserts with a new revision.
+- **Writes to restricted fields:** an update that changes a restricted field the viewer can't read is refused (`Forbidden`, `<model>.update <field> (the viewer can't read it)`), even when an update group lists the field. Creates may set restricted fields.
 - **Deletes:** `delete` with `moved: true` means the row left the viewer's groups. Without `moved`, the row was deleted on the server, and its owned children are deleted with it.
 - `groups` actions change the session's memberships; the rows of newly granted groups follow in the same response or packet, with their eager-relation cascade, and `covered` (on the packet, or the first `actions` line of a pull) lists the cascade's load keys.
 - After a `groups` action that adds or removes groups, the client treats what it learned under the old groups as unverified: lazy loads read as incomplete and load again, and answered server queries read as partial and are asked again.
@@ -103,6 +106,6 @@ A client tracking its loads for eviction (`eviction: { maxRows }`) may drop the 
 - `limit` is the page size, at most the model's `query.maxLimit`.
 - `after` is the `cursor` of the previous page, or null for the first page.
 
-The model's rules decide what may be asked: `defineModelRules(schema, model, { query: { fields: { email: ["is", "endsWith"] }, maxLimit: 100 } })` lists the fields `where` may filter on, each with its operators. A model without `query`, a field or operator not listed, or a `limit` over `maxLimit` is refused. Any field but JSON may order. Results are limited to rows the viewer may read, as for any load.
+The model's rules decide what may be asked: `defineModelRules(schema, model, { query: { fields: { email: ["is", "endsWith"] }, maxLimit: 100 } })` lists the fields `where` may filter on, each with its operators. A model without `query`, a field or operator not listed, or a `limit` over `maxLimit` is refused. Any field but JSON and restricted fields may order; restricted fields can't be listed in `fields` either (`Forbidden`). Results are limited to rows the viewer may read, as for any load, with restricted fields hidden as for any delivery.
 
 The answer is a `LoadResult` plus `ids` (the page's rows in order) and `cursor` (`{ value, id }`: the order field's value and the id of the page's last row while more rows match, else null). Its `actions` hold the page's rows and their eager-relation cascade; `covered` holds `(model, "id", id)` for each row of the page and the cascade's load keys. The client applies it like any load: the rows become ordinary rows, merged with the matching rows it already holds, and the query's result is cut at `cursor` so rows the server hasn't sent yet never show between pages.

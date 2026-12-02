@@ -5,11 +5,12 @@
 import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { agencySchema, issuesSchema } from "@clientdb/fixtures";
-import { exportSchema, type AnySchema } from "@clientdb/schema";
+import { createSchema, exportSchema, model, t, type AnySchema } from "@clientdb/schema";
 import { createReplica, runStep, toRowArray, type Operation, type Step, type StepInput, type SyncAction, type Vector, type WireTransaction } from "@clientdb/core";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
-const schemas: Record<string, AnySchema> = { "issues.json": issuesSchema, "agency.json": agencySchema };
+const licenseSchema = createSchema({ license: model({ teamId: t.string(), plan: t.string(), key: t.string().restricted() }, { load: "eager" }) });
+const schemas: Record<string, AnySchema> = { "issues.json": issuesSchema, "agency.json": agencySchema, "license.json": licenseSchema };
 
 mkdirSync(`${root}/schemas`, { recursive: true });
 for (const [file, s] of Object.entries(schemas)) writeFileSync(`${root}/schemas/${file}`, `${JSON.stringify(exportSchema(s), null, 2)}\n`);
@@ -48,6 +49,16 @@ const withComments: StepInput[] = [
 const update = (model: string, id: string, data: Record<string, unknown>): Operation => ({ type: "update", model, id, data });
 const del = (model: string, id: string): Operation => ({ type: "delete", model, id });
 const create = (model: keyof typeof meta, data: Record<string, unknown>): Operation => ({ type: "create", model, id: data.id as string, data });
+
+const license = (data: Record<string, unknown>, revision: number, groups: string[], fieldGroups: Record<string, string[]>): SyncAction => ({
+  type: "upsert",
+  model: "license",
+  id: data.id as string,
+  revision,
+  row: toRowArray(licenseSchema.meta.license, data),
+  groups,
+  fieldGroups,
+});
 
 const scenarios: { name: string; description: string; schema?: string; load?: "lazy"; steps: StepInput[] }[] = [
   { name: "ingest", description: "Bulk ingest creates visible rows with revisions and groups.", steps: seed },
@@ -220,6 +231,27 @@ const scenarios: { name: string; description: string; schema?: string; load?: "l
       { do: "commit", transactionId: "tx1", operations: [update("issue", "i2", { title: "editing" })] },
       { do: "receive", packet: { syncId: "3", actions: [{ type: "groups", add: [], remove: ["team.admin|t1"] }] } },
       { do: "receive", packet: { syncId: "4", actions: [{ type: "groups", add: ["team.admin|t1"], remove: [] }, full("issue", issue("i2", { hidden: true }), 4, ["team.admin|t1"])] } },
+    ],
+  },
+  {
+    name: "restricted-fields",
+    description:
+      "Restricted fields missing from fieldGroups are hidden (undefined); a same-revision re-delivery reveals them, losing every group they're read through hides them and keeps the row.",
+    schema: "license.json",
+    steps: [
+      {
+        do: "ingest",
+        model: "license",
+        rows: [
+          [...toRowArray(licenseSchema.meta.license, { id: "l1", teamId: "t1", plan: "pro", key: null }), 1, ["team.member|t1"], {}],
+          [...toRowArray(licenseSchema.meta.license, { id: "l2", teamId: "t1", plan: "pro", key: "K-2" }), 1, ["team.member|t1"], { key: ["license.owner|l2"] }],
+        ],
+      },
+      { do: "receive", packet: { syncId: "1", actions: [{ type: "groups", add: ["team.member|t1", "license.owner|l2"], remove: [] }] } },
+      { do: "receive", packet: { syncId: "2", actions: [{ type: "groups", add: ["license.owner|l1"], remove: [] }, license({ id: "l1", teamId: "t1", plan: "pro", key: "K-1" }, 1, ["team.member|t1"], { key: ["license.owner|l1"] })] } },
+      { do: "commit", transactionId: "tx1", operations: [update("license", "l1", { plan: "team" })] },
+      { do: "receive", packet: { syncId: "3", actions: [{ type: "groups", add: [], remove: ["license.owner|l1"] }] } },
+      { do: "receive", packet: { syncId: "4", actions: [license({ id: "l2", teamId: "t1", plan: "team", key: null }, 2, ["team.member|t1"], {})] } },
     ],
   },
   {
