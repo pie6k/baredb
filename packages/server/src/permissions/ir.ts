@@ -173,7 +173,8 @@ export interface ValidateInput {
   readonly op: "create" | "update" | "delete" | "archive" | "unarchive";
   readonly before: Record<string, unknown> | null;
   readonly after: Record<string, unknown> | null;
-  readonly viewerId: string | null;
+  /** The verified viewer's id (null for system writes). */
+  readonly viewer: string | null;
   readonly db: { find(model: string, field: string, value: unknown): Promise<Record<string, unknown>[]> };
 }
 
@@ -183,7 +184,7 @@ export interface ValidateInput {
  * whose membership must be recomputed (`"*"` = every viewer of the tenant).
  */
 export interface ExplicitGroup {
-  members(viewerId: string, db: import("./interpret").DataAccess): Promise<readonly string[]> | readonly string[];
+  members(viewer: string, db: import("./interpret").DataAccess): Promise<readonly string[]> | readonly string[];
   readonly affects?: Readonly<Record<string, (row: Record<string, unknown>) => string | readonly string[] | null | "*">>;
 }
 

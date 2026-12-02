@@ -56,7 +56,7 @@ interface World {
 async function measure(label: string, world: World, results: Record<string, unknown>) {
   const { engine, alice, team, link } = world;
   const b0 = performance.now();
-  const client = await connectClient(engine, { schema: sharekitSchema, tenantId: "default", viewerId: alice });
+  const client = await connectClient(engine, { schema: sharekitSchema, tenant: "default", viewer: alice });
   results[`${label}.bootstrapMs`] = +(performance.now() - b0).toFixed(1);
   if (client.db.upload.all.length !== UPLOADS) throw new Error(`${label}: expected ${UPLOADS} uploads, got ${client.db.upload.all.length}`);
   const latencies: number[] = [];
@@ -94,12 +94,12 @@ async function main() {
     const team = generateId();
     const link = generateId();
     const now = Date.now();
-    await engine.systemWrite("default", [
+    await engine.systemWrite([
       { op: "create", model: "user", id: alice, data: { id: alice, name: "alice", email: "a@x", emailVerified: false, createdAt: now, updatedAt: now } },
       { op: "create", model: "team", id: team, data: { id: team, slug: "acme", name: "Acme" } },
       { op: "create", model: "teamMember", id: generateId(), data: { teamId: team, userId: alice, role: "OWNER" } },
       { op: "create", model: "uploadLink", id: link, data: { id: link, teamId: team, slug: "inbox", title: "Inbox" } },
-    ]);
+    ], { tenant: "default" });
     const s0 = performance.now();
     for (let i = 0; i < UPLOADS; i += 500) {
       const ops = [];
@@ -108,7 +108,7 @@ async function main() {
         ops.push({ op: "create" as const, model: "upload", id: upload, data: { id: upload, teamId: team, linkId: link, status: "COMPLETE", totalBytes: 2 ** 33 } });
         ops.push({ op: "create" as const, model: "uploadFile", id: generateId(), data: { uploadId: upload, teamId: team, objectKey: `k/${j}`, filename: "f", mimeType: "x", sizeBytes: 2 ** 33 } });
       }
-      await engine.systemWrite("default", ops);
+      await engine.systemWrite(ops, { tenant: "default" });
     }
     await engine.idle();
     results["native.seedViaEngineMs"] = +(performance.now() - s0).toFixed(0);
@@ -156,7 +156,7 @@ async function main() {
         const t0 = performance.now();
         await prisma.$transaction(async (tx) => {
           const u = await tx.upload.create({ data: { teamId: team, uploadTokenHash: `b${i}${track}`, files: { create: [{ teamId: team, objectKey: `b/${i}/${track}`, filename: "f", mimeType: "x", sizeBytes: 1n }] } }, include: { files: true } });
-          if (track) await engine.changed({ upload: [u.id], uploadFile: [u.files[0]!.id] }, { db: prismaExecutor(tx) });
+          if (track) await engine.changed({ upload: [u.id], uploadFile: [u.files[0]!.id] }, { tx: prismaExecutor(tx) });
         });
         (track ? tracked : plain).push(performance.now() - t0);
       }

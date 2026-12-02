@@ -14,7 +14,7 @@ afterEach(async () => {
 async function seedTenant(engine: ReturnType<typeof createEngine>, tenant: string) {
   const user = generateId();
   const team = generateId();
-  await engine.systemWrite(tenant, [
+  await engine.systemWrite([
     { op: "create", model: "user", id: user, data: { id: user, name: `${tenant} user` } },
     { op: "create", model: "team", id: team, data: { id: team, name: `${tenant} team` } },
     { op: "create", model: "teamMember", id: generateId(), data: { id: generateId(), userId: user, teamId: team, role: "admin" } },
@@ -22,7 +22,7 @@ async function seedTenant(engine: ReturnType<typeof createEngine>, tenant: strin
       const id = generateId();
       return { op: "create" as const, model: "issue", id, data: { id, teamId: team, title: `${tenant} issue ${i}`, hidden: false, assigneeId: null, updatedAt: i, archivedAt: null, archivedBy: null } };
     }),
-  ]);
+  ], { tenant });
   return { user, team };
 }
 
@@ -69,7 +69,7 @@ describePg("row-level security tenant guard", () => {
     }
 
     // The whole sync path works under RLS and stays within the tenant.
-    const alice = await connectClient(app, { schema: issuesSchema, tenantId: "tenant-a", viewerId: a.user });
+    const alice = await connectClient(app, { schema: issuesSchema, tenant: "tenant-a", viewer: a.user });
     expect(alice.db.issue.all.map((i) => i.title).sort()).toEqual(["tenant-a issue 1", "tenant-a issue 2"]);
     alice.db.issue.create({ teamId: a.team, title: "tenant-a issue 3" });
     await app.idle();

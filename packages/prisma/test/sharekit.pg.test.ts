@@ -47,7 +47,7 @@ describePg("ShareKit on Prisma-managed tables", () => {
   let team1: string, team2: string, bobMember: string, aliceMember: string, link: string, upload: string, invite: string;
 
   const connect = async (viewerId: string) => {
-    const client = await connectClient(engine, { schema: sharekitSchema, tenantId: "default", viewerId });
+    const client = await connectClient(engine, { schema: sharekitSchema, tenant: "default", viewer: viewerId });
     clients.push(client);
     return client;
   };
@@ -211,7 +211,7 @@ describePg("ShareKit on Prisma-managed tables", () => {
     const third = await seededLink("seeded-3");
     const upload3 = (await prisma.upload.create({ data: { teamId: team1, linkId: third, uploadTokenHash: "seed", status: "PENDING" } })).id;
     const migrated = await engine.migrate();
-    expect(migrated.adopted).toEqual({ uploadLink: 1, upload: 1 });
+    expect(migrated.reconciled).toEqual({ uploadLink: 1, upload: 1 });
     expect(migrated.rerouted).toEqual([]);
     await engine.idle();
     await vi_waitFor(() => alice.db.uploadLink.get(third)?.title === "seeded-3" && alice.db.upload.get(upload3)?.linkId === third);
@@ -236,7 +236,7 @@ describePg("ShareKit on Prisma-managed tables", () => {
     // Promotion through Prisma, also passed to engine.changed() in the same transaction: logged once.
     await prisma.$transaction(async (tx) => {
       await tx.teamMember.update({ where: { id: bobMember }, data: { role: "ADMIN" } });
-      await engine.changed({ teamMember: [bobMember] }, { db: prismaExecutor(tx) });
+      await engine.changed({ teamMember: [bobMember] }, { tx: prismaExecutor(tx) });
     });
     await engine.idle();
     const promotions = await pool.query(`SELECT count(*)::int AS n FROM baredb_log, jsonb_array_elements(actions) a WHERE a->>'model' = 'teamMember' AND a->>'id' = $1 AND a->'data'->>'role' = 'ADMIN'`, [bobMember]);
@@ -296,7 +296,7 @@ describePg("ShareKit on Prisma-managed tables", () => {
     expect(drift.code).toBe(0);
     const again = await engine.migrate();
     expect(again.rerouted).toEqual([]);
-    expect(again.adopted).toEqual({});
+    expect(again.reconciled).toEqual({});
   });
 });
 

@@ -58,13 +58,13 @@ async function main() {
   const results: Record<string, unknown> = { visible: VISIBLE, hidden: HIDDEN };
 
   try {
-    await engine.systemWrite(tenant, [
+    await engine.systemWrite([
       { op: "create", model: "user", id: alice, data: { id: alice, name: "Alice" } },
       { op: "create", model: "user", id: bob, data: { id: bob, name: "Bob" } },
       { op: "create", model: "team", id: team, data: { id: team, name: "T" } },
       { op: "create", model: "teamMember", id: generateId(), data: { id: generateId(), userId: alice, teamId: team, role: "admin" } },
       { op: "create", model: "teamMember", id: bobMembership, data: { id: bobMembership, userId: bob, teamId: team, role: "member" } },
-    ]);
+    ], { tenant });
 
     // Seeding through the engine (routing + outbox per transaction), 500 rows per transaction.
     const issueIds: string[] = [];
@@ -77,18 +77,18 @@ async function main() {
         issueIds.push(issueId);
         ops.push({ op: "create" as const, model: "issue", id: issueId, data: { id: issueId, teamId: team, title: `Issue ${i}`, hidden: i >= VISIBLE, assigneeId: null, updatedAt: i, archivedAt: null, archivedBy: null } });
       }
-      await engine.systemWrite(tenant, ops);
+      await engine.systemWrite(ops, { tenant });
     }
     await engine.idle();
     results.seedRowsPerSec = Math.round(total / ((performance.now() - s0) / 1000));
 
     // Bootstrap (cold, full) for the admin and the member.
     const b0 = performance.now();
-    const aliceClient = await connectClient(engine, { schema: issuesSchema, tenantId: tenant, viewerId: alice });
+    const aliceClient = await connectClient(engine, { schema: issuesSchema, tenant: tenant, viewer: alice });
     results.bootstrapAdminMs = +(performance.now() - b0).toFixed(1);
     results.bootstrapAdminRows = aliceClient.db.issue.count;
     const b1 = performance.now();
-    const bobClient = await connectClient(engine, { schema: issuesSchema, tenantId: tenant, viewerId: bob });
+    const bobClient = await connectClient(engine, { schema: issuesSchema, tenant: tenant, viewer: bob });
     results.bootstrapMemberMs = +(performance.now() - b1).toFixed(1);
     results.bootstrapMemberRows = bobClient.db.issue.count;
 
@@ -128,7 +128,7 @@ async function main() {
     bobClient.disconnect();
     for (let i = 0; i < 1000; i += 50) {
       const ops = Array.from({ length: 50 }, (_, j) => ({ op: "update" as const, model: "issue", id: issueIds[i + j]!, data: { title: `offline ${i + j}` } }));
-      await engine.systemWrite(tenant, ops);
+      await engine.systemWrite(ops, { tenant });
     }
     await engine.idle();
     const r0 = performance.now();
@@ -182,7 +182,7 @@ async function main() {
         const id = generateId();
         return { op: "create" as const, model: "comment", id, data: { id, issueId: parent, body: "c" } };
       });
-      await engine.systemWrite(tenant, ops);
+      await engine.systemWrite(ops, { tenant });
     }
     await engine.idle();
     const subtree: Record<string, number> = {};
@@ -227,7 +227,7 @@ async function main() {
     }
     const before = await headNow();
     for (let i = 0; i < 1000; i += 50) {
-      await lambda.systemWrite(tenant, Array.from({ length: 50 }, (_, j) => ({ op: "update" as const, model: "issue", id: issueIds[i + j]!, data: { title: `bulk ${i + j}` } })));
+      await lambda.systemWrite(Array.from({ length: 50 }, (_, j) => ({ op: "update" as const, model: "issue", id: issueIds[i + j]!, data: { title: `bulk ${i + j}` } })), { tenant });
     }
     const pullStart = performance.now();
     const pulled = await call("pull", { clientId: "bench-http", since: before, knownGroups: groups });

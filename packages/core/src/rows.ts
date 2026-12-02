@@ -5,6 +5,8 @@ import type { RowData } from "./protocol";
 export interface Env {
   now(): number;
   newId(): string;
+  /** The signed-in viewer's id, for `.viewer()` fields. */
+  viewer?(): string | null;
 }
 
 export function toRowArray(meta: ModelMeta, data: RowData): unknown[] {
@@ -34,7 +36,12 @@ export function completeRow(meta: ModelMeta, input: RowData, env: Env): RowData 
   for (const name of meta.fieldNames) {
     if (name === "id") continue;
     const config = meta.fields[name]!;
-    if (input[name] !== undefined) out[name] = input[name];
+    if (config.defaultKind === "viewer" && env.viewer) {
+      // Set from the signed-in viewer, never by the app (the server enforces the same value).
+      const viewer = env.viewer();
+      if (viewer === null && !config.nullable) throw new CoreError("Validation", `"${name}" of ${meta.name} is set from the signed-in viewer, but no viewer is known yet`);
+      out[name] = viewer;
+    } else if (input[name] !== undefined) out[name] = input[name];
     else if (meta.updatedAtFields.includes(name)) out[name] = now;
     else if (config.hasDefault) out[name] = resolveDefault(config, env);
     else if (config.nullable) out[name] = null;

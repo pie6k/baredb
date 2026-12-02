@@ -27,8 +27,11 @@ export function migration(version: number, definition: Omit<Migration, "version"
 export interface MigrateResult {
   readonly applied: number[];
   readonly rerouted: string[];
-  /** Rows written outside baredb (no sync metadata yet) that this run adopted, per model (external tables). */
-  readonly adopted: Readonly<Record<string, number>>;
+  /**
+   * Rows per model this run synced because they were written outside baredb and never captured: adopted
+   * (no sync metadata yet) or changed/deleted since (see `engine.reconcile()`). Always `{}` on engine-owned tables.
+   */
+  readonly reconciled: Readonly<Record<string, number>>;
   readonly viewersRecomputed: boolean;
 }
 
@@ -140,7 +143,9 @@ export async function runMigrations(engine: SyncEngine, migrations: readonly Mig
     await lock.query(`INSERT INTO baredb_schema (id, snapshot, plan) VALUES (1, $1, $2) ON CONFLICT (id) DO UPDATE SET snapshot = EXCLUDED.snapshot, plan = EXCLUDED.plan`, [JSON.stringify(snapshot), JSON.stringify(plan)]);
     engine.markMigrated();
     engine.wake();
-    return { applied, rerouted, adopted, viewersRecomputed };
+    const reconciled: Record<string, number> = { ...adopted };
+    if (external) for (const [model, n] of Object.entries(await engine.reconcile())) reconciled[model] = (reconciled[model] ?? 0) + n;
+    return { applied, rerouted, reconciled, viewersRecomputed };
   } finally {
     await lock.query(`SELECT pg_advisory_unlock(hashtext('baredb_migrate'))`).catch(() => {});
     lock.release();

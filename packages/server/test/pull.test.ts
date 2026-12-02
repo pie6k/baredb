@@ -23,14 +23,14 @@ const until = async (predicate: () => boolean, timeoutMs = 5000) => {
 
 async function seed(engine: SyncEngine) {
   const ids = { alice: generateId(), bob: generateId(), team: generateId(), i1: generateId() };
-  await engine.systemWrite(tenant, [
+  await engine.systemWrite([
     { op: "create", model: "user", id: ids.alice, data: { id: ids.alice, name: "Alice" } },
     { op: "create", model: "user", id: ids.bob, data: { id: ids.bob, name: "Bob" } },
     { op: "create", model: "team", id: ids.team, data: { id: ids.team, name: "T" } },
     { op: "create", model: "teamMember", id: generateId(), data: { id: generateId(), userId: ids.alice, teamId: ids.team, role: "admin" } },
     { op: "create", model: "teamMember", id: generateId(), data: { id: generateId(), userId: ids.bob, teamId: ids.team, role: "member" } },
     { op: "create", model: "issue", id: ids.i1, data: { id: ids.i1, teamId: ids.team, title: "First", hidden: false, assigneeId: null, updatedAt: 0, archivedAt: null, archivedBy: null } },
-  ]);
+  ], { tenant });
   await engine.sequenceNow();
   return ids;
 }
@@ -146,7 +146,7 @@ describePg("socket-free sync (HTTP pull/push, Next.js route handlers)", () => {
       const id = generateId();
       return { op: "create" as const, model: "issue", id, data: { id, teamId: ids.team, title: `bulk ${i}`, hidden: false, assigneeId: null, updatedAt: i, archivedAt: null, archivedBy: null } };
     });
-    await engine.systemWrite(tenant, many);
+    await engine.systemWrite(many, { tenant });
     pulls.length = 0;
     await bob.$sync();
     expect(bob.issue.count).toBe(2502);
@@ -179,7 +179,7 @@ describePg("socket-free sync (HTTP pull/push, Next.js route handlers)", () => {
     cleanups.push(env.close);
     const ids = await seed(env.engine);
     await env.engine.idle();
-    const live = await connectClient(env.engine, { schema: issuesSchema, tenantId: tenant, viewerId: ids.bob });
+    const live = await connectClient(env.engine, { schema: issuesSchema, tenant: tenant, viewer: ids.bob });
     const lambda = env.another(issuesPermissions);
     await lambda.push({ tenantId: tenant, viewerId: ids.alice, clientId: "lambda", txs: [tx("lambda", [{ op: "update", model: "issue", id: ids.i1, data: { title: "From a lambda" } }])] });
     await until(() => live.db.issue.get(ids.i1)?.title === "From a lambda");

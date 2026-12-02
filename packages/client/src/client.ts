@@ -123,7 +123,8 @@ export class ClientView implements EntityHost, QueryHost {
     private readonly options: ClientOptions<AnySchema, ModelsOption<AnySchema>>,
   ) {
     this.reactivity = options.reactivity ?? signals;
-    this.env = options.env ?? defaultEnv;
+    const env = options.env ?? defaultEnv;
+    this.env = { now: () => env.now(), newId: () => env.newId(), viewer: () => this.viewerId };
     this.replica = new Replica(schema, { clientId: options.clientId ?? generateId(), ...(options.undoLimit ? { undoLimit: options.undoLimit } : {}) });
     for (const meta of Object.values(schema.meta)) {
       if (meta.name.startsWith("$")) throw new Error(`Model name "${meta.name}": names starting with $ are reserved for client members`);

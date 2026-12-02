@@ -3,7 +3,8 @@ import * as mobx from "mobx";
 import { computed, createDatabaseClient, effect } from "@baredb/client";
 import { issuesSchema } from "@baredb/fixtures";
 import { computed as mobxComputed, effect as mobxEffect, mobxReactivity } from "@baredb/mobx";
-import { generateId } from "@baredb/schema";
+import { expectTypeOf } from "expect-type";
+import { generateId, model, schema, t } from "@baredb/schema";
 
 function seeded(reactivity?: ReturnType<typeof mobxReactivity>) {
   const db = createDatabaseClient({ schema: issuesSchema, sync: false, ...(reactivity ? { reactivity } : {}) });
@@ -44,5 +45,21 @@ describe("standalone computed() and effect()", () => {
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+describe(".viewer() fields", () => {
+  const user = model("user", { id: t.id(), name: t.string() });
+  const note = model("note", { id: t.id(), authorId: t.uuid().viewer(), body: t.string() });
+  const notes = schema({ user, note }, (r) => [r.belongsTo(note, "authorId", user, { as: "author", inverse: "notes" })]);
+
+  it("are left out of create input and filled from the signed-in viewer", () => {
+    const db = createDatabaseClient({ schema: notes, sync: false });
+    expect(() => db.note.create({ body: "before sign-in" })).toThrow(/set from the signed-in viewer, but no viewer is known yet/);
+    db.$view.setViewer({ model: "user", id: "alice" });
+    const created = db.note.create({ body: "hello" });
+    expect(created.authorId).toBe("alice");
+    expect(db.$viewerId).toBe("alice");
+    expectTypeOf<Parameters<typeof db.note.create>[0]>().toEqualTypeOf<{ id?: string; body: string }>();
   });
 });
