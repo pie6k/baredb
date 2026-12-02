@@ -55,7 +55,9 @@ jobs:
           git push origin --tags
           if ! gh release view "v$version" >/dev/null 2>&1; then
             {
-              printf 'Published to npm:\n\n'
+              # This version's section of the consolidated CHANGELOG.md, then the npm links
+              awk -v heading="## $version" '$0 == heading { found = 1; next } found && /^## / { exit } found' CHANGELOG.md
+              printf '\n### Published to npm\n\n'
               for tag in $(git tag --list "@clientdb/*@$version"); do
                 package=${tag%@*}
                 printf -- '- [%s](https://www.npmjs.com/package/%s/v/%s)\n' "$package" "$package" "$version"

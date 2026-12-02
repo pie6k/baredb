@@ -2,10 +2,24 @@
   "$schema": "https://unpkg.com/@changesets/config@3.1.1/schema.json",
   "changelog": "@changesets/cli/changelog",
   "commit": false,
-  "fixed": [["@clientdb/schema", "@clientdb/core", "@clientdb/client", "@clientdb/react", "@clientdb/mobx", "@clientdb/server", "@clientdb/prisma"]],
+  "fixed": [
+    [
+      "@clientdb/schema",
+      "@clientdb/core",
+      "@clientdb/client",
+      "@clientdb/react",
+      "@clientdb/mobx",
+      "@clientdb/server",
+      "@clientdb/prisma"
+    ]
+  ],
   "linked": [],
   "access": "public",
   "baseBranch": "main",
   "updateInternalDependencies": "patch",
-  "ignore": ["@clientdb/fixtures", "@clientdb/web"]
+  "ignore": [
+    "@clientdb/fixtures",
+    "@clientdb/web"
+  ],
+  "format": false
 }

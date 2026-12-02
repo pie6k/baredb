@@ -1,7 +1,7 @@
 {
   "name": "@clientdb/server",
   "description": "clientdb server: permission rules, the sync engine and one endpoint for every read and write, on your own Postgres",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "license": "FSL-1.1-ALv2",
   "repository": {
     "type": "git",
