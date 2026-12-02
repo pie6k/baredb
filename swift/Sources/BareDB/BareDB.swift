@@ -1,0 +1,429 @@
+import BareDBCore
+import Foundation
+import Observation
+
+/// The local database: a replica of the viewer's rows, typed entities and live queries over it, local
+/// transactions with undo, and (optionally) persistence and sync. Lives on the main actor; IO runs in
+/// the background and lands here in batches.
+@MainActor
+@Observable
+public final class BareDB {
+  public let schema: Schema
+  public let clientId: String
+  /// Sync state (idle without a server).
+  public internal(set) var syncStatus: SyncStatus = .idle
+  /// A realtime (WebSocket) connection is open.
+  public internal(set) var isLive = false
+  public private(set) var canUndo = false
+  public private(set) var canRedo = false
+  /// Local transactions not yet confirmed by the server.
+  public private(set) var pendingCount = 0
+
+  @ObservationIgnored public internal(set) var replica: Replica
+  @ObservationIgnored let env: Env
+  @ObservationIgnored let storage: (any ClientStorage)?
+  @ObservationIgnored var sync: SyncClient?
+  @ObservationIgnored private var entities: [String: [String: WeakEntity]] = [:]
+  @ObservationIgnored private var versions: [String: ModelVersion] = [:]
+  @ObservationIgnored private var queries: [QuerySpec: WeakQuery] = [:]
+  @ObservationIgnored private var txRows: [String: [RowState]] = [:]
+  @ObservationIgnored private var waiters: [String: [CheckedContinuation<Void, Error>]] = [:]
+  @ObservationIgnored private var settledResults = OrderedDictionary<String, TxRejection?>()
+  @ObservationIgnored private var storageChain: Task<Void, Never>?
+  @ObservationIgnored private var coverageTasks: [String: Task<Void, Error>] = [:]
+  @ObservationIgnored private let undoLimit: Int
+  /// Called with errors from storage and sync (they also surface through `syncStatus`).
+  @ObservationIgnored public var onError: (@MainActor (Error) -> Void)?
+
+  /// An in-memory database (tests, previews). Use `open` for persistence and sync.
+  public init(schema: Schema, clientId: String? = nil, env: Env = .live, undoLimit: Int = 100) {
+    self.schema = schema
+    self.env = env
+    self.undoLimit = undoLimit
+    self.clientId = clientId ?? env.newId()
+    replica = Replica(schema: schema, clientId: self.clientId, undoLimit: undoLimit)
+    storage = nil
+  }
+
+  private init(schema: Schema, clientId: String, env: Env, undoLimit: Int, storage: any ClientStorage) {
+    self.schema = schema
+    self.env = env
+    self.undoLimit = undoLimit
+    self.clientId = clientId
+    self.storage = storage
+    replica = Replica(schema: schema, clientId: clientId, undoLimit: undoLimit)
+  }
+
+  /// Opens a database: restores the stored rows and outbox, then starts syncing when `sync` is given.
+  public static func open(
+    schema: Schema, storage: any ClientStorage = MemoryStorage(), sync options: SyncOptions? = nil, env: Env = .live, undoLimit: Int = 100
+  ) async throws -> BareDB {
+    let stored = try await storage.load()
+    let clientId = stored?.clientId ?? env.newId()
+    let db = BareDB(schema: schema, clientId: clientId, env: env, undoLimit: undoLimit, storage: storage)
+    var refetch: [String] = []
+    if var stored {
+      if stored.schemaHash != schema.hash {
+        refetch = schema.models.filter { stored.modelHashes[$0.name] != $0.hash }.map(\.name)
+        try await storage.dropModels(refetch)
+        for m in refetch { stored.snapshot.rows[m] = nil }
+      }
+      db.replica.load(stored.snapshot)
+      _ = db.replica.take()
+    }
+    db.pendingRefetch = db.replica.syncId == nil ? [] : refetch
+    try await db.writeIdentity(to: storage)
+    db.refreshCounters()
+    if let options {
+      let client = SyncClient(db: db, options: options)
+      db.sync = client
+      client.start(refetch: db.pendingRefetch)
+    }
+    return db
+  }
+
+  /// Models whose stored rows were dropped after a schema change and not yet refetched. Kept out of
+  /// the stored identity so a restart before the refetch still knows to refetch them.
+  @ObservationIgnored var pendingRefetch: [String] = []
+
+  func writeIdentity(to storage: any ClientStorage) async throws {
+    var hashes: [String: String] = [:]
+    for m in schema.models where !pendingRefetch.contains(m.name) { hashes[m.name] = m.hash }
+    try await storage.writeIdentity(clientId: clientId, schemaHash: pendingRefetch.isEmpty ? schema.hash : "", modelHashes: hashes)
+  }
+
+  func refetched(_ models: [String]) {
+    pendingRefetch.removeAll { models.contains($0) }
+    enqueueStorage { [weak self] storage in try await self?.writeIdentity(to: storage) }
+  }
+
+  /// Stops syncing. Pending writes stay in storage and are sent next time.
+  public func close() async {
+    sync?.stop()
+    sync = nil
+    await storageChain?.value
+  }
+
+  // MARK: Reading
+
+  /// Typed access to one model: `db.collection(Issue.self)` (generated code adds `db.issues`).
+  public func collection<T: Entity>(_ type: T.Type) -> ModelCollection<T> { ModelCollection(db: self) }
+
+  /// The visible row with this id, as an entity. Observing code re-runs when rows of the model appear or disappear.
+  public func get<T: Entity>(_ type: T.Type, _ id: String) -> T? {
+    _ = version(T.modelName).value
+    guard let row = replica.get(T.modelName, id) else { return nil }
+    return entity(T.self, row)
+  }
+
+  /// A live query, interned by spec.
+  public func query<T: Entity>(_ type: T.Type = T.self, _ query: Query<T> = .all) -> LiveQuery<T> {
+    if let existing = queries[query.spec]?.value as? LiveQuery<T> { return existing }
+    guard let table = replica.tableIfExists(T.modelName), let compiled = try? CompiledQuery(query.spec, meta: table.meta) else {
+      preconditionFailure("Model \(T.modelName) is not in the schema")
+    }
+    let live = LiveQuery<T>(db: self, compiled: compiled, table: table)
+    queries[query.spec] = WeakQuery(value: live)
+    if let coverage = compiled.coverage, !replica.isCovered(T.modelName, coverage.field, coverage.key) {
+      live.status = .loading
+      Task { [weak live] in
+        do {
+          try await self.ensureCovered(model: T.modelName, field: coverage.field, key: coverage.key)
+        } catch {
+          live?.status = .failed(String(describing: error))
+        }
+      }
+    }
+    return live
+  }
+
+  func entity<T: Entity>(_ type: T.Type, _ row: RowState) -> T {
+    if let cached = entities[T.modelName]?[row.id]?.value as? T {
+      if cached._row.state !== row {
+        cached._row.state = row
+        cached._apply(row.data)
+        cached._row.refreshStatus()
+      }
+      return cached
+    }
+    let entity = T(_row: EntityRow(db: self, state: row))
+    entities[T.modelName, default: [:]][row.id] = WeakEntity(value: entity)
+    return entity
+  }
+
+  private func version(_ model: String) -> ModelVersion {
+    if let v = versions[model] { return v }
+    let v = ModelVersion()
+    versions[model] = v
+    return v
+  }
+
+  // MARK: Writing
+
+  /// Commits protocol ops as one transaction.
+  @discardableResult
+  public func commit(_ ops: [Op]) throws -> Mutation {
+    let txId = env.newId()
+    defer { flush() }
+    let tx = try replica.commit(txId, ops)
+    committed(tx)
+    return Mutation(txId: txId, db: self)
+  }
+
+  /// Several writes as one transaction (one undo step, one server round trip).
+  @discardableResult
+  public func transaction(_ body: (Transaction) throws -> Void) throws -> Mutation {
+    let txId = env.newId()
+    try replica.begin(txId)
+    defer { flush() }
+    do {
+      try body(Transaction(db: self))
+    } catch {
+      replica.abort()
+      throw error
+    }
+    committed(try replica.seal())
+    return Mutation(txId: txId, db: self)
+  }
+
+  /// Groups every transaction committed in `body` into one undo step.
+  public func undoGroup<R>(_ body: () throws -> R) rethrows -> R {
+    let opened = replica.beginUndoGroup()
+    defer {
+      if opened { replica.endUndoGroup() }
+      refreshCounters()
+    }
+    return try body()
+  }
+
+  @discardableResult
+  public func undo() throws -> UndoResult? { try invert(redo: false) }
+
+  @discardableResult
+  public func redo() throws -> UndoResult? { try invert(redo: true) }
+
+  private func invert(redo: Bool) throws -> UndoResult? {
+    let txId = env.newId()
+    defer { flush() }
+    guard let result = redo ? try replica.redo(txId) : try replica.undo(txId) else { return nil }
+    committed(result.tx)
+    return UndoResult(mutation: result.tx.map { _ in Mutation(txId: txId, db: self) }, skipped: result.skipped)
+  }
+
+  /// Commits the unsaved drafts of these rows as one transaction.
+  @discardableResult
+  public func saveDrafts(_ rows: [(model: String, id: String)]) throws -> Mutation? {
+    let txId = env.newId()
+    try replica.begin(txId)
+    defer { flush() }
+    for (model, id) in rows { try replica.includeDraft(model, id) }
+    let tx = try replica.seal()
+    committed(tx)
+    return tx.map { _ in Mutation(txId: txId, db: self) }
+  }
+
+  func createOp(_ model: String, _ input: RowData) throws -> (Op, String) {
+    guard let meta = schema[model] else { throw CoreError(.validation, "Unknown model \(model)") }
+    var data = try completeRow(meta, input, env: env)
+    let id = data["id"]!.stringValue!
+    data["id"] = nil
+    return (.create(model: model, id: id, data: data), id)
+  }
+
+  private func committed(_ tx: Tx?) {
+    guard let tx else { return }
+    txRows[tx.id] = tx.rows
+    for row in tx.rows { entities[row.model]?[row.id]?.value?._row.refreshStatus() }
+    let wire = WireTx(clientId: clientId, clientTxId: tx.id, ops: tx.ops)
+    enqueueStorage { try await $0.outboxPut(wire) }
+    sync?.outboxChanged()
+  }
+
+  // MARK: Settlement
+
+  func waitForSettlement(_ txId: String) async throws {
+    if let result = settledResults[txId] {
+      if let rejection = result { throw rejection }
+      return
+    }
+    guard replica.isPending(txId) else { return }
+    try await withCheckedThrowingContinuation { waiters[txId, default: []].append($0) }
+  }
+
+  // MARK: Change sets
+
+  /// Applies the replica's pending change set to entities, queries, storage and sync.
+  func flush() {
+    let changes = replica.take()
+    if changes.isEmpty {
+      refreshCounters()
+      return
+    }
+    var membership = Set<String>()
+    for change in changes.rows {
+      let row = change.row
+      if change.prevVisible != row.visible { membership.insert(row.model) }
+      if let entity = entities[row.model]?[row.id]?.value {
+        if entity._row.state !== row { entity._row.state = row }
+        if row.visible { entity._apply(row.data) }
+        entity._row.refreshStatus()
+      }
+    }
+    for row in changes.drafts { entities[row.model]?[row.id]?.value?._row.refreshStatus() }
+    membership.formUnion(changes.resets)
+    for model in membership { version(model).value &+= 1 }
+
+    queries = queries.filter { $0.value.value != nil }
+    for (_, q) in queries { q.value?.apply(changes) }
+
+    if !changes.settled.isEmpty {
+      for s in changes.settled {
+        for row in txRows.removeValue(forKey: s.txId) ?? [] { entities[row.model]?[row.id]?.value?._row.refreshStatus() }
+        settledResults[s.txId] = .some(s.rejection)
+        if settledResults.count > 1000, let oldest = settledResults.keys.first { settledResults[oldest] = nil }
+        for w in waiters.removeValue(forKey: s.txId) ?? [] {
+          if let rejection = s.rejection { w.resume(throwing: rejection) } else { w.resume() }
+        }
+      }
+      let ids = changes.settled.map(\.txId)
+      enqueueStorage { try await $0.outboxDelete(ids) }
+    }
+    if let persist = changes.persist { enqueueStorage { try await $0.write(persist) } }
+    for model in changes.reload { sync?.reload(model) }
+    if !changes.coverage.isEmpty { for (_, q) in queries { refreshCoverage(q.value) } }
+    refreshCounters()
+  }
+
+  private func refreshCounters() {
+    if canUndo != replica.canUndo { canUndo = replica.canUndo }
+    if canRedo != replica.canRedo { canRedo = replica.canRedo }
+    if pendingCount != replica.pendingCount { pendingCount = replica.pendingCount }
+  }
+
+  private func refreshCoverage(_ query: (any AnyLiveQuery)?) {
+    guard let query, let coverage = query.compiled.coverage else { return }
+    let model = query.compiled.spec.model
+    let complete = replica.isCovered(model, coverage.field, coverage.key)
+    query.setCoverage(complete: complete)
+    if !complete, sync != nil {
+      Task { try? await self.ensureCovered(model: model, field: coverage.field, key: coverage.key) }
+    }
+  }
+
+  func enqueueStorage(_ work: @escaping @Sendable (any ClientStorage) async throws -> Void) {
+    guard let storage else { return }
+    let previous = storageChain
+    storageChain = Task { [weak self] in
+      await previous?.value
+      do { try await work(storage) } catch { self?.report(error) }
+    }
+  }
+
+  func report(_ error: Error) { onError?(error) }
+
+  /// Waits until queued storage writes are done.
+  public func flushStorage() async { await storageChain?.value }
+
+  // MARK: Server input (used by the sync client)
+
+  func ingest(_ model: String, _ rows: [WireRow]) {
+    replica.ingest(model, rows)
+    flush()
+  }
+
+  func receive(_ packet: SyncPacket) {
+    replica.receive(packet)
+    flush()
+  }
+
+  /// Fetches `(model, field = key)` of a partially loaded model once; concurrent callers share the request.
+  func ensureCovered(model: String, field: String?, key: JSONValue) async throws {
+    if replica.isCovered(model, field, key) { return }
+    let k = coverageKey(model, field, key)
+    if let running = coverageTasks[k] { return try await running.value }
+    guard let sync else { throw SyncError.notConnected }
+    let task = Task { @MainActor in
+      defer { self.coverageTasks[k] = nil }
+      let actions = try await sync.partial(model: model, field: field, key: key)
+      self.replica.receive(SyncPacket(syncId: nil, actions: actions))
+      self.replica.markCovered(model, field, key)
+      self.flush()
+    }
+    coverageTasks[k] = task
+    try await task.value
+  }
+
+  /// Starts over from an empty replica (the server can't resume from our sync id), keeping the outbox.
+  func resetReplica() {
+    let outbox = replica.outbox()
+    replica = Replica(schema: schema, clientId: clientId, undoLimit: undoLimit)
+    replica.load(ReplicaSnapshot(rows: [:], groups: [], syncId: nil, outbox: outbox))
+    _ = replica.take()
+    for (_, byId) in entities {
+      for (_, weak) in byId {
+        guard let entity = weak.value else { continue }
+        if let row = replica.tableIfExists(entity._row.model)?.rows[entity._row.id] {
+          entity._row.state = row
+          entity._apply(row.data)
+        }
+        entity._row.refreshStatus()
+      }
+    }
+    for (_, q) in queries { q.value?.rebuild() }
+    for (_, v) in versions { v.value &+= 1 }
+    enqueueStorage { try await $0.reset() }
+    refreshCounters()
+  }
+}
+
+/// Typed access to the rows of one model.
+@MainActor
+public struct ModelCollection<T: Entity> {
+  let db: BareDB
+
+  public func get(_ id: String) -> T? { db.get(T.self, id) }
+
+  public subscript(id: String) -> T? { self.get(id) }
+
+  /// Every visible row, as a live query.
+  public var all: LiveQuery<T> { db.query(T.self, .all) }
+
+  public func query(_ query: Query<T>) -> LiveQuery<T> { db.query(T.self, query) }
+
+  public func `where`(_ predicates: Predicate<T>...) -> LiveQuery<T> {
+    var q = Query<T>()
+    for p in predicates { q = q.where(p) }
+    return db.query(T.self, q)
+  }
+
+  /// Creates a row (visible immediately). Fields left nil take their schema default.
+  @discardableResult
+  public func create(_ insert: T.Insert) throws -> T {
+    let (op, id) = try db.createOp(T.modelName, insert._data)
+    try db.commit([op])
+    return db.entity(T.self, db.replica.get(T.modelName, id)!)
+  }
+
+  /// Number of visible rows (including archived ones).
+  public var count: Int {
+    _ = db.get(T.self, "")
+    return db.replica.tableIfExists(T.modelName)?.visibleCount ?? 0
+  }
+}
+
+@MainActor
+@Observable
+final class ModelVersion {
+  var value = 0
+}
+
+@MainActor
+struct WeakEntity {
+  weak var value: (any Entity)?
+}
+
+@MainActor
+struct WeakQuery {
+  weak var value: (any AnyLiveQuery)?
+}
+

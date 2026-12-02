@@ -1,8 +1,8 @@
 "use client";
 
-import { createClient, type ClientDb, type EntityOf, type SyncPacket } from "@clientdb/client";
-import { LoopbackServer } from "@clientdb/client/testing";
-import { live, useLive } from "@clientdb/react";
+import { createClient, type BareDb, type EntityOf, type SyncPacket } from "@baredb/client";
+import { LoopbackServer } from "@baredb/client/testing";
+import { live, useLive } from "@baredb/react";
 import { CheckIcon, LaptopIcon, PlusIcon, SmartphoneIcon, Trash2Icon, Undo2Icon, WifiIcon, WifiOffIcon } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import styled, { keyframes } from "styled-components";
@@ -10,7 +10,7 @@ import { Button } from "../../ui/components/Button";
 import { theme } from "../../ui/theme";
 import { tasksSchema } from "./demoSchemas";
 
-type TasksDb = ClientDb<typeof tasksSchema>;
+type TasksDb = BareDb<typeof tasksSchema>;
 type Task = EntityOf<typeof tasksSchema, "task">;
 
 const SEED = [
@@ -30,7 +30,7 @@ interface Device {
 }
 
 /**
- * Two real clientdb clients connected to an in-memory server. The network delay is simulated on both legs, so the
+ * Two real baredb clients connected to an in-memory server. The network delay is simulated on both legs, so the
  * editing side stays instant while the other device catches up a moment later.
  */
 function createDemo(latency: { current: number }) {

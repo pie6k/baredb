@@ -1,6 +1,6 @@
 ---
 title: "Errors and warnings"
-description: "Every error code and development warning clientdb produces, what it means and how to fix it."
+description: "Every error code and development warning baredb produces, what it means and how to fix it."
 ---
 
 ## Transaction rejections
@@ -36,18 +36,18 @@ A refused transaction is dropped from the pending stack (its optimistic changes 
 
 ## Development warnings
 
-**Untracked reads during render** (`@clientdb/react`, once per `model.property`):
+**Untracked reads during render** (`@baredb/react`, once per `model.property`):
 
 ```text
-clientdb: upload.files read during render outside useLive()/live(); this component won't update when it changes. Read it inside useLive(() => …), or wrap the component in live() (observer() with MobX).
+baredb: upload.files read during render outside useLive()/live(); this component won't update when it changes. Read it inside useLive(() => …), or wrap the component in live() (observer() with MobX).
 ```
 
 See [Reactivity](/docs/client/reactivity#the-untracked-read-warning).
 
-**Untracked rows** (`clientdbHandler` / `createFetchHandler`, first request, unless `NODE_ENV` is `production` or `warnUntracked: false`):
+**Untracked rows** (`baredbHandler` / `createFetchHandler`, first request, unless `NODE_ENV` is `production` or `warnUntracked: false`):
 
 ```text
-clientdb: 3 uploadLink rows are not tracked (written outside clientdb, e.g. by a seed script), so clients never receive them. Run engine.migrate() to adopt them, and pass app writes to engine.track() in the same transaction.
+baredb: 3 uploadLink rows are not tracked (written outside baredb, e.g. by a seed script), so clients never receive them. Run engine.migrate() to adopt them, and pass app writes to engine.track() in the same transaction.
 ```
 
 See [Untracked rows](/docs/guides/untracked-rows).

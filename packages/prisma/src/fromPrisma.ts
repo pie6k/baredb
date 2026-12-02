@@ -1,13 +1,13 @@
-import { model, schema, t, type AnyField, type AnyModel, type Edge, type Field, type LoadStrategy, type ModelDef, type OnDelete, type Schema } from "@clientdb/schema";
+import { model, schema, t, type AnyField, type AnyModel, type Edge, type Field, type LoadStrategy, type ModelDef, type OnDelete, type Schema } from "@baredb/schema";
 import type { PrismaDatamodel, PrismaField, PrismaModel } from "./dmmf";
 
 /* ------------------------------------------------------------------------------------------------
- * Types: the clientdb schema inferred from the `as const` datamodel
+ * Types: the baredb schema inferred from the `as const` datamodel
  * ---------------------------------------------------------------------------------------------- */
 
 type ModelsOf<D extends PrismaDatamodel> = D["models"][number];
 type ModelNamed<D extends PrismaDatamodel, N> = Extract<ModelsOf<D>, { readonly name: N }>;
-type EngineTable = `clientdb_${string}`;
+type EngineTable = `baredb_${string}`;
 
 /** App models (the engine's own Prisma models are never synced). */
 export type PrismaModelName<D extends PrismaDatamodel> = Exclude<ModelsOf<D>, { readonly dbName: EngineTable }>["name"];
@@ -95,7 +95,7 @@ export type PrismaSchema<D extends PrismaDatamodel, O = {}> = Schema<ModelsFor<D
 
 export const modelKey = (name: string) => name.charAt(0).toLowerCase() + name.slice(1);
 
-const isEngineModel = (m: PrismaModel) => (m.dbName ?? m.name).startsWith("clientdb_");
+const isEngineModel = (m: PrismaModel) => (m.dbName ?? m.name).startsWith("baredb_");
 
 type PrismaDefault = { readonly kind: "now" } | { readonly kind: "uuid" } | { readonly kind: "value"; readonly value: unknown };
 
@@ -169,7 +169,7 @@ export function idFromOf(m: PrismaModel): string[] | null {
 }
 
 /**
- * The clientdb schema of a Prisma datamodel: models (camelCase keys, like Prisma Client), fields with their
+ * The baredb schema of a Prisma datamodel: models (camelCase keys, like Prisma Client), fields with their
  * nullability and defaults, ids (composite keys become a virtual `id`), and relations from foreign keys with
  * their back-relations as inverses and Prisma's referential actions as `onDelete`.
  */

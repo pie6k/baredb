@@ -11,7 +11,7 @@ const nextConfig: NextConfig = {
   outputFileTracingRoot: repositoryRoot,
   // Docs pages read their MDX from disk at build time.
   outputFileTracingIncludes: { "/docs/[[...slug]]": ["./content/docs/**/*"] },
-  transpilePackages: ["@clientdb/schema", "@clientdb/core", "@clientdb/client", "@clientdb/react"],
+  transpilePackages: ["@baredb/schema", "@baredb/core", "@baredb/client", "@baredb/react"],
   compiler: {
     styledComponents: true,
   },

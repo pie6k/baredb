@@ -1,10 +1,10 @@
 import { readFileSync } from "node:fs";
 import Ajv2020 from "ajv/dist/2020.js";
 import { afterEach, expect, it } from "vitest";
-import { PROTOCOL_VERSION, type SyncPacket } from "@clientdb/core";
-import { issuesSchema } from "@clientdb/fixtures";
-import { generateId } from "@clientdb/schema";
-import { createFetchHandler } from "@clientdb/server";
+import { PROTOCOL_VERSION, type SyncPacket } from "@baredb/core";
+import { issuesSchema } from "@baredb/fixtures";
+import { generateId } from "@baredb/schema";
+import { createFetchHandler } from "@baredb/server";
 import { issuesPermissions } from "./issuesPermissions";
 import { describePg, freshEngine } from "./pg";
 

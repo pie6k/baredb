@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it } from "vitest";
-import { createSyncClient } from "@clientdb/client";
-import { PROTOCOL_VERSION, type StreamMessage } from "@clientdb/core";
-import { issuesSchema } from "@clientdb/fixtures";
+import { createSyncClient } from "@baredb/client";
+import { PROTOCOL_VERSION, type StreamMessage } from "@baredb/core";
+import { issuesSchema } from "@baredb/fixtures";
 
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => {

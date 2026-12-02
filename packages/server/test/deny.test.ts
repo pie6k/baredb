@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { afterEach, describe, expect, it } from "vitest";
-import { generateId, model, schema, t } from "@clientdb/schema";
-import { compileAccess, connectClient, definePermissions, MemoryData, Router, RuleInterpreter, type RowRef } from "@clientdb/server";
+import { generateId, model, schema, t } from "@baredb/schema";
+import { compileAccess, connectClient, definePermissions, MemoryData, Router, RuleInterpreter, type RowRef } from "@baredb/server";
 import { describePg, freshEngine } from "./pg";
 
 /** A small domain exercising deny groups (blocked users) and an explicit group (auditors). */

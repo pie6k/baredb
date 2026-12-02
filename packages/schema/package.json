@@ -1,5 +1,5 @@
 {
-  "name": "@clientdb/schema",
+  "name": "@baredb/schema",
   "version": "0.0.0-dev",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",
@@ -8,6 +8,6 @@
     ".": "./src/index.ts"
   },
   "devDependencies": {
-    "@clientdb/fixtures": "workspace:*"
+    "@baredb/fixtures": "workspace:*"
   }
 }

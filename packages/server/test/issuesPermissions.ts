@@ -1,5 +1,5 @@
-import { issuesSchema, type IssuesSchema } from "@clientdb/fixtures";
-import { definePermissions, type RowRef } from "@clientdb/server";
+import { issuesSchema, type IssuesSchema } from "@baredb/fixtures";
+import { definePermissions, type RowRef } from "@baredb/server";
 
 /** Permissions for the issues example (design doc §3.5). */
 export const issuesPermissions = definePermissions(issuesSchema, { viewer: "user" }, ({ viewer, and, or, not, named }) => {

@@ -1,4 +1,4 @@
-import { PROTOCOL_VERSION, type WireTx } from "@clientdb/core";
+import { PROTOCOL_VERSION, type WireTx } from "@baredb/core";
 import type { SyncEngine } from "./engine";
 
 export interface AuthContext {
@@ -16,7 +16,7 @@ export interface FetchHandlerOptions {
    */
   readonly inlineSequencing?: boolean;
   /**
-   * On the first request, warn (`console.warn`) about rows written outside clientdb that clients never
+   * On the first request, warn (`console.warn`) about rows written outside baredb that clients never
    * receive (see `engine.untracked()`). Default: on unless `NODE_ENV` is `production`.
    */
   readonly warnUntracked?: boolean;
@@ -29,7 +29,7 @@ function untrackedWarning(untracked: readonly { model: string; rows: number }[])
   if (untracked.length === 0) return null;
   const list = untracked.map(({ model, rows }) => `${rows} ${model} row${rows === 1 ? "" : "s"}`).join(", ");
   return (
-    `clientdb: ${list} ${untracked.length === 1 && untracked[0]!.rows === 1 ? "is" : "are"} not tracked (written outside clientdb, e.g. by a seed script), so clients never receive them. ` +
+    `baredb: ${list} ${untracked.length === 1 && untracked[0]!.rows === 1 ? "is" : "are"} not tracked (written outside baredb, e.g. by a seed script), so clients never receive them. ` +
     `Run engine.migrate() to adopt them, and pass app writes to engine.track() in the same transaction.`
   );
 }

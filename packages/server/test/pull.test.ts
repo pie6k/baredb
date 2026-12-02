@@ -1,9 +1,9 @@
 import { NextRequest } from "next/server";
 import { afterEach, expect, it } from "vitest";
-import { createSyncClient, type WireTx } from "@clientdb/client";
-import { issuesSchema } from "@clientdb/fixtures";
-import { generateId } from "@clientdb/schema";
-import { clientdbHandler, connectClient, type SyncEngine } from "@clientdb/server";
+import { createSyncClient, type WireTx } from "@baredb/client";
+import { issuesSchema } from "@baredb/fixtures";
+import { generateId } from "@baredb/schema";
+import { baredbHandler, connectClient, type SyncEngine } from "@baredb/server";
 import { issuesPermissions } from "./issuesPermissions";
 import { describePg, freshEngine } from "./pg";
 
@@ -42,8 +42,8 @@ async function serverless() {
   await env.engine.stop();
   const engine = env.another(issuesPermissions);
   const ids = await seed(engine);
-  // The route module: `export const { GET, POST } = clientdbHandler(engine, { auth })`.
-  const route = clientdbHandler(engine, {
+  // The route module: `export const { GET, POST } = baredbHandler(engine, { auth })`.
+  const route = baredbHandler(engine, {
     auth: (request) => {
       const token = request.headers.get("authorization")?.replace("Bearer ", "") ?? new URL(request.url).searchParams.get("token");
       return token ? { tenantId: tenant, viewerId: token } : null;
@@ -159,8 +159,8 @@ describePg("socket-free sync (HTTP pull/push, Next.js route handlers)", () => {
     const txs = Array.from({ length: 200 }, (_, i) => tx(`client-${i % 7}`, [{ op: "update", model: "issue", id: ids.i1, data: { title: `concurrent ${i}`, updatedAt: i } }]));
     await Promise.all(txs.map((t, i) => instances[i % instances.length]!.push({ tenantId: tenant, viewerId: ids.alice, clientId: t.clientId, txs: [t] })));
     await Promise.all(instances.map((e) => e.sequenceNow()));
-    expect((await env.pool.query(`SELECT count(*)::int AS n FROM clientdb_outbox`)).rows[0].n).toBe(0);
-    const log = await env.pool.query(`SELECT sync_id, client_id, client_tx_id FROM clientdb_log ORDER BY sync_id`);
+    expect((await env.pool.query(`SELECT count(*)::int AS n FROM baredb_outbox`)).rows[0].n).toBe(0);
+    const log = await env.pool.query(`SELECT sync_id, client_id, client_tx_id FROM baredb_log ORDER BY sync_id`);
     const syncIds = log.rows.map((r) => Number(r.sync_id));
     expect(syncIds).toEqual(Array.from({ length: syncIds.length }, (_, i) => syncIds[0]! + i));
     const logged = log.rows.filter((r) => r.client_id).map((r) => r.client_tx_id);

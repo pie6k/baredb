@@ -1,10 +1,10 @@
 import { afterAll, beforeAll, beforeEach, expect, it } from "vitest";
-import { agencySchema, type AgencySchema } from "@clientdb/fixtures";
-import { generateId } from "@clientdb/schema";
-import { connectClient, type ConnectedClient, type SyncEngine } from "@clientdb/server";
+import { agencySchema, type AgencySchema } from "@baredb/fixtures";
+import { generateId } from "@baredb/schema";
+import { connectClient, type ConnectedClient, type SyncEngine } from "@baredb/server";
 import { agencyPermissions } from "./agency";
 import { describePg, freshEngine } from "./pg";
-import type { SyncPacket } from "@clientdb/core";
+import type { SyncPacket } from "@baredb/core";
 
 /**
  * The agency edge cases from design doc §3.13, driven through permission-checked user writes from real

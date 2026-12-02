@@ -1,5 +1,5 @@
 {
-  "name": "@clientdb/core",
+  "name": "@baredb/core",
   "version": "0.0.0-dev",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",
@@ -8,6 +8,6 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
-    "@clientdb/schema": "workspace:*"
+    "@baredb/schema": "workspace:*"
   }
 }

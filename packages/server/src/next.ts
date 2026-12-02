@@ -1,12 +1,12 @@
 import type { SyncEngine } from "./engine";
 import { createFetchHandler, type AuthContext } from "./fetch";
 
-export interface ClientdbHandlerOptions {
+export interface BaredbHandlerOptions {
   /** Verifies the request (e.g. a session cookie or bearer token) and returns tenant and viewer. */
   readonly auth: (request: Request) => Promise<AuthContext | null> | AuthContext | null;
   /** Sequence inline in the request (default true): no background process needed on serverless hosts. */
   readonly inlineSequencing?: boolean;
-  /** Warn in development about rows written outside clientdb (see `FetchHandlerOptions.warnUntracked`). */
+  /** Warn in development about rows written outside baredb (see `FetchHandlerOptions.warnUntracked`). */
   readonly warnUntracked?: boolean;
 }
 
@@ -14,7 +14,7 @@ export interface ClientdbHandlerOptions {
  * Next.js App Router plug-in. In `app/api/sync/[...path]/route.ts`:
  *
  * ```ts
- * export const { GET, POST } = clientdbHandler(engine, { auth });
+ * export const { GET, POST } = baredbHandler(engine, { auth });
  * ```
  *
  * No route segment config: route handlers default to the Node.js runtime and reading the request makes
@@ -22,7 +22,7 @@ export interface ClientdbHandlerOptions {
  *
  * Serves `…/bootstrap`, `…/pull`, `…/push` and `…/partial`. Pair it with `createSyncClient({ realtime: false })`.
  */
-export function clientdbHandler(engine: SyncEngine, options: ClientdbHandlerOptions) {
+export function baredbHandler(engine: SyncEngine, options: BaredbHandlerOptions) {
   const handler = createFetchHandler(engine, { authenticate: options.auth, inlineSequencing: options.inlineSequencing, warnUntracked: options.warnUntracked });
   const route = (request: Request, _context?: unknown) => handler(request);
   return { GET: route, POST: route };

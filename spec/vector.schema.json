@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://clientdb.dev/spec/vector.schema.json",
-  "title": "clientdb conformance vector",
+  "$id": "https://baredb.dev/spec/vector.schema.json",
+  "title": "baredb conformance vector",
   "description": "A replica scenario: steps (inputs) and, after each, the observation every implementation must reproduce. See spec/replica.md §8.",
   "type": "object",
   "required": ["name", "description", "schema", "clientId", "steps"],

@@ -38,7 +38,7 @@ export function SiteHeader({ wide = false }: { wide?: boolean }) {
           <SearchButton />
           <ThemeToggle />
           <Button variant="ghost" size="icon-sm" asChild>
-            <a href={GITHUB_URL} target="_blank" rel="noreferrer" aria-label="clientdb on GitHub">
+            <a href={GITHUB_URL} target="_blank" rel="noreferrer" aria-label="baredb on GitHub">
               <GitHubIcon />
             </a>
           </Button>

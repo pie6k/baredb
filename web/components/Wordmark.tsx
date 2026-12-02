@@ -4,12 +4,12 @@ import Link from "next/link";
 import styled from "styled-components";
 import { theme } from "../ui/theme";
 
-/** clientdb's mark (a replica stacked on its source, joined by a sync arc) and name, linking home. */
+/** baredb's mark (a replica stacked on its source, joined by a sync arc) and name, linking home. */
 export function Wordmark({ className }: { className?: string }) {
   return (
-    <Brand href="/" className={className} aria-label="clientdb home">
+    <Brand href="/" className={className} aria-label="baredb home">
       <LogoMark />
-      clientdb
+      baredb
     </Brand>
   );
 }

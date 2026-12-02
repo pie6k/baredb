@@ -1,4 +1,4 @@
-import type { PersistDelta, PersistRow, WireRow, WireTx } from "@clientdb/core";
+import type { PersistDelta, PersistRow, WireRow, WireTx } from "@baredb/core";
 
 /** What a client restores at startup. */
 export interface StoredState {

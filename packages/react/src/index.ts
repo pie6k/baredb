@@ -1,6 +1,6 @@
 import * as React from "react";
 import { createContext, createElement, memo, useCallback, useContext, useEffect, useReducer, useRef, useSyncExternalStore, type FunctionComponent, type NamedExoticComponent, type ReactNode } from "react";
-import { onUntrackedRead, signals, type ReactiveComputed, type Reactivity } from "@clientdb/client";
+import { onUntrackedRead, signals, type ReactiveComputed, type Reactivity } from "@baredb/client";
 
 const ReactivityContext = createContext<Reactivity>(signals);
 
@@ -122,7 +122,7 @@ if (!production && internals) {
     if (warned.has(key)) return;
     warned.add(key);
     console.warn(
-      `clientdb: ${key} read during render outside useLive()/live(); this component won't update when it changes. ` +
+      `baredb: ${key} read during render outside useLive()/live(); this component won't update when it changes. ` +
         `Read it inside useLive(() => …), or wrap the component in live() (observer() with MobX).`,
     );
   });

@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { schemaFromIR, type SchemaIR } from "@clientdb/schema";
-import { checkVector, normalize, type Vector } from "@clientdb/core";
+import { schemaFromIR, type SchemaIR } from "@baredb/schema";
+import { checkVector, normalize, type Vector } from "@baredb/core";
 
 const spec = new URL("../../../spec/", import.meta.url);
 const schemas = new Map<string, ReturnType<typeof schemaFromIR>>();

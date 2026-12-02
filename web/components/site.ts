@@ -1,3 +1,5 @@
+export const SITE_URL = "https://baredb.dev";
+
 export const GITHUB_URL = "https://github.com/pie6k/clientdb";
 
 export const SITE_DESCRIPTION =

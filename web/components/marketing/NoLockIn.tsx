@@ -9,7 +9,7 @@ const POINTS = [
   {
     icon: DatabaseIcon,
     title: "Your tables, your schema",
-    text: "Data stays in your Postgres tables, shaped by your Prisma schema. clientdb doesn't copy it anywhere else and never changes your tables.",
+    text: "Data stays in your Postgres tables, shaped by your Prisma schema. baredb doesn't copy it anywhere else and never changes your tables.",
   },
   {
     icon: ServerOffIcon,
@@ -24,7 +24,7 @@ const POINTS = [
   {
     icon: DoorOpenIcon,
     title: "Easy to leave",
-    text: "Remove the route and the small bookkeeping tables clientdb adds, and your app's data is exactly where it always was.",
+    text: "Remove the route and the small bookkeeping tables baredb adds, and your app's data is exactly where it always was.",
   },
 ];
 
@@ -36,14 +36,14 @@ export function NoLockIn() {
           id="lockin-title"
           eyebrow="No lock-in"
           title="It's just your Postgres."
-          lead="clientdb is a library, not a platform. You keep your database, your hosting and your data."
+          lead="baredb is a library, not a platform. You keep your database, your hosting and your data."
         />
         <Diagram aria-hidden>
           <Box data-kind="device">Browser / iPhone</Box>
           <Arrow>⇄</Arrow>
           <Box data-kind="app">
             Your Next.js app
-            <Inner>clientdb route + permissions.ts</Inner>
+            <Inner>baredb route + permissions.ts</Inner>
           </Box>
           <Arrow>⇄</Arrow>
           <Box data-kind="db">Your Postgres</Box>

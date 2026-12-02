@@ -1,5 +1,5 @@
-import type { AnySchema } from "@clientdb/schema";
-import { ExternalTables, type ColumnConversion, type ExternalColumn, type ExternalMapping, type ExternalModel, type Queryable } from "@clientdb/server";
+import type { AnySchema } from "@baredb/schema";
+import { ExternalTables, type ColumnConversion, type ExternalColumn, type ExternalMapping, type ExternalModel, type Queryable } from "@baredb/server";
 import type { PrismaDatamodel, PrismaField } from "./dmmf";
 import { idFromOf, modelKey } from "./fromPrisma";
 
@@ -88,10 +88,10 @@ export function prismaMapping(datamodel: PrismaDatamodel, schema: AnySchema): Ex
       updatedAt: m.fields.filter((f) => f.isUpdatedAt && f.name in columns).map((f) => f.name),
     };
   }
-  return { models, revSequence: "clientdb_rev_id_seq" };
+  return { models, revSequence: "baredb_rev_id_seq" };
 }
 
-/** Storage for `new SyncEngine({ tables })`: rows live in Prisma's tables, engine metadata in `clientdb_row`. */
+/** Storage for `new SyncEngine({ tables })`: rows live in Prisma's tables, engine metadata in `baredb_row`. */
 export function prismaTables(datamodel: PrismaDatamodel, schema: AnySchema): ExternalTables {
   return new ExternalTables(schema, prismaMapping(datamodel, schema));
 }

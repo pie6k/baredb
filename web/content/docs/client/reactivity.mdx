@@ -8,7 +8,7 @@ Every entity field, relation, collection, load status and dirty flag is reactive
 
 ## Built-in signals (default)
 
-With no options, the client uses its own fine-grained signals. `@clientdb/react` gives you two ways to subscribe a component:
+With no options, the client uses its own fine-grained signals. `@baredb/react` gives you two ways to subscribe a component:
 
 | | Tracks | Use it for |
 |---|---|---|
@@ -18,7 +18,7 @@ With no options, the client uses its own fine-grained signals. `@clientdb/react`
 ### `useLive`
 
 ```tsx
-import { useLive } from "@clientdb/react";
+import { useLive } from "@baredb/react";
 
 function TeamIssues({ team }: { team: Team }) {
   const issues = useLive(() => team.issues.where({ hidden: false }).orderBy("updatedAt", "desc").all, [team]);
@@ -39,8 +39,8 @@ function TeamIssues({ team }: { team: Team }) {
 `useLive` tracks what its function reads, not what the component reads afterwards from the returned entities. Rendering `issue.title` or `issue.comments.count` from a `useLive` result in the same component is a read nobody observes: the component keeps showing the first value. Wrap such components in `live()`:
 
 ```tsx
-import { live, useLive } from "@clientdb/react";
-import type { EntityOf } from "@clientdb/client";
+import { live, useLive } from "@baredb/react";
+import type { EntityOf } from "@baredb/client";
 
 type Issue = EntityOf<Schema, "issue">;
 
@@ -63,7 +63,7 @@ function IssueList({ teamId }: { teamId: string }) {
 In development, reading an entity field or relation during render outside `useLive` and `live()` logs a one-time warning per `model.property`:
 
 ```text
-clientdb: upload.files read during render outside useLive()/live(); this component won't update when it changes. Read it inside useLive(() => …), or wrap the component in live() (observer() with MobX).
+baredb: upload.files read during render outside useLive()/live(); this component won't update when it changes. Read it inside useLive(() => …), or wrap the component in live() (observer() with MobX).
 ```
 
 Fix it by moving the read into `useLive`, or wrapping the component in `live()`.
@@ -74,7 +74,7 @@ Pass the MobX adapter, and everything becomes MobX-observable. Wrap components i
 
 ```ts
 import * as mobx from "mobx";
-import { mobxReactivity } from "@clientdb/mobx";
+import { mobxReactivity } from "@baredb/mobx";
 
 const sync = createSyncClient({ schema, reactivity: mobxReactivity(mobx) });
 ```
@@ -96,7 +96,7 @@ Don't use `useLive` inside `observer` components: with MobX reactivity it throws
 `useLive` and `live()` read the default signals unless told otherwise. If you use another reactivity, provide the client so they use it:
 
 ```tsx
-import { ClientProvider } from "@clientdb/react";
+import { ClientProvider } from "@baredb/react";
 
 <ClientProvider client={sync.db}>{children}</ClientProvider>;
 ```

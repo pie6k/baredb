@@ -1,27 +1,27 @@
 ---
 title: "Prisma as the source of truth"
 navTitle: "Prisma generator"
-description: "Derive a fully typed clientdb schema from schema.prisma, run on Prisma's tables, and sync writes your app makes with Prisma Client."
+description: "Derive a fully typed baredb schema from schema.prisma, run on Prisma's tables, and sync writes your app makes with Prisma Client."
 ---
 
 `schema.prisma` stays the source of truth: models, fields, nullability, defaults, ids and relations come from it, and the tables stay Prisma's.
 
 ## Why a generator
 
-The datamodel inside Prisma Client lacks nullability, ids, defaults, referential actions and native types, and `@prisma/internals` is a heavy, unstable dependency. The `clientdb-prisma` generator runs with `prisma generate` and writes Prisma's official DMMF as plain `as const` data. That data is safe to import in the browser and has literal types, so `fromPrisma` infers a fully typed schema. Nothing else is generated: entity classes are still built at runtime.
+The datamodel inside Prisma Client lacks nullability, ids, defaults, referential actions and native types, and `@prisma/internals` is a heavy, unstable dependency. The `baredb-prisma` generator runs with `prisma generate` and writes Prisma's official DMMF as plain `as const` data. That data is safe to import in the browser and has literal types, so `fromPrisma` infers a fully typed schema. Nothing else is generated: entity classes are still built at runtime.
 
 ```prisma title="prisma/schema.prisma"
-generator clientdb {
-  provider = "clientdb-prisma"
-  output   = "../src/generated/clientdb"
+generator baredb {
+  provider = "baredb-prisma"
+  output   = "../src/generated/baredb"
 }
 ```
 
 ## `fromPrisma(datamodel, options)`
 
 ```ts
-import { fromPrisma } from "@clientdb/prisma";
-import { datamodel } from "../generated/clientdb";
+import { fromPrisma } from "@baredb/prisma";
+import { datamodel } from "../generated/baredb";
 
 export const schema = fromPrisma(datamodel, {
   exclude: ["Session", "Account"],
@@ -38,11 +38,11 @@ Options, all typed against your datamodel (typos are compile errors):
 - `owned`: [owned relations](/docs/schema#owned-relations), written `"Child.relationField"`.
 - `load`: a [load strategy](/docs/schema#load-strategies) per model.
 
-The engine's own models (`clientdb_*` tables) are always skipped.
+The engine's own models (`baredb_*` tables) are always skipped.
 
 ## How Prisma maps
 
-| Prisma | clientdb |
+| Prisma | baredb |
 |---|---|
 | model `UploadLink` | model key `uploadLink` (camelCase, like Prisma Client) |
 | `String` / `String @db.Uuid` | `string` / `uuid` |
@@ -62,8 +62,8 @@ The engine's own models (`clientdb_*` tables) are always skipped.
 ## Engine tables as Prisma models
 
 ```bash
-npx clientdb-prisma models >> prisma/schema.prisma
-npx prisma migrate dev --name clientdb
+npx baredb-prisma models >> prisma/schema.prisma
+npx prisma migrate dev --name baredb
 ```
 
 Prisma then creates and migrates every table, the engine runs no DDL, and `prisma migrate diff` reports no drift after the engine has run (this is tested).
@@ -73,19 +73,19 @@ Prisma then creates and migrates every table, the engine runs no DDL, and `prism
 `prismaTables(datamodel, schema)` maps each model to its table, columns and native types:
 
 ```ts
-import { prismaTables } from "@clientdb/prisma";
+import { prismaTables } from "@baredb/prisma";
 
 export const engine = createEngine({ schema, permissions, pool, tables: prismaTables(datamodel, schema) });
 ```
 
-Client writes go straight into Prisma's tables, with typed parameter casts, `@updatedAt` and composite keys handled. Each synced row has a metadata row in `clientdb_row` (revision, routing groups, last synced value); your tables are never altered.
+Client writes go straight into Prisma's tables, with typed parameter casts, `@updatedAt` and composite keys handled. Each synced row has a metadata row in `baredb_row` (revision, routing groups, last synced value); your tables are never altered.
 
 ## Syncing writes your app makes: `engine.track`
 
 Writes made with Prisma Client are invisible to the engine until tracked:
 
 ```ts
-import { prismaExecutor } from "@clientdb/prisma";
+import { prismaExecutor } from "@baredb/prisma";
 
 await prisma.$transaction(async (tx) => {
   await tx.teamMember.update({ where: { id }, data: { role: "ADMIN" } });
@@ -94,8 +94,8 @@ await prisma.$transaction(async (tx) => {
 ```
 
 - Call it inside the same transaction, with `prismaExecutor(tx)` or a `pg` client. The sync log then commits or rolls back with your write.
-- `changes` lists `{ model, id }` for every row created, updated or deleted. Use the clientdb model key; for composite keys, the derived id.
-- The "before" state comes from the last synced value in `clientdb_row`, so move-ins, move-outs and membership changes are computed exactly as for client writes.
+- `changes` lists `{ model, id }` for every row created, updated or deleted. Use the baredb model key; for composite keys, the derived id.
+- The "before" state comes from the last synced value in `baredb_row`, so move-ins, move-outs and membership changes are computed exactly as for client writes.
 - When you track a deleted parent, rows Postgres removed by `ON DELETE CASCADE` or nulled by `SET NULL` are found and synced too.
 
 <Callout type="warning">
@@ -104,7 +104,7 @@ Writes that are never tracked stay stale for clients until a later tracked write
 
 ## `engine.migrate()` with Prisma
 
-- The first run adopts every existing row, about 2 s for 20,000 rows. Later runs adopt rows written outside clientdb since (seeds, admin tools); `MigrateResult.adopted` counts them per model.
+- The first run adopts every existing row, about 2 s for 20,000 rows. Later runs adopt rows written outside baredb since (seeds, admin tools); `MigrateResult.adopted` counts them per model.
 - Later runs re-route models whose fields (from a `prisma migrate`) or permission rules changed.
 - It runs no DDL on your tables. Clients built with the old schema get `SchemaOutdatedError`.
 

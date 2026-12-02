@@ -1,8 +1,8 @@
 "use client";
 
-import { createClient, type ClientDb, type EntityOf } from "@clientdb/client";
-import { LoopbackServer } from "@clientdb/client/testing";
-import { live, useLive } from "@clientdb/react";
+import { createClient, type BareDb, type EntityOf } from "@baredb/client";
+import { LoopbackServer } from "@baredb/client/testing";
+import { live, useLive } from "@baredb/react";
 import { ZapIcon } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import styled from "styled-components";
@@ -10,7 +10,7 @@ import { Button } from "../../ui/components/Button";
 import { theme } from "../../ui/theme";
 import { ASSIGNEES, bigSchema, STATUSES } from "./demoSchemas";
 
-type BigDb = ClientDb<typeof bigSchema>;
+type BigDb = BareDb<typeof bigSchema>;
 type Issue = EntityOf<typeof bigSchema, "issue">;
 
 const ROWS = 100_000;
@@ -123,7 +123,7 @@ function Explorer({ db, loadMs }: { db: BigDb; loadMs: number }) {
         </tbody>
       </Table>
       <Footer>
-        <span>The real clientdb client, running in this tab. Change a filter, or edit a row: the list re-sorts instantly.</span>
+        <span>The real baredb client, running in this tab. Change a filter, or edit a row: the list re-sorts instantly.</span>
         <Button size="xs" variant="outline" onClick={editRandom}>
           Edit a random row
         </Button>

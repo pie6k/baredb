@@ -109,7 +109,7 @@ export const COLOR_ROLES = {
   /** Knobs that stay white in either scheme: slider thumbs, the gap around a focused handle's ring. */
   knob: { light: "oklch(1 0 0)", dark: "oklch(1 0 0)" },
 
-  /** clientdb's brand: highlights, diagrams, the active docs link. */
+  /** baredb's brand: highlights, diagrams, the active docs link. */
   brand: { light: "oklch(0.546 0.245 262.881)", dark: "oklch(0.707 0.165 254.624)" },
   onBrand: { light: "oklch(0.985 0 0)", dark: "oklch(0.145 0 0)" },
   /** A quiet tint of the brand behind callouts and selected rows. */

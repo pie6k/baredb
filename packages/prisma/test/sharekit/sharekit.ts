@@ -1,8 +1,8 @@
-import { fromPrisma } from "@clientdb/prisma";
-import { definePermissions, type RowRef } from "@clientdb/server";
-import { datamodel } from "./generated/clientdb";
+import { fromPrisma } from "@baredb/prisma";
+import { definePermissions, type RowRef } from "@baredb/server";
+import { datamodel } from "./generated/baredb";
 
-/** ShareKit's clientdb schema: everything comes from schema.prisma except what never syncs. */
+/** ShareKit's baredb schema: everything comes from schema.prisma except what never syncs. */
 export const sharekitSchema = fromPrisma(datamodel, {
   // Better Auth sessions/accounts/verifications and the email queue stay server-only.
   exclude: ["Session", "Account", "Verification", "OutboundEmail"],

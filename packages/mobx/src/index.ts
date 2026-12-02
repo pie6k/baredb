@@ -1,4 +1,4 @@
-import type { Reactivity } from "@clientdb/client";
+import type { Reactivity } from "@baredb/client";
 
 /** The subset of the `mobx` module the adapter needs; pass the module itself: `mobxReactivity(mobx)`. */
 export interface MobxModule {
@@ -19,7 +19,7 @@ export function mobxReactivity(mobx: MobxModule): Reactivity {
   const globalState = mobx._getGlobalState?.();
   return {
     name: "mobx",
-    atom(name = "clientdb", hooks) {
+    atom(name = "baredb", hooks) {
       const atom = mobx.createAtom(name, hooks?.onObserved, hooks?.onUnobserved);
       return {
         report: () => void atom.reportObserved(),

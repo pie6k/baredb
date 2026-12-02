@@ -1,5 +1,5 @@
 {
-  "name": "@clientdb/react",
+  "name": "@baredb/react",
   "version": "0.0.0-dev",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",
@@ -8,12 +8,12 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
-    "@clientdb/client": "workspace:*"
+    "@baredb/client": "workspace:*"
   },
   "devDependencies": {
-    "@clientdb/fixtures": "workspace:*",
-    "@clientdb/mobx": "workspace:*",
-    "@clientdb/schema": "workspace:*",
+    "@baredb/fixtures": "workspace:*",
+    "@baredb/mobx": "workspace:*",
+    "@baredb/schema": "workspace:*",
     "@testing-library/dom": "^10.4.2",
     "@testing-library/react": "^16.3.3",
     "@types/react": "^19",

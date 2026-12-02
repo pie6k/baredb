@@ -1,9 +1,9 @@
-import type { PersistDelta, PersistRow, WireRow, WireTx } from "@clientdb/core";
-import type { AnySchema } from "@clientdb/schema";
+import type { PersistDelta, PersistRow, WireRow, WireTx } from "@baredb/core";
+import type { AnySchema } from "@baredb/schema";
 import type { ClientStorage, StoredState } from "./storage";
 
 export interface IndexedDbStorageOptions {
-  /** One database per (user, tenant), e.g. `clientdb:<tenant>:<user>`. */
+  /** One database per (user, tenant), e.g. `baredb:<tenant>:<user>`. */
   readonly name: string;
   readonly schema: AnySchema;
   /** Defaults to `globalThis.indexedDB`; tests pass a fake-indexeddb factory. */

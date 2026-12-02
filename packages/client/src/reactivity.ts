@@ -15,7 +15,7 @@ export interface ReactiveComputed<T> {
 
 /**
  * Every reactive surface of the client goes through this interface, so the whole store can be backed
- * by the built-in signals (default) or by MobX (`@clientdb/mobx`) without changing any public type.
+ * by the built-in signals (default) or by MobX (`@baredb/mobx`) without changing any public type.
  */
 export interface Reactivity {
   readonly name: string;

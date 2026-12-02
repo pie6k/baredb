@@ -1,4 +1,4 @@
-import type { AnySchema } from "@clientdb/schema";
+import type { AnySchema } from "@baredb/schema";
 import type { Op, SyncPacket, WireRow, WireTx } from "./protocol";
 import { Replica, type PersistRow, type Settled, type TxMode } from "./replica";
 import { CoreError } from "./rows";

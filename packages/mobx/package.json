@@ -1,5 +1,5 @@
 {
-  "name": "@clientdb/mobx",
+  "name": "@baredb/mobx",
   "version": "0.0.0-dev",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",
@@ -8,11 +8,11 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
-    "@clientdb/client": "workspace:*"
+    "@baredb/client": "workspace:*"
   },
   "devDependencies": {
-    "@clientdb/fixtures": "workspace:*",
-    "@clientdb/schema": "workspace:*",
+    "@baredb/fixtures": "workspace:*",
+    "@baredb/schema": "workspace:*",
     "mobx": "^7.1.8"
   },
   "peerDependencies": {

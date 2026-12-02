@@ -2,13 +2,14 @@ import type { Metadata, Viewport } from "next";
 import type { ReactNode } from "react";
 import { COLOR_SCHEME_SCRIPT } from "../components/colorScheme";
 import { Providers } from "../components/Providers";
-import { SITE_DESCRIPTION } from "../components/site";
+import { SITE_DESCRIPTION, SITE_URL } from "../components/site";
 
 export const metadata: Metadata = {
-  title: { default: "clientdb: make your app feel instant", template: "%s · clientdb" },
+  metadataBase: new URL(SITE_URL),
+  title: { default: "baredb: make your app feel instant", template: "%s · baredb" },
   description: SITE_DESCRIPTION,
-  applicationName: "clientdb",
-  openGraph: { type: "website", siteName: "clientdb", description: SITE_DESCRIPTION },
+  applicationName: "baredb",
+  openGraph: { type: "website", siteName: "baredb", description: SITE_DESCRIPTION },
   twitter: { card: "summary_large_image" },
 };
 

@@ -16,7 +16,7 @@ jobs:
         options: >-
           --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
     env:
-      CLIENTDB_TEST_PG: postgres://postgres:postgres@localhost:5432/postgres
+      BAREDB_TEST_PG: postgres://postgres:postgres@localhost:5432/postgres
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -29,10 +29,10 @@ jobs:
           key: yarn-${{ runner.os }}-${{ hashFiles('yarn.lock') }}
           restore-keys: yarn-${{ runner.os }}-
       - run: yarn install --immutable
-      - run: yarn workspace @clientdb/prisma generate
+      - run: yarn workspace @baredb/prisma generate
       - run: yarn typecheck
       - name: Next.js quickstart builds with cacheComponents (README route handler, live() client)
-        run: yarn workspace @clientdb/server test:next
+        run: yarn workspace @baredb/server test:next
         env:
           NEXT_TELEMETRY_DISABLED: "1"
       - name: Spec vectors are up to date

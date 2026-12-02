@@ -88,7 +88,7 @@ See [Engine › Mutators](/docs/server/engine#mutators).
 Entity classes are generated at runtime from the schema, with field accessors and relations on a shared prototype, and rows stored compactly as arrays. Extend them with ordinary classes:
 
 ```ts
-import { Model, createClient } from "@clientdb/client";
+import { Model, createClient } from "@baredb/client";
 
 class Issue extends Model(issuesSchema, "issue") {
   get isMine() {
@@ -102,7 +102,7 @@ class Issue extends Model(issuesSchema, "issue") {
 const db = createClient({ schema: issuesSchema, models: { issue: Issue } });
 
 // Optional: make relations return your classes everywhere (team.issues → Issue[])
-declare module "@clientdb/client" {
+declare module "@baredb/client" {
   interface Register {
     schema: typeof issuesSchema;
     models: { issue: Issue };

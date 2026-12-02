@@ -5,13 +5,13 @@ import { promisify } from "node:util";
 import pg from "pg";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { prismaExecutor, prismaTables } from "@clientdb/prisma";
-import { clientdbHandler, connectClient, createEngine, type ConnectedClient, type SyncEngine } from "@clientdb/server";
-import { datamodel } from "./sharekit/generated/clientdb";
+import { prismaExecutor, prismaTables } from "@baredb/prisma";
+import { baredbHandler, connectClient, createEngine, type ConnectedClient, type SyncEngine } from "@baredb/server";
+import { datamodel } from "./sharekit/generated/baredb";
 import { PrismaClient } from "./sharekit/generated/prisma/client";
 import { sharekitPermissions, sharekitSchema, type SharekitSchema } from "./sharekit/sharekit";
 
-const PG_URL = process.env.CLIENTDB_TEST_PG;
+const PG_URL = process.env.BAREDB_TEST_PG;
 const describePg = PG_URL ? describe : describe.skip;
 const run = promisify(execFile);
 const SHAREKIT = fileURLToPath(new URL("./sharekit/", import.meta.url));
@@ -32,7 +32,7 @@ type Client = ConnectedClient<SharekitSchema>;
 const GiB = 2 ** 30;
 
 describePg("ShareKit on Prisma-managed tables", () => {
-  const name = `clientdb_sk_${Math.random().toString(36).slice(2, 10)}`;
+  const name = `baredb_sk_${Math.random().toString(36).slice(2, 10)}`;
   const url = (() => {
     const u = new URL(PG_URL ?? "postgres://x@localhost/x");
     u.pathname = `/${name}`;
@@ -72,7 +72,7 @@ describePg("ShareKit on Prisma-managed tables", () => {
     await pool.query(ddl.stdout);
     prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: url }) });
 
-    // Data that exists before clientdb is added to the app.
+    // Data that exists before baredb is added to the app.
     for (const [key, id] of Object.entries(ids)) await prisma.user.create({ data: { id, name: key, email: `${key}@example.com` } });
     team1 = (await prisma.team.create({ data: { slug: "acme", name: "Acme" } })).id;
     team2 = (await prisma.team.create({ data: { slug: "globex", name: "Globex" } })).id;
@@ -217,7 +217,7 @@ describePg("ShareKit on Prisma-managed tables", () => {
     expect(alice.db.user.all.map((u) => u.id)).toEqual([ids.alice]);
   });
 
-  it("adopts rows written outside clientdb after migrate (seeds, admin tools) and warns about them in development", async () => {
+  it("adopts rows written outside baredb after migrate (seeds, admin tools) and warns about them in development", async () => {
     const seededLink = async (slug: string) =>
       (await prisma.uploadLink.create({ data: { teamId: team1, slug, title: slug, allowedMimeTypes: [], maxFileSizeBytes: BigInt(1), createdByUserId: ids.alice } })).id;
     // A seed script writes with Prisma and never calls engine.track: nothing syncs, nothing says so.
@@ -228,7 +228,7 @@ describePg("ShareKit on Prisma-managed tables", () => {
     expect(fresh.db.uploadLink.get(first)).toBeUndefined();
 
     // The Next.js handler warns once, on its first request.
-    const route = clientdbHandler(engine, { auth: () => ({ tenantId: "default", viewerId: ids.alice }), warnUntracked: true });
+    const route = baredbHandler(engine, { auth: () => ({ tenantId: "default", viewerId: ids.alice }), warnUntracked: true });
     const warnings: string[] = [];
     const warn = console.warn;
     console.warn = (message: unknown) => void warnings.push(String(message));
@@ -237,7 +237,7 @@ describePg("ShareKit on Prisma-managed tables", () => {
     } finally {
       console.warn = warn;
     }
-    expect(warnings).toEqual([expect.stringContaining("clientdb: 2 uploadLink rows are not tracked (written outside clientdb")]);
+    expect(warnings).toEqual([expect.stringContaining("baredb: 2 uploadLink rows are not tracked (written outside baredb")]);
     expect(warnings[0]).toContain("engine.migrate()");
 
     // engine.resync() without a model resyncs every synced model, adopting untracked rows on the way.

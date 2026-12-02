@@ -1,10 +1,10 @@
 ---
 title: "Server-side writes and untracked rows"
 navTitle: "Writes from your server"
-description: "Rows your app writes outside clientdb (Prisma Client, seed scripts, SQL) reach clients only once tracked, resynced or adopted. How to find and fix them."
+description: "Rows your app writes outside baredb (Prisma Client, seed scripts, SQL) reach clients only once tracked, resynced or adopted. How to find and fix them."
 ---
 
-On Prisma-managed tables, clientdb keeps sync metadata for each row in a side table (`clientdb_row`). A row that was written without clientdb knowing has no metadata, so it has no routing groups and no client ever receives it. These are **untracked rows**.
+On Prisma-managed tables, baredb keeps sync metadata for each row in a side table (`baredb_row`). A row that was written without baredb knowing has no metadata, so it has no routing groups and no client ever receives it. These are **untracked rows**.
 
 ## Where they come from
 
@@ -14,16 +14,16 @@ On Prisma-managed tables, clientdb keeps sync metadata for each row in a side ta
 
 ## The warning
 
-In development, `clientdbHandler` and `createFetchHandler` check on their first request and warn once:
+In development, `baredbHandler` and `createFetchHandler` check on their first request and warn once:
 
 ```text
-clientdb: 3 uploadLink rows are not tracked (written outside clientdb, e.g. by a seed script), so clients never receive them. Run engine.migrate() to adopt them, and pass app writes to engine.track() in the same transaction.
+baredb: 3 uploadLink rows are not tracked (written outside baredb, e.g. by a seed script), so clients never receive them. Run engine.migrate() to adopt them, and pass app writes to engine.track() in the same transaction.
 ```
 
 The check is on by default unless `NODE_ENV` is `production`. Turn it off with `warnUntracked: false`:
 
 ```ts
-export const { GET, POST } = clientdbHandler(engine, { auth, warnUntracked: false });
+export const { GET, POST } = baredbHandler(engine, { auth, warnUntracked: false });
 ```
 
 ## Fixing them
@@ -36,7 +36,7 @@ const { adopted } = await engine.migrate(); // { uploadLink: 3 }
 
 Run it after seeding a database, and in every deploy.
 
-**Updated rows or bulk changes: resync.** Rows that clientdb already tracks but that you changed behind its back stay stale until resynced:
+**Updated rows or bulk changes: resync.** Rows that baredb already tracks but that you changed behind its back stay stale until resynced:
 
 ```ts
 await engine.resync("upload"); // one model
@@ -48,7 +48,7 @@ Above `resyncInvalidateThreshold`, clients receive one `invalidate` per model in
 **Going forward: track app writes.** Pass the changed rows to `engine.track` inside the same transaction, so the sync log commits or rolls back with your write:
 
 ```ts
-import { prismaExecutor } from "@clientdb/prisma";
+import { prismaExecutor } from "@baredb/prisma";
 
 await prisma.$transaction(async (tx) => {
   const link = await tx.uploadLink.create({ data: { teamId, title: "Inbox" } });

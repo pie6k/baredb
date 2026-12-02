@@ -1,4 +1,4 @@
-import type { AnySchema, ForwardRelations, InverseRelations, ModelNames, Row } from "@clientdb/schema";
+import type { AnySchema, ForwardRelations, InverseRelations, ModelNames, Row } from "@baredb/schema";
 
 /* ------------------------------------------------------------------------------------------------
  * Expression IR recorded by the permission DSL
@@ -32,7 +32,7 @@ export type Expr =
   /** Membership in an explicitly defined group (escape hatch), anchored at `ref` (or global when null). */
   | { readonly t: "explicit"; readonly name: string; readonly ref: PathRef | null };
 
-const EXPR = Symbol.for("clientdb.expr");
+const EXPR = Symbol.for("baredb.expr");
 
 export interface ExprNode {
   readonly [EXPR]: Expr;

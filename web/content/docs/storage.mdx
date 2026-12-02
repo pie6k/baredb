@@ -7,12 +7,12 @@ description: "Keep the data and unsaved changes in the browser, so the app opens
 ## IndexedDB
 
 ```ts
-import { createSyncClient, indexedDbStorage } from "@clientdb/client";
+import { createSyncClient, indexedDbStorage } from "@baredb/client";
 
 const sync = createSyncClient({
   schema,
   viewerId: userId,
-  storage: indexedDbStorage({ name: `clientdb:${tenantId}:${userId}`, schema }),
+  storage: indexedDbStorage({ name: `baredb:${tenantId}:${userId}`, schema }),
 });
 ```
 
@@ -35,8 +35,8 @@ Use one database per user (and tenant).
 ```ts
 const sync = createSyncClient({
   // …
-  storage: indexedDbStorage({ name: `clientdb:${userId}`, schema }),
-  multiTab: { name: `clientdb:${userId}` },
+  storage: indexedDbStorage({ name: `baredb:${userId}`, schema }),
+  multiTab: { name: `baredb:${userId}` },
 });
 
 sync.role; // "leader" | "follower"

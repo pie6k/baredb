@@ -1,4 +1,4 @@
-import type { AnySchema, FieldConfig } from "@clientdb/schema";
+import type { AnySchema, FieldConfig } from "@baredb/schema";
 
 export function quote(identifier: string): string {
   return `"${identifier.replace(/"/g, '""')}"`;
@@ -25,15 +25,15 @@ function columnType(config: FieldConfig): string {
 /** Creates model tables plus the engine's infrastructure tables (idempotent). */
 export function schemaDDL(schema: AnySchema): string[] {
   const statements: string[] = [
-    `CREATE SEQUENCE IF NOT EXISTS clientdb_rev`,
-    `CREATE TABLE IF NOT EXISTS clientdb_outbox (id bigserial PRIMARY KEY, tenant_id text NOT NULL, xid xid8 NOT NULL DEFAULT pg_current_xact_id(), client_id text, client_tx_id text, actions jsonb NOT NULL)`,
-    `CREATE TABLE IF NOT EXISTS clientdb_log (sync_id bigint PRIMARY KEY, tenant_id text NOT NULL, client_id text, client_tx_id text, actions jsonb NOT NULL)`,
-    `CREATE INDEX IF NOT EXISTS clientdb_log_tenant ON clientdb_log (tenant_id, sync_id)`,
-    `CREATE TABLE IF NOT EXISTS clientdb_head (id int PRIMARY KEY, head bigint NOT NULL)`,
-    `INSERT INTO clientdb_head (id, head) VALUES (1, 0) ON CONFLICT DO NOTHING`,
-    `CREATE TABLE IF NOT EXISTS clientdb_group_touch (tenant_id text NOT NULL, group_key text NOT NULL, last_sync_id bigint NOT NULL, PRIMARY KEY (tenant_id, group_key))`,
-    `CREATE TABLE IF NOT EXISTS clientdb_tx (tenant_id text NOT NULL, client_id text NOT NULL, client_tx_id text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, client_id, client_tx_id))`,
-    `CREATE TABLE IF NOT EXISTS clientdb_viewer_groups (tenant_id text NOT NULL, viewer_id text NOT NULL, groups text[] NOT NULL, PRIMARY KEY (tenant_id, viewer_id))`,
+    `CREATE SEQUENCE IF NOT EXISTS baredb_rev`,
+    `CREATE TABLE IF NOT EXISTS baredb_outbox (id bigserial PRIMARY KEY, tenant_id text NOT NULL, xid xid8 NOT NULL DEFAULT pg_current_xact_id(), client_id text, client_tx_id text, actions jsonb NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS baredb_log (sync_id bigint PRIMARY KEY, tenant_id text NOT NULL, client_id text, client_tx_id text, actions jsonb NOT NULL)`,
+    `CREATE INDEX IF NOT EXISTS baredb_log_tenant ON baredb_log (tenant_id, sync_id)`,
+    `CREATE TABLE IF NOT EXISTS baredb_head (id int PRIMARY KEY, head bigint NOT NULL)`,
+    `INSERT INTO baredb_head (id, head) VALUES (1, 0) ON CONFLICT DO NOTHING`,
+    `CREATE TABLE IF NOT EXISTS baredb_group_touch (tenant_id text NOT NULL, group_key text NOT NULL, last_sync_id bigint NOT NULL, PRIMARY KEY (tenant_id, group_key))`,
+    `CREATE TABLE IF NOT EXISTS baredb_tx (tenant_id text NOT NULL, client_id text NOT NULL, client_tx_id text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, client_id, client_tx_id))`,
+    `CREATE TABLE IF NOT EXISTS baredb_viewer_groups (tenant_id text NOT NULL, viewer_id text NOT NULL, groups text[] NOT NULL, PRIMARY KEY (tenant_id, viewer_id))`,
   ];
   for (const meta of Object.values(schema.meta)) {
     const table = tableName(meta.name);

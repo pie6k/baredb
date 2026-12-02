@@ -1,7 +1,7 @@
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocketServer, type WebSocket } from "ws";
-import { PROTOCOL_VERSION, type ClientMessage, type ServerMessage } from "@clientdb/core";
+import { PROTOCOL_VERSION, type ClientMessage, type ServerMessage } from "@baredb/core";
 import { Readable } from "node:stream";
 import type { Connection, SyncEngine } from "./engine";
 import { createFetchHandler, type AuthContext } from "./fetch";

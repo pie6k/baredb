@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://clientdb.dev/spec/protocol.schema.json",
-  "title": "clientdb wire protocol v2",
+  "$id": "https://baredb.dev/spec/protocol.schema.json",
+  "title": "baredb wire protocol v2",
   "description": "Every message exchanged between clients and the server. See spec/protocol.md.",
   "$defs": {
     "RowData": { "type": "object", "description": "Field name → value." },

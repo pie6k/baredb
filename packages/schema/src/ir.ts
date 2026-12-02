@@ -4,11 +4,11 @@ import type { OnDelete } from "./relations";
 import { schema, type AnySchema } from "./schema";
 
 /**
- * The language-neutral schema (`clientdb.schema.json`): what every client implementation and code
+ * The language-neutral schema (`baredb.schema.json`): what every client implementation and code
  * generator reads. Field order is the wire order of row arrays.
  */
 export interface SchemaIR {
-  readonly format: "clientdb.schema";
+  readonly format: "baredb.schema";
   readonly version: 1;
   readonly hash: string;
   readonly models: readonly ModelIR[];
@@ -93,7 +93,7 @@ export function exportSchema(s: AnySchema): SchemaIR {
     inheritAccess: e.inheritAccess,
     onDelete: e.onDelete,
   }));
-  return { format: "clientdb.schema", version: 1, hash: s.hash, models, relations };
+  return { format: "baredb.schema", version: 1, hash: s.hash, models, relations };
 }
 
 function fieldFromIR(f: FieldIR): AnyField {

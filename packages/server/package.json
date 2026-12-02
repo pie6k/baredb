@@ -1,5 +1,5 @@
 {
-  "name": "@clientdb/server",
+  "name": "@baredb/server",
   "version": "0.0.0-dev",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",
@@ -12,15 +12,15 @@
     "test:next": "next build test/next-app"
   },
   "dependencies": {
-    "@clientdb/client": "workspace:*",
-    "@clientdb/core": "workspace:*",
-    "@clientdb/schema": "workspace:*",
+    "@baredb/client": "workspace:*",
+    "@baredb/core": "workspace:*",
+    "@baredb/schema": "workspace:*",
     "pg": "^8.23.1",
     "ws": "^8.23.1"
   },
   "devDependencies": {
-    "@clientdb/fixtures": "workspace:*",
-    "@clientdb/react": "workspace:*",
+    "@baredb/fixtures": "workspace:*",
+    "@baredb/react": "workspace:*",
     "@types/pg": "^8.23.1",
     "@types/react": "^19",
     "@types/ws": "^8.18.2",

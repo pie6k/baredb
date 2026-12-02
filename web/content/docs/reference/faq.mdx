@@ -1,7 +1,7 @@
 ---
 title: "FAQ and limits"
 navTitle: "FAQ"
-description: "Common questions, and what clientdb deliberately doesn't do (yet)."
+description: "Common questions, and what baredb deliberately doesn't do (yet)."
 ---
 
 ## Do I need WebSockets?
@@ -14,7 +14,7 @@ Yes. Route handlers run on Node.js by default (no `runtime` export needed); use 
 
 ## Do I have to move my data?
 
-No. With Prisma, rows stay in Prisma's tables; the engine keeps its metadata in a side table and runs no DDL. `engine.migrate()` adopts existing rows (about 2 s per 20,000), and on every later run adopts rows written outside clientdb since.
+No. With Prisma, rows stay in Prisma's tables; the engine keeps its metadata in a side table and runs no DDL. `engine.migrate()` adopts existing rows (about 2 s per 20,000), and on every later run adopts rows written outside baredb since.
 
 ## What if my server code writes with Prisma directly?
 
@@ -38,7 +38,7 @@ They reload. A schema hash mismatch puts the client in `outdated` state. There a
 
 ## My component doesn't update when data changes
 
-`useLive` tracks only what its function reads. Fields and relations you read from its result while rendering aren't tracked; wrap that component in `live()`. In development, clientdb logs a warning naming the read. See [Reactivity](/docs/client/reactivity#live).
+`useLive` tracks only what its function reads. Fields and relations you read from its result while rendering aren't tracked; wrap that component in `live()`. In development, baredb logs a warning naming the read. See [Reactivity](/docs/client/reactivity#live).
 
 ## My read rule fails with AccessCompileError
 
