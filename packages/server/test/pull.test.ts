@@ -3,7 +3,7 @@ import { afterEach, expect, it } from "vitest";
 import { createDatabaseClient, type WireTransaction } from "@clientdb/client";
 import { issuesSchema } from "@clientdb/fixtures";
 import { generateId } from "@clientdb/schema";
-import { clientdbHandler, connectClient, type SyncEngine } from "@clientdb/server";
+import { clientdbHandler, connectClient, createSession, type SyncEngine } from "@clientdb/server";
 import { issuesPermissions } from "./issuesPermissions";
 import { describePg, freshEngine } from "./pg";
 
@@ -42,9 +42,9 @@ async function serverless() {
   await env.engine.stop();
   const engine = env.another(issuesPermissions);
   const ids = await seed(engine);
-  // The route module: `export const { GET, POST } = clientdbHandler(engine, { viewer })`.
+  // The route module: `export const { GET, POST } = clientdbHandler(engine, { session })`.
   const route = clientdbHandler(engine, {
-    viewer: (request) => {
+    session: (request) => {
       const token = request.headers.get("authorization")?.replace("Bearer ", "") ?? new URL(request.url).searchParams.get("token");
       return token ? { viewer: token, tenant } : null;
     },
@@ -157,7 +157,7 @@ describePg("socket-free sync (HTTP pull/push, Next.js route handlers)", () => {
     const { env, ids } = await serverless();
     const instances = Array.from({ length: 4 }, () => env.another(issuesPermissions));
     const transactions = Array.from({ length: 200 }, (_, i) => tx(`client-${i % 7}`, [{ type: "update", model: "issue", id: ids.i1, data: { title: `concurrent ${i}`, updatedAt: i } }]));
-    await Promise.all(transactions.map((t, i) => instances[i % instances.length]!.push({ tenantId: tenant, viewerId: ids.alice, clientId: t.clientId, transactions: [t] })));
+    await Promise.all(transactions.map((t, i) => instances[i % instances.length]!.push({ session: createSession(ids.alice, { tenant }), clientId: t.clientId, transactions: [t] })));
     await Promise.all(instances.map((e) => e.sequenceNow()));
     expect((await env.pool.query(`SELECT count(*)::int AS n FROM clientdb_outbox`)).rows[0].n).toBe(0);
     const log = await env.pool.query(`SELECT sync_id, client_id, client_transaction_id FROM clientdb_log ORDER BY sync_id`);
@@ -169,7 +169,7 @@ describePg("socket-free sync (HTTP pull/push, Next.js route handlers)", () => {
     // The final title is the last committed write, and a pull agrees with the table.
     const row = await env.pool.query(`SELECT title FROM m_issue WHERE id = $1`, [ids.i1]);
     const pulled = [];
-    for await (const m of instances[0]!.pull({ tenantId: tenant, viewerId: ids.bob, clientId: "x", since: 0, knownGroups: [] })) pulled.push(m);
+    for await (const m of instances[0]!.pull({ session: createSession(ids.bob, { tenant }), clientId: "x", since: 0, knownGroups: [] })) pulled.push(m);
     const upsert = pulled.flatMap((m) => (m.t === "actions" ? m.actions : [])).find((a) => a.type === "upsert" && a.id === ids.i1);
     expect(upsert && upsert.type === "upsert" && upsert.row[issuesSchema.meta.issue.fieldIndex.title!]).toBe(row.rows[0].title);
   });
@@ -181,7 +181,7 @@ describePg("socket-free sync (HTTP pull/push, Next.js route handlers)", () => {
     await env.engine.idle();
     const live = await connectClient(env.engine, { schema: issuesSchema, tenant: tenant, viewer: ids.bob });
     const lambda = env.another(issuesPermissions);
-    await lambda.push({ tenantId: tenant, viewerId: ids.alice, clientId: "lambda", transactions: [tx("lambda", [{ type: "update", model: "issue", id: ids.i1, data: { title: "From a lambda" } }])] });
+    await lambda.push({ session: createSession(ids.alice, { tenant }), clientId: "lambda", transactions: [tx("lambda", [{ type: "update", model: "issue", id: ids.i1, data: { title: "From a lambda" } }])] });
     await until(() => live.db.issue.get(ids.i1)?.title === "From a lambda");
   });
 });

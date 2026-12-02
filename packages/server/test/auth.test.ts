@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { issuesSchema } from "@clientdb/fixtures";
 import { generateId } from "@clientdb/schema";
-import { createFetchHandler, signJwt, verifyJwt } from "@clientdb/server";
+import { createFetchHandler, createSession, signJwt, verifyJwt } from "@clientdb/server";
 import { issuesPermissions } from "./issuesPermissions";
 import { describePg, freshEngine } from "./pg";
 
@@ -9,19 +9,19 @@ const request = (token: string | null, url = "http://app/api/sync/bootstrap") =>
 
 describe("verifyJwt", () => {
   it("trusts HS256 tokens signed with the secret, and nothing else", async () => {
-    const viewer = verifyJwt({ secret: "s3cret", issuer: "app", audience: "sync" });
+    const session = verifyJwt({ secret: "s3cret", issuer: "app", audience: "sync" });
     const now = Math.floor(Date.now() / 1000);
-    const good = await signJwt({ sub: "alice", tid: "acme", iss: "app", aud: "sync", exp: now + 60 }, "s3cret");
-    expect(await viewer(request(good))).toEqual({ viewer: "alice", tenant: "acme" });
-    expect(await viewer(request(await signJwt({ sub: "alice", iss: "app", aud: "sync", exp: now + 60 }, "other")))).toBeNull();
-    expect(await viewer(request(await signJwt({ sub: "alice", iss: "app", aud: "sync", exp: now - 1 }, "s3cret")))).toBeNull();
-    expect(await viewer(request(await signJwt({ sub: "alice", iss: "app", aud: "web", exp: now + 60 }, "s3cret")))).toBeNull();
+    const good = await signJwt({ sub: "alice", iss: "app", aud: "sync", exp: now + 60 }, "s3cret");
+    expect(await session(request(good))).toEqual({ viewer: "alice" });
+    expect(await session(request(await signJwt({ sub: "alice", iss: "app", aud: "sync", exp: now + 60 }, "other")))).toBeNull();
+    expect(await session(request(await signJwt({ sub: "alice", iss: "app", aud: "sync", exp: now - 1 }, "s3cret")))).toBeNull();
+    expect(await session(request(await signJwt({ sub: "alice", iss: "app", aud: "web", exp: now + 60 }, "s3cret")))).toBeNull();
     // A token without an expiry never expires: refused.
-    expect(await viewer(request(await signJwt({ sub: "alice", iss: "app", aud: "sync" }, "s3cret")))).toBeNull();
-    expect(await viewer(request("not.a.jwt"))).toBeNull();
-    expect(await viewer(request(null))).toBeNull();
+    expect(await session(request(await signJwt({ sub: "alice", iss: "app", aud: "sync" }, "s3cret")))).toBeNull();
+    expect(await session(request("not.a.jwt"))).toBeNull();
+    expect(await session(request(null))).toBeNull();
     // WebSockets carry the token in the query string.
-    expect(await viewer({ headers: {}, url: `http://app/sync/live?token=${good}` })).toEqual({ viewer: "alice", tenant: "acme" });
+    expect(await session({ headers: {}, url: `http://app/sync/live?token=${good}` })).toEqual({ viewer: "alice" });
   });
 
   it("verifies ES256 tokens against a JWKS endpoint (Clerk, Supabase, Auth0, …) and maps claims", async () => {
@@ -39,21 +39,23 @@ describe("verifyJwt", () => {
     verifyJwt({ jwks: "https://auth.example.com/.well-known/jwks.json" });
     expect(warn).toHaveBeenCalledWith(expect.stringMatching(/without `audience` accepts any token/));
     warn.mockRestore();
-    const viewer = verifyJwt({
+    const session = verifyJwt({
       jwks: "https://auth.example.com/.well-known/jwks.json",
       audience: "app",
-      viewer: (claims) => ({ viewer: `user_${claims.sub}`, tenant: claims.org_id as string }),
+      session: (claims) => {
+        return { viewer: `user_${claims.sub}`, tenant: claims.org_id as string };
+      },
       fetch: async () => {
         fetches++;
         return new Response(JSON.stringify({ keys: [jwk] }));
       },
     });
     const token = await sign({ sub: "42", org_id: "acme", aud: "app", exp: Math.floor(Date.now() / 1000) + 60 });
-    expect(await viewer(request(token))).toEqual({ viewer: "user_42", tenant: "acme" });
-    expect(await viewer(request(token))).toEqual({ viewer: "user_42", tenant: "acme" });
+    expect(await session(request(token))).toEqual({ viewer: "user_42", tenant: "acme" });
+    expect(await session(request(token))).toEqual({ viewer: "user_42", tenant: "acme" });
     expect(fetches).toBe(1);
     const tampered = token.slice(0, -4) + (token.endsWith("AAAA") ? "BBBB" : "AAAA");
-    expect(await viewer(request(tampered))).toBeNull();
+    expect(await session(request(tampered))).toBeNull();
   });
 });
 
@@ -70,7 +72,7 @@ describePg("identity on the sync endpoints", () => {
     await env.engine.systemWrite([{ type: "create", model: "user", id: alice, data: { id: alice, name: "Alice" } }], { tenant: "default" });
     // The session (here: a cookie) is only readable on the app's origin.
     const handler = createFetchHandler(env.engine, {
-      viewer: (req) => (req.headers.get("cookie") === "session=alice" ? alice : null),
+      session: (incoming) => (incoming.headers.get("cookie") === "session=alice" ? { viewer: alice } : null),
       tokens: { secret: "s3cret", ttlSeconds: 60 },
     });
     expect((await handler(new Request("http://app/api/sync/token"))).status).toBe(401);
@@ -98,7 +100,7 @@ describePg("identity on the sync endpoints", () => {
       { type: "create", model: "team", id: team, data: { id: team, name: "T" } },
       { type: "create", model: "teamMember", id: membership, data: { id: membership, userId: alice, teamId: team, role: "member" } },
     ], { tenant: "default" });
-    const result = await env.engine.mutate({ tenantId: "default", viewerId: bob, clientId: "c" }, { clientId: "c", clientTransactionId: generateId(), operations: [{ type: "delete", model: "teamMember", id: membership }] });
+    const result = await env.engine.mutate({ session: createSession(bob), clientId: "c" }, { clientId: "c", clientTransactionId: generateId(), operations: [{ type: "delete", model: "teamMember", id: membership }] });
     expect(result).toMatchObject({ ok: false, rejection: { code: "Forbidden", message: "teamMember.delete (admin: no, self: no)" } });
   });
 });

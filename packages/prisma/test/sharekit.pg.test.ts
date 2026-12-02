@@ -190,7 +190,7 @@ describePg("ShareKit on Prisma-managed tables", () => {
     expect(fresh.db.uploadLink.get(first)).toBeUndefined();
 
     // The Next.js handler warns once, on its first request.
-    const route = clientdbHandler(engine, { viewer: () => ids.alice, warnUntracked: true });
+    const route = clientdbHandler(engine, { session: () => ({ viewer: ids.alice }), warnUntracked: true });
     const warnings: string[] = [];
     const warn = console.warn;
     console.warn = (message: unknown) => void warnings.push(String(message));
@@ -299,7 +299,7 @@ describePg("ShareKit on Prisma-managed tables", () => {
   it("answers a first bootstrap from current data on an HTTP-only server without a background sequencer", async () => {
     await engine.stop();
     engine = createEngine({ schema: sharekitSchema, permissions: sharekitPermissions, database: pool });
-    const route = clientdbHandler(engine, { viewer: () => ids.carol });
+    const route = clientdbHandler(engine, { session: () => ({ viewer: ids.carol }) });
     const firstBootstrap = async () => {
       const lines = (await (await route.GET(new Request("http://app.test/api/sync/bootstrap"))).text()).trim().split("\n").map((line) => JSON.parse(line) as { t: string; model?: string; rows?: unknown[][] });
       return (model: string) => lines.flatMap((line) => (line.t === "rows" && line.model === model ? line.rows!.map((row) => row[0]) : []));

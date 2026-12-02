@@ -9,7 +9,7 @@ import { afterEach, expect, it } from "vitest";
 import { createDatabaseClient } from "@clientdb/client";
 import { issuesSchema } from "@clientdb/fixtures";
 import { generateId } from "@clientdb/schema";
-import { createSyncServer, requestToken, type SyncEngine, type SyncServerOptions } from "@clientdb/server";
+import { createSyncServer, requestToken, type AuthRequest, type SessionFn, type SyncEngine, type SyncServerOptions } from "@clientdb/server";
 import { issuesPermissions } from "./issuesPermissions";
 import { describePg, freshEngine } from "./pg";
 
@@ -40,7 +40,7 @@ const until = async (predicate: () => boolean, timeoutMs = 5000) => {
 };
 
 /** Test auth: the bearer token is the viewer id; "boom" stands for an auth service that is down. */
-const viewer: SyncServerOptions["viewer"] = (request) => {
+const session: SessionFn<AuthRequest> = (request) => {
   const token = requestToken(request);
   if (token === "boom") throw new Error("auth service down");
   return token ? { viewer: token, tenant } : null;
@@ -58,7 +58,7 @@ type Setup = (engine: SyncEngine, options?: Partial<SyncServerOptions>) => Promi
 
 const setups: Record<string, Setup> = {
   "node:http": async (engine, options) => {
-    const syncServer = createSyncServer(engine, { viewer, ...options });
+    const syncServer = createSyncServer(engine, { session, ...options });
     const server = createServer((request, response) => {
       if (request.url === "/health") return void response.end("ok");
       syncServer.middleware(request, response);
@@ -75,7 +75,7 @@ const setups: Record<string, Setup> = {
     };
   },
   express: async (engine, options) => {
-    const syncServer = createSyncServer(engine, { viewer, ...options });
+    const syncServer = createSyncServer(engine, { session, ...options });
     const app = express();
     app.get("/health", (_request, response) => {
       response.send("ok");
@@ -95,7 +95,7 @@ const setups: Record<string, Setup> = {
     };
   },
   fastify: async (engine, options) => {
-    const syncServer = createSyncServer(engine, { viewer, ...options });
+    const syncServer = createSyncServer(engine, { session, ...options });
     const app = Fastify();
     app.get("/health", async () => {
       return "ok";
@@ -110,7 +110,7 @@ const setups: Record<string, Setup> = {
     };
   },
   hono: async (engine, options) => {
-    const syncServer = createSyncServer(engine, { viewer, ...options });
+    const syncServer = createSyncServer(engine, { session, ...options });
     const app = new Hono();
     app.get("/health", (context) => {
       return context.text("ok");
@@ -211,7 +211,7 @@ describePg("Node.js servers", () => {
   });
 
   for (const name of ["node:http", "fastify"]) {
-    it(`${name}: refuses bodies over the limit and answers 500 when viewer throws`, async () => {
+    it(`${name}: refuses bodies over the limit and answers 500 when session() throws`, async () => {
       const { origin } = await boot(setups[name]!, { bodyLimit: 1024 });
       const big = await fetch(`${origin}/api/sync/push`, {
         method: "POST",
@@ -233,7 +233,7 @@ describePg("Node.js servers", () => {
     const env = await freshEngine(issuesSchema, issuesPermissions);
     cleanups.push(env.close);
     await seed(env.engine);
-    const syncServer = createSyncServer(env.engine, { viewer });
+    const syncServer = createSyncServer(env.engine, { session });
     const server = createServer();
     syncServer.attach(server);
     const otherUpgrades: string[] = [];

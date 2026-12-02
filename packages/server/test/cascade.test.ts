@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import type { LoadKey, SyncAction } from "@clientdb/core";
 import { createSchema, generateId, model, t } from "@clientdb/schema";
-import { connectClient, createFetchHandler, defineModelRules, definePermissions, type BootstrapMessage, type SyncEngine } from "@clientdb/server";
+import { type BootstrapMessage, connectClient, createFetchHandler, createSession, defineModelRules, definePermissions, type SyncEngine } from "@clientdb/server";
 import { describePg, freshEngine } from "./pg";
 
 const user = model({ email: t.string().unique(), name: t.string() });
@@ -102,7 +102,7 @@ describePg("eager-relation cascades", () => {
   it("a lazy load by a unique field brings the eager relations down the tree, in the same response", async () => {
     const { engine, rows, create } = await accounts();
     await seedAccounts(engine, rows, create);
-    const { actions, covered } = await engine.partial("default", rows.bob, "user", "email", "ann@example.com");
+    const { actions, covered } = await engine.partial(createSession(rows.bob), "user", "email", "ann@example.com");
 
     expect(ids(actions, "user")).toEqual([rows.ann]);
     expect(ids(actions, "membership")).toEqual([rows.annMembership]);
@@ -125,7 +125,7 @@ describePg("eager-relation cascades", () => {
   it("brings the rows cascaded children point at as single rows, without their own cascade", async () => {
     const { engine, rows, create } = await accounts();
     await seedAccounts(engine, rows, create);
-    const { actions, covered } = await engine.partial("default", rows.ann, "user", "id", rows.ann);
+    const { actions, covered } = await engine.partial(createSession(rows.ann), "user", "id", rows.ann);
     expect(ids(actions, "team")).toEqual([rows.team]);
     expect(covers(covered, "team", "id", rows.team)).toBe(true);
     // The team's other memberships aren't under Ann.
@@ -136,7 +136,7 @@ describePg("eager-relation cascades", () => {
   it("stops at a model already on its path", async () => {
     const { engine, rows, create } = await accounts();
     await seedAccounts(engine, rows, create);
-    const { actions, covered } = await engine.partial("default", rows.ann, "user", "id", rows.ann);
+    const { actions, covered } = await engine.partial(createSession(rows.ann), "user", "id", rows.ann);
     // Ann's folders come through folder.owner; folder.parent leads back to folder, so Bob's folder inside Ann's doesn't.
     expect(ids(actions, "folder")).toEqual([rows.f1, rows.f2]);
     expect(covers(covered, "folder", "ownerId", rows.ann)).toBe(true);
@@ -146,7 +146,7 @@ describePg("eager-relation cascades", () => {
   it("applies read rules to every cascaded row: children of a row the viewer can't read don't come", async () => {
     const { engine, rows, create } = await accounts();
     await seedAccounts(engine, rows, create);
-    const { actions, covered } = await engine.partial("default", rows.ann, "user", "id", rows.ann);
+    const { actions, covered } = await engine.partial(createSession(rows.ann), "user", "id", rows.ann);
     expect(ids(actions, "payment")).toEqual([rows.p1]);
     expect(ids(actions, "refund")).toEqual([rows.r1]);
     expect(covers(covered, "refund", "paymentId", rows.p2)).toBe(false);
@@ -163,7 +163,7 @@ describePg("eager-relation cascades", () => {
       create("license", { id: rows.l3, subscriptionId: rows.s2, seat: "three" }),
       create("payment", { id: rows.p1, userId: rows.ann, amount: 49, secret: false }),
     ]);
-    const { actions, covered } = await engine.partial("default", rows.ann, "user", "email", "ann@example.com");
+    const { actions, covered } = await engine.partial(createSession(rows.ann), "user", "email", "ann@example.com");
     // Two subscriptions, then two of the three licenses (ordered by subscription): s1's whole, s2's cut.
     expect(ids(actions, "subscription")).toEqual([rows.s1, rows.s2]);
     expect(ids(actions, "license")).toHaveLength(2);
@@ -214,7 +214,7 @@ describePg("eager-relation cascades", () => {
   it("answers POST /partial with the cascade and its load keys, and loads whole models with one too", async () => {
     const { engine, rows, create } = await accounts();
     await seedAccounts(engine, rows, create);
-    const handler = createFetchHandler(engine, { viewer: () => ({ viewer: rows.ann, tenant: "default" }) });
+    const handler = createFetchHandler(engine, { session: () => ({ viewer: rows.ann }) });
     const response = await handler(new Request("http://x/sync/partial", { method: "POST", body: JSON.stringify({ loads: [{ model: "subscription", field: null, key: null }] }) }));
     const result = (await response.json()) as { actions: SyncAction[]; covered: LoadKey[] };
     expect(ids(result.actions, "subscription")).toEqual([rows.s1, rows.bobSubscription].sort());
@@ -287,9 +287,9 @@ async function workspaces(extra: { bootstrapRowWarning?: number | false } = {}) 
   return { engine: env.engine, rows };
 }
 
-async function bootstrapOf(engine: SyncEngine, viewer: string, options: Parameters<SyncEngine["bootstrap"]>[2] = {}) {
+async function bootstrapOf(engine: SyncEngine, viewer: string, options: Parameters<SyncEngine["bootstrap"]>[1] = {}) {
   const messages: BootstrapMessage[] = [];
-  for await (const message of engine.bootstrap("default", viewer, options)) messages.push(message);
+  for await (const message of engine.bootstrap(createSession(viewer), options)) messages.push(message);
   const rows = (model: string) => messages.flatMap((message) => (message.t === "rows" && message.model === model ? message.rows.map((row) => row[0] as string) : [])).sort();
   const covered = messages.flatMap((message) => (message.t === "covered" ? message.covered : []));
   return { messages, rows, covered };
@@ -311,13 +311,15 @@ describePg("bootstraps with eager relations", () => {
     expect(messages.filter((message) => message.t === "rows" && message.model === "setting")).toHaveLength(1);
     expect(messages.at(-1)).toEqual({ t: "end" });
 
+    // A live connection's first snapshot carries the same cascade.
     const client = await connectClient(engine, { viewer: rows.ann, schema: workSchema });
-    expect(client.db.workspace.get(rows.workspace)!.projects.status).toBe("partial");
+    expect(client.db.workspace.get(rows.workspace)!.projects.status).toBe("complete");
+    expect(client.db.$view.replica.tables.task!.rows.size).toBe(2);
   });
 
   it("over HTTP: a client gets the cascade with its bootstrap; ?load=lazy sends only the session's meta", async () => {
     const { engine, rows } = await workspaces();
-    const handler = createFetchHandler(engine, { viewer: () => ({ viewer: rows.ann, tenant: "default" }) });
+    const handler = createFetchHandler(engine, { session: () => ({ viewer: rows.ann }) });
     const lines = async (url: string) => (await (await handler(new Request(url))).text()).trim().split("\n").map((line) => JSON.parse(line) as BootstrapMessage);
     const full = await lines("http://x/sync/bootstrap");
     expect(full.some((message) => message.t === "rows" && message.model === "task")).toBe(true);

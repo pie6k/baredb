@@ -4,7 +4,7 @@ import { afterEach, expect, it } from "vitest";
 import { compareFieldValues, rowMatcher, type LoadKey, type QueryCondition, type QueryOrder, type QueryRequest, type QueryResult } from "@clientdb/core";
 import { createDatabaseClient } from "@clientdb/client";
 import { createSchema, generateId, model, t } from "@clientdb/schema";
-import { connectClient, createFetchHandler, defineModelRules, definePermissions, QueryError, type SyncEngine } from "@clientdb/server";
+import { connectClient, createFetchHandler, createSession, defineModelRules, definePermissions, QueryError, type SyncEngine } from "@clientdb/server";
 import { describePg, freshEngine } from "./pg";
 
 const user = model({ name: t.string() });
@@ -76,7 +76,7 @@ async function allPages(engine: SyncEngine, viewer: string, where: QueryConditio
   let after: QueryRequest["after"] = null;
   let pages = 0;
   do {
-    const result: QueryResult = await engine.query("default", viewer, request(where, orderBy, limit, after));
+    const result: QueryResult = await engine.query(createSession(viewer), request(where, orderBy, limit, after));
     ids.push(...result.ids);
     after = result.cursor;
     pages++;
@@ -115,7 +115,7 @@ describePg("server queries", () => {
   it("answers pages in order with a keyset cursor, only rows the viewer may read, with their eager relations", async () => {
     const { engine, viewer, ids, orders } = await shop();
     const where: QueryCondition[] = [{ field: "name", op: "contains", value: "ann", mode: "insensitive" }];
-    const first = await engine.query("default", viewer, request(where, ["name", "asc"], 2));
+    const first = await engine.query(createSession(viewer), request(where, ["name", "asc"], 2));
     check("QueryRequest", request(where, ["name", "asc"], 2, first.cursor));
     check("QueryResult", first);
     expect(first.ids).toEqual([ids.annabel, ids.ann]);
@@ -126,7 +126,7 @@ describePg("server queries", () => {
     expect(sent).toEqual(expect.arrayContaining([`order:${orders.first}`, `order:${orders.second}`]));
     expect(sent).not.toContain(`order:${orders.anna}`);
 
-    const second = await engine.query("default", viewer, request(where, ["name", "asc"], 2, first.cursor));
+    const second = await engine.query(createSession(viewer), request(where, ["name", "asc"], 2, first.cursor));
     check("QueryResult", second);
     expect(second.ids).toEqual([ids.anna]);
     expect(second.cursor).toBeNull();
@@ -166,7 +166,7 @@ describePg("server queries", () => {
 
   it("refuses queries outside the model's query rules: 403 for models, fields and operators, 400 over maxLimit or malformed", async () => {
     const { engine, viewer } = await shop();
-    const handler = createFetchHandler(engine, { viewer: () => ({ viewer, tenant: "default" }) });
+    const handler = createFetchHandler(engine, { session: () => ({ viewer }) });
     const post = async (body: unknown) => {
       const response = await handler(new Request("http://x/sync/query", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }));
       return { status: response.status, body: (await response.json()) as Record<string, unknown> };
@@ -187,12 +187,12 @@ describePg("server queries", () => {
     expect(await post(request([], null, 6))).toMatchObject({ status: 400, body: { code: "Validation", message: "limit 6 is over customer's query.maxLimit (5)" } });
     expect(await post(request([{ field: "revenue", op: "gte", value: "a lot" }], null, 5))).toMatchObject({ status: 400, body: { code: "Validation" } });
     expect(await post(request([], ["name", "sideways" as "asc"], 5))).toMatchObject({ status: 400, body: { code: "Validation" } });
-    await expect(engine.query("default", viewer, request([{ field: "name", op: "contains", value: "a", mode: "insensitive" }], null, 0))).rejects.toThrow(QueryError);
+    await expect(engine.query(createSession(viewer), request([{ field: "name", op: "contains", value: "a", mode: "insensitive" }], null, 0))).rejects.toThrow(QueryError);
   });
 
   it("over HTTP: the database client asks POST …/query and shows the answer; a refused query reads partial with the server's reason", async () => {
     const { engine, viewer, ids } = await shop();
-    const handler = createFetchHandler(engine, { viewer: () => ({ viewer, tenant: "default" }) });
+    const handler = createFetchHandler(engine, { session: () => ({ viewer }) });
     const errors: string[] = [];
     const db = createDatabaseClient({
       schema: shopSchema,

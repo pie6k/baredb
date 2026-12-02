@@ -27,7 +27,21 @@ export { RuleInterpreter, type DataAccess, type RowObject } from "./permissions/
 export { compileAccess, describe, AccessCompileError, type AccessPlan, type GroupKind, type Route, type Watch } from "./permissions/compile";
 export { Router, groupKey } from "./permissions/routing";
 export { MemoryData } from "./permissions/memory";
-export { createEngine, SyncEngine, Connection, QueryError, type ConnectOptions, type EngineOptions, type LogAction, type LogBatch, type MutatorApi, type Mutators } from "./engine";
+export {
+  createEngine,
+  SyncEngine,
+  Connection,
+  QueryError,
+  type AccessRemovedEvent,
+  type ConnectOptions,
+  type EngineHooks,
+  type EngineOptions,
+  type LogAction,
+  type LogBatch,
+  type MutatorApi,
+  type Mutators,
+  type WriteRejectedEvent,
+} from "./engine";
 export { connectClient, type ConnectedClient } from "./testing";
 export { schemaDDL } from "./pg/ddl";
 export type { TableQuery } from "./pg/query";
@@ -56,24 +70,31 @@ export {
   type UpgradeServer,
 } from "./http";
 export {
+  ANONYMOUS_SESSION,
+  createSession,
+  DEFAULT_TOKEN_TTL_SECONDS,
   mintSyncToken,
   requestToken,
+  resolveSession,
   signJwt,
   verifyJwt,
   verifyJwtToken,
   verifySyncToken,
   SYNC_TOKEN_AUDIENCE,
-  type AuthContext,
+  type AnonymousSyncSession,
   type JwtClaims,
+  type Session,
+  type SessionFn,
+  type SessionResult,
+  type SyncSession,
   type SyncTokenOptions,
+  type SyncTokenSession,
   type VerifyJwtOptions,
-  type ViewerFn,
-  type ViewerResult,
 } from "./auth";
 export { MemorySnapshotStore, FsSnapshotStore, type SnapshotChunk, type SnapshotStore } from "./snapshots";
 export type { BootstrapMessage, BootstrapOptions } from "./engine";
 export { RowLoader, type CascadeRoots, type EagerChild, type LoadedRow, type RowLoaderOptions } from "./loader";
 export { migration, reroute, recomputeViewers, runMigrations, type MigrateResult, type Migration, type MigrationContext } from "./migrations";
-export { createFetchHandler, type CorsOptions, type FetchHandlerOptions, type PartialRequestBody, type PullRequestBody, type PushRequestBody } from "./fetch";
+export { createFetchHandler, type CorsOptions, type FetchHandlerOptions, type SessionOptions, type PartialRequestBody, type PullRequestBody, type PushRequestBody } from "./fetch";
 export { clientdbHandler, type ClientdbHandlerOptions } from "./next";
 export { projectFor, type PullMessage, type PushResult } from "./engine";

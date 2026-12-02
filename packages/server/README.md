@@ -72,10 +72,10 @@ import { permissions } from "@/sync/permissions";
 const engine = createEngine({ permissions });
 
 export const { GET, POST } = clientdbHandler(engine, {
-  // Who is asking: the signed-in user's id, or null
-  viewer: async (request) => {
+  // Who is asking: the signed-in user, or null
+  session: async (request) => {
     const session = await getSession(request);
-    return session?.userId ?? null;
+    return session ? { viewer: session.userId } : null;
   },
 });
 ```

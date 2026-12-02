@@ -38,7 +38,7 @@ describePg("IndexedDB persistence and multi-tab", () => {
       { type: "create", model: "issue", id: ids.i1, data: { id: ids.i1, teamId: ids.team, title: "First", hidden: false, assigneeId: null, updatedAt: 1, archivedAt: null, archivedBy: null } },
     ], { tenant });
     await env.engine.idle();
-    const sync = createSyncServer(env.engine, { viewer: (request) => ({ viewer: requestToken(request), tenant }) });
+    const sync = createSyncServer(env.engine, { session: (request) => ({ viewer: requestToken(request), tenant }) });
     const server: Server = createServer();
     sync.attach(server);
     await new Promise<void>((resolve) => server.listen(0, resolve));

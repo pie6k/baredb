@@ -4,7 +4,7 @@ import { afterEach, expect, it } from "vitest";
 import { PROTOCOL_VERSION, type SyncPacket } from "@clientdb/core";
 import { issuesSchema } from "@clientdb/fixtures";
 import { generateId } from "@clientdb/schema";
-import { createFetchHandler } from "@clientdb/server";
+import { createFetchHandler, createSession } from "@clientdb/server";
 import { issuesPermissions } from "./issuesPermissions";
 import { describePg, freshEngine } from "./pg";
 
@@ -39,24 +39,25 @@ describePg("wire protocol v2 (spec/protocol.schema.json)", () => {
     ], { tenant });
     await engine.idle();
 
+    const bobSession = createSession(ids.bob, { tenant });
     const boot: unknown[] = [];
-    for await (const m of engine.bootstrap(tenant, ids.bob)) boot.push(m);
+    for await (const m of engine.bootstrap(bobSession)) boot.push(m);
     for (const m of boot) check("StreamMessage", m);
     expect(boot[0]).toMatchObject({ t: "meta", protocol: PROTOCOL_VERSION, schemaHash: issuesSchema.hash });
     const rows = boot.find((m) => (m as { t: string; model?: string }).t === "rows" && (m as { model: string }).model === "issue") as { rows: unknown[][] };
     expect(rows.rows[0]!.length).toBe(issuesSchema.meta.issue.fieldNames.length + 2);
 
-    const partial = await engine.partial(tenant, ids.bob, "comment", "issueId", ids.i1);
+    const partial = await engine.partial(bobSession, "comment", "issueId", ids.i1);
     check("LoadResult", partial);
     expect(partial.actions[0]).toMatchObject({ type: "upsert", row: ["c1", ids.i1, "hi"] });
     expect(partial.covered).toEqual([{ model: "comment", field: "issueId", key: ids.i1 }]);
     // A lazy model loads only by its load keys (and wholly without a field).
-    expect(await engine.partial(tenant, ids.bob, "comment", "body", "hi")).toEqual({ actions: [], covered: [] });
-    expect((await engine.partial(tenant, ids.bob, "comment", null, undefined)).actions).toHaveLength(1);
+    expect(await engine.partial(bobSession, "comment", "body", "hi")).toEqual({ actions: [], covered: [] });
+    expect((await engine.partial(bobSession, "comment", null, undefined)).actions).toHaveLength(1);
 
     const packets: SyncPacket[] = [];
-    const bob = await engine.connect({ tenantId: tenant, viewerId: ids.bob, clientId: "bob", send: (p) => packets.push(p) });
-    const alice = await engine.connect({ tenantId: tenant, viewerId: ids.alice, clientId: "alice", send: () => {} });
+    const bob = await engine.connect({ session: bobSession, clientId: "bob", send: (p) => packets.push(p) });
+    const alice = await engine.connect({ session: createSession(ids.alice, { tenant }), clientId: "alice", send: () => {} });
     await bob.mutate([{ clientId: "bob", clientTransactionId: "t1", operations: [{ type: "create", model: "issue", id: ids.i2, data: issue(ids.i2) }] }]);
     await bob.mutate([{ clientId: "bob", clientTransactionId: "t2", operations: [{ type: "update", model: "issue", id: ids.i2, data: { hidden: true } }] }]);
     await engine.idle();
@@ -73,14 +74,14 @@ describePg("wire protocol v2 (spec/protocol.schema.json)", () => {
     expect(actions.some((a) => a.type === "delete" && !a.moved && a.id === ids.i1)).toBe(true);
 
     const pulled: unknown[] = [];
-    for await (const m of engine.pull({ tenantId: tenant, viewerId: ids.bob, clientId: "bob2", since: 0, knownGroups: [] })) pulled.push(m);
+    for await (const m of engine.pull({ session: bobSession, clientId: "bob2", since: 0, knownGroups: [] })) pulled.push(m);
     for (const m of pulled) check("StreamMessage", m);
     check("PullRequest", { protocol: PROTOCOL_VERSION, clientId: "x", since: "0", knownGroups: [], transactions: [{ clientId: "x", clientTransactionId: "y", operations: [{ type: "delete", model: "issue", id: "z" }] }] });
     const only: { t: string; model?: string }[] = [];
-    for await (const m of engine.bootstrap(tenant, ids.bob, { models: ["comment"] })) only.push(m as never);
+    for await (const m of engine.bootstrap(bobSession, { models: ["comment"] })) only.push(m as never);
     expect(only.filter((m) => m.t === "rows" || m.t === "done").every((m) => m.model === "comment")).toBe(true);
 
-    const handler = createFetchHandler(engine, { viewer: () => ({ viewer: ids.bob, tenant }) });
+    const handler = createFetchHandler(engine, { session: () => ({ viewer: ids.bob, tenant }) });
     const old = await handler(new Request("http://x/sync/pull", { method: "POST", body: JSON.stringify({ protocol: 1, clientId: "c", since: "0", knownGroups: [] }) }));
     expect(old.status).toBe(409);
     expect(await old.json()).toMatchObject({ t: "error", code: "ProtocolMismatch" });

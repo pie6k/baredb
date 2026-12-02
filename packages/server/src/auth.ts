@@ -1,30 +1,78 @@
+import { isClaim, isClaimGrant, type ClaimGrant } from "@clientdb/schema";
+
 /**
- * Identity for the sync endpoints. The server trusts exactly one thing: what your `viewer(request)` callback
+ * Identity for the sync endpoints. The server trusts exactly one thing: what your `session(request)` callback
  * returns, computed from the request's session cookie or a verified token. Nothing in the request body or
  * query names the viewer.
  */
 
-/** The verified viewer: the id of a row of the viewer model (or null), optionally with a tenant. */
-export type ViewerResult = string | null | undefined | { readonly viewer: string | null; readonly tenant?: string | null };
-
-export type ViewerFn<R> = (request: R) => ViewerResult | Promise<ViewerResult>;
-
-/** What the engine runs a request as. */
-export interface AuthContext {
-  readonly tenantId: string;
-  /** Viewer id; `null` for anonymous (public, read-only) sessions. */
-  readonly viewerId: string | null;
+/** What your `session(request)` callback returns for a signed-in request (`null` when nobody is signed in). */
+export interface SyncSession {
+  /** The id of the signed-in user's row of the viewer model. */
+  readonly viewer: string;
+  /** Claims granted to this session: `[$staff(isStaff)]`. A grant made with `false` isn't granted. */
+  readonly claims?: readonly ClaimGrant[];
+  /** The session may read but not write: the server refuses its writes with `ReadOnly`. */
+  readonly readOnly?: boolean;
+  /** The tenant of engine-owned tables (default `"default"`; Prisma tables have only that one). */
+  readonly tenant?: string;
 }
 
-/** Engine tenant used when `viewer` returns no tenant (always the case on Prisma tables). */
+/**
+ * A signed-out request in a tenant other than the default one: served like `null` (anonymous, read-only, only
+ * `public` rows) when the route serves signed-out requests (`anonymous: true`), refused otherwise.
+ */
+export interface AnonymousSyncSession {
+  readonly viewer: null;
+  readonly tenant: string;
+}
+
+export type SessionResult = SyncSession | AnonymousSyncSession | null | undefined;
+
+export type SessionFn<R> = (request: R) => SessionResult | Promise<SessionResult>;
+
+/** What the engine runs a request as: a verified session, or an anonymous one (`viewer: null`, read-only). */
+export interface Session {
+  readonly viewer: string | null;
+  readonly tenant: string;
+  /** Names of the granted claims, sorted. */
+  readonly claims: readonly string[];
+  readonly readOnly: boolean;
+}
+
+/** Engine tenant used when the session names none (always the case on Prisma tables). */
 export const DEFAULT_TENANT = "default";
 
-/** Resolves a `viewer` result: null means "refuse" (401), unless anonymous sessions are allowed. */
-export function authContext(result: ViewerResult, anonymous: boolean): AuthContext | null {
-  const viewer = typeof result === "object" && result !== null ? result.viewer : (result ?? null);
-  const tenant = typeof result === "object" && result !== null ? (result.tenant ?? DEFAULT_TENANT) : DEFAULT_TENANT;
-  if (viewer === null && !anonymous) return null;
-  return { tenantId: tenant, viewerId: viewer };
+/** The session of signed-out requests on routes that serve them (`anonymous: true`). */
+export const ANONYMOUS_SESSION: Session = Object.freeze({ viewer: null, tenant: DEFAULT_TENANT, claims: Object.freeze([]) as readonly string[], readOnly: true });
+
+/** A session for calling the engine directly (`engine.bootstrap(session)` in tests and jobs); `null`: anonymous. */
+export function createSession(viewer: string | null, options: { readonly claims?: readonly ClaimGrant[]; readonly readOnly?: boolean; readonly tenant?: string } = {}): Session {
+  if (viewer === null) return { ...ANONYMOUS_SESSION, tenant: options.tenant ?? DEFAULT_TENANT };
+  return checkedSession({ viewer, ...options }, false);
+}
+
+/**
+ * Resolves what `session(request)` returned: null means "refuse" (401) unless signed-out requests are served
+ * (`anonymous`). `readOnly` (the route's option) makes every session read-only.
+ */
+export function resolveSession(result: SessionResult, options: { readonly anonymous: boolean; readonly readOnly: boolean }): Session | null {
+  if (result === null || result === undefined) return options.anonymous ? ANONYMOUS_SESSION : null;
+  if (result.viewer === null) return options.anonymous ? { ...ANONYMOUS_SESSION, tenant: result.tenant ?? DEFAULT_TENANT } : null;
+  return checkedSession(result, options.readOnly);
+}
+
+function checkedSession(result: SyncSession, readOnly: boolean): Session {
+  if (typeof result !== "object" || typeof result.viewer !== "string" || result.viewer === "") {
+    throw new Error("clientdb: session() must return { viewer, claims?, readOnly?, tenant? } with the viewer's id, or null when nobody is signed in");
+  }
+  const claims = new Set<string>();
+  for (const grant of result.claims ?? []) {
+    if (isClaim(grant)) throw new Error(`clientdb: session() returned the claim "${grant.claim}" itself; grant it by calling it: claims: [$${grant.claim}()]`);
+    if (!isClaimGrant(grant)) throw new Error("clientdb: session() claims must be grants of declared claims, like claims: [$staff(isStaff)]");
+    if (grant.granted) claims.add(grant.claim);
+  }
+  return { viewer: result.viewer, tenant: result.tenant ?? DEFAULT_TENANT, claims: [...claims].sort(), readOnly: readOnly || result.readOnly === true };
 }
 
 interface HeadersLike {
@@ -117,17 +165,29 @@ export interface VerifyJwtOptions {
   readonly jwks?: string;
   readonly issuer?: string;
   readonly audience?: string;
-  /** Maps verified claims to the viewer. Default: `{ viewer: claims.sub, tenant: claims.tid }`. */
-  readonly viewer?: (claims: JwtClaims) => ViewerResult | Promise<ViewerResult>;
+  /** The session of a verified token, from its JWT claims (or null to refuse it). Default: `{ viewer: claims.sub }`. */
+  readonly session?: (claims: JwtClaims) => SyncSession | null | Promise<SyncSession | null>;
   readonly fetch?: typeof fetch;
 }
 
 /** The `aud` of sync tokens (`mintSyncToken`): other HS256 tokens signed with the same secret aren't sync tokens. */
 export const SYNC_TOKEN_AUDIENCE = "clientdb-sync";
 
-/** Verifies a sync token minted by `mintSyncToken` with `secret`. */
-export function verifySyncToken(token: string, secret: string): Promise<JwtClaims | null> {
-  return verifyJwtToken(token, { secret, audience: SYNC_TOKEN_AUDIENCE });
+/** A verified sync token: the session it carries and when it expires (epoch ms). */
+export interface SyncTokenSession {
+  readonly session: Session;
+  readonly expiresAt: number;
+}
+
+/** Verifies a sync token minted by `mintSyncToken` with `secret`: the session it carries, or null. */
+export async function verifySyncToken(token: string, secret: string): Promise<SyncTokenSession | null> {
+  const claims = await verifyJwtToken(token, { secret, audience: SYNC_TOKEN_AUDIENCE });
+  if (!claims) return null;
+  const tenant = typeof claims.tenant === "string" ? claims.tenant : DEFAULT_TENANT;
+  const granted = Array.isArray(claims.claims) ? claims.claims.filter((claim): claim is string => typeof claim === "string") : [];
+  const session: Session =
+    typeof claims.sub === "string" ? { viewer: claims.sub, tenant, claims: [...new Set(granted)].sort(), readOnly: claims.readOnly === true } : { ...ANONYMOUS_SESSION, tenant };
+  return { session, expiresAt: (claims.exp as number) * 1000 };
 }
 
 /**
@@ -167,14 +227,22 @@ export async function verifyJwtToken(token: string, options: VerifyJwtOptions, f
 }
 
 /**
- * A `viewer` callback that trusts a signed JWT from `Authorization: Bearer …` (or `?token=` on WebSockets):
- * your auth provider's token verified against its JWKS, or a sync token minted by the handler's `tokens`.
+ * A `session` callback that trusts a signed JWT from `Authorization: Bearer …` (or `?token=` on WebSockets):
+ * your auth provider's token verified against its JWKS (or an HS256 `secret`).
  *
  * ```ts
- * createSyncServer(engine, { viewer: verifyJwt({ jwks: "https://clerk.example.com/.well-known/jwks.json" }) });
+ * createSyncServer(engine, {
+ *   session: verifyJwt({
+ *     jwks: "https://clerk.example.com/.well-known/jwks.json",
+ *     audience: "framecast",
+ *     session: (claims) => {
+ *       return { viewer: String(claims.sub) };
+ *     },
+ *   }),
+ * });
  * ```
  */
-export function verifyJwt(options: VerifyJwtOptions): (request: { readonly headers: HeadersLike | Headers; readonly url: URL | string }) => Promise<ViewerResult> {
+export function verifyJwt(options: VerifyJwtOptions): (request: { readonly headers: HeadersLike | Headers; readonly url: URL | string }) => Promise<SyncSession | null> {
   if (!options.secret && !options.jwks) throw new Error("verifyJwt needs a `secret` (HS256) or a `jwks` URL");
   const production = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NODE_ENV === "production";
   if (options.jwks && !options.audience && !production) {
@@ -183,26 +251,34 @@ export function verifyJwt(options: VerifyJwtOptions): (request: { readonly heade
     );
   }
   const findKey = options.jwks ? jwksSource(options.jwks, options.fetch ?? globalThis.fetch.bind(globalThis)) : undefined;
-  const map = options.viewer ?? ((claims: JwtClaims) => ({ viewer: typeof claims.sub === "string" ? claims.sub : null, tenant: typeof claims.tid === "string" ? claims.tid : null }));
+  const toSession = options.session ?? ((claims: JwtClaims) => (typeof claims.sub === "string" && claims.sub ? { viewer: claims.sub } : null));
   return async (request) => {
     const token = requestToken(request);
     if (!token) return null;
     const claims = await verifyJwtToken(token, options, findKey);
-    return claims ? map(claims) : null;
+    return claims ? toSession(claims) : null;
   };
 }
 
 export interface SyncTokenOptions {
   /** Secret used to sign sync tokens (keep it server-side, e.g. `process.env.CLIENTDB_SECRET`). */
   readonly secret: string;
-  /** Lifetime in seconds (default 300). The client fetches a new one before it expires. */
+  /**
+   * Lifetime in seconds (default 300). The client renews its token before it expires, and live WebSockets check
+   * their session again at this interval: a token's session on renewal, a cookie's by calling `session()` again.
+   */
   readonly ttlSeconds?: number;
 }
 
-/** Mints a short-lived sync token for an already verified viewer. */
-export async function mintSyncToken(context: AuthContext, options: SyncTokenOptions): Promise<{ token: string; expiresAt: number }> {
+export const DEFAULT_TOKEN_TTL_SECONDS = 300;
+
+/** Mints a short-lived sync token carrying a verified session: viewer, tenant, claims and read-only. */
+export async function mintSyncToken(session: Session, options: SyncTokenOptions): Promise<{ token: string; expiresAt: number }> {
   const now = Math.floor(Date.now() / 1000);
-  const exp = now + (options.ttlSeconds ?? 300);
-  const token = await signJwt({ sub: context.viewerId ?? undefined, tid: context.tenantId, aud: SYNC_TOKEN_AUDIENCE, iat: now, exp }, options.secret);
+  const exp = now + (options.ttlSeconds ?? DEFAULT_TOKEN_TTL_SECONDS);
+  const token = await signJwt(
+    { sub: session.viewer ?? undefined, tenant: session.tenant, claims: [...session.claims], readOnly: session.readOnly, aud: SYNC_TOKEN_AUDIENCE, iat: now, exp },
+    options.secret,
+  );
   return { token, expiresAt: exp * 1000 };
 }

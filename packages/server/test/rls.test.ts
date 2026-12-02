@@ -2,7 +2,7 @@ import pg from "pg";
 import { afterEach, expect, it } from "vitest";
 import { issuesSchema } from "@clientdb/fixtures";
 import { generateId } from "@clientdb/schema";
-import { connectClient, createEngine } from "@clientdb/server";
+import { connectClient, createEngine, createSession } from "@clientdb/server";
 import { issuesPermissions } from "./issuesPermissions";
 import { describePg, freshEngine } from "./pg";
 
@@ -74,10 +74,10 @@ describePg("row-level security tenant guard", () => {
     alice.db.issue.create({ teamId: a.team, title: "tenant-a issue 3" });
     await app.idle();
     expect(alice.db.$pendingCount).toBe(0);
-    const partial = await app.partial("tenant-a", a.user, "issue", null, undefined);
+    const partial = await app.partial(createSession(a.user, { tenant: "tenant-a" }), "issue", null, undefined);
     expect(partial.actions).toHaveLength(3);
     // A viewer of tenant B asking tenant A's data gets nothing (no groups there).
-    expect(await app.partial("tenant-a", b.user, "issue", null, undefined)).toEqual({ actions: [], covered: [{ model: "issue", field: null, key: null }] });
+    expect(await app.partial(createSession(b.user, { tenant: "tenant-a" }), "issue", null, undefined)).toEqual({ actions: [], covered: [{ model: "issue", field: null, key: null }] });
     expect((await app.resync("issue")).rows).toBe(5);
   });
 });

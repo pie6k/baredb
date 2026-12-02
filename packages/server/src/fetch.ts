@@ -1,21 +1,33 @@
 import { PROTOCOL_VERSION, type QueryRequest, type WireTransaction } from "@clientdb/core";
-import { authContext, mintSyncToken, requestToken, verifySyncToken, type AuthContext, type SyncTokenOptions, type ViewerFn } from "./auth";
+import { mintSyncToken, requestToken, resolveSession, verifySyncToken, type Session, type SessionFn, type SyncTokenOptions } from "./auth";
 import { QueryError, type SyncEngine } from "./engine";
 
-export interface FetchHandlerOptions {
-  /**
-   * Who is making the request: the id of a row of the viewer model, or null when nobody is signed in.
-   * Read it from your auth library's session (cookie) or a verified token, never from the request body.
-   * Return `{ viewer, tenant }` to pick a tenant of engine-owned tables.
-   */
-  readonly viewer: ViewerFn<Request>;
-  /** Serve requests whose viewer is null as anonymous, read-only sessions that see only `public` rows (default: 401). */
+/**
+ * Who is making requests. `session(request)` says who is signed in (from your auth library's cookie or a verified
+ * token, never the request body), or returns null. With `tokens` alone, requests must carry a sync token minted
+ * by another handler with the same secret.
+ */
+export type SessionOptions<R> =
+  | {
+      /**
+       * The signed-in session: `{ viewer, claims?, readOnly?, tenant? }` with the id of the viewer's row, or
+       * null when nobody is signed in. Called on every request (and periodically on live WebSockets).
+       */
+      readonly session: SessionFn<R>;
+      /**
+       * Short-lived sync tokens carrying the session (viewer, claims, read-only, tenant): adds `GET …/token`,
+       * which answers the signed-in session's token, and accepts those tokens as `Authorization: Bearer …`.
+       * Needed when realtime runs on another host.
+       */
+      readonly tokens?: SyncTokenOptions;
+    }
+  | { readonly session?: undefined; readonly tokens: SyncTokenOptions };
+
+export type FetchHandlerOptions = SessionOptions<Request> & {
+  /** Serve requests without a session as anonymous, read-only sessions that see only `public` rows (default: 401). */
   readonly anonymous?: boolean;
-  /**
-   * Short-lived sync tokens: adds `GET …/token`, which answers the signed-in viewer's token, and accepts
-   * those tokens as `Authorization: Bearer …`. Needed when realtime runs on another host.
-   */
-  readonly tokens?: SyncTokenOptions;
+  /** Every session on this route is read-only: it bootstraps, pulls, loads and queries, and its writes are refused (`ReadOnly`). */
+  readonly readOnly?: boolean;
   /**
    * Sequence inline (after pushes; before pulls, bootstraps and lazy loads, captured external writes
    * included) so no long-running process is needed. Defaults to true; set false when a background sequencer
@@ -35,7 +47,7 @@ export interface FetchHandlerOptions {
    * device made offline, so keep it well above your largest expected backlog.
    */
   readonly bodyLimit?: number;
-}
+};
 
 export interface CorsOptions {
   /** Origins allowed to call the endpoints: `"*"`, one origin, a list, or a function of the `Origin` header. */
@@ -171,20 +183,22 @@ function ndjson(iterator: AsyncIterator<unknown>): Response {
  * - `POST …/partial` with `{ loads: [{ model, field, key }] }`: the same for many loads at once.
  * - `POST …/query` with `{ model, where, orderBy, limit, after }`: one page of a server query, JSON
  *   `{ actions, covered, ids, cursor }`; 403/400 `{ t: "error", code, message }` outside the model's `query` rules.
- * - `GET  …/token` (with `tokens`): a short-lived sync token for the signed-in viewer.
+ * - `GET  …/token` (with `tokens`): a short-lived sync token carrying the signed-in session.
  */
 export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOptions): (request: Request) => Promise<Response> {
   const inline = options.inlineSequencing !== false;
   const anonymous = options.anonymous === true;
   const mismatch = isProduction() ? null : anonymousMismatch(engine.plan.usesPublic, anonymous);
   if (mismatch) console.warn(mismatch);
-  const resolveViewer = async (request: Request, route: string): Promise<AuthContext | null> => {
+  const readOnly = options.readOnly === true;
+  const resolve = async (request: Request, route: string): Promise<Session | null> => {
+    // A token is never traded for a new one: `/token` always asks `session()`.
     const token = options.tokens && route !== "token" ? requestToken(request) : null;
     if (token && options.tokens) {
-      const claims = await verifySyncToken(token, options.tokens.secret);
-      if (claims) return authContext({ viewer: typeof claims.sub === "string" ? claims.sub : null, tenant: typeof claims.tid === "string" ? claims.tid : null }, anonymous);
+      const verified = await verifySyncToken(token, options.tokens.secret);
+      if (verified && (verified.session.viewer !== null || anonymous)) return readOnly ? { ...verified.session, readOnly } : verified.session;
     }
-    return authContext(await options.viewer(request), anonymous);
+    return resolveSession(options.session ? await options.session(request) : null, { anonymous, readOnly });
   };
   const bodyLimit = options.bodyLimit ?? DEFAULT_BODY_LIMIT;
   if (options.cors?.origin === "*" && options.cors.credentials) throw new Error('clientdb: cors.credentials needs explicit origins, not origin: "*"');
@@ -209,12 +223,12 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
     if (problem) return json({ t: "error", code: "NotMigrated", message: problem }, 503);
     const url = new URL(request.url);
     const route = url.pathname.split("/").filter(Boolean).pop() ?? "";
-    const ctx = await resolveViewer(request, route);
-    if (!ctx) return json({ t: "error", code: "Unauthorized", message: "no signed-in viewer" }, 401);
-    if (route === "token" && request.method === "GET" && options.tokens) return json(await mintSyncToken(ctx, options.tokens));
+    const session = await resolve(request, route);
+    if (!session) return json({ t: "error", code: "Unauthorized", message: "no signed-in session" }, 401);
+    if (route === "token" && request.method === "GET" && options.tokens) return json(await mintSyncToken(session, options.tokens));
     if (route === "bootstrap" && request.method === "GET") {
       const models = url.searchParams.get("models");
-      const bootstrap = engine.bootstrap(ctx.tenantId, ctx.viewerId, {
+      const bootstrap = engine.bootstrap(session, {
         models: models ? models.split(",") : undefined,
         load: url.searchParams.get("load") === "lazy" ? "lazy" : undefined,
         sequenceInline: inline,
@@ -228,8 +242,7 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
       return ndjson(
         engine
           .pull({
-            tenantId: ctx.tenantId,
-            viewerId: ctx.viewerId,
+            session,
             clientId: body.clientId,
             since: Number(body.since),
             knownGroups: body.knownGroups ?? [],
@@ -244,23 +257,23 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
     if (route === "push" && request.method === "POST") {
       const body = (await readJson(request, bodyLimit)) as PushRequestBody;
       if (!body?.clientId || !Array.isArray(body.transactions)) return json({ error: "clientId and transactions are required" }, 400);
-      const results = await engine.push({ tenantId: ctx.tenantId, viewerId: ctx.viewerId, clientId: body.clientId, transactions: body.transactions, sequenceInline: inline });
+      const results = await engine.push({ session, clientId: body.clientId, transactions: body.transactions, sequenceInline: inline });
       return json({ results });
     }
     if (route === "partial" && request.method === "GET") {
       const field = url.searchParams.get("field") || null;
       const load = { model: url.searchParams.get("model") ?? "", field, key: field === null ? null : url.searchParams.get("key") };
-      return json(await engine.partialMany(ctx.tenantId, ctx.viewerId, [load], { sequenceInline: inline }));
+      return json(await engine.partialMany(session, [load], { sequenceInline: inline }));
     }
     if (route === "partial" && request.method === "POST") {
       const body = (await readJson(request, bodyLimit)) as PartialRequestBody;
       if (!Array.isArray(body?.loads) || body.loads.length > 1000) return json({ error: "loads (at most 1000) are required" }, 400);
       const loads = body.loads.map((load) => ({ model: String(load.model), field: load.field ?? null, key: load.field == null ? null : load.key }));
-      return json(await engine.partialMany(ctx.tenantId, ctx.viewerId, loads, { sequenceInline: inline }));
+      return json(await engine.partialMany(session, loads, { sequenceInline: inline }));
     }
     if (route === "query" && request.method === "POST") {
       const body = (await readJson(request, bodyLimit)) as QueryRequest;
-      return json(await engine.query(ctx.tenantId, ctx.viewerId, body, { sequenceInline: inline }));
+      return json(await engine.query(session, body, { sequenceInline: inline }));
     }
     return json({ error: "not found" }, 404);
   };

@@ -4,7 +4,7 @@ import { afterEach, expect, it } from "vitest";
 import { createDatabaseClient, SchemaOutdatedError } from "@clientdb/client";
 import { issuesSchema } from "@clientdb/fixtures";
 import { createSchema, generateId, model, t } from "@clientdb/schema";
-import { createSyncServer, MemorySnapshotStore, requestToken, type SyncEngine } from "@clientdb/server";
+import { createSession, createSyncServer, MemorySnapshotStore, requestToken, type SyncEngine } from "@clientdb/server";
 import { issuesPermissions } from "./issuesPermissions";
 import { describePg, freshEngine } from "./pg";
 
@@ -45,7 +45,7 @@ describePg("HTTP + WebSocket transport", () => {
     // Test auth: token = viewer id ("anon" for anonymous). Real deployments verify a signed token here.
     const sync = createSyncServer(env.engine, {
       anonymous: true,
-      viewer: (request) => {
+      session: (request) => {
         const token = requestToken(request);
         return { viewer: !token || token === "anon" ? null : token, tenant };
       },
@@ -71,7 +71,7 @@ describePg("HTTP + WebSocket transport", () => {
     await alice.$ready();
     await Promise.all([alice.$ready(), bob.$ready()]);
     expect(alice.issue.count).toBe(2);
-    expect(alice.$viewerId).toBe(ids.alice);
+    expect(alice.$session.viewerId).toBe(ids.alice);
     expect((alice.$viewer as { name?: string } | null)?.name).toBe("Alice");
     expect(bob.issue.all.map((i) => i.title)).toEqual(["Visible"]);
     expect(bob.$status).toBe("online");
@@ -122,8 +122,8 @@ describePg("HTTP + WebSocket transport", () => {
 
     // Engine-level: the same (clientId, clientTransactionId) applied twice is a confirmed no-op.
     const tx = { clientId: "dup-client", clientTransactionId: generateId(), operations: [{ type: "update" as const, model: "issue", id: ids.i1, data: { title: "once" } }] };
-    const first = await engine.mutate({ tenantId: "http", viewerId: ids.alice, clientId: "dup-client" }, tx);
-    const second = await engine.mutate({ tenantId: "http", viewerId: ids.alice, clientId: "dup-client" }, tx);
+    const first = await engine.mutate({ session: createSession(ids.alice, { tenant: "http" }), clientId: "dup-client" }, tx);
+    const second = await engine.mutate({ session: createSession(ids.alice, { tenant: "http" }), clientId: "dup-client" }, tx);
     expect(first).toEqual({ ok: true });
     expect(second).toEqual({ ok: true, duplicate: true });
   });
@@ -139,7 +139,7 @@ describePg("HTTP + WebSocket transport", () => {
     expect(outdated.$status).toBe("outdated");
     const anon = client(null);
     await anon.$ready();
-    expect(anon.$viewerId).toBeNull();
+    expect(anon.$session.viewerId).toBeNull();
     expect(anon.issue.count).toBe(0);
     expect(() => anon.issue.create({ teamId: ids.team, title: "x" })).toThrow(/read-only/);
   });

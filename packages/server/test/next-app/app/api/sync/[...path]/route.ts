@@ -13,8 +13,9 @@ const permissions = definePermissions(issuesSchema, [
 const engine = createEngine({ schema: issuesSchema, permissions, database: process.env.DATABASE_URL });
 
 export const { GET, POST } = clientdbHandler(engine, {
-  viewer: (request) => {
+  session: (request) => {
     // Test auth: the bearer token is the viewer id. Real apps read their auth library's session here.
-    return request.headers.get("authorization")?.replace("Bearer ", "") ?? null;
+    const viewer = request.headers.get("authorization")?.replace("Bearer ", "");
+    return viewer ? { viewer } : null;
   },
 });

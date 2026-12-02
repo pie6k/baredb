@@ -8,9 +8,9 @@ export type ClientdbHandlerOptions = FetchHandlerOptions;
  *
  * ```ts
  * export const { GET, POST } = clientdbHandler(engine, {
- *   viewer: async () => {
- *     const session = await auth();
- *     return session?.user?.id ?? null;
+ *   session: async () => {
+ *     const signedIn = await auth();
+ *     return signedIn ? { viewer: signedIn.user.id } : null;
  *   },
  * });
  * ```

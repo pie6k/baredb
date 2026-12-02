@@ -7,7 +7,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createDatabaseClient } from "@clientdb/client";
 import { PROTOCOL_VERSION } from "@clientdb/core";
-import { connectClient, createEngine, createFetchHandler, createSyncServer, defineModelRules, definePermissions, defineRule, MemorySnapshotStore, requestToken } from "@clientdb/server";
+import { connectClient, createEngine, createFetchHandler, createSession, createSyncServer, defineModelRules, definePermissions, defineRule, MemorySnapshotStore, requestToken } from "@clientdb/server";
 
 /**
  * Server benchmark on the issues example (design doc §3.5): one team, VISIBLE + HIDDEN issues.
@@ -92,12 +92,13 @@ async function main() {
     results.bootstrapMemberRows = bobClient.db.issue.count;
 
     // Sequential mutation latency (server side, one transaction each) and commit → other client latency.
+    const aliceSession = createSession(alice, { tenant });
     const mutate: number[] = [];
     const deliver: number[] = [];
     for (let i = 0; i < 200; i++) {
       const target = issueIds[i]!;
       const t0 = performance.now();
-      const result = await engine.mutate({ tenantId: tenant, viewerId: alice, clientId: null }, { clientId: "bench", clientTransactionId: generateId(), operations: [{ type: "update", model: "issue", id: target, data: { title: `t${i}` } }] });
+      const result = await engine.mutate({ session: aliceSession, clientId: null }, { clientId: "bench", clientTransactionId: generateId(), operations: [{ type: "update", model: "issue", id: target, data: { title: `t${i}` } }] });
       if (!result.ok) throw new Error(result.rejection.message);
       mutate.push(performance.now() - t0);
       while (bobClient.db.issue.get(target)?.title !== `t${i}`) await new Promise((r) => setImmediate(r));
@@ -114,7 +115,7 @@ async function main() {
       Array.from({ length: 16 }, async () => {
         while (next < N) {
           const i = next++;
-          const result = await engine.mutate({ tenantId: tenant, viewerId: alice, clientId: null }, { clientId: "bench", clientTransactionId: generateId(), operations: [{ type: "update", model: "issue", id: issueIds[i % VISIBLE]!, data: { title: `c${i}` } }] });
+          const result = await engine.mutate({ session: aliceSession, clientId: null }, { clientId: "bench", clientTransactionId: generateId(), operations: [{ type: "update", model: "issue", id: issueIds[i % VISIBLE]!, data: { title: `c${i}` } }] });
           if (!result.ok) throw new Error(result.rejection.message);
         }
       }),
@@ -137,23 +138,28 @@ async function main() {
 
     // Access change end to end: promote Bob, wait until all hidden issues are usable on his client.
     const p0 = performance.now();
-    const promote = await engine.mutate({ tenantId: tenant, viewerId: alice, clientId: null }, { clientId: "bench", clientTransactionId: generateId(), operations: [{ type: "update", model: "teamMember", id: bobMembership, data: { role: "admin" } }] });
+    const promote = await engine.mutate({ session: aliceSession, clientId: null }, { clientId: "bench", clientTransactionId: generateId(), operations: [{ type: "update", model: "teamMember", id: bobMembership, data: { role: "admin" } }] });
     if (!promote.ok) throw new Error(promote.rejection.message);
     while (bobClient.db.issue.count < total) await new Promise((r) => setImmediate(r));
     results.promoteToHiddenUsableMs = +(performance.now() - p0).toFixed(1);
     const d0 = performance.now();
-    await engine.mutate({ tenantId: tenant, viewerId: alice, clientId: null }, { clientId: "bench", clientTransactionId: generateId(), operations: [{ type: "update", model: "teamMember", id: bobMembership, data: { role: "member" } }] });
+    await engine.mutate({ session: aliceSession, clientId: null }, { clientId: "bench", clientTransactionId: generateId(), operations: [{ type: "update", model: "teamMember", id: bobMembership, data: { role: "member" } }] });
     while (bobClient.db.issue.count > VISIBLE) await new Promise((r) => setImmediate(r));
     results.demoteToEvictedMs = +(performance.now() - d0).toFixed(1);
 
     // Row move: hide one issue → members get a move-out.
     const h0 = performance.now();
-    await engine.mutate({ tenantId: tenant, viewerId: alice, clientId: null }, { clientId: "bench", clientTransactionId: generateId(), operations: [{ type: "update", model: "issue", id: issueIds[0]!, data: { hidden: true } }] });
+    await engine.mutate({ session: aliceSession, clientId: null }, { clientId: "bench", clientTransactionId: generateId(), operations: [{ type: "update", model: "issue", id: issueIds[0]!, data: { hidden: true } }] });
     while (bobClient.db.issue.get(issueIds[0]!)) await new Promise((r) => setImmediate(r));
     results.hideToMoveOutMs = +(performance.now() - h0).toFixed(1);
 
     // HTTP: streamed NDJSON bootstrap into a real client, cold cache vs warm snapshot cache.
-    const sync = createSyncServer(engine, { viewer: (request) => ({ viewer: requestToken(request), tenant }) });
+    const sync = createSyncServer(engine, {
+      session: (request) => {
+        const viewer = requestToken(request);
+        return viewer ? { viewer, tenant } : null;
+      },
+    });
     const server = createServer();
     sync.attach(server);
     await new Promise<void>((resolve) => server.listen(0, resolve));
@@ -190,7 +196,7 @@ async function main() {
       const times: number[] = [];
       for (let i = 0; i < 4; i++) {
         const t0 = performance.now();
-        const r = await engine.mutate({ tenantId: tenant, viewerId: alice, clientId: null }, { clientId: "bench", clientTransactionId: generateId(), operations: [{ type: "update", model: "issue", id: parent, data: { hidden: i % 2 === 0 } }] });
+        const r = await engine.mutate({ session: aliceSession, clientId: null }, { clientId: "bench", clientTransactionId: generateId(), operations: [{ type: "update", model: "issue", id: parent, data: { hidden: i % 2 === 0 } }] });
         if (!r.ok) throw new Error(r.rejection.message);
         times.push(performance.now() - t0);
       }
@@ -200,7 +206,12 @@ async function main() {
 
     // Socket-free (serverless) mode: separate engine instances without start(), sequencing inline.
     const lambda = createEngine({ schema: issuesSchema, permissions, database: pool });
-    const handler = createFetchHandler(lambda, { viewer: (request) => ({ viewer: request.headers.get("x-viewer"), tenant }) });
+    const handler = createFetchHandler(lambda, {
+      session: (request) => {
+        const viewer = request.headers.get("x-viewer");
+        return viewer ? { viewer, tenant } : null;
+      },
+    });
     const call = async (path: string, body: unknown) => {
       const response = await handler(new Request(`http://bench/sync/${path}`, { method: "POST", headers: { "content-type": "application/json", "x-viewer": alice }, body: JSON.stringify({ protocol: PROTOCOL_VERSION, ...(body as object) }) }));
       if (!response.ok) throw new Error(`${path}: ${response.status} ${await response.text()}`);
@@ -239,7 +250,7 @@ async function main() {
       lambdas.map(async (instance) => {
         while (k < M) {
           const i = k++;
-          await instance.push({ tenantId: tenant, viewerId: alice, clientId: `lambda-${i % 8}`, transactions: [{ clientId: `lambda-${i % 8}`, clientTransactionId: generateId(), operations: [{ type: "update", model: "issue", id: issueIds[i % VISIBLE]!, data: { title: `l${i}` } }] }] });
+          await instance.push({ session: aliceSession, clientId: `lambda-${i % 8}`, transactions: [{ clientId: `lambda-${i % 8}`, clientTransactionId: generateId(), operations: [{ type: "update", model: "issue", id: issueIds[i % VISIBLE]!, data: { title: `l${i}` } }] }] });
         }
       }),
     );

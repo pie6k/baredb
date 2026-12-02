@@ -4,8 +4,8 @@ import { Readable, type Duplex } from "node:stream";
 import { WebSocketServer, type WebSocket } from "ws";
 import { PROTOCOL_VERSION, type ClientMessage, type ServerMessage } from "@clientdb/core";
 import type { Connection, SyncEngine } from "./engine";
-import { authContext, requestToken, verifySyncToken, type AuthContext, type SyncTokenOptions, type ViewerFn } from "./auth";
-import { createFetchHandler, DEFAULT_BODY_LIMIT, originAllowed, type CorsOptions } from "./fetch";
+import { DEFAULT_TOKEN_TTL_SECONDS, requestToken, resolveSession, verifySyncToken, type Session } from "./auth";
+import { createFetchHandler, DEFAULT_BODY_LIMIT, originAllowed, type CorsOptions, type SessionOptions } from "./fetch";
 
 export interface AuthRequest {
   readonly headers: IncomingMessage["headers"];
@@ -17,16 +17,16 @@ export interface AuthRequest {
   readonly raw?: IncomingMessage;
 }
 
-export interface SyncServerOptions {
-  /**
-   * Who is connecting: the id of a row of the viewer model, or null. Browsers can't set WebSocket headers,
-   * so tokens arrive as `?token=` there (`requestToken(request)` reads both); `verifyJwt` does it for you.
-   */
-  readonly viewer: ViewerFn<AuthRequest>;
-  /** Serve viewers that resolve to null as anonymous, read-only sessions (default: 401). */
+/**
+ * `session(request)` says who is connecting (browsers can't set WebSocket headers, so tokens arrive as `?token=`
+ * there; `requestToken(request)` reads both, and `verifyJwt` does it for you). With `tokens` alone, clients
+ * connect with sync tokens minted by your app's handler (same `tokens.secret`), which carry the whole session.
+ */
+export type SyncServerOptions = SessionOptions<AuthRequest> & {
+  /** Serve requests without a session as anonymous, read-only sessions (default: 401). */
   readonly anonymous?: boolean;
-  /** Accept sync tokens minted by a handler with the same `tokens.secret` (and serve `GET {base}/token`). */
-  readonly tokens?: SyncTokenOptions;
+  /** Every session on this server is read-only: it reads, and its writes are refused (`ReadOnly`). */
+  readonly readOnly?: boolean;
   /**
    * Start the engine's sequencer and log fanout (`engine.start()`), which live connections need. Default
    * true (and `close()` stops it again); pass false when you start and stop the engine yourself.
@@ -42,6 +42,12 @@ export interface SyncServerOptions {
   readonly cors?: CorsOptions;
   /** Largest request body and WebSocket message in bytes (default 16 MiB). */
   readonly bodyLimit?: number;
+};
+
+/** A live socket's session, and when the sync token it came from expires (null: from `session()`). */
+interface LiveSession {
+  readonly session: Session;
+  readonly expiresAt: number | null;
 }
 
 export type { ClientMessage, ServerMessage };
@@ -139,23 +145,42 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
   const rawRequests = new WeakMap<Request, IncomingMessage>();
   let closing: Promise<void> | null = null;
 
-  async function auth(req: IncomingMessage): Promise<{ ctx: AuthContext; url: URL } | null> {
-    const url = new URL(req.url ?? "/", "http://localhost");
-    const request = { headers: req.headers, url, raw: req };
-    const token = options.tokens ? requestToken(request) : null;
-    const claims = token && options.tokens ? await verifySyncToken(token, options.tokens.secret) : null;
-    const ctx = claims
-      ? authContext({ viewer: typeof claims.sub === "string" ? claims.sub : null, tenant: typeof claims.tid === "string" ? claims.tid : null }, options.anonymous === true)
-      : authContext(await options.viewer(request), options.anonymous === true);
-    return ctx ? { ctx, url } : null;
+  const anonymous = options.anonymous === true;
+  const readOnly = options.readOnly === true;
+  /** How often a live socket's session is checked again: the sync token lifetime. */
+  const checkEveryMs = (options.tokens?.ttlSeconds ?? DEFAULT_TOKEN_TTL_SECONDS) * 1000;
+
+  async function tokenSession(token: string): Promise<LiveSession | null> {
+    if (!options.tokens) return null;
+    const verified = await verifySyncToken(token, options.tokens.secret);
+    if (!verified || (verified.session.viewer === null && !anonymous)) return null;
+    return { session: readOnly ? { ...verified.session, readOnly } : verified.session, expiresAt: verified.expiresAt };
   }
 
+  async function callbackSession(request: AuthRequest): Promise<Session | null> {
+    return resolveSession(options.session ? await options.session(request) : null, { anonymous, readOnly });
+  }
+
+  async function authenticate(request: AuthRequest): Promise<LiveSession | null> {
+    const token = options.tokens ? requestToken(request) : null;
+    const fromToken = token ? await tokenSession(token) : null;
+    if (fromToken) return fromToken;
+    const session = await callbackSession(request);
+    return session ? { session, expiresAt: null } : null;
+  }
+
+  const sessionOptions: SessionOptions<Request> = options.session
+    ? {
+        session: (request) => {
+          return options.session!({ headers: Object.fromEntries(request.headers) as IncomingMessage["headers"], url: new URL(request.url), raw: rawRequests.get(request) });
+        },
+        tokens: options.tokens,
+      }
+    : { tokens: options.tokens! };
   const fetchHandler = createFetchHandler(engine, {
-    viewer: (request) => {
-      return options.viewer({ headers: Object.fromEntries(request.headers) as IncomingMessage["headers"], url: new URL(request.url), raw: rawRequests.get(request) });
-    },
+    ...sessionOptions,
     anonymous: options.anonymous,
-    tokens: options.tokens,
+    readOnly: options.readOnly,
     inlineSequencing: options.inlineSequencing,
     warnUntracked: options.warnUntracked,
     cors: options.cors,
@@ -213,9 +238,10 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
       const origin = req.headers.origin;
       if (options.cors && origin && new URL(origin).host !== req.headers.host && !originAllowed(options.cors, origin)) return refuse("403 Forbidden");
       if (await engine.servingProblem()) return refuse("503 Service Unavailable");
-      const authed = await auth(req);
-      if (!authed) return refuse("401 Unauthorized");
-      wss.handleUpgrade(req, socket, head, (ws) => session(ws, authed.ctx));
+      const request: AuthRequest = { headers: req.headers, url: new URL(req.url ?? "/", "http://localhost"), raw: req };
+      const live = await authenticate(request);
+      if (!live) return refuse("401 Unauthorized");
+      wss.handleUpgrade(req, socket, head, (ws) => serveSocket(ws, live, request));
     } catch (error) {
       console.error("clientdb: WebSocket upgrade failed", error);
       refuse("500 Internal Server Error");
@@ -271,14 +297,51 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
     return closing;
   }
 
-  function session(ws: WebSocket, ctx: AuthContext) {
+  /**
+   * One live socket. Its session is checked again while it is open: a token socket must send a renewed token
+   * (`{ t: "token" }`) before its token expires, a socket authenticated by `session()` is re-checked with its
+   * upgrade request every token lifetime. Changed claims or read-only flag reach the client as `session` and a
+   * group delta; a session that ended (or became another viewer's) closes the socket with code 4401.
+   */
+  function serveSocket(ws: WebSocket, live: LiveSession, request: AuthRequest) {
     sockets.add(ws);
+    let current = live.session;
     let connection: Connection | null = null;
+    let checkTimer: ReturnType<typeof setTimeout> | null = null;
+    let checking: Promise<void> = Promise.resolve();
     const pending: ClientMessage[] = [];
     const send = (message: ServerMessage) => {
       if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(message));
     };
     const alive = setInterval(() => ws.ping(), 25_000);
+
+    const end = (message: string) => {
+      send({ t: "error", code: "Unauthorized", message });
+      ws.close(4401, "session ended");
+    };
+
+    const apply = async (next: Session | null) => {
+      if (ws.readyState !== ws.OPEN) return;
+      if (!next) return end("the session ended");
+      if (next.viewer !== current.viewer || next.tenant !== current.tenant) return end("the session now belongs to another viewer");
+      const changed = next.readOnly !== current.readOnly || next.claims.join("\n") !== current.claims.join("\n");
+      current = next;
+      if (!changed) return;
+      send({ t: "session", ...engine.sessionState(next) });
+      if (connection) await engine.updateSession(connection, next);
+    };
+
+    const schedule = (expiresAt: number | null) => {
+      if (checkTimer) clearTimeout(checkTimer);
+      checkTimer =
+        expiresAt === null
+          ? setTimeout(() => {
+              checking = checking.then(async () => apply(await callbackSession(request))).catch((error: Error) => console.error("clientdb: session check failed", error));
+              void checking.then(() => schedule(null));
+            }, checkEveryMs)
+          : setTimeout(() => end("the sync token expired"), Math.max(0, expiresAt - Date.now()));
+    };
+    if (live.expiresAt !== null || options.session) schedule(live.expiresAt);
 
     ws.on("message", async (raw) => {
       let message: ClientMessage;
@@ -295,30 +358,37 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
           ws.close();
           return;
         }
-        send({ t: "hello", viewer: engine.viewerOf(ctx.viewerId) });
+        send({ t: "hello", ...engine.sessionState(current) });
         connection = await engine.connect({
-          tenantId: ctx.tenantId,
-          viewerId: ctx.viewerId,
+          session: current,
           clientId: message.clientId,
           since: message.since === null ? null : Number(message.since),
           knownGroups: message.knownGroups,
           clientIds: message.clientIds,
           send: (packet) => send({ t: "packet", packet }),
         });
+        if (connection.session !== current) await engine.updateSession(connection, current);
         for (const queued of pending.splice(0)) if (queued.t === "transactions") void connection.mutate(queued.transactions);
         return;
       }
+      if (message.t === "token") {
+        if (live.expiresAt === null) return;
+        checking = checking.then(async () => {
+          const renewed = typeof message.token === "string" ? await tokenSession(message.token) : null;
+          if (!renewed) return end("invalid sync token");
+          await apply(renewed.session);
+          if (ws.readyState === ws.OPEN) schedule(renewed.expiresAt);
+        });
+        return;
+      }
       if (message.t === "transactions") {
-        if (ctx.viewerId === null) {
-          send({ t: "error", code: "Forbidden", message: "anonymous sessions are read-only" });
-          return;
-        }
         if (!connection) pending.push(message);
         else void connection.mutate(message.transactions);
       }
     });
     ws.on("close", () => {
       clearInterval(alive);
+      if (checkTimer) clearTimeout(checkTimer);
       sockets.delete(ws);
       connection?.close();
     });
