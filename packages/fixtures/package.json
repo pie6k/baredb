@@ -1,7 +1,7 @@
 {
   "name": "@clientdb/fixtures",
   "description": "Test schemas shared by clientdb's own test suites",
-  "version": "0.0.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "exports": {

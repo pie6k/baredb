@@ -1,7 +1,7 @@
 {
   "name": "@clientdb/prisma",
   "description": "Prisma integration for clientdb: builds the schema from your Prisma models, plus the generator and triggers",
-  "version": "0.0.0",
+  "version": "0.3.0",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
