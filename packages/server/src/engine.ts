@@ -1653,8 +1653,9 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }
 
   /**
-   * The capture triggers against the synced models (external tables): `missing` lists synced models whose table has
-   * none, `unsynced` the tables that have them but no synced model (excluded or server-only since).
+   * The capture triggers against the models clients receive (external tables): `missing` lists those whose table
+   * has none, `unsynced` the tables that have them but no such model (excluded or server-only since). Both empty
+   * once the output of `npx clientdb-prisma triggers <module>` is applied.
    */
   async captureDrift(q: Queryable = this.pool): Promise<{ missing: string[]; unsynced: string[] }> {
     if (this.tables.kind !== "external") return { missing: [], unsynced: [] };
@@ -1662,7 +1663,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     const captured = new Set(
       (await q.query(`SELECT DISTINCT tgrelid::regclass::text AS t FROM pg_trigger WHERE tgname = 'clientdb_capture_update' AND NOT tgisinternal`)).rows.map((r) => String(r.t).replace(/^"|"$/g, "")),
     );
-    const synced = Object.keys(this.plan.routes).filter((model) => !this.schema.meta[model]?.serverOnly);
+    const synced = Object.keys(tables.mapping.models).filter((model) => !this.schema.meta[model]?.serverOnly);
     const syncedTables = new Set(synced.map((model) => tables.mapping.models[model]!.table));
     return { missing: synced.filter((model) => !captured.has(tables.mapping.models[model]!.table)), unsynced: [...captured].filter((table) => !syncedTables.has(table)).sort() };
   }

@@ -5,8 +5,11 @@
 const help = `usage: clientdb-prisma <command>
 
   models                       print clientdb's tables as Prisma models, to add to schema.prisma
-  triggers [--generated <dir>] print the SQL triggers that pick up writes made outside clientdb
-                               (save it as a Prisma migration)
+  triggers <module> [--export <name>]
+                               print the SQL triggers that pick up writes made outside clientdb, for the
+                               models the module's schema (or engine) syncs, dropping them from tables
+                               that no longer sync (save it as a Prisma migration)
+  triggers [--generated <dir>] the same for every app table of schema.prisma, as the generator wrote it
 
 Without a command it runs as the Prisma generator: add \`generator clientdb { provider = "clientdb-prisma" }\`
 to schema.prisma and run \`prisma generate\`.`;
@@ -19,7 +22,7 @@ if (command === "--help" || command === "-h" || command === "help") {
   process.stdout.write(clientdbPrismaModels());
 } else if (command === "triggers") {
   const { printTriggers } = await import("./triggersCli");
-  printTriggers(process.argv.slice(3));
+  await printTriggers(process.argv.slice(3));
 } else if (command === undefined) {
   const { startGenerator } = await import("./generator");
   startGenerator();

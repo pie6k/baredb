@@ -14,7 +14,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./next": "./src/next.ts",
-    "./testing": "./src/testingEngine.ts"
+    "./testing": "./src/testingEngine.ts",
+    "./app-module": "./src/appModule.ts"
   },
   "bin": {
     "clientdb": "./bin/clientdb.mjs"
@@ -37,6 +38,10 @@
       "./testing": {
         "types": "./dist/testingEngine.d.ts",
         "default": "./dist/testingEngine.js"
+      },
+      "./app-module": {
+        "types": "./dist/appModule.d.ts",
+        "default": "./dist/appModule.js"
       }
     },
     "bin": {

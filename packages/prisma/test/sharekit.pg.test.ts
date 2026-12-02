@@ -15,6 +15,7 @@ const PG_URL = process.env.CLIENTDB_TEST_PG;
 const describePg = PG_URL ? describe : describe.skip;
 const run = promisify(execFile);
 const SHAREKIT = fileURLToPath(new URL("./sharekit/", import.meta.url));
+const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const PRISMA_CLI = createRequire(import.meta.url).resolve("prisma/build/index.js");
 
 async function prismaCli(args: string[], url: string): Promise<{ code: number; stdout: string }> {
@@ -189,6 +190,7 @@ describePg("ShareKit on Prisma-managed tables", () => {
     const first = await seededLink("seeded-1");
     const second = await seededLink("seeded-2");
     expect(await engine.untracked()).toEqual([{ model: "uploadLink", rows: 2 }]);
+    expect(await engine.migrationPlan()).toMatchObject({ pending: [], changes: [], rerouted: [], untracked: { uploadLink: 2 }, refusal: null });
     const fresh = await connect(ids.alice);
     expect(fresh.db.uploadLink.get(first)).toBeUndefined();
 
@@ -229,9 +231,16 @@ describePg("ShareKit on Prisma-managed tables", () => {
   });
 
   it("syncs plain Prisma Client writes once the capture triggers are installed (nested writes, cascades, SET NULL)", async () => {
-    // The app adds the output of `npx clientdb-prisma triggers` as a migration.
+    // The generator's triggers.sql covers every app table, excluded ones too.
     await pool.query(await readFile(new URL("./sharekit/generated/clientdb/triggers.sql", import.meta.url), "utf8"));
     expect(await engine.uncaptured()).toEqual([]);
+    expect((await engine.migrationPlan()).triggers).toEqual({ missing: [], unsynced: ["Account", "OutboundEmail", "Session", "Verification"] });
+    // The app adds the output of `npx clientdb-prisma triggers <module>` as a migration: the synced models only.
+    const { stdout: synced } = await run(process.execPath, ["packages/prisma/bin/clientdb-prisma.mjs", "triggers", "packages/prisma/test/sharekit/sharekit.ts"], { cwd: ROOT });
+    expect(synced).toContain(`CREATE TRIGGER clientdb_capture_insert AFTER INSERT ON "User"`);
+    expect(synced).not.toContain(`ON "Session"`);
+    await pool.query(synced);
+    expect((await engine.migrationPlan()).triggers).toEqual({ missing: [], unsynced: [] });
 
     let fresh = "";
     await appWrite(async (tx) => {
