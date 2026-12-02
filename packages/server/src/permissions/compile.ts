@@ -9,6 +9,8 @@ export type AnchorStep = { readonly t: "fwd"; readonly rel: string } | { readonl
 
 export type GroupAnchor =
   | { readonly t: "explicit"; readonly name: string }
+  /** Global group of the sessions granted the claim (`claim:<name>`); no viewer data involved. */
+  | { readonly t: "claim"; readonly name: string }
   | { readonly t: "public" }
   | { readonly t: "authenticated" }
   | { readonly t: "viewer" }
@@ -121,6 +123,8 @@ export function describe(expr: Expr | null): string {
       return `canRead(${expr.rels.join(".")})`;
     case "explicit":
       return `group(${expr.name}${expr.ref ? `@${[...expr.ref.rels, expr.ref.field].join(".")}` : ""})`;
+    case "claim":
+      return `claim(${expr.name})`;
   }
 }
 
@@ -138,6 +142,7 @@ function hasViewer(expr: Expr): boolean {
     case "some":
       return hasViewer(expr.where);
     case "explicit":
+    case "claim":
     case "authenticated":
       return true;
     default:
@@ -257,6 +262,9 @@ class Compiler {
       case "explicit":
         if (negated) throw new AccessCompileError(`Negated explicit groups (${describe(expr)}) are not supported`);
         return [[{ expr, names }]];
+      case "claim":
+        if (negated) throw new AccessCompileError(`A read rule can't require a claim to be missing (${describe(expr)}): a session only ever gains rows through its claims`);
+        return [[{ expr, names }]];
     }
   }
 
@@ -305,6 +313,10 @@ class Compiler {
       }
       if (expr.t === "not" && expr.item.t === "some") {
         denies.push({ expr: expr.item, names: atom.names });
+        continue;
+      }
+      if (expr.t === "claim") {
+        setAnchor({ steps: [], terminal: { t: "claim", name: expr.name }, names: [] });
         continue;
       }
       if (expr.t === "explicit") {
@@ -409,8 +421,12 @@ class Compiler {
       }
       const viewerFilter = c.viewerFilter.length ? and(c.viewerFilter) : null;
       const anchor: GroupAnchor = c.terminal.t === "user" ? { t: "user" } : c.terminal.t === "explicit" ? { t: "explicit", name: c.terminal.name } : c.terminal;
+      if (anchor.t === "claim" && viewerFilter) {
+        throw new AccessCompileError(`read rule of "${model}": a claim combines only with conditions on the row (${describe(atomsToExpr(atoms))}); give the session a claim that already includes the viewer condition`);
+      }
       const structure = `${anchorDescription(anchor)}${viewerFilter ? `[${describe(viewerFilter)}]` : ""}`;
-      const name = c.names.length ? c.names[c.names.length - 1]! : structure;
+      // One group per claim, whatever names the branch carries: sessions are granted it by name.
+      const name = anchor.t === "claim" ? structure : c.names.length ? c.names[c.names.length - 1]! : structure;
       const kind = this.registerKind({ id: name, anchor, viewerFilter }, structure);
       if (anchor.t === "members") this.addMembershipSource(anchor);
       const userField = c.terminal.t === "user" ? c.terminal.field : c.terminal.t === "explicit" ? c.terminal.field : null;
@@ -499,7 +515,7 @@ class Compiler {
   }
 }
 
-type Terminal = { t: "user"; field: string } | { t: "explicit"; name: string; field: string | null } | { t: "public" } | { t: "authenticated" } | { t: "viewer" } | Extract<GroupAnchor, { t: "members" }>;
+type Terminal = { t: "user"; field: string } | { t: "explicit"; name: string; field: string | null } | { t: "claim"; name: string } | { t: "public" } | { t: "authenticated" } | { t: "viewer" } | Extract<GroupAnchor, { t: "members" }>;
 
 function namedWrap(atom: Atom): Expr {
   return atom.names.reduceRight<Expr>((item, name) => ({ t: "named", name, item }), atom.expr);
@@ -511,6 +527,7 @@ function atomsToExpr(atoms: readonly Atom[]): Expr {
 
 function anchorDescription(anchor: GroupAnchor): string {
   if (anchor.t === "explicit") return `explicit:${anchor.name}`;
+  if (anchor.t === "claim") return `claim:${anchor.name}`;
   if (anchor.t !== "members") return anchor.t;
   return `${anchor.anchorModel}.${anchor.inverse}${anchor.filter ? `{${describe(anchor.filter)}}` : ""}`;
 }

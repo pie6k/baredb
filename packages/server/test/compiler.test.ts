@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { agencySchema, issuesSchema } from "@clientdb/fixtures";
-import { createSchema, model, t, type ClientModelNames } from "@clientdb/schema";
+import { createSchema, declareClaim, model, t, type ClientModelNames } from "@clientdb/schema";
 import {
   AccessCompileError,
   compileAccess,
@@ -242,6 +242,52 @@ describe("access compiler", () => {
     expect(await oracle.canRead("issue", visible, { id: "alice" })).toBe(true);
     expect(await oracle.canRead("issue", visible, { id: null })).toBe(false);
     expect(await router.rowGroups("issue", { ...visible, hidden: true })).toEqual([]);
+  });
+
+  it("routes claims through one global group per claim, in $.anyOf, $.or and $.and", async () => {
+    const $staff = declareClaim("staff");
+    const permissions = define([
+      rules("user", { read: (user, $) => $.or(user.id.is($.viewer.id), $staff) }),
+      rules("team", {
+        read: (team, $) => {
+          return $.anyOf({ member: team.members.some((member) => member.userId.is($.viewer.id)), staff: $staff });
+        },
+      }),
+      rules("teamMember", { read: (member) => member.team.canRead({ except: ["staff"] }) }),
+      rules("issue", { read: (issue, $) => $.or(issue.team.canRead({ except: ["staff"] }), $.and($staff, $.not(issue.hidden))) }),
+    ]);
+    const plan = compileAccess(permissions);
+    expect(plan.kinds.get("claim:staff")?.anchor).toEqual({ t: "claim", name: "staff" });
+    expect([...plan.kinds.keys()].filter((kind) => kind.startsWith("claim:"))).toEqual(["claim:staff"]);
+    expect(plan.explain()).toContain("claim:staff");
+
+    const db = new MemoryData();
+    const team = { id: "t1", name: "Ops" };
+    const open = { id: "i1", teamId: "t1", title: "a", hidden: false, assigneeId: null, updatedAt: 0, archivedAt: null, archivedBy: null };
+    const hidden = { ...open, id: "i2", hidden: true };
+    db.put("user", { id: "alice", name: "Alice" });
+    db.put("team", team);
+    const router = new Router(permissions, plan, db);
+    expect(await router.rowGroups("team", team)).toContain("claim:staff|*");
+    expect(await router.rowGroups("issue", open)).toContain("claim:staff|*");
+    expect(await router.rowGroups("issue", hidden)).not.toContain("claim:staff|*");
+    expect(await router.rowGroups("teamMember", { id: "m1", teamId: "t1", userId: "bob", role: "member" })).not.toContain("claim:staff|*");
+    // Claim groups belong to the session, never to the viewer's recorded groups.
+    expect(await router.viewerGroups("alice")).not.toContain("claim:staff|*");
+
+    const interpreter = new RuleInterpreter(permissions, db);
+    const staff = { id: "alice", claims: new Set(["staff"]) };
+    expect(await interpreter.canRead("issue", open, staff)).toBe(true);
+    expect(await interpreter.canRead("issue", hidden, staff)).toBe(false);
+    expect(await interpreter.canRead("issue", open, { id: "alice" })).toBe(false);
+    expect(await interpreter.canRead("user", { id: "bob", name: "Bob" }, staff)).toBe(true);
+  });
+
+  it("refuses claims that are negated or combined with conditions on the viewer", () => {
+    const $staff = declareClaim("staff");
+    expect(() => compileAccess(define([rules("issue", { read: (issue, $) => $.and($.authenticated, $.not($staff), $.not(issue.hidden)) })]))).toThrow(/can't require a claim to be missing/);
+    expect(() => compileAccess(define([rules("issue", { read: (issue, $) => $.and($staff, $.viewer.row.name.is("Ann"), $.not(issue.hidden)) })]))).toThrow(/a claim combines only with conditions on the row/);
+    expect(() => declareClaim("not a name")).toThrow();
   });
 
   it("routing ∩ membership agrees with the rule interpreter on random worlds (oracle)", async () => {

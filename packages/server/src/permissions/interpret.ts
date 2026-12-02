@@ -11,6 +11,8 @@ export interface DataAccess {
 
 export interface Viewer {
   readonly id: string | null;
+  /** Claims granted to the session (`declareClaim`); none when absent. */
+  readonly claims?: ReadonlySet<string>;
 }
 
 interface Ctx {
@@ -131,6 +133,8 @@ export class RuleInterpreter {
         const members = await this.permissions.groups[expr.name]!.members(viewer.id, this.db);
         return members.includes(anchor);
       }
+      case "claim":
+        return viewer.claims?.has(expr.name) ?? false;
       case "canRead": {
         if (ctx.depth > 16) throw new Error("canRead() recursion too deep");
         const target = await this.walk(ctx.model, ctx.row, expr.rels);

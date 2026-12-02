@@ -24,6 +24,19 @@ export function visibleGroups(rowGroups: readonly string[], viewerGroups: Readon
   return rowGroups.filter((g) => g.charCodeAt(0) !== 33 && viewerGroups.has(g));
 }
 
+/** The groups of the claims a session holds: one global group per claim the read rules use. */
+export function claimGroups(plan: AccessPlan, claims: Iterable<string>): string[] {
+  const held = new Set(claims);
+  const out: string[] = [];
+  for (const kind of plan.kinds.values()) if (kind.anchor.t === "claim" && held.has(kind.anchor.name)) out.push(groupKey(kind.id, "*"));
+  return out.sort();
+}
+
+/** Whether a group is a claim's (`claimGroups`) rather than one the viewer's rules give them. */
+export function isClaimGroup(plan: AccessPlan, group: string): boolean {
+  return plan.kinds.get(group.slice(0, group.lastIndexOf("|")))?.anchor.t === "claim";
+}
+
 /** Evaluates routing (row → groups) and membership (viewer → groups) against any data source. */
 export class Router {
   private readonly interpreter: RuleInterpreter;
@@ -44,7 +57,7 @@ export class Router {
     for (const route of routes) {
       if (route.guard && !(await this.interpreter.check(route.guard, model, row, NO_VIEWER))) continue;
       const kind = this.plan.kinds.get(route.kind)!;
-      if (kind.anchor.t === "public" || kind.anchor.t === "authenticated" || kind.anchor.t === "viewer") {
+      if (kind.anchor.t === "public" || kind.anchor.t === "authenticated" || kind.anchor.t === "viewer" || kind.anchor.t === "claim") {
         out.add(groupKey(route.kind, "*"));
         continue;
       }
@@ -77,11 +90,16 @@ export class Router {
     return [...out].sort();
   }
 
+  /**
+   * The groups the viewer's rules give them (claim groups are the session's: `claimGroups`). These are what
+   * the engine records per viewer and turns into group deltas when writes change them.
+   */
   async viewerGroups(viewerId: string | null): Promise<string[]> {
     const out = new Set<string>();
     const viewerRow = viewerId === null ? null : await this.db.get(this.permissions.viewerModel, viewerId);
     const viewer = { id: viewerId };
     for (const kind of this.plan.kinds.values()) {
+      if (kind.anchor.t === "claim") continue;
       if (kind.anchor.t === "public") {
         out.add(groupKey(kind.id, "*"));
         continue;

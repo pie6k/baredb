@@ -69,7 +69,7 @@ export class Table {
 }
 
 const EMPTY_SET: ReadonlySet<RowState> = new Set();
-const EMPTY_CHANGES: ChangeSet = Object.freeze({ rows: [], resets: [], settled: [], drafts: [], coverage: [], reload: [], persist: null });
+const EMPTY_CHANGES: ChangeSet = Object.freeze({ rows: [], resets: [], settled: [], drafts: [], coverage: [], groups: false, reload: [], persist: null });
 
 function addToBucket(index: Map<unknown, Set<RowState>>, row: RowState, key: unknown) {
   let bucket = index.get(key);
@@ -158,6 +158,8 @@ export interface ChangeSet {
   /** Rows whose unsaved draft changed. */
   readonly drafts: readonly RowState[];
   readonly coverage: readonly string[];
+  /** The viewer's groups changed: what the server answered under the old ones (server queries) may be stale. */
+  readonly groups: boolean;
   /** Models the server invalidated: re-fetch them (`startReload` … `finishReload`). */
   readonly reload: readonly string[];
   readonly persist: PersistDelta | null;
@@ -239,6 +241,7 @@ export class Replica {
   private settled: Settled[] = [];
   private drafts = new Set<RowState>();
   private coverageChanged = new Set<string>();
+  private groupsChanged = false;
   private reloads: string[] = [];
   private persistRows = new Set<RowState>();
   private persistDeleted: PersistRow[] = [];
@@ -297,6 +300,7 @@ export class Replica {
       this.settled.length === 0 &&
       this.drafts.size === 0 &&
       this.coverageChanged.size === 0 &&
+      !this.groupsChanged &&
       this.reloads.length === 0 &&
       this.persistRows.size === 0 &&
       this.persistDeleted.length === 0 &&
@@ -320,6 +324,7 @@ export class Replica {
       settled: this.settled,
       drafts: [...this.drafts],
       coverage: [...this.coverageChanged],
+      groups: this.groupsChanged,
       reload: this.reloads,
       persist,
     };
@@ -328,6 +333,7 @@ export class Replica {
     this.settled = [];
     this.drafts = new Set();
     this.coverageChanged = new Set();
+    this.groupsChanged = false;
     this.reloads = [];
     this.persistRows = new Set();
     this.persistDeleted = [];
@@ -1105,7 +1111,15 @@ export class Replica {
   }
 
   receive(packet: SyncPacket) {
-    for (const action of packet.actions) this.receiveAction(action, true);
+    let covered = !packet.covered?.length;
+    for (const action of packet.actions) {
+      if (!covered && action.type !== "groups") {
+        covered = true;
+        for (const load of packet.covered!) this.markCovered(load.model, load.field, load.key);
+      }
+      this.receiveAction(action, true);
+    }
+    if (!covered) for (const load of packet.covered!) this.markCovered(load.model, load.field, load.key);
     for (const id of packet.confirmed ?? []) this.settle(id, null);
     for (const rejection of packet.rejected ?? []) this.settle(rejection.clientTransactionId, rejection);
     if (packet.syncId !== null && packet.syncId !== this.syncId) {
@@ -1122,7 +1136,10 @@ export class Replica {
       this.persistMeta = true;
       if (action.remove.length) this.evictUnreachable();
       // New groups can add rows to lazily loaded collections, so their coverage is no longer complete.
-      if (action.add.length || action.remove.length) this.dropCoverage();
+      if (action.add.length || action.remove.length) {
+        this.dropCoverage();
+        this.groupsChanged = true;
+      }
       return;
     }
     if (action.type === "invalidate") {

@@ -40,7 +40,8 @@ export type SyncAction =
   /** Group membership change for the viewer (permission deltas). */
   | { readonly type: "groups"; readonly add: readonly string[]; readonly remove: readonly string[] };
 
-export type RejectionCode = "Forbidden" | "AccessLost" | "Conflict" | "Validation" | "SchemaOutdated" | "NotFound";
+/** `ReadOnly`: the session may not write (a read-only route or session, or an anonymous one); nothing was applied. */
+export type RejectionCode = "Forbidden" | "AccessLost" | "Conflict" | "Validation" | "SchemaOutdated" | "NotFound" | "ReadOnly";
 
 export interface TransactionRejection {
   readonly clientTransactionId: string;
@@ -51,6 +52,11 @@ export interface TransactionRejection {
 export interface SyncPacket {
   readonly syncId: string | null;
   readonly actions: readonly SyncAction[];
+  /**
+   * Load keys the packet delivers completely: the eager-relation cascade under the rows of newly granted
+   * groups. Marked covered after the packet's `groups` actions, before its other actions.
+   */
+  readonly covered?: readonly LoadKey[];
   readonly confirmed?: readonly string[];
   readonly rejected?: readonly TransactionRejection[];
 }
@@ -76,6 +82,15 @@ export interface PullRequest extends Hello {
 
 /** The viewer the server verified for this session: a row of the viewer model, or null (anonymous). */
 export type SessionViewer = { readonly model: string; readonly id: string } | null;
+
+/** The session the server verified, as clients see it (`meta`, WebSocket `hello` and `session`). */
+export interface SessionState {
+  readonly viewer: SessionViewer;
+  /** Names of the claims granted to the session, sorted. */
+  readonly claims: readonly string[];
+  /** The server refuses the session's writes (`ReadOnly`); anonymous sessions are always read-only. */
+  readonly readOnly: boolean;
+}
 
 /**
  * A unit of loading: every row of `model` with `field = key` the viewer may read, or every row of the model
@@ -131,20 +146,27 @@ export interface QueryResult extends LoadResult {
 
 /** NDJSON lines of `GET …/bootstrap` and `POST …/pull`. */
 export type StreamMessage =
-  | { readonly t: "meta"; readonly protocol: number; readonly syncId: string; readonly groups: readonly string[]; readonly schemaHash: string; readonly viewer: SessionViewer }
+  | ({ readonly t: "meta"; readonly protocol: number; readonly syncId: string; readonly groups: readonly string[]; readonly schemaHash: string } & SessionState)
   | { readonly t: "rows"; readonly model: string; readonly rows: readonly WireRow[] }
   | { readonly t: "done"; readonly model: string }
   /** Load keys the bootstrap's eager-relation cascade delivered completely. */
   | { readonly t: "covered"; readonly covered: readonly LoadKey[] }
-  | { readonly t: "actions"; readonly actions: readonly SyncAction[] }
+  /** A pull's actions; the first chunk carries `covered` (see `SyncPacket.covered`). */
+  | { readonly t: "actions"; readonly actions: readonly SyncAction[]; readonly covered?: readonly LoadKey[] }
   | { readonly t: "end"; readonly syncId?: string; readonly confirmed?: readonly string[]; readonly rejected?: readonly TransactionRejection[] }
   | { readonly t: "reset"; readonly reason: string }
   | { readonly t: "error"; readonly code: string; readonly message: string };
 
 /** WebSocket messages. */
-export type ClientMessage = ({ readonly t: "hello" } & Hello) | { readonly t: "transactions"; readonly transactions: readonly WireTransaction[] };
+export type ClientMessage =
+  | ({ readonly t: "hello" } & Hello)
+  | { readonly t: "transactions"; readonly transactions: readonly WireTransaction[] }
+  /** A renewed sync token for a connection opened with one (before the current one expires). */
+  | { readonly t: "token"; readonly token: string };
 export type ServerMessage =
-  /** First message on a WebSocket: who the server verified this connection as. */
-  | { readonly t: "hello"; readonly viewer: SessionViewer }
+  /** First message on a WebSocket: the session the server verified this connection as. */
+  | ({ readonly t: "hello" } & SessionState)
+  /** The session changed on a periodic check or a token renewal (claims, read-only). */
+  | ({ readonly t: "session" } & SessionState)
   | { readonly t: "packet"; readonly packet: SyncPacket }
   | { readonly t: "error"; readonly code: string; readonly message: string };

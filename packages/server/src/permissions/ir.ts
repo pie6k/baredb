@@ -1,5 +1,5 @@
 import { operatorsFor, type WhereOperator } from "@clientdb/core";
-import { hashString, stableStringify, type AnySchema, type ClientModelNames, type ModelMeta, type ViewerModel, type ForwardRelations, type InverseRelations, type ModelNames, type Row } from "@clientdb/schema";
+import { hashString, isClaim, stableStringify, type AnySchema, type Claim, type ClientModelNames, type ModelMeta, type ViewerModel, type ForwardRelations, type InverseRelations, type ModelNames, type Row } from "@clientdb/schema";
 
 /* ------------------------------------------------------------------------------------------------
  * Expression IR recorded by the permission DSL
@@ -36,7 +36,9 @@ export type Expr =
    */
   | { readonly t: "label"; readonly name: string; readonly item: Expr }
   /** Membership in an explicitly defined group (escape hatch), anchored at `ref` (or global when null). */
-  | { readonly t: "explicit"; readonly name: string; readonly ref: PathRef | null };
+  | { readonly t: "explicit"; readonly name: string; readonly ref: PathRef | null }
+  /** The session holds this claim (`declareClaim`). */
+  | { readonly t: "claim"; readonly name: string };
 
 const EXPR = Symbol.for("clientdb.expr");
 
@@ -44,8 +46,9 @@ export interface ExprNode {
   readonly [EXPR]: Expr;
 }
 
-export function toExpr(value: ExprNode | Expr | boolean): Expr {
+export function toExpr(value: ExprNode | Expr | Claim | boolean): Expr {
   if (typeof value === "boolean") return { t: value ? "true" : "false" };
+  if (isClaim(value)) return { t: "claim", name: value.claim };
   if (EXPR in (value as object)) return (value as ExprNode)[EXPR];
   return value as Expr;
 }
@@ -164,7 +167,7 @@ export function rowRef(schema: AnySchema, model: string, root: "row" | "viewer",
 export type ViewerOf<S extends AnySchema> = Extract<ViewerModel<S>, ModelNames<S>>;
 
 /** A rule on rows of model `N`. It receives the row and the permission helpers (`$`). */
-export type Rule<S extends AnySchema, N extends string> = (row: RowRef<S, N>, $: PermissionHelpers<S>) => ExprNode | boolean;
+export type Rule<S extends AnySchema, N extends string> = (row: RowRef<S, N>, $: PermissionHelpers<S>) => Condition;
 
 /**
  * Always `never` once S is known. While S is still being inferred it is a `keyof` type, which keeps string
@@ -239,8 +242,8 @@ export interface ExplicitGroup {
   readonly affects?: Readonly<Record<string, (row: Record<string, unknown>) => string | readonly string[] | null | "*">>;
 }
 
-/** A condition, or (in `$.anyOf`) a list of conditions that must all hold. */
-export type Condition = ExprNode | boolean;
+/** A condition, or (in `$.anyOf`) a list of conditions that must all hold. A claim (`declareClaim`) is a condition on the session. */
+export type Condition = ExprNode | Claim | boolean;
 export type Branch = Condition | readonly Condition[];
 
 /** The permission helpers, passed to every rule as `$`. `$.viewer` is the schema's viewer model. */
@@ -470,7 +473,7 @@ export function definePermissions<S extends AnySchema>(
     byModel[set.model] = set.permissions as ModelPermissions<S, never>;
   }
   const record = (model: string, fn: Rule<S, never> | undefined): Expr | null =>
-    fn ? toExpr((fn as (row: unknown, helpers: unknown) => ExprNode | boolean)(rowRef(schema, model, "row"), $)) : null;
+    fn ? toExpr((fn as (row: unknown, helpers: unknown) => Condition)(rowRef(schema, model, "row"), $)) : null;
 
   const read: Record<string, Expr> = {};
   const writes: Record<string, Partial<Record<"create" | "update" | "delete" | "archive", Expr>>> = {};
