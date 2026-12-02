@@ -138,10 +138,10 @@ import { permissions } from "@/sync/permissions";
 const engine = createEngine({ permissions });
 
 export const { GET, POST } = clientdbHandler(engine, {
-  // Who is asking: the signed-in user's id, or null
-  viewer: async (request) => {
+  // Who is asking: the signed-in user, or null
+  session: async (request) => {
     const session = await getSession(request);
-    return session?.userId ?? null;
+    return session ? { viewer: session.userId } : null;
   },
 });
 ```
@@ -235,7 +235,7 @@ todo.update({ done: true });              // on screen now, saved in the backgro
 todo.project.todos.where({ done: false }).count; // already counts the change
 
 db.$transaction(() => {                   // several changes, saved together
-  db.todo.create({ projectId: todo.projectId, authorId: db.$viewerId!, title: "Write release notes" });
+  db.todo.create({ projectId: todo.projectId, authorId: db.$session.viewerId!, title: "Write release notes" });
   todo.update({ title: "Ship v2" });
 });
 

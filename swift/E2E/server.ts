@@ -48,7 +48,7 @@ await engine.systemWrite([
 await engine.idle();
 
 const sync = createSyncServer(engine, {
-  viewer: (request) => {
+  session: (request) => {
     const token = requestToken(request);
     return token === ids.alice || token === ids.bob ? { viewer: token, tenant } : null;
   },
