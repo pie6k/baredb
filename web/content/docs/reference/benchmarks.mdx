@@ -15,7 +15,7 @@ Everything runs on one machine with no network latency, so the numbers measure e
 | Cold bootstrap in process, admin (25,000 issues) | 151.1 ms |
 | Cold bootstrap in process, member (20,000 issues) | 105.6 ms |
 | HTTP NDJSON bootstrap into a client, admin: cold / warm snapshot cache | 195.9 / 92.1 ms |
-| Mutation latency (permission checks + routing + outbox), p50 / p99 | 1.17 / 2.74 ms |
+| Write latency (permission checks + routing + outbox), p50 / p99 | 1.17 / 2.74 ms |
 | Commit → visible on another client (WebSocket), p50 / p99 | 1.95 / 4.89 ms |
 | Throughput, background sequencer, 16 concurrent writers: committed / delivered | 2,855 / 2,848 tx/s |
 | Catch-up after 1,000 changes offline (WebSocket reconnect) | 7.1 ms |
