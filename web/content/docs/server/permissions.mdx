@@ -34,7 +34,7 @@ export const isAdmin = rules.fn(
   "team",
   (team) => {
     return team.members.some((member) => {
-      return $.all(member.userId.is($.viewer.id), member.role.is("admin"));
+      return $.and(member.userId.is($.viewer.id), member.role.is("admin"));
     });
   },
   { name: "team.admin" },
@@ -184,7 +184,7 @@ Fully typed through your relations:
 | `row.relation.field…` | follow to-one relations |
 | `row.collection.some((child) => { … })` | membership through child rows |
 | `$.anyOf({ label: condition, other: [a, b] })` | "or" with labeled branches; an array means all of its conditions must hold |
-| `$.all(a, b)`, `$.any(a, b)` | unlabeled "and" and "or" |
+| `$.and(a, b)`, `$.or(a, b)` | unlabeled "and" and "or" |
 | `$.not(condition)` | only for [deny rules](#deny-rules) that apply to the whole rule |
 | `$.public` | everyone, including anonymous read-only sessions |
 | `$.authenticated` | every signed-in viewer (one global group) |
@@ -217,7 +217,7 @@ import { $, rules } from "./base";
 
 export const announcementRules = rules("announcement", {
   read: (announcement) => {
-    return $.all($.authenticated, announcement.draft.is(false)); // any signed-in user, never anonymous
+    return $.and($.authenticated, announcement.draft.is(false)); // any signed-in user, never anonymous
   },
 });
 ```
@@ -244,7 +244,7 @@ When your `viewer(request)` callback returns `null` and the handler sets `anonym
 
 ## Deny rules
 
-`$.not` is only for rules that withhold a row from some viewers whatever else allows it, such as a block list: `$.all($.not(blockedByViewer), isMember(document.team))`. See [Deny lists](/docs/guides/permission-recipes#deny-lists). Everywhere else, negate a field with `.is(false)`.
+`$.not` is only for rules that withhold a row from some viewers whatever else allows it, such as a block list: `$.and($.not(blockedByViewer), isMember(document.team))`. See [Deny lists](/docs/guides/permission-recipes#deny-lists). Everywhere else, negate a field with `.is(false)`.
 
 ## Field-level read access
 

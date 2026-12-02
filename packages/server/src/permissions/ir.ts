@@ -198,12 +198,8 @@ export type Branch = Condition | readonly Condition[];
 export interface PermissionHelpers<S extends AnySchema, V extends string> {
   readonly viewer: Viewer<S, V>;
   /** Every condition holds. */
-  all(...items: Condition[]): ExprNode;
-  /** At least one condition holds. */
-  any(...items: Condition[]): ExprNode;
-  /** Same as `all`. */
   and(...items: Condition[]): ExprNode;
-  /** Same as `any`. */
+  /** At least one condition holds. */
   or(...items: Condition[]): ExprNode;
   not(item: Condition): ExprNode;
   /**
@@ -277,14 +273,12 @@ export function createRules<S extends AnySchema, const V extends ModelNames<S> =
     throw new Error(options.viewer ? `createRules: unknown viewer model "${viewer}"` : `createRules: the schema has no "user" model; pass { viewer: "<model whose rows are users>" }`);
   }
   const origin: RulesOrigin = { schema, viewer, groups: options.groups ?? {} };
-  const all = (...items: Condition[]) => node({ t: "and", items: items.map(toExpr) });
-  const any = (...items: Condition[]) => node({ t: "or", items: items.map(toExpr) });
+  const and = (...items: Condition[]) => node({ t: "and", items: items.map(toExpr) });
+  const or = (...items: Condition[]) => node({ t: "or", items: items.map(toExpr) });
   const $: PermissionHelpers<S, V> = {
     viewer: { id: viewerIdToken, row: rowRef(schema, viewer, "viewer") as RowRef<S, V> },
-    all,
-    any,
-    and: all,
-    or: any,
+    and,
+    or,
     not: (item) => node({ t: "not", item: toExpr(item) }),
     anyOf: (branches) => {
       const entries = Object.entries(branches);

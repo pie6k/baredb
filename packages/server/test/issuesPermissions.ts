@@ -15,7 +15,7 @@ export const isMember = rules.fn(
 export const isAdmin = rules.fn(
   "team",
   (team) => {
-    return team.members.some((member) => $.all(member.userId.is($.viewer.id), member.role.is("admin")));
+    return team.members.some((member) => $.and(member.userId.is($.viewer.id), member.role.is("admin")));
   },
   { name: "team.admin" },
 );
@@ -23,7 +23,7 @@ export const isAdmin = rules.fn(
 export const issuesPermissions = definePermissions([
   rules("user", {
     read: (user) => {
-      return $.any(user.id.is($.viewer.id), user.memberships.some((membership) => isMember(membership.team)));
+      return $.or(user.id.is($.viewer.id), user.memberships.some((membership) => isMember(membership.team)));
     },
   }),
   rules("team", {

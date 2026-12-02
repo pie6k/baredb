@@ -100,7 +100,8 @@ export interface Collection<E> {
   readonly status: CollectionStatus;
   /** `status === "loading"`. */
   readonly isLoading: boolean;
-  findById(id: string): E | null;
+  /** The member with this id, or `undefined` when it isn't in this collection. */
+  get(id: string): E | undefined;
   where(filter: Filter<E>): Collection<E>;
   orderBy(key: SortKey<E> | ((entity: E) => string | number | null), direction?: "asc" | "desc"): Collection<E>;
   limit(count: number): Collection<E>;
@@ -125,6 +126,7 @@ export interface UndoResult {
 }
 
 export interface ModelAccessor<E, I, _N extends string = string> extends Collection<E> {
+  /** The row with this id, archived rows included (other members of `db.issue` hide them). */
   get(id: string): E | undefined;
   create(data: I): E;
   /** Archived rows only. */

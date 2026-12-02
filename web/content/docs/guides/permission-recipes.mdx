@@ -27,7 +27,7 @@ export const isAdmin = rules.fn(
   "team",
   (team) => {
     return team.members.some((member) => {
-      return $.all(member.userId.is($.viewer.id), member.role.in(["OWNER", "ADMIN"]));
+      return $.and(member.userId.is($.viewer.id), member.role.in(["OWNER", "ADMIN"]));
     });
   },
   { name: "team.admin" },
@@ -171,7 +171,7 @@ export const userRules = rules("user", {
 ```ts
 export const announcementRules = rules("announcement", {
   read: (announcement) => {
-    return $.all($.authenticated, announcement.draft.is(false));
+    return $.and($.authenticated, announcement.draft.is(false));
   },
 });
 ```
@@ -216,7 +216,7 @@ export const documentRules = rules("document", {
     const blocked = document.blocks.some((block) => {
       return block.userId.is($.viewer.id);
     });
-    return $.all($.not(blocked), isMember(document.team));
+    return $.and($.not(blocked), isMember(document.team));
   },
 });
 ```

@@ -17,11 +17,11 @@ export type SharekitSchema = typeof sharekitSchema;
 export const { $, rules } = createRules(sharekitSchema, { viewer: "user" });
 
 const isMember = rules.fn("team", (team) => team.members.some((m) => m.userId.is($.viewer.id)), { name: "team.member" });
-const isAdmin = rules.fn("team", (team) => team.members.some((m) => $.all(m.userId.is($.viewer.id), m.role.in(["OWNER", "ADMIN"]))), { name: "team.admin" });
+const isAdmin = rules.fn("team", (team) => team.members.some((m) => $.and(m.userId.is($.viewer.id), m.role.in(["OWNER", "ADMIN"]))), { name: "team.admin" });
 
 export const sharekitPermissions = definePermissions([
   rules("user", {
-    read: (u) => $.any(u.id.is($.viewer.id), u.teamMemberships.some((m) => isMember(m.team))),
+    read: (u) => $.or(u.id.is($.viewer.id), u.teamMemberships.some((m) => isMember(m.team))),
     update: { when: (u) => u.id.is($.viewer.id), fields: ["name", "image"] },
   }),
   rules("team", { read: (t) => isMember(t), update: { when: (t) => isAdmin(t), fields: ["name", "brandColor", "logoObjectKey"] } }),
@@ -40,7 +40,7 @@ export const sharekitPermissions = definePermissions([
   }),
   rules("uploadLinkSubscriber", {
     read: (s) => isMember(s.link.team),
-    create: { when: (s) => $.all(s.member.userId.is($.viewer.id), isMember(s.link.team)) },
+    create: { when: (s) => $.and(s.member.userId.is($.viewer.id), isMember(s.link.team)) },
     delete: { when: (s) => s.member.userId.is($.viewer.id) },
   }),
   rules("upload", { read: (u) => isMember(u.team), update: { when: (u) => isMember(u.team), fields: ["deletedAt"] } }),

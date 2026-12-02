@@ -69,7 +69,7 @@ describe("partially loaded collections load themselves when read", () => {
       void issue.comments.first;
       void issue.comments.last;
       void issue.comments.isEmpty;
-      void issue.comments.findById("x");
+      void issue.comments.get("x");
       void [...issue.comments];
     }
     await issue_settle();
@@ -77,7 +77,7 @@ describe("partially loaded collections load themselves when read", () => {
     stop();
   });
 
-  it("loads on any read (count, first, findById, iteration), also outside a reactive context", async () => {
+  it("loads on any read (count, first, get, iteration), also outside a reactive context", async () => {
     const { db, calls } = setup();
     expect(db.issue.get("i1")!.comments.first).toBeNull();
     expect([...db.issue.get("i2")!.comments]).toEqual([]);
@@ -85,7 +85,7 @@ describe("partially loaded collections load themselves when read", () => {
     expect(calls).toHaveLength(1);
     expect(calls[0]!.map((load) => load.key)).toEqual(["i1", "i2"]);
     expect(db.issue.get("i1")!.comments.first?.body).toBe("first");
-    expect(db.issue.get("i2")!.comments.findById("i2-c0")?.body).toBe("third");
+    expect(db.issue.get("i2")!.comments.get("i2-c0")?.body).toBe("third");
   });
 
   it("preload() fetches without reading, shares a pending fetch, and retries a failed one", async () => {

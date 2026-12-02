@@ -82,7 +82,7 @@ export const isAdmin = rules.fn(
   "project",
   (project) => {
     return project.members.some((member) => {
-      return $.all(member.userId.is($.viewer.id), member.role.is("admin"));
+      return $.and(member.userId.is($.viewer.id), member.role.is("admin"));
     });
   },
   { name: "project.admin" }, // optional: a stable, readable id for a widely shared condition

@@ -44,7 +44,7 @@ They reload. A schema hash mismatch puts the client in `outdated` state. There a
 
 ## My read rule fails with AccessCompileError
 
-Every read branch needs a viewer condition. For data every signed-in user may read, write `$.all($.authenticated, …)`; for anonymous access, `$.public`. See [Permissions](/docs/server/permissions#every-signed-in-user-authenticated).
+Every read branch needs a viewer condition. For data every signed-in user may read, write `$.and($.authenticated, …)`; for anonymous access, `$.public`. See [Permissions](/docs/server/permissions#every-signed-in-user-authenticated).
 
 ## Can I use it without React?
 

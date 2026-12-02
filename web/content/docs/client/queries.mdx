@@ -18,12 +18,11 @@ import { db } from "@/sync/db"; // export const db = createDatabaseClient({ sche
 ## Lookups and whole models
 
 ```ts
-db.issue.get(id);          // entity | undefined
+db.issue.get(id);          // Issue | undefined, archived rows included
 db.issue.all;              // readonly Issue[]
 db.issue.count;
 db.issue.first;            // Issue | null
 db.issue.isEmpty;
-db.issue.findById(id);     // Issue | null
 ```
 
 ## Filtering, ordering, limits
@@ -55,7 +54,7 @@ Every collection (`db.issue`, a `where(...)`, a relation like `team.issues`) has
 | Member | Meaning |
 |---|---|
 | `all`, `first`, `last`, `count`, `isEmpty` | the current result |
-| `findById(id)` | a member by id |
+| `get(id)` | a member by id, or `undefined` |
 | `where`, `orderBy`, `limit` | a refined collection |
 | `includeArchived()` | include archived rows (hidden by default) |
 | `status` | `"complete"`, `"loading"` or `"partial"` |

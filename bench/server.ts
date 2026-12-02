@@ -20,10 +20,10 @@ const HIDDEN = Number(process.env.HIDDEN ?? 5_000);
 
 const { $, rules } = createRules(issuesSchema, { viewer: "user" });
 const isMember = rules.fn("team", (team) => team.members.some((m) => m.userId.is($.viewer.id)), { name: "team.member" });
-const isAdmin = rules.fn("team", (team) => team.members.some((m) => $.all(m.userId.is($.viewer.id), m.role.is("admin"))), { name: "team.admin" });
+const isAdmin = rules.fn("team", (team) => team.members.some((m) => $.and(m.userId.is($.viewer.id), m.role.is("admin"))), { name: "team.admin" });
 
 const permissions = definePermissions([
-  rules("user", { read: (u) => $.any(u.id.is($.viewer.id), u.memberships.some((m) => isMember(m.team))) }),
+  rules("user", { read: (u) => $.or(u.id.is($.viewer.id), u.memberships.some((m) => isMember(m.team))) }),
   rules("team", { read: (t) => isMember(t) }),
   rules("teamMember", { read: (m) => isMember(m.team), update: { when: (m) => isAdmin(m.team), fields: ["role"] } }),
   rules("issue", {

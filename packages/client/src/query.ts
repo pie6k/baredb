@@ -272,10 +272,10 @@ export class Query<E> implements Collection<E> {
     return this.host.loadCoverage(this.spec.model, field, key);
   }
 
-  findById(id: string): E | null {
+  get(id: string): E | undefined {
     this.ensureLoaded();
     const row = this.rows().find((r) => r.id === id);
-    return row ? (this.host.entityFor(row) as E) : null;
+    return row ? (this.host.entityFor(row) as E) : undefined;
   }
 
   where(filter: Filter<E>): Collection<E> {
@@ -367,8 +367,8 @@ class FilteredQuery<E> implements Collection<E> {
   preload(): Promise<void> {
     return this.base.preload();
   }
-  findById(id: string): E | null {
-    return this.all.find((e) => (e as { id: string }).id === id) ?? null;
+  get(id: string): E | undefined {
+    return this.all.find((e) => (e as { id: string }).id === id);
   }
   where(filter: Filter<E>): Collection<E> {
     if (typeof filter === "function") return new FilteredQuery(this.host, this.base, [...this.filters, filter as (e: E) => boolean], this.sort, this.max);

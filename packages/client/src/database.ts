@@ -884,7 +884,7 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
     for (const key of ["all", "first", "last", "count", "isEmpty", "status", "isLoading"]) {
       Object.defineProperty(accessor, key, { get: () => (use(), (view.allQuery(name) as unknown as Record<string, unknown>)[key]) });
     }
-    for (const key of ["findById", "where", "orderBy", "limit", "includeArchived", "preload"]) {
+    for (const key of ["where", "orderBy", "limit", "includeArchived", "preload"]) {
       accessor[key] = (...args: unknown[]) => (use(), (view.allQuery(name) as unknown as Record<string, (...a: unknown[]) => unknown>)[key]!(...args));
     }
     accessor[Symbol.iterator as unknown as string] = () => (use(), view.allQuery(name)[Symbol.iterator]());

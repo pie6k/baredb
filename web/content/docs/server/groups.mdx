@@ -64,7 +64,7 @@ read: (document) => {
   const blocked = document.blocks.some((block) => {
     return block.userId.is($.viewer.id);
   });
-  return $.all($.not(blocked), isMember(document.team));
+  return $.and($.not(blocked), isMember(document.team));
 },
 ```
 
@@ -102,7 +102,7 @@ import { $, rules } from "./base";
 
 export const docRules = rules("doc", {
   read: (doc) => {
-    return $.all(doc.audited, $.group("auditors"));
+    return $.and(doc.audited, $.group("auditors"));
   },
 });
 ```
@@ -124,9 +124,9 @@ Every read rule must be routable. Rules are rejected with `AccessCompileError` a
 - **A branch combines two viewer access paths**, for example member of the team *and* of the project in one array (or `$.all`). That would need an intersection of groups. Split it into separate `$.anyOf` branches, or use an explicit group.
 - **A viewer comparison is anything other than equality with `$.viewer.id`**: no `isNot($.viewer.id)`, no ordering. Viewer-row filters must compare the viewer's own fields with literals.
 - **A membership row is filtered by something other than its own fields**, or by viewer-dependent values.
-- **A `$.not` is anything other than a whole-rule deny** of a single-condition membership, that is `$.all($.not(…), $.anyOf({ … }))`. `$.not($.public)` and negated explicit groups are rejected too.
-- **A read branch has no viewer condition**, for example `issue.hidden.is(false)` alone, `user.deletedAt.isNull()` alone, or `() => { return true; }`. That would let every signed-in user read the row (on Prisma tables, every user of the app). Write `$.all($.authenticated, issue.hidden.is(false))` if that is intended, or `$.public` to include anonymous sessions. Whole-rule denies count as a condition; negating `$.authenticated` is rejected.
-- **One `name` is used for two different conditions.** For example, a rule function named `team.admin` returning `$.any(member.role.is("OWNER"), member.role.is("ADMIN"))` describes two access paths under one name; write `member.role.in(["OWNER", "ADMIN"])` instead. Two rule functions with the same `name` but different bodies are rejected too.
+- **A `$.not` is anything other than a whole-rule deny** of a single-condition membership, that is `$.and($.not(…), $.anyOf({ … }))`. `$.not($.public)` and negated explicit groups are rejected too.
+- **A read branch has no viewer condition**, for example `issue.hidden.is(false)` alone, `user.deletedAt.isNull()` alone, or `() => { return true; }`. That would let every signed-in user read the row (on Prisma tables, every user of the app). Write `$.and($.authenticated, issue.hidden.is(false))` if that is intended, or `$.public` to include anonymous sessions. Whole-rule denies count as a condition; negating `$.authenticated` is rejected.
+- **One `name` is used for two different conditions.** For example, a rule function named `team.admin` returning `$.or(member.role.is("OWNER"), member.role.is("ADMIN"))` describes two access paths under one name; write `member.role.in(["OWNER", "ADMIN"])` instead. Two rule functions with the same `name` but different bodies are rejected too.
 - **`canRead()` references are cyclic**, or a relation is unknown.
 
 <Callout type="tip">

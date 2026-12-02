@@ -72,7 +72,7 @@ export const isMember = rules.fn("project", (project) => {
 
 export const isAdmin = rules.fn("project", (project) => {
   return project.members.some((member) => {
-    return $.all(member.userId.is($.viewer.id), member.role.is("admin"));
+    return $.and(member.userId.is($.viewer.id), member.role.is("admin"));
   });
 });
 ```
