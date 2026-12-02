@@ -166,7 +166,7 @@ rules("model", {
 - **Models without a `read` rule never sync**, and a missing write rule means that operation is refused.
 - **`update.when` must hold before and after the change**, so nobody can move a row out of their own reach or into someone else's.
 - **`fields`** restricts which fields may change; a function value adds a rule for that field.
-- **`enforce`** sets fields on the server on every create and update, whatever the client sent, for example the author.
+- **`enforce`** (on `create` only) sets fields on the server for every row the viewer creates, whatever the client sent, for example the author. It only fills values and never refuses a write. Mark such fields in the schema with `.viewer()` (or `viewerFields` with Prisma), so they aren't part of `create` input.
 - **`validate`** runs arbitrary async checks (aggregates, uniqueness) inside the write transaction. `viewer` is the viewer's id.
 
 ## The rule language
@@ -195,7 +195,7 @@ Fully typed through your relations:
 The labels in `$.anyOf` show up in `explain()` and in errors, so a refused write says which branches failed:
 
 ```text
-Forbidden: teamMember.delete (admin: needs team.admin, self: no)
+Forbidden: teamMember.delete (admin: no, self: no)
 ```
 
 ## Why some read rules are rejected
