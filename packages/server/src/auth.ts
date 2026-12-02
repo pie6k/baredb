@@ -139,7 +139,7 @@ function jwksSource(url: string, fetchImpl: typeof fetch) {
     fetchedAt = Date.now();
     keys = fetchImpl(url)
       .then((res) => {
-        if (!res.ok) throw new Error(`JWKS ${url}: ${res.status}`);
+        if (!res.ok) throw new Error(`Fetching the JSON Web Key Set from ${url} failed with HTTP ${res.status}`);
         return res.json() as Promise<{ keys: Jwk[] }>;
       })
       .then((body) => body.keys)

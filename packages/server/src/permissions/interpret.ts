@@ -143,7 +143,7 @@ export class RuleInterpreter {
       case "claim":
         return viewer.claims?.has(expr.name) ?? false;
       case "canRead": {
-        if (ctx.depth > 16) throw new Error("canRead() recursion too deep");
+        if (ctx.depth > 16) throw new Error(`canRead() on ${ctx.model} follows more than 16 canRead() rules in a row; the read rules refer to each other in a cycle`);
         const target = await this.walk(ctx.model, ctx.row, expr.rels);
         if (!target.row) return false;
         const rule = this.permissions.read[target.model];
