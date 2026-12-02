@@ -45,6 +45,10 @@ const NAV: readonly { title: string; slugs: readonly string[] }[] = [
   },
 ];
 
+/** Drafts reachable only by URL: not in the sidebar, pager, search, sitemap or llms.txt, and not indexed. */
+const UNLISTED: readonly string[] = ["public-api-overview"];
+const UNLISTED_SECTION = "Draft";
+
 const CONTENT_DIR = path.join(process.cwd(), "content", "docs");
 
 export interface DocMeta {
@@ -55,6 +59,7 @@ export interface DocMeta {
   navTitle: string;
   description: string;
   section: string;
+  unlisted: boolean;
 }
 
 export interface Heading {
@@ -123,7 +128,8 @@ function extractHeadings(source: string): Heading[] {
 export function getDoc(slug: string): Doc | null {
   const cached = cache.get(slug);
   if (cached) return cached;
-  const section = NAV.find((s) => s.slugs.includes(slug));
+  const unlisted = UNLISTED.includes(slug);
+  const section = unlisted ? { title: UNLISTED_SECTION } : NAV.find((s) => s.slugs.includes(slug));
   if (!section) return null;
   const file = fileOf(slug);
   const { data, content } = matter(readFileSync(file, "utf8"));
@@ -134,6 +140,7 @@ export function getDoc(slug: string): Doc | null {
     navTitle: String(data.navTitle ?? data.title),
     description: String(data.description ?? ""),
     section: section.title,
+    unlisted,
     file: path.relative(CONTENT_DIR, file),
     source: content,
     headings: extractHeadings(content),
@@ -142,8 +149,14 @@ export function getDoc(slug: string): Doc | null {
   return doc;
 }
 
+/** Listed pages, in reading order. */
 export function allSlugs(): string[] {
   return NAV.flatMap((section) => section.slugs);
+}
+
+/** Every page that gets built, unlisted drafts included. */
+export function builtSlugs(): string[] {
+  return [...allSlugs(), ...UNLISTED];
 }
 
 export function getNav(): NavSection[] {
@@ -159,6 +172,7 @@ export function getNav(): NavSection[] {
 export function getNeighbours(slug: string): { prev: DocMeta | null; next: DocMeta | null } {
   const slugs = allSlugs();
   const index = slugs.indexOf(slug);
+  if (index === -1) return { prev: null, next: null };
   const meta = (s: string | undefined) => {
     if (s === undefined) return null;
     const { source: _source, headings: _headings, file: _file, ...rest } = getDoc(s)!;

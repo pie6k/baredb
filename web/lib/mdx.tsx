@@ -3,12 +3,13 @@ import rehypeShiki from "@shikijs/rehype";
 import * as runtime from "react/jsx-runtime";
 import rehypeSlug from "rehype-slug";
 import remarkGfm from "remark-gfm";
-import { Callout, Card, Cards, CodeBlock, DocLink, Heading2, Heading3, Table } from "../components/docs/mdxComponents";
+import { ApiStatus, Callout, Card, Cards, CodeBlock, DocLink, Heading2, Heading3, Table } from "../components/docs/mdxComponents";
 import { Picture, ReplicaPicture } from "../components/docs/Pictures";
 import { labelTransformer, SHIKI_THEMES } from "./highlight";
 
 const components = {
   pre: CodeBlock,
+  ApiStatus,
   a: DocLink,
   h2: Heading2,
   h3: Heading3,

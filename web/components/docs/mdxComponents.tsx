@@ -75,6 +75,22 @@ export function Callout({ type = "note", title, children }: { type?: keyof typeo
   );
 }
 
+const API_STATUSES = {
+  existing: "Existing",
+  changed: "Changed",
+  proposed: "Proposed",
+};
+
+/** Where a piece of the public API stands: a pill, optionally followed by a one-line note. */
+export function ApiStatus({ kind, children }: { kind: keyof typeof API_STATUSES; children?: ReactNode }) {
+  return (
+    <ApiStatusLine>
+      <ApiStatusPill data-kind={kind}>{API_STATUSES[kind]}</ApiStatusPill>
+      {children && <span>{children}</span>}
+    </ApiStatusLine>
+  );
+}
+
 export function Cards({ children }: { children: ReactNode }) {
   return <CardGrid>{children}</CardGrid>;
 }
@@ -177,6 +193,36 @@ const CalloutBody = styled.div`
   }
   & code {
     font-size: 0.8125rem;
+  }
+`;
+
+const ApiStatusLine = styled.div`
+  ${theme.flex.alignCenter.gap("inline")}
+  flex-wrap: wrap;
+  ${theme.type.body.secondary}
+
+  & code {
+    font-size: 0.8125rem;
+  }
+`;
+
+const ApiStatusPill = styled.span`
+  flex-shrink: 0;
+  padding: 0.1em 0.6em;
+  border-radius: 999px;
+  border: 1px solid ${theme.color.border};
+  ${theme.type.caption.medium.uppercase.tracking("wide")}
+  ${theme.color.textSecondary.asColor}
+
+  &[data-kind="changed"] {
+    border-color: ${theme.color.warning.alpha(50)};
+    background-color: ${theme.color.warning.alpha(10)};
+    ${theme.color.warning.asColor}
+  }
+  &[data-kind="proposed"] {
+    border-color: ${theme.color.brand.alpha(40)};
+    ${theme.color.brandTint.asBg}
+    ${theme.color.brand.asColor}
   }
 `;
 
