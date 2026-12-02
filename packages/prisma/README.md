@@ -29,7 +29,7 @@ npx clientdb-prisma triggers src/sync/schema.ts > prisma/migrations/20261202_cli
 npx prisma migrate dev
 ```
 
-`triggers <module>` covers the models your schema syncs and removes the triggers of tables that stopped syncing; run it again when that changes (`npx clientdb migrate <engine module> --dry-run` reports drift). Without a module it prints the generator's `triggers.sql`, for every app table.
+`triggers <module>` covers every model of your schema (`serverOnly` ones too, since rules read them) and removes the triggers of tables no model maps to; run it again when models are added or removed (`npx clientdb migrate <engine module> --dry-run` reports drift). Without a module it prints the generator's `triggers.sql`, for every app table.
 
 Build the schema from the generated models:
 

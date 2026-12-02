@@ -2,7 +2,7 @@ import { readdirSync, readFileSync, existsSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { storageOf, type AnySchema } from "@clientdb/schema";
 import { isEngine, loadAppModule } from "@clientdb/server/app-module";
-import { syncedTriggersSql } from "./mapping";
+import { schemaTriggersSql } from "./mapping";
 
 /** schema.prisma files in the usual places (single file, or a multi-file `prisma/schema` folder). */
 function schemaFiles(cwd: string): string[] {
@@ -57,7 +57,7 @@ export async function printTriggers(argv: readonly string[]): Promise<void> {
     const { log, info } = console;
     console.log = console.info = console.error;
     try {
-      process.stdout.write(syncedTriggersSql(findSchema(await loadAppModule(module), flag >= 0 ? argv[flag + 1] : undefined)));
+      process.stdout.write(schemaTriggersSql(findSchema(await loadAppModule(module), flag >= 0 ? argv[flag + 1] : undefined)));
     } finally {
       Object.assign(console, { log, info });
     }

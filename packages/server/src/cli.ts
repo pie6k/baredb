@@ -69,7 +69,7 @@ function describePlan(plan: MigrationPlan): string[] {
     ...(plan.resync.length ? [`would resync ${list(plan.resync)}`] : []),
     ...(plan.viewersRecomputed ? ["would recompute viewer groups"] : []),
     ...(plan.triggers.missing.length ? [`no capture triggers on ${list(plan.triggers.missing)} (run npx clientdb-prisma triggers)`] : []),
-    ...(plan.triggers.unsynced.length ? [`capture triggers on unsynced tables ${list(plan.triggers.unsynced)}`] : []),
+    ...(plan.triggers.unmapped.length ? [`capture triggers on tables no model maps to ${list(plan.triggers.unmapped)}`] : []),
     ...(plan.prune ? [`would prune ${describePrune(plan.prune).join(", ")}`] : []),
   ];
 }

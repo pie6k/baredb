@@ -340,9 +340,10 @@ class TxWriter {
     }
   }
 
+  /** Clients write the models they receive; system writes (server jobs) may also write `serverOnly` ones. */
   private assertModel(model: string) {
     const meta = this.schema.meta[model];
-    if (!meta || meta.serverOnly) throw new Rejection("Validation", `Unknown model "${model}"`);
+    if (!meta || (meta.serverOnly && !this.system)) throw new Rejection("Validation", `Unknown model "${model}"`);
     return meta;
   }
 
@@ -555,6 +556,7 @@ class TxWriter {
     for (const entry of this.written.values()) {
       if (entry.after) continue;
       await this.db.tables.forget(this.db.client, this.db.tenantId, entry.model, entry.id);
+      if (!this.engine.syncs(entry.model)) continue;
       const [revision] = await this.db.nextRevisions(1);
       actions.push({ kind: "row", model: entry.model, id: entry.id, revision: revision!, type: "delete", data: null, groups: [], oldGroups: entry.beforeGroups });
     }
@@ -564,6 +566,15 @@ class TxWriter {
       if (emitted.has(`${model}:${id}`)) return;
       const stored = await this.db.getStored(model, id, false);
       if (!stored) return;
+      if (!this.engine.syncs(model)) {
+        // Rows clients never receive (serverOnly models, rules read them) keep their last value as the "before"
+        // state of the next external write, so a changed or deleted membership still re-routes.
+        if (!this.written.has(`${model}:${id}`)) return;
+        const [revision] = await this.db.nextRevisions(1);
+        await this.db.setGroups(model, id, [], revision!, stored.row);
+        emitted.add(`${model}:${id}`);
+        return;
+      }
       const parent = inherit[model];
       const groups = parent
         ? rowTags((await this.db.getStored(parent.parent, stored.row[parent.fk] as string, false))?.groups ?? [])
@@ -734,7 +745,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     const storage = storageOf(this.schema);
     this.tables = options.tables ?? (storage ? new ExternalTables(this.schema, storage) : new NativeTables(this.schema));
     for (const meta of Object.values(this.schema.meta)) {
-      if (meta.serverOnly || !this.plan.routes[meta.name]) continue;
+      if (!this.syncs(meta.name)) continue;
       for (const relation of Object.values(meta.forward)) {
         if (!relation.eager) continue;
         let children = this.eagerChildren.get(relation.target);
@@ -744,6 +755,11 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     }
     const dispose = (Symbol as { asyncDispose?: symbol }).asyncDispose;
     if (dispose) Object.defineProperty(this, dispose, { value: () => this.close() });
+  }
+
+  /** Whether clients receive `model`: it has a read rule (`serverOnly` models never do). */
+  syncs(model: string): boolean {
+    return !!this.plan.routes[model];
   }
 
   private opened: { pool: Pool; owned: boolean; url: string | null } | null = null;
@@ -1063,7 +1079,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   /** The models a bootstrap sends. */
   eagerModels(): string[] {
     return Object.values(this.schema.meta)
-      .filter((m) => !m.serverOnly && this.plan.routes[m.name] && m.load === "eager")
+      .filter((m) => this.syncs(m.name) && m.load === "eager")
       .map((m) => m.name);
   }
 
@@ -1088,7 +1104,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     return new RowLoader({
       schema: this.schema,
       tables: this.tables,
-      served: (model) => !!this.plan.routes[model],
+      syncs: (model) => this.syncs(model),
       eagerChildren: (model) => this.eagerChildren.get(model) ?? [],
       client,
       tenantId,
@@ -1473,7 +1489,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     if (typeof request !== "object" || request === null) throw new QueryError("Validation", "the body must be a query: { model, where, orderBy, limit, after }");
     const { model, where, orderBy, limit, after } = request;
     const meta = typeof model === "string" ? this.schema.meta[model] : undefined;
-    if (!meta || meta.serverOnly || !this.plan.routes[model]) throw new QueryError("Validation", `Unknown model ${JSON.stringify(model)}`);
+    if (!meta || !this.syncs(model)) throw new QueryError("Validation", `Unknown model ${JSON.stringify(model)}`);
     const rules = this.permissions.query(model);
     if (!rules) throw new QueryError("Forbidden", `${model} can't be queried: add \`query: { fields, maxLimit }\` to defineModelRules(schema, "${model}", …)`);
     if (!Number.isInteger(limit) || limit < 1) throw new QueryError("Validation", `limit must be a positive integer`);
@@ -1604,9 +1620,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     for (;;) {
       const n = await this.withTenant("default", async (client) => {
         const taken = await client.query(`DELETE FROM clientdb_changes WHERE id IN (SELECT id FROM clientdb_changes ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED) RETURNING model, row_id`, [batchSize]);
-        const changes = taken.rows
-          .filter((r) => this.schema.meta[r.model] && !this.schema.meta[r.model]!.serverOnly)
-          .map((r) => ({ model: r.model as string, id: r.row_id as string }));
+        const changes = taken.rows.filter((r) => this.schema.meta[r.model]).map((r) => ({ model: r.model as string, id: r.row_id as string }));
         if (changes.length) await this.recordChanges(client, "default", changes);
         return taken.rows.length;
       });
@@ -1626,8 +1640,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     if (this.tables.kind !== "external") return result;
     const tables = this.tables as ExternalTables;
     await this.drainChanges();
-    for (const model of (options.models as readonly string[] | undefined) ?? Object.keys(this.plan.routes)) {
-      if (this.schema.meta[model]?.serverOnly) continue;
+    for (const model of (options.models as readonly string[] | undefined) ?? Object.keys(tables.mapping.models)) {
       let after: { tenantId: string; id: string } | null = null;
       let changedRows = 0;
       for (;;) {
@@ -1647,25 +1660,28 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     return result;
   }
 
-  /** Synced models whose table has no capture triggers (external tables): writes outside clientdb won't sync. */
+  /** Models whose table has no capture triggers (external tables): writes outside clientdb won't sync or re-route. */
   async uncaptured(): Promise<string[]> {
     return (await this.captureDrift()).missing;
   }
 
   /**
-   * The capture triggers against the models clients receive (external tables): `missing` lists those whose table
-   * has none, `unsynced` the tables that have them but no such model (excluded or server-only since). Both empty
-   * once the output of `npx clientdb-prisma triggers <module>` is applied.
+   * The capture triggers against the schema's models (external tables), `serverOnly` ones included: rules read
+   * those, so their writes re-route rows and memberships. `missing` lists the models whose table has none,
+   * `unmapped` the tables that have them but no model of the schema (excluded since). Both empty once the output
+   * of `npx clientdb-prisma triggers <module>` is applied.
    */
-  async captureDrift(q: Queryable = this.pool): Promise<{ missing: string[]; unsynced: string[] }> {
-    if (this.tables.kind !== "external") return { missing: [], unsynced: [] };
-    const tables = this.tables as ExternalTables;
+  async captureDrift(q: Queryable = this.pool): Promise<{ missing: string[]; unmapped: string[] }> {
+    if (this.tables.kind !== "external") return { missing: [], unmapped: [] };
+    const models = (this.tables as ExternalTables).mapping.models;
     const captured = new Set(
       (await q.query(`SELECT DISTINCT tgrelid::regclass::text AS t FROM pg_trigger WHERE tgname = 'clientdb_capture_update' AND NOT tgisinternal`)).rows.map((r) => String(r.t).replace(/^"|"$/g, "")),
     );
-    const synced = Object.keys(tables.mapping.models).filter((model) => !this.schema.meta[model]?.serverOnly);
-    const syncedTables = new Set(synced.map((model) => tables.mapping.models[model]!.table));
-    return { missing: synced.filter((model) => !captured.has(tables.mapping.models[model]!.table)), unsynced: [...captured].filter((table) => !syncedTables.has(table)).sort() };
+    const mappedTables = new Set(Object.values(models).map((model) => model.table));
+    return {
+      missing: Object.keys(models).filter((model) => !captured.has(models[model]!.table)),
+      unmapped: [...captured].filter((table) => !mappedTables.has(table)).sort(),
+    };
   }
 
   /** Applies operations without permission checks (seeding, migrations, server jobs). `tenant` defaults to `"default"`. */
@@ -1703,14 +1719,15 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }
 
   /**
-   * Rows of synced models that clients never receive because they were written outside clientdb and never
-   * tracked (external tables only). `migrate()` adopts them; `clientdbHandler` warns about them in development.
+   * Rows written outside clientdb and never tracked (external tables only): clients never receive them, and
+   * rules can't see a later change to them (`serverOnly` memberships). `migrate()` adopts them; `clientdbHandler`
+   * warns about them in development.
    */
   async untracked(q?: Queryable): Promise<{ model: string; rows: number }[]> {
     if (this.tables.kind !== "external") return [];
     if (!q) return this.withTenant("*", (client) => this.untracked(client), "BEGIN READ ONLY");
     const untracked: { model: string; rows: number }[] = [];
-    for (const model of Object.keys(this.plan.routes)) {
+    for (const model of Object.keys((this.tables as ExternalTables).mapping.models)) {
       const rows = await this.tables.countUntracked(q, model);
       if (rows > 0) untracked.push({ model, rows });
     }
@@ -1760,11 +1777,11 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
           const actions: LogAction[] = [];
           for (const record of page) {
             const row = record.row;
-            const groups = this.plan.routes[model] ? await router.rowGroups(model, row) : [];
+            const groups = this.syncs(model) ? await router.rowGroups(model, row) : [];
             for (const g of [...groups, ...record.groups]) seenGroups.add(g);
             const [revision] = await access.nextRevisions(1);
             await access.setGroups(model, record.id, groups, revision!, row);
-            if (!invalidate) actions.push({ kind: "row", model, id: record.id, revision: revision!, type: "upsert", data: row, groups, oldGroups: record.groups });
+            if (!invalidate && this.syncs(model)) actions.push({ kind: "row", model, id: record.id, revision: revision!, type: "upsert", data: row, groups, oldGroups: record.groups });
           }
           if (actions.length) await client.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, NULL, NULL, $2)`, [tenantId, JSON.stringify(actions)]);
           await client.query("COMMIT");

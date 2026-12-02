@@ -116,27 +116,26 @@ export function prismaTriggersSql(datamodel: PrismaDatamodel): string {
 }
 
 /**
- * The capture triggers for the models clients receive (not `serverOnly`) of a schema built by `fromPrisma`, and
- * drops the capture triggers of every other table: re-apply it whenever the schema starts or stops syncing a model.
+ * The capture triggers for every model of a schema built by `fromPrisma`, `serverOnly` ones included (rules read
+ * them, so their writes re-route rows and memberships), and drops the capture triggers of every other table:
+ * re-apply it whenever the schema gains or loses a model.
  */
-export function syncedTriggersSql(schema: AnySchema): string {
+export function schemaTriggersSql(schema: AnySchema): string {
   const storage = storageOf(schema);
   if (!storage) throw new Error("clientdb-prisma triggers: the schema isn't built by fromPrisma (it has no Prisma tables)");
-  const targets = Object.entries(storage.models)
-    .filter(([model]) => !schema.meta[model]!.serverOnly)
-    .map(([model, stored]) => ({
-      model,
-      table: stored.table,
-      keyColumns: stored.key.map((field) => {
-        const column = stored.columns[field]?.column;
-        if (!column) throw new Error(`clientdb-prisma triggers: ${model}'s key field "${field}" isn't synced`);
-        return column;
-      }),
-    }));
+  const targets = Object.entries(storage.models).map(([model, stored]) => ({
+    model,
+    table: stored.table,
+    keyColumns: stored.key.map((field) => {
+      const column = stored.columns[field]?.column;
+      if (!column) throw new Error(`clientdb-prisma triggers: ${model}'s key field "${field}" isn't in the schema (omitted?)`);
+      return column;
+    }),
+  }));
   const tables = targets.map((target) => `'${target.table.replaceAll("'", "''")}'`).join(", ") || "NULL";
   return [
-    captureTriggersSql(targets, "the clientdb schema (synced models only)"),
-    "-- Tables that no longer sync keep no capture triggers.",
+    captureTriggersSql(targets, "the clientdb schema (its models only)"),
+    "-- Tables no model maps to keep no capture triggers.",
     "DO $$",
     "DECLARE captured record;",
     "BEGIN",

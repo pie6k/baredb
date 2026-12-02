@@ -54,8 +54,8 @@ export interface EagerChild {
 export interface RowLoaderOptions {
   readonly schema: AnySchema;
   readonly tables: Tables;
-  /** Models the server serves (have an access route); others never load. */
-  readonly served: (model: string) => boolean;
+  /** Whether clients receive the model (it has a read rule); others never load. */
+  readonly syncs: (model: string) => boolean;
   /** `eager: true` relations by parent model. */
   readonly eagerChildren: (model: string) => readonly EagerChild[];
   readonly client: Queryable;
@@ -99,7 +99,7 @@ export class RowLoader {
     const roots = new Map<string, string[]>();
     for (const load of loads) {
       const meta = this.options.schema.meta[load.model];
-      if (!meta || meta.serverOnly || !this.options.served(load.model)) continue;
+      if (!meta || !this.options.syncs(load.model)) continue;
       if (load.field !== null && !meta.loadKeys.includes(load.field)) continue;
       const filter = load.field === null ? undefined : { field: load.field, values: [load.key] };
       const records = await this.options.tables.selectByGroups(this.options.client, this.options.tenantId, load.model, this.options.groups, filter);
@@ -208,7 +208,7 @@ export class RowLoader {
 
   private async fetchTargets(): Promise<void> {
     for (const [model, idSet] of this.targets) {
-      if (this.options.delivered?.has(model) || !this.options.served(model) || this.options.schema.meta[model]!.serverOnly) continue;
+      if (this.options.delivered?.has(model) || !this.options.syncs(model)) continue;
       const ids = [...idSet].filter((id) => !this.sent.has(`${model}:${id}`));
       if (ids.length === 0) continue;
       if (this.remaining <= 0) {

@@ -51,12 +51,12 @@ export interface MigrationPlan {
   readonly rerouted: readonly string[];
   /** Rows written outside clientdb and never tracked, per model, which `migrate()` adopts (external tables). */
   readonly untracked: Readonly<Record<string, number>>;
-  /** Whether every viewer's groups are recomputed (group kinds changed). */
+  /** Whether every viewer's groups are recomputed (group kinds changed, or rows are adopted). */
   readonly viewersRecomputed: boolean;
   /** Models resynced by pending migrations (`resync`). */
   readonly resync: readonly string[];
-  /** Capture triggers against the synced models (external tables; see `engine.captureDrift()`). */
-  readonly triggers: { readonly missing: readonly string[]; readonly unsynced: readonly string[] };
+  /** Capture triggers against the schema's models (external tables; see `engine.captureDrift()`). */
+  readonly triggers: { readonly missing: readonly string[]; readonly unmapped: readonly string[] };
   /** What `engine.prune()` would delete; null without `retention`. */
   readonly prune: PruneResult | null;
 }
@@ -86,7 +86,7 @@ function compare(engine: SyncEngine, stored: StoredState | null) {
   // External tables hold rows written before the engine existed: the first run routes every synced model. Later,
   // models whose shape or access plan changed are re-routed as a whole.
   const rerouted = Object.keys(plan.models).filter((model) => {
-    if (!stored) return external && !!engine.plan.routes[model];
+    if (!stored) return external && engine.syncs(model);
     return stored.plan.models[model] !== plan.models[model] || (external && snapshotShapeHash(stored.snapshot, model) !== snapshotShapeHash(snapshot, model));
   });
   return { snapshot, plan, changes, rerouted, viewersRecomputed: !!stored && stored.plan.kinds !== plan.kinds };
@@ -114,6 +114,7 @@ export async function planMigrations(engine: SyncEngine, migrations: readonly Mi
       const stored = await storedState(client);
       const { changes, rerouted, viewersRecomputed } = compare(engine, stored);
       const installed = !!(await client.query(`SELECT to_regclass('clientdb_log') AS t`)).rows[0].t;
+      const untracked = installed ? await untrackedRows(engine, client) : {};
       const pruning = engine.retention.log !== null || engine.retention.archived !== null;
       return {
         firstRun: stored === null,
@@ -121,8 +122,8 @@ export async function planMigrations(engine: SyncEngine, migrations: readonly Mi
         changes,
         refusal: refusal(engine, changes, pending.length),
         rerouted,
-        untracked: installed ? await untrackedRows(engine, client) : {},
-        viewersRecomputed,
+        untracked,
+        viewersRecomputed: viewersRecomputed || Object.keys(untracked).length > 0,
         resync: [...new Set(pending.flatMap((candidate) => candidate.resync ?? []))],
         triggers: await engine.captureDrift(client),
         prune: !pruning ? null : installed ? await prunable(engine, engine.retention) : { logEntries: 0, transactions: 0, archived: {}, archivedKept: {} },
@@ -206,13 +207,16 @@ export async function runMigrations(engine: SyncEngine, migrations: readonly Mig
       for (const model of pending.resync ?? []) resyncModels.add(model);
     }
 
-    const { snapshot, plan, changes, rerouted, viewersRecomputed } = compare(engine, await storedState(lock));
+    const { snapshot, plan, changes, rerouted, viewersRecomputed: kindsChanged } = compare(engine, await storedState(lock));
     const refused = refusal(engine, changes, applied.length);
     if (refused) throw new Error(refused);
     const adopted = await untrackedRows(engine, lock);
     for (const model of rerouted) await reroute(engine, model);
     for (const model of Object.keys(adopted)) if (!rerouted.includes(model)) await reroute(engine, model, 500, { untracked: true });
     if (engine.tables.kind === "external" && (rerouted.length || Object.keys(adopted).length)) await engine.pool.query(`ANALYZE clientdb_row`);
+    // Adopted rows can be memberships the stored viewer groups never saw: without recording them now, the
+    // first change to such a membership would compute its delta from groups that were never stored.
+    const viewersRecomputed = kindsChanged || Object.keys(adopted).length > 0;
     if (viewersRecomputed) await recomputeViewers(engine);
     for (const model of resyncModels) await engine.resync(model);
     await lock.query(`INSERT INTO clientdb_schema (id, snapshot, plan) VALUES (1, $1, $2) ON CONFLICT (id) DO UPDATE SET snapshot = EXCLUDED.snapshot, plan = EXCLUDED.plan`, [JSON.stringify(snapshot), JSON.stringify(plan)]);
@@ -251,7 +255,7 @@ export async function reroute(engine: SyncEngine, model: string, batchSize = 500
         const router = new Router(engine.permissions, engine.plan, access);
         const changes: { record: (typeof records)[number]; groups: string[] }[] = [];
         for (const record of records) {
-          const groups = engine.plan.routes[model] ? await router.rowGroups(model, record.row) : [];
+          const groups = engine.syncs(model) ? await router.rowGroups(model, record.row) : [];
           const old = record.groups;
           // Rows without metadata (adopted from existing tables) always get it written.
           if (record.revision > 0 && groups.length === old.length && groups.every((group, index) => group === old[index])) continue;
@@ -270,7 +274,7 @@ export async function reroute(engine: SyncEngine, model: string, batchSize = 500
           oldGroups: record.groups,
         }));
         changed += actions.length;
-        await emit(client, tenantId, actions);
+        if (engine.syncs(model)) await emit(client, tenantId, actions);
       }
       await client.query("COMMIT");
       const last = page[page.length - 1]!;

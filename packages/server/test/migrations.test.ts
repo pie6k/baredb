@@ -76,7 +76,7 @@ describePg("migrations", () => {
       untracked: {},
       viewersRecomputed: false,
       resync: [],
-      triggers: { missing: [], unsynced: [] },
+      triggers: { missing: [], unmapped: [] },
       prune: null,
     });
 

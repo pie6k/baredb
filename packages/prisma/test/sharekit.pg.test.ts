@@ -234,13 +234,13 @@ describePg("ShareKit on Prisma-managed tables", () => {
     // The generator's triggers.sql covers every app table, excluded ones too.
     await pool.query(await readFile(new URL("./sharekit/generated/clientdb/triggers.sql", import.meta.url), "utf8"));
     expect(await engine.uncaptured()).toEqual([]);
-    expect((await engine.migrationPlan()).triggers).toEqual({ missing: [], unsynced: ["Account", "OutboundEmail", "Session", "Verification"] });
-    // The app adds the output of `npx clientdb-prisma triggers <module>` as a migration: the synced models only.
+    expect((await engine.migrationPlan()).triggers).toEqual({ missing: [], unmapped: ["Account", "OutboundEmail", "Session", "Verification"] });
+    // The app adds the output of `npx clientdb-prisma triggers <module>` as a migration: the schema's models only.
     const { stdout: synced } = await run(process.execPath, ["packages/prisma/bin/clientdb-prisma.mjs", "triggers", "packages/prisma/test/sharekit/sharekit.ts"], { cwd: ROOT });
     expect(synced).toContain(`CREATE TRIGGER clientdb_capture_insert AFTER INSERT ON "User"`);
     expect(synced).not.toContain(`ON "Session"`);
     await pool.query(synced);
-    expect((await engine.migrationPlan()).triggers).toEqual({ missing: [], unsynced: [] });
+    expect((await engine.migrationPlan()).triggers).toEqual({ missing: [], unmapped: [] });
 
     let fresh = "";
     await appWrite(async (tx) => {

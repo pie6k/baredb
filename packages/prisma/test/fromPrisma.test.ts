@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { expectTypeOf } from "expect-type";
 import { describe, expect, it } from "vitest";
 import { storageOf, type ClientRow, type Insert, type Row } from "@clientdb/schema";
-import { clientdbPrismaModels, fromPrisma, prismaMapping, prismaTriggersSql, syncedTriggersSql } from "@clientdb/prisma";
+import { clientdbPrismaModels, fromPrisma, prismaMapping, prismaTriggersSql, schemaTriggersSql } from "@clientdb/prisma";
 import { prismaModels as datamodel } from "./sharekit/generated/clientdb";
 import { invoices, ledger } from "./invoices";
 import { sharekitSchema, type SharekitSchema } from "./sharekit/sharekit";
@@ -204,17 +204,16 @@ describe("fromPrisma (ShareKit schema)", () => {
     expect(sql).not.toContain("clientdb_outbox");
   });
 
-  it("generates capture triggers for the synced models of a schema only, dropping them from other tables", () => {
+  it("generates capture triggers for the models of a schema (serverOnly ones too), dropping them from other tables", () => {
     const schema = fromPrisma(datamodel, { omit: SECRETS, notSecret: NOT_SECRET, serverOnly: ["TeamInvite"], exclude: ["Notification"] });
-    const sql = syncedTriggersSql(schema);
+    const sql = schemaTriggersSql(schema);
     expect(sql).toContain(`CREATE TRIGGER clientdb_capture_update AFTER UPDATE ON "UploadLink" REFERENCING NEW TABLE AS clientdb_new`);
     expect(sql).toContain(`SELECT 'uploadLinkSubscriber', "linkId"::text || '|' || "memberId"::text FROM clientdb_new`);
-    expect(sql).not.toContain(`ON "TeamInvite"`);
+    expect(sql).toContain(`CREATE TRIGGER clientdb_capture_update AFTER UPDATE ON "TeamInvite"`);
     expect(sql).not.toContain(`ON "Notification"`);
     expect(sql).not.toContain(`ON "Session"`);
-    expect(sql).toMatch(/AND c\.relname NOT IN \('User', 'Team', .*'UploadLink'.*\)/);
-    expect(sql).not.toMatch(/NOT IN \(.*'TeamInvite'/);
-    expect(() => syncedTriggersSql({ meta: {} } as never)).toThrow("clientdb-prisma triggers: the schema isn't built by fromPrisma (it has no Prisma tables)");
+    expect(sql).toMatch(/AND c\.relname NOT IN \('User', 'Team', .*'TeamInvite'.*'UploadLink'.*\)/);
+    expect(() => schemaTriggersSql({ meta: {} } as never)).toThrow("clientdb-prisma triggers: the schema isn't built by fromPrisma (it has no Prisma tables)");
   });
 });
 

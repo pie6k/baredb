@@ -36,7 +36,7 @@ export type FetchHandlerOptions = SessionOptions<Request> & {
   readonly inlineSequencing?: boolean;
   /**
    * On the first request, warn (`console.warn`) about rows written outside clientdb that clients never
-   * receive (`engine.untracked()`) and synced tables without capture triggers (`engine.uncaptured()`).
+   * receive (`engine.untracked()`) and model tables without capture triggers (`engine.uncaptured()`).
    * Default: on unless `NODE_ENV` is `production`.
    */
   readonly warnUntracked?: boolean;
