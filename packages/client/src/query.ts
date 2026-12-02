@@ -1,4 +1,5 @@
-import type { RowState, Table } from "@clientdb/core";
+import { compareFieldValues, parseWhere, rowMatcher, type QueryCondition, type RowState, type Table } from "@clientdb/core";
+import type { FieldKind } from "@clientdb/schema";
 import type { ReactiveAtom, ReactiveComputed, Reactivity } from "./reactivity";
 import type { Collection, CollectionStatus, Filter, SortKey } from "./types";
 
@@ -14,16 +15,13 @@ export interface QueryHost {
   requestCoverage(model: string, field: string | null, key: unknown): void;
 }
 
-export type RangeOp = "gt" | "gte" | "lt" | "lte";
-
 /** A declarative query: plain data, interned by its key. */
 export interface QuerySpec {
   readonly model: string;
   /** Source bucket: an equality on an indexed field (a relation's inverse, or the first indexed `where`). */
   readonly bucket: { readonly field: number; readonly key: unknown } | null;
-  readonly eq: readonly (readonly [number, unknown])[];
-  readonly in: readonly (readonly [number, readonly unknown[]])[];
-  readonly range: readonly (readonly [number, RangeOp, unknown])[];
+  /** The other `where` conditions. */
+  readonly conditions: readonly QueryCondition[];
   readonly sort: readonly { readonly field: number; readonly desc: boolean }[];
   readonly limit: number | null;
   readonly archived: "exclude" | "include" | "only";
@@ -33,11 +31,24 @@ export function specKey(spec: QuerySpec): string {
   return JSON.stringify(spec);
 }
 
-function compareValues(a: unknown, b: unknown): number {
-  if (a === b) return 0;
-  if (a === null || a === undefined) return -1;
-  if (b === null || b === undefined) return 1;
-  return (a as number) < (b as number) ? -1 : 1;
+/**
+ * `spec` narrowed by `conditions`. An equality on an indexed field becomes the source bucket when there is none yet,
+ * or when it is a load key and the current bucket isn't: on a lazy model, the read then loads by it instead of
+ * loading the whole model.
+ */
+export function narrowSpec(table: Table, spec: QuerySpec, conditions: readonly QueryCondition[]): QuerySpec {
+  const meta = table.meta;
+  let { bucket } = spec;
+  const rest = [...spec.conditions];
+  for (const condition of conditions) {
+    const field = meta.fieldIndex[condition.field]!;
+    const better = !bucket || (meta.loadKeys.includes(condition.field) && !meta.loadKeys.includes(meta.fieldNames[bucket.field]!));
+    if (condition.op === "is" && table.indexes.has(field) && better) {
+      if (bucket) rest.push({ field: meta.fieldNames[bucket.field]!, op: "is", value: bucket.key });
+      bucket = { field, key: condition.value };
+    } else rest.push(condition);
+  }
+  return { ...spec, bucket, conditions: rest };
 }
 
 function shallowEqual<T>(a: readonly T[], b: readonly T[]) {
@@ -59,7 +70,8 @@ export class Query<E> implements Collection<E> {
   private windowCache: readonly RowState[] | null = null;
   private entities: { window: readonly RowState[]; list: readonly E[] } | null = null;
   readonly atom: ReactiveAtom;
-  private readonly ins: readonly (readonly [number, ReadonlySet<unknown>])[];
+  private readonly matches: (data: readonly unknown[]) => boolean;
+  private readonly sortKinds: readonly FieldKind[];
 
   constructor(
     private readonly host: QueryHost,
@@ -67,7 +79,8 @@ export class Query<E> implements Collection<E> {
     readonly spec: QuerySpec,
     readonly key: string,
   ) {
-    this.ins = spec.in.map(([f, values]) => [f, new Set(values)] as const);
+    this.matches = rowMatcher(table.meta, spec.conditions);
+    this.sortKinds = spec.sort.map(({ field }) => table.meta.fields[table.meta.fieldNames[field]!]!.kind);
     this.atom = host.reactivity.atom(`query(${spec.model})`, {
       onObserved: () => this.activate(),
       onUnobserved: () => this.deactivate(),
@@ -85,21 +98,17 @@ export class Query<E> implements Collection<E> {
     const data = row.data;
     const { spec } = this;
     if (spec.bucket && !Object.is(data[spec.bucket.field], spec.bucket.key)) return false;
-    for (const [field, value] of spec.eq) if (!Object.is(data[field], value)) return false;
-    for (const [field, values] of this.ins) if (!values.has(data[field])) return false;
-    for (const [field, op, value] of spec.range) {
-      const v = data[field];
-      if (v === null || v === undefined) return false;
-      const c = compareValues(v, value);
-      if (op === "gt" ? c <= 0 : op === "gte" ? c < 0 : op === "lt" ? c >= 0 : c > 0) return false;
-    }
+    if (!this.matches(data)) return false;
     if (spec.archived === "exclude" ? row.archived : spec.archived === "only" ? !row.archived : false) return false;
     return true;
   }
 
-  private compareData(a: readonly unknown[], aId: string, b: readonly unknown[], bId: string): number {
-    for (const { field, desc } of this.spec.sort) {
-      const c = compareValues(a[field], b[field]);
+  /** The order of the result: the sort fields, then ids. */
+  compareData(a: readonly unknown[], aId: string, b: readonly unknown[], bId: string): number {
+    const { sort } = this.spec;
+    for (let i = 0; i < sort.length; i++) {
+      const { field, desc } = sort[i]!;
+      const c = compareFieldValues(this.sortKinds[i]!, a[field], b[field]);
       if (c !== 0) return desc ? -c : c;
     }
     return aId < bId ? -1 : aId > bId ? 1 : 0;
@@ -280,24 +289,8 @@ export class Query<E> implements Collection<E> {
 
   where(filter: Filter<E>): Collection<E> {
     if (typeof filter === "function") return new FilteredQuery<E>(this.host, this, [filter as (e: E) => boolean], null, null);
-    const meta = this.table.meta;
-    let { bucket } = this.spec;
-    const eq = [...this.spec.eq];
-    const ins = [...this.spec.in];
-    const range = [...this.spec.range];
-    for (const [name, value] of Object.entries(filter)) {
-      const field = meta.fieldIndex[name];
-      if (field === undefined) throw new Error(`Unknown field "${name}" on ${meta.name}`);
-      if (Array.isArray(value)) ins.push([field, value]);
-      else if (value !== null && typeof value === "object") {
-        for (const op of ["gt", "gte", "lt", "lte"] as const) if (op in value) range.push([field, op, (value as Record<string, unknown>)[op]]);
-      } else if (this.table.indexes.has(field) && (!bucket || (meta.loadKeys.includes(name) && !meta.loadKeys.includes(meta.fieldNames[bucket.field]!)))) {
-        // A load key makes the better source: on a lazy model, the read then loads by it instead of loading the whole model.
-        if (bucket) eq.push([bucket.field, bucket.key]);
-        bucket = { field, key: value };
-      } else eq.push([field, value]);
-    }
-    return this.host.query({ ...this.spec, bucket, eq, in: ins, range }) as unknown as Collection<E>;
+    const conditions = parseWhere(this.table.meta, filter as Readonly<Record<string, unknown>>);
+    return this.host.query(narrowSpec(this.table, this.spec, conditions)) as unknown as Collection<E>;
   }
 
   orderBy(key: SortKey<E> | ((entity: E) => string | number | null), direction: "asc" | "desc" = "asc"): Collection<E> {
@@ -341,7 +334,7 @@ class FilteredQuery<E> implements Collection<E> {
       if (this.sort) {
         const { fn, desc } = this.sort;
         const keyed = list.map((e) => [fn(e), e] as const);
-        keyed.sort((a, b) => (desc ? -1 : 1) * compareValues(a[0], b[0]));
+        keyed.sort((a, b) => (desc ? -1 : 1) * compareFieldValues(null, a[0], b[0]));
         list = keyed.map(([, e]) => e);
       }
       return this.max === null ? list : list.slice(0, this.max);

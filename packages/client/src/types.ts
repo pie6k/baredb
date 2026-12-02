@@ -101,12 +101,73 @@ export type BaseEntity<S extends AnySchema, N extends ModelNames<S>> = Row<S, N>
   EntityMethods<S, N>;
 
 export type SortKey<E> = { [K in keyof E]: E[K] extends string | number | boolean | null ? K : never }[keyof E];
-/** Field filters: a value (equality), an array (any of), or a range (`{ gte: 2, lt: 5 }`); or a predicate (not incremental). */
-export type Filter<E> =
-  | { [K in SortKey<E>]?: E[K] | readonly E[K][] | { readonly gt?: E[K]; readonly gte?: E[K]; readonly lt?: E[K]; readonly lte?: E[K] } }
-  | ((entity: E) => boolean);
+
+export interface RangeFilter<V> {
+  readonly gt?: V;
+  readonly gte?: V;
+  readonly lt?: V;
+  readonly lte?: V;
+}
+
+/** Text operators; `mode: "insensitive"` compares lowercased text. */
+export interface TextFilter {
+  readonly contains?: string;
+  readonly startsWith?: string;
+  readonly endsWith?: string;
+  readonly mode?: "insensitive";
+}
+
+/** A condition on one field: a value (`is`), a list (`in`), or operators: ranges on numbers and text, text operators on text. */
+export type FieldFilter<V> =
+  | V
+  | readonly V[]
+  | ([Exclude<V, null>] extends [boolean] ? never : [Exclude<V, null>] extends [string] ? RangeFilter<Exclude<V, null>> & TextFilter : RangeFilter<Exclude<V, null>>);
+
+/** Conditions on fields, all of which must hold: `{ status: "open", amount: { gte: 10 }, email: { endsWith: "@acme.com" } }`. */
+export type Where<E> = { readonly [K in SortKey<E>]?: FieldFilter<E[K]> };
+
+/** Field conditions (incremental), or a predicate (re-run on every change). */
+export type Filter<E> = Where<E> | ((entity: E) => boolean);
 
 export type CollectionStatus = "complete" | "loading" | "partial";
+
+/** `db.user.query({ where, orderBy, limit })`. */
+export interface QueryOptions<E> {
+  readonly where?: Where<E>;
+  /** Ties, and queries without `orderBy`, are ordered by id. */
+  readonly orderBy?: readonly [field: SortKey<E>, direction: "asc" | "desc"];
+  /** Rows per page; at most the model's `query.maxLimit` on the server. */
+  readonly limit: number;
+}
+
+/**
+ * A query the server answers: the rows on the device that match, merged with the server's answer (its rows become
+ * ordinary rows on the device), in order and cut to the pages loaded. Reading it asks the server.
+ */
+export interface ServerQuery<E> {
+  readonly all: readonly E[];
+  readonly first: E | null;
+  readonly last: E | null;
+  readonly count: number;
+  readonly isEmpty: boolean;
+  /**
+   * `"loading"`: the server hasn't answered and nothing on the device matches yet. `"partial"`: the server hasn't
+   * answered (or failed); matching rows on the device are shown. `"complete"`: the server answered; the result stays
+   * live with local changes, and rows that only start matching on the server appear on `refresh()`.
+   */
+  readonly status: CollectionStatus;
+  /** `status === "loading"`. */
+  readonly isLoading: boolean;
+  /** The server has more matching rows than the pages loaded. */
+  readonly hasMore: boolean;
+  /** Loads the next page; resolves when it is on the device. */
+  loadMore(): Promise<void>;
+  /** Asks the server again for the pages loaded; the result stays as it is until the answer arrives. */
+  refresh(): Promise<void>;
+  /** Asks the server without reading the result; resolves once it answered. */
+  preload(): Promise<void>;
+  [Symbol.iterator](): Iterator<E>;
+}
 
 export interface Collection<E> {
   readonly all: readonly E[];
@@ -152,6 +213,8 @@ export interface ModelAccessor<E, I, _N extends string = string> extends Collect
   create(data: I): E;
   /** Archived rows only. */
   readonly archived: Collection<E>;
+  /** Asks the server for the rows matching `where` (the model's `query` rules say which fields and operators). */
+  query(options: QueryOptions<E>): ServerQuery<E>;
 }
 
 export type AnyModelClass = abstract new () => object;

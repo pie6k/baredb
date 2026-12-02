@@ -11,20 +11,26 @@ import {
   type Operation,
   type PersistDelta,
   type PersistRow,
+  type QueryRequest,
+  type QueryResult,
   type RowData,
   type RowState,
   type SessionViewer,
   type SyncPacket,
+  type TrackedLoad,
   type TransactionRejection,
   type WireRow,
   type WireTransaction,
+  parseWhere,
+  isOrderable,
 } from "@clientdb/core";
 import { generateId, type AnySchema, type ModelNames } from "@clientdb/schema";
 import { EntityBase, instantiate, Model, type EntityHost } from "./entity";
-import { Query, specKey, type QueryHost, type QuerySpec } from "./query";
+import { narrowSpec, Query, specKey, type QueryHost, type QuerySpec } from "./query";
 import { signals, type ReactiveAtom, type Reactivity } from "./reactivity";
+import { ServerQueryState, type QueryRequestBase, type ServerQueryHost } from "./serverQuery";
 import type { Transport } from "./protocol";
-import type { Collection, CollectionStatus, DeleteResult, ModelAccessors, ModelsOption, TransactionHandle, UndoResult } from "./types";
+import type { Collection, CollectionStatus, DeleteResult, ModelAccessors, ModelsOption, QueryOptions, TransactionHandle, UndoResult } from "./types";
 
 export interface ClientOptions<S extends AnySchema, M extends ModelsOption<S>> {
   readonly schema: S;
@@ -46,6 +52,14 @@ export interface ClientOptions<S extends AnySchema, M extends ModelsOption<S>> {
    * together with the result's `covered` ones.
    */
   readonly loader?: (loads: readonly LoadKey[]) => Promise<LoadResult>;
+  /** Answers server queries (`db.user.query(…)`), one page per call. Wired to `POST …/query` by the database client. */
+  readonly query?: (request: QueryRequest) => Promise<QueryResult>;
+  /**
+   * Keep at most `maxRows` rows in memory: past it, the loads used longest ago (a customer and their eager children,
+   * a search's pages) are dropped whole, and collections that held them read as not complete until read again.
+   * Loads that something observes, eager models and rows with unsent writes stay.
+   */
+  readonly eviction?: { readonly maxRows: number };
   /** Clock and id source (tests). */
   readonly environment?: ClientEnvironment;
 }
@@ -115,7 +129,7 @@ interface ModelQueries {
  */
 let warnedMismatch = false;
 
-export class ClientView implements EntityHost, QueryHost {
+export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
   readonly replica: Replica;
   readonly reactivity: Reactivity;
   /** The viewer the server verified (`undefined` until the server has answered; `null` = anonymous). */
@@ -132,6 +146,10 @@ export class ClientView implements EntityHost, QueryHost {
   private readonly pendingCoverage = new Map<string, { load: LoadKey; done: { promise: Promise<void>; resolve(): void; reject(error: unknown): void } }>();
   private readonly failedCoverage = new Set<string>();
   private coverageFlushScheduled = false;
+  private readonly serverQueries = new Map<string, ServerQueryState<object>>();
+  private readonly activeServerQueries = new Set<ServerQueryState<object>>();
+  /** Coverage key → observed collections that read through it (they keep their loads from eviction). */
+  private readonly observedCoverage = new Map<string, number>();
   private readonly handles = new Map<string, Handle>();
   private readonly sent = new Set<string>();
   private flushScheduled = false;
@@ -153,7 +171,9 @@ export class ClientView implements EntityHost, QueryHost {
       clientId: options.clientId ?? generateId(),
       ...(options.undoLimit ? { undoLimit: options.undoLimit } : {}),
       ...(options.load ? { load: options.load } : {}),
+      ...(options.eviction ? { trackLoads: true } : {}),
     });
+    if (options.eviction && !(options.eviction.maxRows > 0)) throw new Error("eviction.maxRows must be a positive number");
     for (const meta of Object.values(schema.meta)) {
       if (meta.name.startsWith("$")) throw new Error(`Model name "${meta.name}": names starting with $ are reserved for client members`);
       if (meta.serverOnly) continue;
@@ -187,6 +207,10 @@ export class ClientView implements EntityHost, QueryHost {
   /** Forgets all local state (see `Replica.clear`); pending transactions settle as `AccessLost`. */
   clear() {
     this.replica.clear();
+    for (const [key, query] of this.serverQueries) {
+      query.reset();
+      if (!query.isActive) this.serverQueries.delete(key);
+    }
     this.sent.clear();
     this.flushChanges();
     this.sessionViewer = undefined;
@@ -331,6 +355,7 @@ export class ClientView implements EntityHost, QueryHost {
       if (!row) this.requestCoverage(model, "id", id);
       return undefined;
     }
+    if (this.options.eviction) this.replica.touchCoverage(model, "id", id);
     return this.entityFor(row);
   }
 
@@ -362,7 +387,7 @@ export class ClientView implements EntityHost, QueryHost {
   inverseCollection(model: string, relation: string, id: string): Collection<object> {
     const inverse = this.schema.meta[model]!.inverse[relation]!;
     const source = this.replica.table(inverse.source);
-    return this.query({ model: inverse.source, bucket: { field: source.meta.fieldIndex[inverse.fk]!, key: id }, eq: [], in: [], range: [], sort: [], limit: null, archived: "exclude" });
+    return this.query({ model: inverse.source, bucket: { field: source.meta.fieldIndex[inverse.fk]!, key: id }, conditions: [], sort: [], limit: null, archived: "exclude" });
   }
 
   /* --------------------------------------------------------------------------------------------
@@ -370,7 +395,7 @@ export class ClientView implements EntityHost, QueryHost {
    * ------------------------------------------------------------------------------------------ */
 
   allQuery(model: string, archived: QuerySpec["archived"] = "exclude"): Query<object> {
-    return this.query({ model, bucket: null, eq: [], in: [], range: [], sort: [], limit: null, archived });
+    return this.query({ model, bucket: null, conditions: [], sort: [], limit: null, archived });
   }
 
   /** Interned by spec while observed (or until the end of the current task), then released. */
@@ -407,6 +432,7 @@ export class ClientView implements EntityHost, QueryHost {
       set.add(query);
     }
     this.interned.set(query.key, query);
+    if (this.options.eviction) this.observeCoverage(query, 1);
   }
 
   deactivate(query: Query<object>) {
@@ -420,6 +446,7 @@ export class ClientView implements EntityHost, QueryHost {
       if (set?.size === 0) byKey!.delete(bucket.key);
     }
     if (this.interned.get(query.key) === query) this.interned.delete(query.key);
+    if (this.options.eviction) this.observeCoverage(query, -1);
   }
 
   coverageStatus(model: string, field: string | null, key: unknown): CollectionStatus {
@@ -446,7 +473,11 @@ export class ClientView implements EntityHost, QueryHost {
    * out as one batch, and each coverage is fetched once (a failed one only again through `preload()`).
    */
   requestCoverage(model: string, field: string | null, key: unknown): void {
-    if (!this.options.loader || this.replica.isCovered(model, field, key)) return;
+    if (!this.options.loader) return;
+    if (this.replica.isCovered(model, field, key)) {
+      if (this.options.eviction) this.replica.touchCoverage(model, field, key);
+      return;
+    }
     const coverage = this.replica.coverageOf(this.schema.meta[model]!, field, key)!;
     const k = coverageKey(coverage.model, coverage.field, coverage.key);
     if (this.loading.has(k) || this.pendingCoverage.has(k) || this.failedCoverage.has(k)) return;
@@ -515,8 +546,106 @@ export class ClientView implements EntityHost, QueryHost {
       this.flushChanges();
       throw error;
     }
-    this.replica.finishLoad({ actions: result.actions, covered: [...loads, ...result.covered] });
+    const load = this.replica.finishLoad({ actions: result.actions, covered: [...loads, ...result.covered] });
+    this.evict(load);
     this.flushChanges();
+  }
+
+  /* --------------------------------------------------------------------------------------------
+   * Server queries
+   * ------------------------------------------------------------------------------------------ */
+
+  get canQuery(): boolean {
+    return this.options.query !== undefined;
+  }
+
+  /** `db.model.query(…)`: interned by request for the client's lifetime (unless evicted while unobserved). */
+  serverQuery(model: string, options: QueryOptions<object>): ServerQueryState<object> {
+    const meta = this.schema.meta[model]!;
+    if (!Number.isInteger(options.limit) || options.limit < 1) throw new Error(`query on ${model}: limit must be a positive integer`);
+    const conditions = parseWhere(meta, (options.where ?? {}) as Readonly<Record<string, unknown>>);
+    let orderBy: QueryRequestBase["orderBy"] = null;
+    if (options.orderBy) {
+      const [field, direction] = options.orderBy as readonly [string, string];
+      const index = meta.fieldIndex[field];
+      if (index === undefined) throw new Error(`Unknown field "${field}" on ${model}`);
+      if (!isOrderable(meta.fields[field]!.kind)) throw new Error(`query on ${model}: cannot order by ${field}`);
+      if (direction !== "asc" && direction !== "desc") throw new Error(`query on ${model}: direction must be "asc" or "desc"`);
+      orderBy = [field, direction];
+    }
+    const request: QueryRequestBase = { model, where: conditions, orderBy, limit: options.limit };
+    const key = JSON.stringify(request);
+    let query = this.serverQueries.get(key);
+    if (!query) {
+      const table = this.replica.table(model);
+      const sort = orderBy ? [{ field: meta.fieldIndex[orderBy[0]]!, desc: orderBy[1] === "desc" }] : [{ field: 0, desc: false }];
+      const spec = narrowSpec(table, { model, bucket: null, conditions: [], sort, limit: null, archived: "exclude" }, conditions);
+      query = new ServerQueryState(this, this.query(spec), request, key);
+      this.serverQueries.set(key, query);
+    }
+    return query;
+  }
+
+  async runQuery(request: QueryRequest, into: number | null): Promise<{ result: QueryResult; load: number | null }> {
+    this.replica.beginLoad();
+    let result: QueryResult;
+    try {
+      result = await this.options.query!(request);
+    } catch (error) {
+      this.replica.finishLoad(null);
+      this.flushChanges();
+      throw error;
+    }
+    const load = this.replica.finishLoad(result, into === null ? {} : { into });
+    this.evict(load);
+    this.flushChanges();
+    return { result, load };
+  }
+
+  touchLoad(load: number) {
+    this.replica.touchLoad(load);
+  }
+
+  activateServerQuery(query: ServerQueryState<object>) {
+    this.activeServerQueries.add(query);
+  }
+
+  deactivateServerQuery(query: ServerQueryState<object>) {
+    this.activeServerQueries.delete(query);
+  }
+
+  /* --------------------------------------------------------------------------------------------
+   * Eviction
+   * ------------------------------------------------------------------------------------------ */
+
+  private observeCoverage(query: Query<object>, delta: 1 | -1) {
+    const bucket = query.spec.bucket;
+    const meta = this.schema.meta[query.spec.model]!;
+    const coverage = this.replica.coverageOf(meta, bucket ? meta.fieldNames[bucket.field]! : null, bucket?.key ?? null);
+    if (!coverage) return;
+    const k = coverageKey(coverage.model, coverage.field, coverage.key);
+    const count = (this.observedCoverage.get(k) ?? 0) + delta;
+    if (count > 0) this.observedCoverage.set(k, count);
+    else this.observedCoverage.delete(k);
+  }
+
+  private isObserved(load: TrackedLoad): boolean {
+    for (const query of this.activeServerQueries) if (query.load === load.id) return true;
+    for (const k of load.keys) if (this.observedCoverage.has(k)) return true;
+    return false;
+  }
+
+  /** Over `eviction.maxRows`: drops the loads used longest ago that nothing observes (`keep`: the one just applied). */
+  private evict(keep: number | null) {
+    const maxRows = this.options.eviction?.maxRows;
+    if (maxRows === undefined) return;
+    const evicted = new Set(this.replica.evict(maxRows, (load) => load.id === keep || this.isObserved(load)));
+    if (evicted.size === 0) return;
+    for (const [key, query] of this.serverQueries) {
+      if (query.load === null || !evicted.has(query.load)) continue;
+      query.reset();
+      if (!query.isActive) this.serverQueries.delete(key);
+    }
   }
 
   markCovered(model: string, field: string | null, key: unknown) {

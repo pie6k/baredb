@@ -1,9 +1,9 @@
-import { PROTOCOL_VERSION, type LoadKey, type LoadResult, type TransactionRejection, type ServerMessage, type SessionViewer, type StreamMessage, type SyncPacket, type WireRow, type WireTransaction } from "@clientdb/core";
+import { PROTOCOL_VERSION, type LoadKey, type LoadResult, type QueryRequest, type QueryResult, type TransactionRejection, type ServerMessage, type SessionViewer, type StreamMessage, type SyncPacket, type WireRow, type WireTransaction } from "@clientdb/core";
 import type { AnySchema, ModelNames, ViewerModel } from "@clientdb/schema";
 import { ClientView, sameViewer, type ClientOptions } from "./client";
 import type { ReactiveAtom, ReactiveComputed, Reactivity } from "./reactivity";
 import type { ClientStorage, StorageFactory } from "./storage";
-import type { EntityOf, ModelAccessors, ModelsOption, RegisterCheck, TransactionHandle, UndoResult } from "./types";
+import type { EntityOf, ModelAccessors, ModelsOption, QueryOptions, RegisterCheck, TransactionHandle, UndoResult } from "./types";
 
 export type SyncStatus = "idle" | "loading" | "bootstrapping" | "connecting" | "online" | "offline" | "outdated" | "closed";
 
@@ -18,14 +18,15 @@ export interface MultiTabOptions {
   readonly BroadcastChannel?: typeof globalThis.BroadcastChannel;
 }
 
-export interface DatabaseClientOptions<S extends AnySchema, M extends ModelsOption<S>> extends Omit<ClientOptions<S, M>, "transport" | "loader"> {
+export interface DatabaseClientOptions<S extends AnySchema, M extends ModelsOption<S>> extends Omit<ClientOptions<S, M>, "transport" | "loader" | "query"> {
   /**
    * `false`: a local database with no server (tests, previews). Default: sync with the server at `url`.
    */
   readonly network?: false;
-  /** A custom transport instead of HTTP (tests, in-process servers); `loader` serves partial loads. */
+  /** A custom transport instead of HTTP (tests, in-process servers); `loader` serves partial loads, `query` server queries. */
   readonly transport?: ClientOptions<S, M>["transport"];
   readonly loader?: ClientOptions<S, M>["loader"];
+  readonly query?: ClientOptions<S, M>["query"];
   /**
    * HTTP base of the sync endpoints: absolute (`https://api.example.com/sync`) or relative to the page
    * (`/api/sync`, resolved against `location.href`). Default `"/api/sync"`.
@@ -330,6 +331,17 @@ class HttpTransport {
     const res = await this.doFetch(url, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body) });
     if (!res.ok) throw new SyncRequestError(res.status, `partial load failed: ${res.status}`);
     return (await res.json()) as LoadResult;
+  }
+
+  /** One page of a server query (`POST /query`). */
+  async query(request: QueryRequest): Promise<QueryResult> {
+    const { url, headers } = await this.request("/query");
+    const res = await this.doFetch(url, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(request) });
+    if (!res.ok) {
+      const body = (await res.json().catch(() => null)) as { code?: string; message?: string } | null;
+      throw new SyncRequestError(res.status, `query failed: ${res.status}${body?.message ? ` ${body.code}: ${body.message}` : ""}`);
+    }
+    return (await res.json()) as QueryResult;
   }
 }
 
@@ -864,6 +876,7 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
     ...options,
     transport: options.transport ?? (networked ? { send: () => driver?.onLocalTxs() } : undefined),
     loader: options.loader ?? (http ? (loads: readonly LoadKey[]) => http.partial(loads) : undefined),
+    query: options.query ?? (http ? (request: QueryRequest) => http.query(request) : undefined),
   } as ClientOptions<AnySchema, ModelsOption<AnySchema>>);
 
   const host: DriverHost | null = http
@@ -961,6 +974,7 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
     const accessor = {
       get: (id: string) => (use(), view.getEntity(name, id)),
       create: (data: Record<string, unknown>) => view.create(name, data),
+      query: (queryOptions: QueryOptions<object>) => (use(), view.serverQuery(name, queryOptions)),
     } as Record<string, unknown>;
     // Collection members resolve to the (interned) live query of the whole model.
     for (const key of ["all", "first", "last", "count", "isEmpty", "status", "isLoading"]) {
