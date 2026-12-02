@@ -222,6 +222,17 @@ struct ClientTests {
     #expect(try db.preview {} == nil, "a preview that wrote nothing")
   }
 
+  @Test func undoIgnoresAPreviewOfTheSameField() throws {
+    let (db, team, _) = try seeded()
+    let issue = try db.issues.create(.init(teamId: team.id, title: "A"))
+    try issue.update { $0.title = "Mine" }
+    let preview = try db.preview { try issue.update { $0.title = "Previewed" } }
+    let result = try db.undo()
+    #expect(result?.skipped == [])
+    db.discardPreview(preview!)
+    #expect(issue.title == "A")
+  }
+
   @Test func actionsWithoutSyncRunAndDropTheirPreview() async throws {
     let (db, team, _) = try seeded()
     let result = try await db.action(optimistic: { db in try db.issues.create(.init(id: "a1", teamId: team.id, title: "Optimistic")) }) {

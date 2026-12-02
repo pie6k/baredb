@@ -362,10 +362,10 @@ public final class Replica {
 
   // MARK: Visible state
 
-  private func replay(_ row: RowState, withDraft: Bool) -> (exists: Bool, data: [JSONValue]) {
+  private func replay(_ row: RowState, withDraft: Bool, withPreviews: Bool = true) -> (exists: Bool, data: [JSONValue]) {
     var exists = row.base != nil
     var data = row.base ?? row.data
-    for transaction in row.transactions ?? [] {
+    for transaction in row.transactions ?? [] where withPreviews || transaction.mode != .preview {
       for effect in transaction.effects[row] ?? [] {
         switch effect {
         case .create(let created):
@@ -792,9 +792,11 @@ public final class Replica {
           if !silent { skipped.append(SkippedField(model: model, id: id, field: "*")) }
           continue
         }
+        // A preview is not a change by someone else: compare with what the row shows without previews.
+        let current = row.transactions?.contains { $0.mode == .preview } == true ? replay(row, withDraft: true, withPreviews: false).data : row.data
         var data = RowData()
         for (name, value) in after {
-          if row.data[row.table.meta.fieldIndex[name]!] == value {
+          if current[row.table.meta.fieldIndex[name]!] == value {
             data[name] = before[name] ?? .null
           } else if !silent {
             skipped.append(SkippedField(model: model, id: id, field: name))
