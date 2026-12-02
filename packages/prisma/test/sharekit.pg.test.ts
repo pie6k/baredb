@@ -296,6 +296,32 @@ describePg("ShareKit on Prisma-managed tables", () => {
     expect(await engine.reconcile()).toEqual({});
   });
 
+  it("answers a first bootstrap from current data on an HTTP-only server without a background sequencer", async () => {
+    await engine.stop();
+    engine = createEngine({ schema: sharekitSchema, permissions: sharekitPermissions, database: pool });
+    const route = clientdbHandler(engine, { viewer: () => ids.carol });
+    const firstBootstrap = async () => {
+      const lines = (await (await route.GET(new Request("http://app.test/api/sync/bootstrap"))).text()).trim().split("\n").map((line) => JSON.parse(line) as { t: string; model?: string; rows?: unknown[][] });
+      return (model: string) => lines.flatMap((line) => (line.t === "rows" && line.model === model ? line.rows!.map((row) => row[0]) : []));
+    };
+
+    const membership = (await prisma.teamMember.create({ data: { teamId: team1, userId: ids.carol } })).id;
+    let rows = await firstBootstrap();
+    expect(rows("teamMember")).toContain(membership);
+    expect(rows("team").sort()).toEqual([team1, team2].sort());
+    expect(rows("teamInvite")).toEqual([]);
+
+    await prisma.teamMember.update({ where: { id: membership }, data: { role: "ADMIN" } });
+    rows = await firstBootstrap();
+    expect(rows("teamInvite")).toEqual([invite]);
+
+    await prisma.teamMember.delete({ where: { id: membership } });
+    rows = await firstBootstrap();
+    expect(rows("teamMember")).not.toContain(membership);
+    expect(rows("team")).toEqual([team2]);
+    expect(rows("teamInvite")).toEqual([]);
+  });
+
   it("leaves the database exactly as schema.prisma describes it (no drift) and re-runs migrate as a no-op", async () => {
     const drift = await prismaCli(["migrate", "diff", "--from-config-datasource", "--to-schema", "schema.prisma", "--exit-code", "--config", "prisma.config.ts"], url);
     expect(drift.stdout).toContain("No difference detected");
