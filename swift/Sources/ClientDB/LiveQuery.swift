@@ -93,7 +93,9 @@ public final class LiveQuery<T: Entity>: AnyLiveQuery {
   }
 
   private func ensureLoaded() {
-    guard let db, status != .complete else { return }
+    guard let db else { return }
+    db.touchCoverage(model: table.name, field: compiled.coverage.field, key: compiled.coverage.key)
+    guard status != .complete else { return }
     db.requestCoverage(model: table.name, field: compiled.coverage.field, key: compiled.coverage.key)
   }
 

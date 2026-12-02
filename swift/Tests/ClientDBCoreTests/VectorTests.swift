@@ -86,6 +86,52 @@ struct LazyModelTests {
   }
 }
 
+@Suite("Load tracking (eviction)")
+struct LoadTrackingTests {
+  private func upsert(_ id: String, task: String = "t1") -> SyncAction {
+    .upsert(model: "comment", id: id, revision: 1, row: [.string(id), .string(task), "m1", "hi", false], groups: nil, fieldGroups: nil)
+  }
+
+  private func ids(_ replica: Replica) -> [String] { (try? replica.table("comment").rows.keys.sorted()) ?? [] }
+
+  @Test func dropsALoadsRowsUnlessAnotherLoadAPermanentCoverageOrAPendingWriteHoldsThem() throws {
+    let replica = Replica(schema: try schemaCache.schema("agency.json"), clientId: "client", trackLoads: true)
+    replica.beginLoad()
+    let first = try #require(replica.finishLoad(LoadResult(actions: [upsert("c1"), upsert("c2")], covered: [LoadKey(model: "comment", field: "id", key: "c1")])))
+    replica.beginLoad()
+    let second = try #require(replica.finishLoad(LoadResult(actions: [upsert("c2"), upsert("c3")], covered: [])))
+    replica.beginLoad()
+    replica.finishLoad(LoadResult(actions: [upsert("c4")], covered: []))
+    replica.markCovered("comment", "id", "c4")
+    #expect(replica.rowCount == 4)
+    #expect(replica.trackedLoad(first)?.keys == ["comment.id=c1"])
+
+    replica.touchLoad(first)
+    #expect(replica.evict(maxRows: 3) { _ in false } == [second])
+    #expect(ids(replica) == ["c1", "c2", "c4"])
+
+    _ = try replica.commit("tx1", [.update(model: "comment", id: "c1", data: ["body": "edited"])])
+    #expect(replica.evict(maxRows: 0) { _ in false }.count == 2)
+    #expect(!replica.isCovered("comment", "id", "c1"))
+    // c1 has a pending write; c4 was marked covered for good (a bootstrap's coverage).
+    #expect(ids(replica) == ["c1", "c4"])
+    #expect(replica.isCovered("comment", "id", "c4"))
+  }
+
+  @Test func aRowReadMarksEveryLoadHoldingItAsUsed() throws {
+    let replica = Replica(schema: try schemaCache.schema("agency.json"), clientId: "client", trackLoads: true)
+    replica.beginLoad()
+    let byTask = try #require(replica.finishLoad(LoadResult(actions: [upsert("c1")], covered: [LoadKey(model: "comment", field: "taskId", key: "t1")])))
+    replica.beginLoad()
+    let other = try #require(replica.finishLoad(LoadResult(actions: [upsert("c2", task: "t2")], covered: [])))
+    let row = try #require(replica.get("comment", "c1"))
+    #expect(replica.loadHolds(try #require(replica.trackedLoad(byTask)), row))
+    #expect(!replica.loadHolds(try #require(replica.trackedLoad(other)), row))
+    replica.touchRow(row)
+    #expect(replica.evict(maxRows: 1) { _ in false } == [other])
+  }
+}
+
 @Suite("Restricted fields")
 struct RestrictedFieldTests {
   @Test func fieldsTheViewerDoesNotReadAreHidden() throws {

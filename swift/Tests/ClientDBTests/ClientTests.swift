@@ -398,6 +398,58 @@ struct SyncTests {
     await db.close()
   }
 
+  @Test func evictionDropsTheLoadsUsedLongestAgoThatNothingHolds() async throws {
+    let server = FakeServer(schema: .generated)
+    await server.seed("team", ["id": "t1", "name": "Core"])
+    for index in 1...3 {
+      await seedIssue(server, "i\(index)")
+      await server.seed("comment", ["id": .string("c\(index)"), "issueId": .string("i\(index)"), "body": "hi"])
+    }
+    // Four eager rows plus two comments.
+    let db = try await ClientDB.open(
+      schema: .generated, sync: SyncOptions(transport: server, pollInterval: nil, pushDelay: .zero), environment: testEnvironment(),
+      eviction: .maxRows(6))
+    try await db.ready()
+    func comments(of issue: String) -> LiveQuery<Comment> { db.comments.where(\.issueId == issue) }
+    func onDevice(_ id: String) -> Bool { db.replica.get("comment", id) != nil }
+
+    try await comments(of: "i1").preload()
+    try await comments(of: "i2").preload()
+    try await comments(of: "i3").preload()
+    #expect(db.replica.rowCount == 6)
+    #expect(!onDevice("c1") && onDevice("c2") && onDevice("c3"), "the load used longest ago goes whole")
+    #expect(comments(of: "i1").status == .partial)
+    #expect(db.teams["t1"] != nil, "eager rows stay")
+
+    // A held live query keeps its load; reading it marks it used.
+    var held: LiveQuery<Comment>? = comments(of: "i2")
+    try await comments(of: "i1").preload()
+    #expect(onDevice("c1") && onDevice("c2") && !onDevice("c3"))
+
+    // A held entity keeps the load that brought its row.
+    let comment = try #require(db.comments["c1"])
+    held = nil
+    try await comments(of: "i3").preload()
+    #expect(onDevice("c1") && !onDevice("c2") && onDevice("c3"))
+    #expect(comment.body == "hi")
+    #expect(held == nil)
+
+    // A held server query keeps its pages (here the only thing holding c2).
+    var search: ServerQuery<Comment>? = db.comments.query(where: \.issueId == "i2", limit: 1)
+    try await search?.preload()
+    #expect(onDevice("c1") && onDevice("c2") && !onDevice("c3"))
+    try await comments(of: "i3").preload()
+    #expect(onDevice("c2") && onDevice("c3"))
+    #expect(search?.status == .complete)
+    search = nil
+    // Reading the search marked its pages used after c3's load: that load goes first, then the pages.
+    try await comments(of: "i4").preload()
+    #expect(onDevice("c2") && !onDevice("c3"))
+    try await comments(of: "i3").preload()
+    #expect(!onDevice("c2") && onDevice("c3"))
+    await db.close()
+  }
+
   @Test func answersRequestedBeforeAClearAreDiscarded() async throws {
     let server = FakeServer(schema: .generated)
     await server.seed("team", ["id": "t1", "name": "Core"])

@@ -41,6 +41,8 @@ public final class ClientDB {
   @ObservationIgnored public let isReadOnly: Bool
   /// `.lazy`: no eager bootstrap; every model loads when it is read, and the database keeps only rows it loaded.
   @ObservationIgnored public let load: LoadMode
+  /// The most rows kept in memory; past it the loads used longest ago are dropped (see `Eviction`).
+  @ObservationIgnored public let eviction: Eviction?
   @ObservationIgnored private var isReady = false
   @ObservationIgnored private var readyWaiters: [CheckedContinuation<Void, Error>] = []
   @ObservationIgnored private var readyFailure: Error?
@@ -81,32 +83,37 @@ public final class ClientDB {
     self.clientId = clientId ?? environment.newId()
     isReadOnly = readOnly
     self.load = load
+    eviction = nil
     replica = Replica(schema: schema, clientId: self.clientId, undoLimit: undoLimit, allLazy: load == .lazy)
     storage = nil
   }
 
   private init(
-    schema: Schema, clientId: String, environment: ClientEnvironment, undoLimit: Int, readOnly: Bool, load: LoadMode, storage: any ClientStorage
+    schema: Schema, clientId: String, environment: ClientEnvironment, undoLimit: Int, readOnly: Bool, load: LoadMode, eviction: Eviction?,
+    storage: any ClientStorage
   ) {
     self.schema = schema
     self.environment = environment
     self.clientId = clientId
     isReadOnly = readOnly
     self.load = load
+    self.eviction = eviction
     self.storage = storage
-    replica = Replica(schema: schema, clientId: clientId, undoLimit: undoLimit, allLazy: load == .lazy)
+    replica = Replica(schema: schema, clientId: clientId, undoLimit: undoLimit, allLazy: load == .lazy, trackLoads: eviction != nil)
   }
 
   /// Opens a database: restores the stored rows, session and outbox, then starts syncing when `sync` is given.
   /// `readOnly`: every write throws. `load: .lazy`: no eager bootstrap; every model loads when it is read.
+  /// `eviction`: keep at most that many rows in memory (`Eviction`).
   public static func open(
     schema: Schema, storage: any ClientStorage = MemoryStorage(), sync options: SyncOptions? = nil, environment: ClientEnvironment = .live,
-    undoLimit: Int = 100, readOnly: Bool = false, load: LoadMode = .eager
+    undoLimit: Int = 100, readOnly: Bool = false, load: LoadMode = .eager, eviction: Eviction? = nil
   ) async throws -> ClientDB {
     let stored = try await storage.load()
     let clientId = stored?.clientId ?? environment.newId()
     let db = ClientDB(
-      schema: schema, clientId: clientId, environment: environment, undoLimit: undoLimit, readOnly: readOnly, load: load, storage: storage)
+      schema: schema, clientId: clientId, environment: environment, undoLimit: undoLimit, readOnly: readOnly, load: load, eviction: eviction,
+      storage: storage)
     var refetch: [String] = []
     if var stored {
       if stored.schemaHash != schema.hash {
@@ -242,6 +249,7 @@ public final class ClientDB {
       if replica.tableIfExists(T.modelName)?.rows[id] == nil { requestCoverage(model: T.modelName, field: "id", key: .string(id)) }
       return nil
     }
+    if eviction != nil { replica.touchRow(row) }
     return entity(T.self, row)
   }
 
@@ -674,7 +682,8 @@ public final class ClientDB {
       throw error
     }
     // An answer to a request made before the local data was cleared may hold another viewer's rows.
-    replica.finishLoad(clearsBefore == clears ? LoadResult(actions: result.actions, covered: loads + result.covered) : nil)
+    let load = replica.finishLoad(clearsBefore == clears ? LoadResult(actions: result.actions, covered: loads + result.covered) : nil)
+    evict(keeping: load)
     flush()
   }
 
@@ -722,8 +731,8 @@ public final class ClientDB {
 
   var canQuery: Bool { sync != nil }
 
-  /// Sends one page request and applies its answer as a load.
-  func runQuery(_ request: QueryRequest) async throws -> QueryResult {
+  /// Sends one page request and applies its answer as a load (`into`: the tracked load to add it to).
+  func runQuery(_ request: QueryRequest, into: Int?) async throws -> (result: QueryResult, load: Int?) {
     guard let sync else { throw SyncError.notConnected }
     let clearsBefore = clears
     replica.beginLoad()
@@ -735,9 +744,40 @@ public final class ClientDB {
       flush()
       throw error
     }
-    replica.finishLoad(clearsBefore == clears ? result.load : nil)
+    let load = replica.finishLoad(clearsBefore == clears ? result.load : nil, into: into)
+    evict(keeping: load)
     flush()
-    return result
+    return (result, load)
+  }
+
+  // MARK: Eviction
+
+  /// Marks the loads a read of `(model, field = key)` needs as just used.
+  func touchCoverage(model: String, field: String?, key: JSONValue) {
+    if eviction != nil { replica.touchCoverage(model, field, key) }
+  }
+
+  func touchLoad(_ load: Int) { replica.touchLoad(load) }
+
+  /// Over `eviction.maxRows`: drops the loads used longest ago that nothing held reads (`keeping`: the one just
+  /// applied). Held: live queries (their coverage), server queries (their pages) and entities (their rows).
+  private func evict(keeping justApplied: Int?) {
+    guard let maxRows = eviction?.maxRows, replica.rowCount > maxRows else { return }
+    serverQueries = serverQueries.filter { $0.value.value != nil }
+    let heldPages = Set(serverQueries.values.compactMap { $0.value?.load })
+    var heldCoverage = Set<String>()
+    for (_, weak) in queries {
+      guard let query = weak.value, let meta = schema[query.compiled.spec.model] else { continue }
+      if let coverage = replica.coverage(of: meta, field: query.compiled.coverage.field, key: query.compiled.coverage.key) {
+        heldCoverage.insert(coverage.coverageKey)
+      }
+    }
+    let heldRows = entities.values.flatMap { $0.values.compactMap { $0.value?._row.state } }
+    // Queries are interned weakly, so an evicted load belongs to no query anyone holds: nothing to reset.
+    _ = replica.evict(maxRows: maxRows) { load in
+      load.id == justApplied || heldPages.contains(load.id) || !load.keys.isDisjoint(with: heldCoverage)
+        || heldRows.contains { replica.loadHolds(load, $0) }
+    }
   }
 }
 
@@ -808,6 +848,21 @@ public struct ModelCollection<T: Entity> {
     _ = db.version(T.modelName).value
     return db.replica.tableIfExists(T.modelName)?.visibleCount ?? 0
   }
+}
+
+/// Keep at most `maxRows` rows in memory: past it, the loads used longest ago (a customer and their eager
+/// children, a server query's pages) are dropped whole, and collections that held them read as `.partial` until
+/// read again. Loads that something still holds (a live query, a server query, an entity) stay, and so do eager
+/// models and rows with unsent writes or drafts.
+public struct Eviction: Sendable, Hashable {
+  public let maxRows: Int
+
+  public init(maxRows: Int) {
+    precondition(maxRows > 0, "eviction maxRows must be positive")
+    self.maxRows = maxRows
+  }
+
+  public static func maxRows(_ count: Int) -> Eviction { Eviction(maxRows: count) }
 }
 
 @MainActor

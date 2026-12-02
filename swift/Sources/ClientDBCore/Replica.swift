@@ -254,6 +254,17 @@ private struct Previous {
   let archived: Bool
 }
 
+/// One answered load (a batch of load keys, or a server query's pages): what `evict` drops as a unit.
+public struct TrackedLoad {
+  public let id: Int
+  /// Coverage keys it completed that no bootstrap or `markCovered` made permanent.
+  public internal(set) var keys = Set<String>()
+  /// Rows its answers delivered.
+  public internal(set) var rows = Set<RowState>()
+  /// Higher is more recent (`touchLoad`, `touchCoverage`, `touchRow`).
+  public internal(set) var lastUsed: Int
+}
+
 // MARK: - Replica
 
 /// The client-side replica as a pure state machine (`spec/replica.md`). No IO, timers, concurrency or
@@ -278,6 +289,16 @@ public final class Replica {
   private var loadsInFlight = 0
   /// Upserts ignored while loads were in flight: a load's answer may cover them (§7).
   private var ignoredUpserts: [SyncAction] = []
+  public let trackLoads: Bool
+  /// Coverage keys no eviction removes (bootstraps, `markCovered`). Only kept while tracking loads.
+  private var permanent = Set<String>()
+  private var loads: [Int: TrackedLoad] = [:]
+  /// Coverage key → tracked loads that completed it.
+  private var keyHolders: [String: Set<Int>] = [:]
+  /// Row → tracked loads that delivered it.
+  private var rowHolders: [RowState: Set<Int>] = [:]
+  private var nextLoadId = 1
+  private var usage = 0
   private var undoStack: [UndoEntry] = []
   private var redoStack: [UndoEntry] = []
   private var undoGroupEntry: UndoEntry?
@@ -294,12 +315,14 @@ public final class Replica {
   private var persistDeleted: [PersistRow] = []
   private var persistMeta = false
 
-  /// `allLazy`: every model is treated as lazy (a client created with `load: .lazy`).
-  public init(schema: Schema, clientId: String, undoLimit: Int = 100, allLazy: Bool = false) {
+  /// `allLazy`: every model is treated as lazy (a client created with `load: .lazy`). `trackLoads`: record the load
+  /// keys and rows each load brought, so `evict` can drop loads as units.
+  public init(schema: Schema, clientId: String, undoLimit: Int = 100, allLazy: Bool = false, trackLoads: Bool = false) {
     self.schema = schema
     self.clientId = clientId
     self.undoLimit = undoLimit
     self.allLazy = allLazy
+    self.trackLoads = trackLoads
     tables = schema.models.map(Table.init(meta:))
     var byName: [String: Table] = [:]
     for table in tables { byName[table.name] = table }
@@ -857,14 +880,26 @@ public final class Replica {
     return covered[LoadKey.model(model).coverageKey] != nil || covered[coverage.coverageKey] != nil
   }
 
-  /// Records that every row of `(model, field = key)` the viewer may see is present locally.
+  /// Records that every row of `(model, field = key)` the viewer may see is present locally; no eviction removes it.
   public func markCovered(_ model: String, _ field: String?, _ key: JSONValue) {
-    let load = LoadKey(model: model, field: field, key: key)
+    cover(LoadKey(model: model, field: field, key: key), holder: nil)
+  }
+
+  private func cover(_ load: LoadKey, holder: Int?) {
     let coverageKey = load.coverageKey
     if covered[coverageKey] == nil {
       covered[coverageKey] = load
       coverageChanged.insert(coverageKey)
     }
+    guard trackLoads else { return }
+    guard let holder else {
+      permanent.insert(coverageKey)
+      keyHolders[coverageKey] = nil
+      return
+    }
+    if permanent.contains(coverageKey) { return }
+    loads[holder]?.keys.insert(coverageKey)
+    keyHolders[coverageKey, default: []].insert(holder)
   }
 
   /// The loads that are complete for a model (what a reload of a lazy model fetches again).
@@ -873,17 +908,120 @@ public final class Replica {
   private func dropCoverage() {
     for key in covered.keys { coverageChanged.insert(key) }
     covered = OrderedDictionary()
+    permanent = []
+    keyHolders = [:]
   }
 
   /// Whether a covered load includes this row (by whole model, or by the value of one of its load keys).
   private func coversRow(_ table: Table, _ data: [JSONValue]) -> Bool {
-    if covered.isEmpty { return false }
-    if covered[LoadKey.model(table.name).coverageKey] != nil { return true }
-    for field in table.meta.loadKeys {
-      let value = data[table.meta.fieldIndex[field]!]
-      if !value.isNull, covered[LoadKey(model: table.name, field: field, key: value).coverageKey] != nil { return true }
+    !covered.isEmpty && rowCoverageKeys(table, data).contains { covered[$0] != nil }
+  }
+
+  // MARK: Eviction (`trackLoads`)
+
+  /// Rows held in memory, visible or not.
+  public var rowCount: Int { tables.reduce(0) { $0 + $1.rows.count } }
+
+  /// The tracked load, while it hasn't been evicted.
+  public func trackedLoad(_ id: Int) -> TrackedLoad? { loads[id] }
+
+  /// Marks a tracked load as just used.
+  public func touchLoad(_ id: Int) {
+    guard loads[id] != nil else { return }
+    usage += 1
+    loads[id]!.lastUsed = usage
+  }
+
+  /// Marks the tracked loads that completed the coverage a read of `(model, field = key)` needs as just used.
+  public func touchCoverage(_ model: String, _ field: String?, _ key: JSONValue) {
+    guard !loads.isEmpty, let meta = tableByName[model]?.meta, let coverage = coverage(of: meta, field: field, key: key) else { return }
+    touch(holdersOf: Set([coverage.coverageKey, LoadKey.model(model).coverageKey]), rows: [])
+  }
+
+  /// Marks the tracked loads that hold the row (they delivered it, or completed a coverage that includes it) as just used.
+  public func touchRow(_ row: RowState) {
+    guard !loads.isEmpty else { return }
+    touch(holdersOf: rowCoverageKeys(row.table, row.data), rows: rowHolders[row] ?? [])
+  }
+
+  private func touch(holdersOf coverageKeys: some Sequence<String>, rows holders: Set<Int>) {
+    usage += 1
+    var ids = holders
+    for coverageKey in coverageKeys { ids.formUnion(keyHolders[coverageKey] ?? []) }
+    for id in ids { loads[id]?.lastUsed = usage }
+  }
+
+  /// Whether evicting the load could remove the row: the load delivered it, or completed a coverage that includes it.
+  public func loadHolds(_ load: TrackedLoad, _ row: RowState) -> Bool {
+    load.rows.contains(row) || rowCoverageKeys(row.table, row.data).contains { load.keys.contains($0) }
+  }
+
+  /// Drops least recently used loads, one at a time, until at most `maxRows` rows are held, skipping those `keep`
+  /// returns true for. A dropped load's coverage goes (unless another load or a bootstrap completed it too), and with
+  /// it its rows, except rows that a remaining coverage or load still holds, rows of eager models (unless every model
+  /// is lazy), and rows with pending writes or unsaved drafts. Returns the ids of the dropped loads.
+  public func evict(maxRows: Int, keep: (TrackedLoad) -> Bool) -> [Int] {
+    var evicted: [Int] = []
+    guard rowCount > maxRows else { return evicted }
+    for load in loads.values.sorted(by: { $0.lastUsed < $1.lastUsed }) where !keep(load) {
+      dropLoad(load)
+      evicted.append(load.id)
+      if rowCount <= maxRows { break }
     }
-    return false
+    return evicted
+  }
+
+  private func dropLoad(_ load: TrackedLoad) {
+    loads[load.id] = nil
+    var candidates = OrderedSet<RowState>()
+    for row in load.rows {
+      rowHolders[row]?.remove(load.id)
+      if rowHolders[row]?.isEmpty == true { rowHolders[row] = nil }
+      candidates.insert(row)
+    }
+    for coverageKey in load.keys {
+      keyHolders[coverageKey]?.remove(load.id)
+      if keyHolders[coverageKey]?.isEmpty == false { continue }
+      keyHolders[coverageKey] = nil
+      guard let coverage = covered[coverageKey], !permanent.contains(coverageKey) else { continue }
+      covered[coverageKey] = nil
+      coverageChanged.insert(coverageKey)
+      let table = tableByName[coverage.model]!
+      if let field = coverage.field {
+        if field == "id" {
+          if let row = table.rows[coverage.key.stringValue ?? coverage.key.jsString] { candidates.insert(row) }
+        } else {
+          for row in table.bucket(field, coverage.key) { candidates.insert(row) }
+        }
+      } else {
+        for row in table.rows.values { candidates.insert(row) }
+      }
+    }
+    for row in candidates {
+      let table = row.table
+      if table.rows[row.id] !== row || rowHolders[row] != nil || !isLazy(table.meta) { continue }
+      if row.transactions != nil || row.draft != nil || coversRow(table, row.data) { continue }
+      drop(row)
+      persistDeleted.append(PersistRow(model: table.name, id: row.id, row: nil, revision: 0, groups: nil))
+    }
+  }
+
+  private func recordLoad(into existing: Int?) -> Int {
+    usage += 1
+    if let existing, loads[existing] != nil {
+      loads[existing]!.lastUsed = usage
+      return existing
+    }
+    let id = nextLoadId
+    nextLoadId += 1
+    loads[id] = TrackedLoad(id: id, lastUsed: usage)
+    return id
+  }
+
+  private func hold(_ row: RowState?, in load: Int) {
+    guard let row, loads[load]?.rows.contains(row) == false else { return }
+    loads[load]!.rows.insert(row)
+    rowHolders[row, default: []].insert(load)
   }
 
   /// A load was requested; upserts of rows it may cover are kept aside until `finishLoad`.
@@ -891,17 +1029,26 @@ public final class Replica {
 
   /// The answer to a load (`result`, with the requested load keys in its `covered`), or nil when it failed. Marks its
   /// load keys covered, applies its rows (a load's rows are always kept), then applies again the upserts ignored
-  /// meanwhile, which the new coverage may include.
-  public func finishLoad(_ result: LoadResult?) {
+  /// meanwhile, which the new coverage may include. With `trackLoads`, returns the id of the tracked load it
+  /// recorded (`into`: add to that one while it exists).
+  @discardableResult
+  public func finishLoad(_ result: LoadResult?, into: Int? = nil) -> Int? {
+    var tracked: Int?
     if let result {
-      for load in result.covered { markCovered(load.model, load.field, load.key) }
-      for action in result.actions { receiveAction(action, filter: false) }
+      let record = trackLoads ? recordLoad(into: into) : nil
+      for load in result.covered { cover(load, holder: record) }
+      for action in result.actions {
+        receiveAction(action, filter: false)
+        if let record, case .upsert(let model, let id, _, _, _, _) = action { hold(tableByName[model]?.rows[id], in: record) }
+      }
       let ignored = ignoredUpserts
       ignoredUpserts = []
       for action in ignored { receiveAction(action, filter: true) }
+      if let record, let load = loads[record], load.keys.isEmpty, load.rows.isEmpty { loads[record] = nil } else { tracked = record }
     }
     loadsInFlight = max(0, loadsInFlight - 1)
     if loadsInFlight == 0 { ignoredUpserts = [] }
+    return tracked.flatMap { loads[$0] != nil ? $0 : nil }
   }
 
   // MARK: Server input
@@ -1189,6 +1336,8 @@ public final class Replica {
     syncId = nil
     tombstones = [:]
     dropCoverage()
+    loads = [:]
+    rowHolders = [:]
     ignoredUpserts = []
     persistRows.removeAll()
     persistDeleted = []
@@ -1225,4 +1374,14 @@ private func hideRestricted(_ meta: ModelMeta, _ data: inout [JSONValue], _ fiel
 
 public func coverageKey(_ model: String, _ field: String?, _ key: JSONValue) -> String {
   LoadKey(model: model, field: field, key: key).coverageKey
+}
+
+/// The coverage keys that include a row: its whole model, and the value of each of its load keys.
+private func rowCoverageKeys(_ table: Table, _ data: [JSONValue]) -> [String] {
+  var keys = [LoadKey.model(table.name).coverageKey]
+  for field in table.meta.loadKeys {
+    let value = data[table.meta.fieldIndex[field]!]
+    if !value.isNull { keys.append(LoadKey(model: table.name, field: field, key: value).coverageKey) }
+  }
+  return keys
 }

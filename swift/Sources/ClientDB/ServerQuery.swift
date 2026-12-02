@@ -4,6 +4,8 @@ import Observation
 
 @MainActor
 protocol AnyServerQuery: AnyObject {
+  /// The tracked load holding its pages (eviction).
+  var load: Int? { get }
   func invalidate()
   func reset()
 }
@@ -27,6 +29,7 @@ public final class ServerQuery<T: Entity>: AnyServerQuery {
   private var busy = false
   /// `reset()` calls so far: pages requested before the last one don't count as answers.
   @ObservationIgnored private var resets = 0
+  @ObservationIgnored private(set) var load: Int?
   @ObservationIgnored private var queue: Task<Result<Void, Error>, Never>?
   @ObservationIgnored private weak var db: ClientDB?
   @ObservationIgnored private let base: LiveQuery<T>
@@ -68,6 +71,7 @@ public final class ServerQuery<T: Entity>: AnyServerQuery {
   public var hasMore: Bool { answered && boundary != nil }
 
   private func read() {
+    if let load { db?.touchLoad(load) }
     guard let db, !(answered && !stale), !busy, !scheduled, failure == nil, db.canQuery else { return }
     scheduled = true
     // Reads happen while views render: ask (and change `status`) after them.
@@ -122,8 +126,10 @@ public final class ServerQuery<T: Entity>: AnyServerQuery {
         repeat {
           var page = request
           page.after = after
-          after = try await db.runQuery(page).cursor
+          let (result, load) = try await db.runQuery(page, into: self.load)
           if resetsBefore != resets { return }
+          self.load = load ?? self.load
+          after = result.cursor
           loaded += 1
         } while loaded < pages && after != nil
         answered = true
@@ -146,9 +152,10 @@ public final class ServerQuery<T: Entity>: AnyServerQuery {
       var page = request
       page.after = after
       let resetsBefore = resets
-      let cursor = try await db.runQuery(page).cursor
+      let (result, load) = try await db.runQuery(page, into: self.load)
       if resetsBefore != resets { return }
-      boundary = cursor
+      self.load = load ?? self.load
+      boundary = result.cursor
       pages += 1
     }
   }
@@ -172,9 +179,10 @@ public final class ServerQuery<T: Entity>: AnyServerQuery {
     failure = nil
   }
 
-  /// Its rows are gone (the local data was cleared): it reads as not answered again.
+  /// Its rows are gone (evicted, or the local data was cleared): it reads as not answered again.
   func reset() {
     resets += 1
+    load = nil
     answered = false
     stale = false
     boundary = nil
