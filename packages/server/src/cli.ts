@@ -6,6 +6,10 @@ import { resolve } from "node:path";
 import { SyncEngine } from "./engine";
 
 const usage = "usage: clientdb migrate <module that exports the engine> [--export <name>]";
+const help = `${usage}
+
+  migrate   imports the module, runs engine.migrate() on a direct connection (DIRECT_URL when set)
+            and prints what it did. Run it in your deploy step, after your Prisma migrations.`;
 
 async function load(path: string): Promise<Record<string, unknown>> {
   if (/\.(c|m)?tsx?$/.test(path)) {
@@ -38,6 +42,10 @@ function isEngineLike(value: unknown): boolean {
 
 async function main(argv: readonly string[]) {
   const [command, path] = argv;
+  if (command === "--help" || command === "-h" || command === "help") {
+    console.log(help);
+    return;
+  }
   if (command !== "migrate" || !path) throw new Error(usage);
   const flag = argv.indexOf("--export");
   const engine = findEngine(await load(path), flag >= 0 ? argv[flag + 1] : undefined);

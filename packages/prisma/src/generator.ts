@@ -10,17 +10,19 @@ import { missingEngineModels } from "./models";
  * of the datamodel `fromPrisma` needs) and `triggers.sql` (see `npx clientdb-prisma triggers`), next to Prisma
  * Client and in sync with it on every `prisma generate`.
  */
-generatorHelper.generatorHandler({
-  onManifest: () => ({ prettyName: "clientdb datamodel", defaultOutput: "./generated/clientdb" }),
-  async onGenerate(options) {
-    const missing = missingEngineModels(options.dmmf.datamodel.models.map((m) => m.dbName ?? m.name));
-    if (missing.length) {
-      throw new Error(`schema.prisma lacks the clientdb engine tables (${missing.join(", ")}). Add the models printed by \`npx clientdb-prisma models\` and run \`prisma migrate dev\`.`);
-    }
-    const output = options.generator.output?.value;
-    if (!output) throw new Error("clientdb generator: no output directory");
-    await mkdir(output, { recursive: true });
-    await writeFile(join(output, "index.ts"), emitDatamodel(options.dmmf.datamodel as never));
-    await writeFile(join(output, "triggers.sql"), prismaTriggersSql(datamodelSubset(options.dmmf.datamodel as never)));
-  },
-});
+export function startGenerator(): void {
+  generatorHelper.generatorHandler({
+    onManifest: () => ({ prettyName: "clientdb datamodel", defaultOutput: "./generated/clientdb" }),
+    async onGenerate(options) {
+      const missing = missingEngineModels(options.dmmf.datamodel.models.map((m) => m.dbName ?? m.name));
+      if (missing.length) {
+        throw new Error(`schema.prisma lacks the clientdb engine tables (${missing.join(", ")}). Add the models printed by \`npx clientdb-prisma models\` and run \`prisma migrate dev\`.`);
+      }
+      const output = options.generator.output?.value;
+      if (!output) throw new Error("clientdb generator: no output directory");
+      await mkdir(output, { recursive: true });
+      await writeFile(join(output, "index.ts"), emitDatamodel(options.dmmf.datamodel as never));
+      await writeFile(join(output, "triggers.sql"), prismaTriggersSql(datamodelSubset(options.dmmf.datamodel as never)));
+    },
+  });
+}
