@@ -101,9 +101,16 @@ try issue.save()                           // or issue.revert()
 
 ## Partial models
 
+Models with `load: { partial: [...] }` (or `lazy`) fetch their missing rows when a query reads them, the same as on the web. Reads in the same main-actor turn, such as one SwiftUI render of a list whose rows each read `issue.comments.count`, share one request, and each set of rows is fetched once. The query fills in when the rows arrive.
+
 ```swift
-try await issue.comments.load()            // load: { partial: [...] } models fetch on first use
+issue.comments.count                       // 0 at first; updates when the comments arrive
+issue.comments.status                      // .partial, .loading, .complete or .failed(reason)
+issue.comments.isLoading                   // true while the rows are on their way
+try await issue.comments.preload()         // optional: fetch early, e.g. before navigating to the issue
 ```
+
+A failed fetch isn't retried on every read; `preload()` tries again.
 
 ## SwiftUI
 
