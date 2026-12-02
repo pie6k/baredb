@@ -25,6 +25,7 @@ export {
   type ViewerModel,
   type Update,
 } from "./schema";
+export { declareClaim, isClaim, isClaimGrant, type Claim, type ClaimGrant } from "./claims";
 export { generateId } from "./id";
 export { hashString, stableStringify } from "./hash";
 export { exportSchema, schemaFromIR, type DefaultIR, type FieldIR, type ModelIR, type RelationIR, type SchemaIR } from "./ir";
