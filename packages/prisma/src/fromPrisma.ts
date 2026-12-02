@@ -197,6 +197,35 @@ function scalarField(dm: PrismaDatamodel, model: PrismaModel, f: PrismaField): A
 
 const SECRET = /token|secret|hash|password|salt|key/i;
 
+/** Columns whose values change shape on clients: `BigInt` → number (exact up to 2^53), `cuid()`/`ulid()`/`nanoid()` → UUIDv7. */
+function conversions(models: readonly PrismaModel[]): string[] {
+  const bigints: string[] = [];
+  const ids: string[] = [];
+  for (const m of models) {
+    for (const f of m.fields) {
+      if (f.kind !== "scalar") continue;
+      if (f.type === "BigInt") bigints.push(`${m.name}.${f.name}`);
+      const name = f.default && typeof f.default === "object" && !Array.isArray(f.default) && "name" in f.default ? (f.default as { name: string }).name : null;
+      if (name === "cuid" || name === "ulid" || name === "nanoid") ids.push(`${m.name}.${f.name}`);
+    }
+  }
+  return [
+    ...(bigints.length ? [`BigInt columns sync as numbers, exact up to 2^53 (${bigints.join(", ")})`] : []),
+    ...(ids.length ? [`cuid()/ulid()/nanoid() columns get UUIDv7 values from clients (${ids.join(", ")})`] : []),
+  ];
+}
+
+let conversionsReported = false;
+
+/** Once per process, on the server in development: the columns whose values change shape on clients. */
+function reportConversions(models: readonly PrismaModel[]) {
+  const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
+  if (conversionsReported || env?.NODE_ENV === "production" || "window" in globalThis) return;
+  conversionsReported = true;
+  const notes = conversions(models);
+  if (notes.length) console.info(`clientdb: ${notes.join("; ")}.`);
+}
+
 /**
  * The clientdb schema of a Prisma datamodel: models (camelCase keys, like Prisma Client), fields with their
  * nullability and defaults, ids (composite keys become a virtual `id`), and relations from foreign keys with
@@ -243,6 +272,8 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
       ...(idFrom ? { idFrom } : {}),
     } as never);
   }
+
+  reportConversions(kept.filter((m) => !serverOnly.has(m.name)).map((m) => ({ ...m, fields: m.fields.filter((f) => f.name in models[modelKey(m.name)]!.fields) })));
 
   const undecided: string[] = [];
   for (const m of kept) {

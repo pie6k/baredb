@@ -85,6 +85,9 @@ export function prismaMapping(datamodel: PrismaDatamodel, schema: AnySchema): Ex
       columns,
       key: idFromOf(m) ?? ["id"],
       updatedAt: m.fields.filter((f) => f.isUpdatedAt && f.name in columns).map((f) => f.name),
+      requiredOmitted: m.fields
+        .filter((f) => (f.kind === "scalar" || f.kind === "enum") && !(f.name in columns) && f.isRequired && !f.hasDefaultValue && !f.isUpdatedAt && !f.isId)
+        .map((f) => f.name),
     };
   }
   return { kind: "external", models, revSequence: "clientdb_revision_id_seq" };

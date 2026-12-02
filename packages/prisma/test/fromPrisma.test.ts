@@ -91,6 +91,10 @@ describe("fromPrisma (ShareKit schema)", () => {
     expect(mapping.models.uploadLinkSubscriber).toMatchObject({ key: ["linkId", "memberId"] });
     expect(mapping.models.uploadLinkSubscriber!.columns.id).toBeUndefined();
     expect(mapping.revSequence).toBe("clientdb_revision_id_seq");
+    // Omitted columns that are required without a default make a model impossible to insert through clientdb.
+    expect(mapping.models.teamInvite!.requiredOmitted).toEqual(["tokenHash"]);
+    expect(mapping.models.upload!.requiredOmitted).toEqual(["uploadTokenHash"]);
+    expect(mapping.models.team!.requiredOmitted).toEqual([]);
   });
 
   it("refuses secret-looking columns until each is omitted or allowed, and excludes auth models by default", () => {
@@ -165,5 +169,21 @@ describe("fromPrisma (ShareKit schema)", () => {
     expect(sql).toContain(`SELECT 'uploadLinkSubscriber', "linkId"::text || '|' || "memberId"::text FROM clientdb_new`);
     expect(sql).toContain(`IF current_setting('clientdb.writer', true) = 'engine' THEN RETURN NULL; END IF;`);
     expect(sql).not.toContain("clientdb_outbox");
+  });
+});
+
+describe("clientdb-prisma triggers", () => {
+  it("finds triggers.sql from the generator block's output, or its default output without one", async () => {
+    const { mkdtempSync, mkdirSync, writeFileSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const { tmpdir } = await import("node:os");
+    const { findTriggersSql } = await import("../src/triggersCli");
+    const project = mkdtempSync(join(tmpdir(), "clientdb-triggers-"));
+    mkdirSync(join(project, "prisma"));
+    writeFileSync(join(project, "prisma/schema.prisma"), 'generator clientdb {\n  provider = "clientdb-prisma"\n}\n');
+    expect(findTriggersSql([], project)).toBe(join(project, "prisma/generated/clientdb/triggers.sql"));
+    writeFileSync(join(project, "prisma/schema.prisma"), 'generator clientdb {\n  provider = "clientdb-prisma"\n  output   = "../src/generated/clientdb"\n}\n');
+    expect(findTriggersSql([], project)).toBe(join(project, "src/generated/clientdb/triggers.sql"));
+    expect(findTriggersSql(["--generated", "out"], project)).toBe(join(project, "out/triggers.sql"));
   });
 });

@@ -13,19 +13,23 @@ function schemaFiles(cwd: string): string[] {
   return out;
 }
 
+/** The generator's output when its block sets none (`defaultOutput` in `generator.ts`), relative to schema.prisma. */
+export const DEFAULT_OUTPUT = "generated/clientdb";
+
 /**
  * Finds `triggers.sql`, written by the clientdb generator next to its `index.ts`: from `--generated <dir>`,
- * or from the `output` of the `generator clientdb` block of schema.prisma.
+ * or from the `output` of the `generator clientdb` block of schema.prisma (its default output without one).
  */
 export function findTriggersSql(argv: readonly string[], cwd = process.cwd()): string {
   const flag = argv.indexOf("--generated");
   if (flag >= 0 && argv[flag + 1]) return join(resolve(cwd, argv[flag + 1]!), "triggers.sql");
   for (const file of schemaFiles(cwd)) {
     const block = /generator\s+\w+\s*\{[^}]*provider\s*=\s*"[^"]*clientdb-prisma[^"]*"[^}]*\}/m.exec(readFileSync(file, "utf8"))?.[0];
-    const output = block && /output\s*=\s*"([^"]+)"/.exec(block)?.[1];
-    if (output) return join(resolve(dirname(file), output), "triggers.sql");
+    if (!block) continue;
+    const output = /output\s*=\s*"([^"]+)"/.exec(block)?.[1] ?? DEFAULT_OUTPUT;
+    return join(resolve(dirname(file), output), "triggers.sql");
   }
-  throw new Error("clientdb-prisma triggers: no `generator clientdb` block with an `output` found; pass --generated <dir>");
+  throw new Error("clientdb-prisma triggers: no `generator clientdb` block found in schema.prisma; pass --generated <dir>");
 }
 
 export function printTriggers(argv: readonly string[]): void {

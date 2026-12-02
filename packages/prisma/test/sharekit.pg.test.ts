@@ -150,6 +150,9 @@ describePg("ShareKit on Prisma-managed tables", () => {
     const team = await prisma.team.findUniqueOrThrow({ where: { id: team1 } });
     expect(team.name).toBe("Acme Inc");
     expect(team.updatedAt.getTime()).toBeGreaterThan(before);
+    // teamInvite omits tokenHash, which is required without a default: creating one is refused clearly, not with a database error.
+    const invite = alice.db.$transaction(() => void alice.db.teamInvite.create({ teamId: team1, email: "eve@example.com", expiresAt: Date.now() + 60_000 }));
+    await expect(invite.confirmed).rejects.toThrow(/teamInvite rows can't be created through clientdb: tokenHash is omitted/);
     // The client stamped @updatedAt at once and the table keeps that value; other devices receive it.
     expect(team.updatedAt.getTime()).toBe(alice.db.team.get(team1)!.updatedAt);
     await vi_waitFor(() => bob.db.team.get(team1)?.updatedAt === team.updatedAt.getTime());

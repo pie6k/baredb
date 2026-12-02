@@ -250,6 +250,13 @@ class TxWriter {
 
   private async create(model: string, data: RowObject) {
     const meta = this.assertModel(model);
+    const missing = storageOf(this.schema)?.models[model]?.requiredOmitted ?? [];
+    if (missing.length) {
+      throw new Rejection(
+        "Validation",
+        `${model} rows can't be created through clientdb: ${missing.join(", ")} ${missing.length === 1 ? "is" : "are"} omitted from the schema but required without a database default`,
+      );
+    }
     const row: RowObject = {};
     for (const name of Object.keys(data)) if (!(name in meta.fields)) throw new Rejection("Validation", `Unknown field "${name}" on ${model}`);
     for (const name of meta.fieldNames) {

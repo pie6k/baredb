@@ -4,6 +4,7 @@ import generatorHelper from "@prisma/generator-helper";
 import { datamodelSubset, emitDatamodel } from "./dmmf";
 import { prismaTriggersSql } from "./mapping";
 import { missingEngineModels } from "./models";
+import { DEFAULT_OUTPUT } from "./triggersCli";
 
 /**
  * `generator clientdb { provider = "clientdb-prisma" }`: writes `index.ts` exporting `prismaModels` (the subset
@@ -12,7 +13,7 @@ import { missingEngineModels } from "./models";
  */
 export function startGenerator(): void {
   generatorHelper.generatorHandler({
-    onManifest: () => ({ prettyName: "clientdb datamodel", defaultOutput: "./generated/clientdb" }),
+    onManifest: () => ({ prettyName: "clientdb datamodel", defaultOutput: `./${DEFAULT_OUTPUT}` }),
     async onGenerate(options) {
       const missing = missingEngineModels(options.dmmf.datamodel.models.map((m) => m.dbName ?? m.name));
       if (missing.length) {

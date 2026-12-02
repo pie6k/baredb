@@ -17,6 +17,8 @@ export interface ExternalModelStorage {
   readonly columns: Readonly<Record<string, { readonly column: string; readonly sqlType: string; readonly conversion: "plain" | "timestamp" | "bigint" | "json" | "decimal" }>>;
   readonly key: readonly string[];
   readonly updatedAt: readonly string[];
+  /** Columns left out of the schema (omitted) that are required and have no database default: rows can't be inserted. */
+  readonly requiredOmitted?: readonly string[];
 }
 
 export function storageOf(schema: object): ExternalStorage | undefined {
