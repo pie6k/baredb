@@ -33,8 +33,8 @@ const STEPS: Step[] = [
   },
   {
     title: "Permissions",
-    text: "One file says who can see and change what. It runs on your server, and each user's device only ever receives the rows these rules allow.",
-    panel: (s) => <CodeFiles files={["permissions"]} snippets={s} />,
+    text: "A small rules file per model says who can see and change what. The rules run on your server, and each user's device only ever receives the rows they allow.",
+    panel: (s) => <CodeFiles files={["permissionsBase", "permissionsTodo", "permissionsIndex"]} snippets={s} />,
   },
   {
     title: "Server endpoint",

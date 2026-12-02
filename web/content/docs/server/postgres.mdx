@@ -24,9 +24,9 @@ const pool = new pg.Pool({ connectionString: process.env.DIRECT_DATABASE_URL, ma
 
 ## Tenancy
 
-Engine-owned tables are multi-tenant: every row, log entry and membership carries a `tenant_id`, which comes from your auth function's `{ tenantId, viewerId }`. Bootstrap, pull, groups and the log are all scoped by tenant.
+Engine-owned tables are multi-tenant: every row, log entry and membership carries a `tenant_id`. Your `viewer(request)` callback sets it by returning `{ viewer: userId, tenant: orgId }` instead of only the id. Bootstrap, pull, groups and the log are all scoped by tenant.
 
-Prisma-managed tables use a single engine tenant, `"default"`. Teams or workspaces inside your app are separated by your permission rules.
+Prisma-managed tables use a single engine tenant, and you never pass one. Teams or workspaces inside your app are separated by your permission rules.
 
 ## Row-level security
 
@@ -36,7 +36,7 @@ With `rowLevelSecurity: true`, every engine transaction sets `baredb.tenant`, an
 const engine = createEngine({ schema, permissions, pool, rowLevelSecurity: true });
 
 // Your own queries with the same guard:
-await engine.withTenant(tenantId, async (client) => {
+await engine.withTenant(orgId, async (client) => {
   await client.query("SELECT …");
 });
 ```
@@ -59,4 +59,4 @@ In the benchmark, an admin's 25,000-row HTTP bootstrap took 196 ms cold and 92 m
 
 ## What each write costs
 
-The app's rows, plus one outbox row, moved to the log by the sequencer. On Prisma tables there is also one `baredb_row` upsert per synced row, about 0.5 to 1 ms per write.
+The app's rows, plus one outbox row, moved to the log by the sequencer. On Prisma tables there is also one `baredb_row` upsert per synced row, about 0.5 to 1 ms per write. Writes made outside baredb add one small queue row per changed row, inserted by the [change triggers](/docs/guides/untracked-rows) once per statement, so bulk updates stay set-based.

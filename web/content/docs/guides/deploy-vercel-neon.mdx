@@ -4,7 +4,7 @@ navTitle: "Vercel and Neon"
 description: "A serverless deployment with no background process: connection strings, the release step, and what to watch."
 ---
 
-Without realtime, baredb runs entirely in Next.js route handlers, so a standard Vercel deployment with a Neon database is enough. No worker, no WebSocket server, nothing to configure in Neon.
+With HTTP sync (the client's default), baredb runs entirely in Next.js route handlers, so a standard Vercel deployment with a Neon database is enough. No worker, no WebSocket server, nothing to configure in Neon.
 
 ## Connection strings
 
@@ -16,8 +16,13 @@ Without realtime, baredb runs entirely in Next.js route handlers, so a standard 
 Request-time locks are transaction-scoped, so the pooled URL (PgBouncer in transaction mode) works for every request. `engine.migrate()` takes a session advisory lock and needs the direct URL.
 
 ```ts title="src/sync/engine.ts"
+import pg from "pg";
+import { createEngine } from "@baredb/server";
+import { permissions } from "./permissions";
+import { schema } from "./schema";
+
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
-export const engine = createEngine({ schema, permissions, pool, tables: prismaTables(datamodel, schema) });
+export const engine = createEngine({ schema, permissions, pool });
 ```
 
 Keep `max` small (3 to 5): each serverless instance has its own pool.
@@ -26,9 +31,15 @@ Keep `max` small (3 to 5): each serverless instance has its own pool.
 
 ```ts title="src/app/api/sync/[...path]/route.ts"
 import { baredbHandler } from "@baredb/server/next";
+import { getSession } from "@/lib/auth"; // your auth library
 import { engine } from "@/sync/engine";
 
-export const { GET, POST } = baredbHandler(engine, { auth });
+export const { GET, POST } = baredbHandler(engine, {
+  viewer: async (request) => {
+    const session = await getSession(request);
+    return session?.userId ?? null;
+  },
+});
 ```
 
 No `runtime` or `dynamic` exports: route handlers run on Node.js by default (`pg` needs TCP), and Next 16 rejects both when `cacheComponents` is on. Don't put an edge runtime on a parent layout.
@@ -48,16 +59,17 @@ Run migrations before the new build starts serving:
 ```ts title="scripts/baredb-migrate.ts"
 import pg from "pg";
 import { createEngine } from "@baredb/server";
-import { prismaTables } from "@baredb/prisma";
+import { permissions } from "../src/sync/permissions";
+import { schema } from "../src/sync/schema";
 
 const pool = new pg.Pool({ connectionString: process.env.DIRECT_DATABASE_URL, max: 1 });
-const engine = createEngine({ schema, permissions, pool, tables: prismaTables(datamodel, schema) });
+const engine = createEngine({ schema, permissions, pool });
 const { adopted, rerouted } = await engine.migrate();
 console.log("baredb:", { adopted, rerouted });
 await pool.end();
 ```
 
-`migrate()` adopts rows written outside baredb, re-routes models whose shape or rules changed, and is safe to run on every deploy.
+`prisma migrate deploy` also installs baredb's [change triggers](/docs/schema/prisma#syncing-writes-your-app-makes), since they ship as a Prisma migration. `migrate()` adopts and reconciles rows written outside baredb, re-routes models whose shape or rules changed, and is safe to run on every deploy.
 
 ## Preview branches
 

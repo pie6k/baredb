@@ -31,12 +31,12 @@ const issue = model(
 );
 const comment = model("comment", { id: t.id(), issueId: t.uuid(), body: t.string() }, { load: { partial: ["issueId"] } });
 
-export const issuesSchema = schema({ user, team, teamMember, issue, comment }, (r) => [
-  r.belongsTo(teamMember, "userId", user, { as: "user", inverse: "memberships" }),
-  r.belongsTo(teamMember, "teamId", team, { as: "team", inverse: "members" }),
-  r.belongsTo(issue, "teamId", team, { as: "team", inverse: "issues" }),
-  r.belongsTo(issue, "assigneeId", user, { as: "assignee", inverse: "assignedIssues" }), // nullable FK: setNull on delete
-  r.belongsTo(comment, "issueId", issue, { as: "issue", inverse: "comments", owned: true }),
+export const issuesSchema = schema({ user, team, teamMember, issue, comment }, (relations) => [
+  relations.belongsTo(teamMember, "userId", user, { as: "user", inverse: "memberships" }),
+  relations.belongsTo(teamMember, "teamId", team, { as: "team", inverse: "members" }),
+  relations.belongsTo(issue, "teamId", team, { as: "team", inverse: "issues" }),
+  relations.belongsTo(issue, "assigneeId", user, { as: "assignee", inverse: "assignedIssues" }), // nullable FK: setNull on delete
+  relations.belongsTo(comment, "issueId", issue, { as: "issue", inverse: "comments", owned: true }),
 ]);
 ```
 
@@ -79,7 +79,7 @@ Owned children whose read rule is exactly `parent.canRead()` are re-tagged in bu
 
 | `load` | When rows arrive |
 |---|---|
-| `"eager:critical"` | in the first bootstrap phase; `ready("critical")` waits for these |
+| `"eager:critical"` | in the first bootstrap phase; `db.$ready("critical")` waits for these |
 | `"eager"` (default) | streamed after the critical models |
 | `"lazy"` / `"onDemand"` | fetched by the collection's `.load()` |
 | `{ partial: ["issueId"] }` | fetched per key, e.g. `issue.comments.load()` |

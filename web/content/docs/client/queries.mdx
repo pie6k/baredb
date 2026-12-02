@@ -8,9 +8,11 @@ Every read is synchronous: data lives in memory, so there are no loading states 
 
 ## Getting the database
 
+The client is the database: models hang directly off it (`db.issue`), and the client's own members start with `$` (`db.$ready()`, `db.$undo()`), so they never collide with a model name.
+
 ```ts
-const db = sync.db; // from createSyncClient(...)
-// or createClient({ schema, transport, … }) for custom transports and tests
+import { db } from "@/sync/db"; // export const db = createDatabaseClient({ schema, … })
+// createDatabaseClient({ schema, sync: false }) gives a client without network, for tests
 ```
 
 ## Lookups and whole models
@@ -41,7 +43,7 @@ db.issue
 - A predicate is allowed too, but it re-runs on change instead of being maintained incrementally:
 
 ```ts
-db.issue.where((i) => i.title.includes("bug"));
+db.issue.where((issue) => issue.title.includes("bug"));
 ```
 
 Queries are interned by spec while observed and released when nothing observes them, so writing the same query in two components costs one.
@@ -96,11 +98,11 @@ See [Archive vs delete](/docs/server/archive-delete).
 
 | Property | Meaning |
 |---|---|
-| `db.pendingCount` | transactions not yet confirmed |
-| `db.lastSyncId` | the last sync id applied |
-| `db.groups` | the viewer's access groups ([under the hood](/docs/server/groups)) |
-| `db.clientId` | this client's id (used to deduplicate resent transactions) |
-| `db.viewerId` | the viewer, or `null` for anonymous read-only sessions |
+| `db.$pendingCount` | transactions not yet confirmed |
+| `db.$lastSyncId` | the last sync id applied |
+| `db.$groups` | the viewer's access groups ([under the hood](/docs/server/groups)) |
+| `db.$clientId` | this client's id (used to deduplicate resent transactions) |
+| `db.$viewer` | the signed-in viewer's own entity, as verified by the server (`db.$viewer?.name`), or `null` for anonymous read-only sessions |
 
 <Callout type="tip">
 In React, wrap reads in `useLive(() => …, deps)` so the component re-renders only when the result changes. With MobX, use `observer()` and read directly. See [Reactivity](/docs/client/reactivity).

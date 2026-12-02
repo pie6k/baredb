@@ -3,24 +3,55 @@ title: "Permission recipes"
 description: "Copy-paste read and write rules for the common shapes: team membership, roles, owner-only, inherited access, public and signed-in data, staff, and deny lists."
 ---
 
-All recipes live inside `definePermissions(schema, { viewer: "user" }, (h) => ({ … }))`. Read rules describe access through who the user is related to (see [why some read rules are rejected](/docs/server/permissions#why-some-read-rules-are-rejected)); write rules can check anything.
+Each recipe is a `rules("model", { … })` call that lives in that model's file and is merged with `definePermissions(schema, [ … ])` (see [Permissions](/docs/server/permissions)). Read rules describe access through who the user is related to (see [why some read rules are rejected](/docs/server/permissions#why-some-read-rules-are-rejected)); write rules can check anything.
 
 The helpers used below:
 
-```ts
-const memberOf = (t: RowRef<Schema, "team">) => named("team.member", t.members.some((m) => m.userId.is(viewer.id)));
-const adminOf = (t: RowRef<Schema, "team">) =>
-  named("team.admin", t.members.some((m) => and(m.userId.is(viewer.id), m.role.in(["OWNER", "ADMIN"]))));
+```ts title="sync/permissions/base.ts"
+import { createRules } from "@baredb/server";
+import { schema } from "../schema";
+
+export const { $, rules } = createRules(schema, { viewer: "user" });
+
+export const isMember = rules.fn(
+  "team",
+  (team) => {
+    return team.members.some((member) => {
+      return member.userId.is($.viewer.id);
+    });
+  },
+  { name: "team.member" },
+);
+
+export const isAdmin = rules.fn(
+  "team",
+  (team) => {
+    return team.members.some((member) => {
+      return $.all(member.userId.is($.viewer.id), member.role.in(["OWNER", "ADMIN"]));
+    });
+  },
+  { name: "team.admin" },
+);
 ```
 
 ## Team membership
 
 ```ts
-project: {
-  read: (p) => memberOf(p.team),
-  create: { when: (p) => memberOf(p.team) },
-  update: { when: (p) => memberOf(p.team) },
-},
+export const projectRules = rules("project", {
+  read: (project) => {
+    return isMember(project.team);
+  },
+  create: {
+    when: (project) => {
+      return isMember(project.team);
+    },
+  },
+  update: {
+    when: (project) => {
+      return isMember(project.team);
+    },
+  },
+});
 ```
 
 Adding someone to a team (a new `teamMember` row) sends them the team's data; removing them takes it off their devices.
@@ -28,64 +59,145 @@ Adding someone to a team (a new `teamMember` row) sends them the team's data; re
 ## Roles
 
 ```ts
-teamInvite: { read: (i) => adminOf(i.team) },
-issue: {
-  read: (i) => or(and(not(i.hidden), memberOf(i.team)), and(i.hidden, adminOf(i.team))),
-  update: { when: (i) => memberOf(i.team), fields: { title: true, hidden: (i) => adminOf(i.team) } },
-},
+export const teamInviteRules = rules("teamInvite", {
+  read: (invite) => {
+    return isAdmin(invite.team);
+  },
+});
+
+export const issueRules = rules("issue", {
+  read: (issue) => {
+    return $.anyOf({
+      visible: [issue.hidden.is(false), isMember(issue.team)],
+      hidden: [issue.hidden, isAdmin(issue.team)],
+    });
+  },
+  update: {
+    when: (issue) => {
+      return isMember(issue.team);
+    },
+    fields: {
+      title: true,
+      hidden: (issue) => {
+        return isAdmin(issue.team);
+      },
+    },
+  },
+});
 ```
 
-When someone is promoted or demoted, admin-only rows appear on or disappear from their devices automatically. Use `in([...])` for several roles under one `named` label, not `or` of two `is`.
+When someone is promoted or demoted, admin-only rows appear on or disappear from their devices automatically. Use `in([...])` for several roles inside one rule function, not `$.any` of two `is`.
 
 ## Owner only
 
 ```ts
-draft: {
-  read: (d) => d.authorId.is(viewer.id),
-  create: { when: (d) => d.authorId.is(viewer.id), preset: { authorId: viewer.id } },
-  update: { when: (d) => d.authorId.is(viewer.id) },
-  delete: { when: (d) => d.authorId.is(viewer.id) },
-},
-notification: { read: (n) => n.userId.is(viewer.id) },
+export const draftRules = rules("draft", {
+  read: (draft) => {
+    return draft.authorId.is($.viewer.id);
+  },
+  create: {
+    when: (draft) => {
+      return draft.authorId.is($.viewer.id);
+    },
+    enforce: { authorId: $.viewer.id },
+  },
+  update: {
+    when: (draft) => {
+      return draft.authorId.is($.viewer.id);
+    },
+  },
+  delete: {
+    when: (draft) => {
+      return draft.authorId.is($.viewer.id);
+    },
+  },
+});
+
+export const notificationRules = rules("notification", {
+  read: (notification) => {
+    return notification.userId.is($.viewer.id);
+  },
+});
 ```
 
-`preset` forces the author on create, whatever the client sent.
+`enforce` sets the author on the server, whatever the client sent.
 
 ## Children inherit their parent's access
 
 ```ts
-comment: { read: (c) => c.issue.canRead(), create: { when: (c) => c.issue.canRead() } },
-uploadFile: { read: (f) => f.upload.canRead() },
+export const commentRules = rules("comment", {
+  read: (comment) => {
+    return comment.issue.canRead();
+  },
+  create: {
+    when: (comment) => {
+      return comment.issue.canRead();
+    },
+  },
+});
+
+export const uploadFileRules = rules("uploadFile", {
+  read: (file) => {
+    return file.upload.canRead();
+  },
+});
 ```
 
-When the parent is hidden or moved, its children follow it, re-tagged in bulk. Use `canRead({ except: ["team.admin"] })` to reuse a rule without some named branches.
+When the parent is hidden or moved, its children follow it, re-tagged in bulk. Use `canRead({ except: ["hidden"] })` to reuse a rule without some labeled branches (here, the admins-only branch of the issue rule).
 
 ## Users who share a team
 
 ```ts
-user: { read: (u) => or(u.id.is(viewer.id), u.memberships.some((m) => memberOf(m.team))) },
+export const userRules = rules("user", {
+  read: (user) => {
+    return $.anyOf({
+      self: user.id.is($.viewer.id),
+      teammate: user.memberships.some((membership) => {
+        return isMember(membership.team);
+      }),
+    });
+  },
+});
 ```
 
 ## Every signed-in user
 
 ```ts
-announcement: { read: (a) => and(authenticated, not(a.draft)) },
+export const announcementRules = rules("announcement", {
+  read: (announcement) => {
+    return $.all($.authenticated, announcement.draft.is(false));
+  },
+});
 ```
 
-A branch with no viewer condition, like `not(a.draft)` alone, is a compile error; `authenticated` makes the intent explicit.
+A branch with no viewer condition, like `announcement.draft.is(false)` alone, is a compile error; `$.authenticated` makes the intent explicit.
 
 ## Public, including anonymous visitors
 
 ```ts
-post: { read: (p) => or(and(p.published, h.public), memberOf(p.team)) },
+export const postRules = rules("post", {
+  read: (post) => {
+    return $.anyOf({
+      published: [post.published, $.public],
+      team: isMember(post.team),
+    });
+  },
+});
 ```
 
-Anonymous sessions (`viewerId: null`) are read-only and see only `public` rows. `public` is a reserved word, so use it from the helpers object.
+Anonymous sessions (your `viewer(request)` callback returns `null` and the handler sets `anonymous: true`) are read-only and see only `$.public` rows.
 
 ## Staff and other viewer attributes
 
 ```ts
-ticket: { read: (t) => or(memberOf(t.team), viewer.row.role.in(["staff"])) },
+export const ticketRules = rules("ticket", {
+  read: (ticket) => {
+    return $.anyOf({
+      team: isMember(ticket.team),
+      staff: $.viewer.row.role.in(["staff"]),
+    });
+  },
+});
 ```
 
 Rules on the user's own row compare their fields with fixed values; changing the user's role updates what they see.
@@ -93,18 +205,35 @@ Rules on the user's own row compare their fields with fixed values; changing the
 ## Deny lists
 
 ```ts
-document: { read: (d) => and(not(d.blocks.some((b) => b.userId.is(viewer.id))), memberOf(d.team)) },
+export const documentRules = rules("document", {
+  read: (document) => {
+    const blocked = document.blocks.some((block) => {
+      return block.userId.is($.viewer.id);
+    });
+    return $.all($.not(blocked), isMember(document.team));
+  },
+});
 ```
 
-A whole-rule deny withholds the row from blocked users even when another branch allows it. Blocking and unblocking move the row out and back in for that user.
+A whole-rule deny withholds the row from blocked users even when another branch allows it. Blocking and unblocking move the row out and back in for that user. This is the one place to use `$.not`; elsewhere, negate a field with `.is(false)`.
 
 ## Rules that need data the router can't see
 
 Use an [explicit group](/docs/server/groups#explicit-groups) with your own membership function, or a `validate` function for write-side checks such as uniqueness or quotas:
 
 ```ts
-uploadLink: {
-  create: { when: (l) => memberOf(l.team) },
-  validate: async ({ op, after, db }) => (op === "create" && (await db.find("uploadLink", "teamId", after!.teamId)).length >= 50 ? "Link limit reached" : null),
-},
+export const uploadLinkRules = rules("uploadLink", {
+  create: {
+    when: (link) => {
+      return isMember(link.team);
+    },
+  },
+  validate: async ({ op, after, db }) => {
+    if (op !== "create") {
+      return null;
+    }
+    const links = await db.find("uploadLink", "teamId", after!.teamId);
+    return links.length >= 50 ? "Link limit reached" : null;
+  },
+});
 ```

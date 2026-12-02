@@ -30,7 +30,7 @@ A write travels like this:
 
 ## Sync log and sync ids
 
-Every change becomes part of one append-only, gap-free log (`baredb_log`). Entries are numbered by a monotonically increasing **sync id**, one entry per write transaction. Sync ids follow commit order, so "everything after sync id N" is always well defined. A client stores the last sync id it applied (`db.lastSyncId`), and resuming means asking for everything after it.
+Every change becomes part of one append-only, gap-free log (`baredb_log`). Entries are numbered by a monotonically increasing **sync id**, one entry per write transaction. Sync ids follow commit order, so "everything after sync id N" is always well defined. A client stores the last sync id it applied (`db.$lastSyncId`), and resuming means asking for everything after it.
 
 ## Groups and routing
 
@@ -53,7 +53,7 @@ See [Move-in and move-out](/docs/server/access-changes).
 
 ## Bootstrap, catch-up and partial loads
 
-- **Bootstrap** is a streamed NDJSON response: `meta` (sync id, groups, schema hash), then rows per model with `eager:critical` models first, then the end marker. `ready("critical")` resolves after the critical models, `ready("all")` after everything.
+- **Bootstrap** is a streamed NDJSON response: `meta` (sync id, groups, schema hash), then rows per model with `eager:critical` models first, then the end marker. `db.$ready("critical")` resolves after the critical models, `db.$ready("all")` after everything.
 - **Catch-up** happens on reconnect or pull. It sends the group delta, a snapshot of newly granted groups, then the log range **compacted** to the latest action per row, so clients never see superseded intermediate states.
 - **Partial loads** fetch rows of a `partial` model by key (`issue.comments.load()`), or a whole `lazy` / `onDemand` model (`db.x.load()`).
 - **Invalidation**: after a bulk server-side change above a threshold, the server sends `invalidate` and the client re-fetches that model.

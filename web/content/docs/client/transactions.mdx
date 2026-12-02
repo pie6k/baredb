@@ -6,10 +6,10 @@ description: "Group writes into one atomic server transaction, undo and redo the
 
 ## Transactions
 
-Wrap several writes in `db.tx` to send them as one atomic server transaction. Either all apply or none do.
+Wrap several writes in `db.$tx` to send them as one atomic server transaction. Either all apply or none do.
 
 ```ts
-const handle = db.tx(() => {
+const handle = db.$tx(() => {
   const issue = db.issue.create({ teamId, title: "Bug report" });
   db.comment.create({ issueId: issue.id, body: "Steps to reproduce…" });
   other.update({ assigneeId: me.id });
@@ -17,22 +17,22 @@ const handle = db.tx(() => {
 await handle.confirmed;
 ```
 
-Writes outside `db.tx` are still transactions, one per call.
+Writes outside `db.$tx` are still transactions, one per call.
 
 ## Undo and redo
 
 The client keeps a local history of this client's transactions.
 
 ```ts
-db.undo();      // UndoResult | null
-db.redo();
-db.canUndo;     // reactive
-db.canRedo;
+db.$undo();      // UndoResult | null
+db.$redo();
+db.$canUndo;     // reactive
+db.$canRedo;
 
-db.undoGroup(() => {
+db.$undoGroup(() => {
   // several transactions as one undo step
-  a.update({ title: "A" });
-  b.update({ title: "B" });
+  firstIssue.update({ title: "A" });
+  secondIssue.update({ title: "B" });
 });
 ```
 
@@ -42,7 +42,7 @@ db.undoGroup(() => {
 - The stack holds 100 entries by default; set `undoLimit` on the client to change it.
 
 ```ts
-const result = db.undo();
+const result = db.$undo();
 for (const { model, id, field } of result?.skipped ?? []) {
   console.log(`${model} ${id}: ${field} was changed by someone else; left as is`);
 }
@@ -57,15 +57,23 @@ If the server refuses a transaction, the whole transaction is dropped from the p
 - its undo entry is removed.
 
 ```ts
-const sync = createSyncClient({
-  // …
-  onTxError: (rejection) => toast.error(`${rejection.code}: ${rejection.message}`),
+// src/sync/db.ts
+"use client";
+import { createDatabaseClient } from "@baredb/client";
+import { toast } from "@/components/toast";
+import { schema } from "./schema";
+
+export const db = createDatabaseClient({
+  schema,
+  onTxError: (rejection) => {
+    toast.error(`${rejection.code}: ${rejection.message}`);
+  },
 });
 ```
 
 | Code | Meaning |
 |---|---|
-| `Forbidden` | a write rule, field rule or `preset` refused it |
+| `Forbidden` | a write rule, field rule or `enforce` refused it |
 | `Validation` | unknown field or model, missing required field, a mutator or `validate()` error, or a changed primary-key field |
 | `Conflict` | create with an existing id, or a delete restricted by references |
 | `NotFound` | update or delete of a row that doesn't exist |

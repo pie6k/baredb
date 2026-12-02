@@ -47,7 +47,7 @@ If the server refuses a transaction, the whole transaction is dropped from the p
 
 | Code | Meaning |
 |---|---|
-| `Forbidden` | a write rule, field rule or `preset` refused it |
+| `Forbidden` | a write rule or field rule refused it; the message names the failed branches, e.g. `Forbidden: issue.update (author: no, editor: issue is hidden)` |
 | `Validation` | unknown field or model, missing required field, a mutator or `validate()` error, or a changed primary-key field |
 | `Conflict` | create with an existing id, or a delete restricted by references |
 | `NotFound` | update or delete of a row that doesn't exist |
@@ -59,7 +59,7 @@ If the server refuses a transaction, the whole transaction is dropped from the p
 Each transaction runs in one Postgres transaction:
 
 1. Every op is validated against the schema (field names are checked by name, so a client built for another schema can't write the wrong column).
-2. Write rules run against the before and after rows: `when` must hold for both, `fields` restricts what may change, `preset` forces values, `validate` runs custom checks.
+2. Write rules run against the before and after rows: `when` must hold for both, `fields` restricts what may change, `enforce` sets fields on the server, `validate` runs custom checks.
 3. Rows are written, their routing groups and any membership changes computed, and one outbox entry appended.
 
 Serialization failures and deadlocks are retried automatically.

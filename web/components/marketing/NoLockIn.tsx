@@ -24,7 +24,7 @@ const POINTS = [
   {
     icon: DoorOpenIcon,
     title: "Easy to leave",
-    text: "Remove the route and the small bookkeeping tables baredb adds, and your app's data is exactly where it always was.",
+    text: "Remove the route, the triggers and the small bookkeeping tables baredb adds, and your app's data is exactly where it always was.",
   },
 ];
 
@@ -61,8 +61,9 @@ export function NoLockIn() {
           <InfoIcon aria-hidden />
           <p>
             <strong>A note on bookkeeping tables.</strong> baredb adds a few tables of its own to your database. They
-            record what each device has already received and power realtime updates. Only the sync engine reads and
-            writes them; your own tables, rows and columns are never changed.
+            record what each device has already received and power realtime updates. It also adds small triggers to
+            your synced tables that note which rows changed. Only the sync engine reads and writes its tables; your own
+            tables, rows and columns are never changed.
           </p>
         </Note>
       </Container>

@@ -6,23 +6,26 @@ description: "Keep the data and unsaved changes in the browser, so the app opens
 
 ## IndexedDB
 
-```ts
-import { createSyncClient, indexedDbStorage } from "@baredb/client";
+```ts title="src/sync/db.ts"
+"use client";
+import { createDatabaseClient, indexedDb } from "@baredb/client";
+import { schema } from "./schema";
 
-const sync = createSyncClient({
+export const db = createDatabaseClient({
   schema,
-  viewerId: userId,
-  storage: indexedDbStorage({ name: `baredb:${tenantId}:${userId}`, schema }),
+  storage: indexedDb(),
 });
 ```
 
-Use one database per user (and tenant).
+`indexedDb()` needs no options. Each signed-in user gets their own copy automatically: the client stores the viewer the server last verified next to the data. If the server later reports a different viewer, the client deletes the local data and loads the new user's.
+
+On sign-out, call `await db.$clear()`. It deletes the local data and pending writes, so the next person on a shared computer doesn't inherit them.
 
 **What's stored:** the user's data as last confirmed by the server, how far it has synced, and every change not yet confirmed (so nothing is lost if the tab closes).
 
 **On reload:**
 
-- the client starts offline-first: `ready()` resolves from disk, before any network request;
+- the client starts offline-first: `db.$ready()` resolves from disk, before any network request;
 - it resumes from its stored sync id;
 - unsent writes are re-applied and resent, and the server deduplicates them.
 
@@ -32,26 +35,22 @@ Use one database per user (and tenant).
 
 ## Multi-tab
 
-```ts
-const sync = createSyncClient({
-  // …
-  storage: indexedDbStorage({ name: `baredb:${userId}`, schema }),
-  multiTab: { name: `baredb:${userId}` },
-});
+Multiple tabs work automatically whenever `storage` is set; there's no option for it.
 
-sync.role; // "leader" | "follower"
+```ts
+db.$role; // "leader" | "follower"
 ```
 
-`multiTab` needs `storage`. How it works:
+How it works:
 
 - Every tab saves its changes to the shared storage right away, so they survive the tab closing.
 - One tab is elected **leader** with Web Locks. It owns the connection and the stored rows, sends what the journal holds, and broadcasts server packets to the other tabs over `BroadcastChannel`.
-- Followers' `sync()` calls go through the leader.
+- Followers' `db.$sync()` calls go through the leader.
 - When the leader tab closes, another tab takes over. Changes made in any tab survive both the tab closing and the handover.
 
 ## Offline behaviour
 
 - Reads always work: they come from memory.
 - Writes always work: they apply locally and wait until the network is back.
-- `sync.status` is `offline` while the network is down; the client retries with backoff and reports errors through `onError`.
+- `db.$status` is `offline` while the network is down; the client retries with backoff and reports errors through `onError`.
 - When access is lost while offline, pending writes on rows that are evicted on reconnect are rejected with `AccessLost`.

@@ -4,46 +4,83 @@ navTitle: "WebSocket"
 description: "Instant push over a WebSocket, with catch-up on reconnect. Runs on Node next to a background sequencer."
 ---
 
-Realtime is the client's default (`realtime: true`). Changes are pushed the moment they are sequenced; in the benchmark, a commit becomes visible on another client in about 2 ms (p50).
+Live updates are off by default; `live: true` on the client turns on the WebSocket. Changes are then pushed the moment they are sequenced; in the benchmark, a commit becomes visible on another client in about 2 ms (p50).
 
 ## Server
 
 ```ts title="server.ts"
 import { createServer } from "node:http";
-import { createEngine, createSyncServer, requestToken } from "@baredb/server";
+import pg from "pg";
+import { createEngine, createSyncServer, verifyJwt } from "@baredb/server";
+import { permissions } from "./permissions";
+import { schema } from "./schema";
 
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
 const engine = createEngine({ schema, permissions, pool });
 await engine.start(); // background sequencer
 
-const sync = createSyncServer(engine, {
-  authenticate: async (request) => {
-    const userId = await verifyToken(requestToken(request)); // header, or ?token= on the WebSocket
-    return userId ? { tenantId: "acme", viewerId: userId } : null;
-  },
+const syncServer = createSyncServer(engine, {
+  viewer: verifyJwt({
+    jwks: "https://auth.example.com/.well-known/jwks.json",
+    issuer: "https://auth.example.com",
+    viewer: (claims) => {
+      return claims.sub; // or look up the user row by an external id
+    },
+  }),
   basePath: "/sync", // default
 });
 
 const server = createServer();
-sync.attach(server);
+syncServer.attach(server);
 server.listen(4000);
 ```
 
-`createSyncServer` serves the same HTTP endpoints as the fetch handler (`/bootstrap`, `/pull`, `/push`, `/partial`) plus `WS /live`. You can also wire `sync.handleRequest` and `sync.handleUpgrade` into an existing server yourself.
+`createSyncServer` serves the same HTTP endpoints as the fetch handler (`/bootstrap`, `/pull`, `/push`, `/partial`) plus `WS /live`. You can also wire `syncServer.handleRequest` and `syncServer.handleUpgrade` into an existing server yourself.
 
 ## Client
 
-```ts
-const sync = createSyncClient({
+```ts title="src/sync/db.ts"
+"use client";
+import { createDatabaseClient, indexedDb } from "@baredb/client";
+import { getToken } from "@/lib/auth-client"; // e.g. Clerk's getToken(), Supabase's session.access_token
+import { schema } from "./schema";
+
+export const db = createDatabaseClient({
   schema,
   url: "https://api.example.com/sync",
-  viewerId: userId,
-  auth: () => session.token(), // Authorization header over HTTP, ?token= on the socket
-  storage: indexedDbStorage({ name: `baredb:${userId}`, schema }),
-  multiTab: { name: `baredb:${userId}` },
+  live: true,
+  token: () => {
+    return getToken(); // Authorization header over HTTP, ?token= on the socket
+  },
+  storage: indexedDb(),
 });
 ```
 
-Browsers can't set headers on WebSockets, so the token travels as a query parameter there; `requestToken(request)` reads either form on the server.
+Browsers can't set headers on WebSockets, so the token travels as a query parameter there; the server reads either form.
+
+### Live updates on another host
+
+If your app keeps its session cookie and only the WebSocket runs elsewhere, let your route handler hand out short-lived sync tokens instead:
+
+```ts title="src/app/api/sync/[...path]/route.ts"
+import { baredbHandler } from "@baredb/server/next";
+import { getSession } from "@/lib/auth"; // your auth library
+import { engine } from "@/sync/engine";
+
+export const { GET, POST } = baredbHandler(engine, {
+  viewer: async (request) => {
+    const session = await getSession(request);
+    return session?.userId ?? null;
+  },
+  tokens: { secret: process.env.BAREDB_SECRET }, // adds GET /api/sync/token
+});
+```
+
+```ts
+export const db = createDatabaseClient({ schema, live: { url: "wss://live.example.com/sync" } });
+```
+
+The client fetches a token from `/api/sync/token` and refreshes it by itself, so long-lived credentials never end up in WebSocket URLs.
 
 ## The session
 
@@ -55,7 +92,7 @@ Writes made while disconnected are resent after reconnect and deduplicated by th
 
 ## Reconnects
 
-The client reconnects with exponential backoff (`reconnect: { minDelayMs, maxDelayMs }`). `sync.reconnectNow()` skips the wait. Catch-up after 1,000 changes made while offline took 7 ms in the benchmark.
+The client reconnects with exponential backoff (`reconnect: { minDelayMs, maxDelayMs }`). `db.$reconnectNow()` skips the wait. Catch-up after 1,000 changes made while offline took 7 ms in the benchmark.
 
 ## Swift on Linux
 

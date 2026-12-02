@@ -21,18 +21,17 @@ Permissions are compiled when the engine is created; a rule the engine can't rou
 ## Where rows live
 
 - **Engine-owned tables** (default): one `m_<model>` table per model with inline routing columns. Create them with `await engine.install()`, then manage changes with [migrations](/docs/server/migrations).
-- **Prisma-managed tables**: `tables: prismaTables(datamodel, schema)`. Routing metadata lives in the `baredb_row` side table and your tables are never altered. See [Prisma](/docs/schema/prisma).
+- **Prisma-managed tables**: used automatically when the schema comes from `fromPrisma(prismaModels, …)`, which stores the table mapping inside the schema. Routing metadata lives in the `baredb_row` side table and your tables are never altered (the optional [change triggers](/docs/guides/untracked-rows) ship as a Prisma migration). See [Prisma](/docs/schema/prisma).
 
 ## Options
 
 | Option | Meaning |
 |---|---|
 | `schema`, `permissions`, `pool` | required; `pool` is a `pg.Pool` |
-| `tables` | engine-owned tables (default) or `prismaTables(...)` |
 | `snapshotStore` | optional bootstrap cache: `MemorySnapshotStore`, `FsSnapshotStore` or your own |
 | `rowLevelSecurity` | Postgres RLS on engine-owned tables, per tenant |
 | `migrations` | versioned migrations applied by `engine.migrate()` |
-| `mutators` | server-side mutators callable with `db.call()` |
+| `mutators` | server-side mutators callable with `db.$call()` |
 | `resyncInvalidateThreshold` | above it, bulk changes send `invalidate` instead of per-row actions |
 | `bulkInherit` | set-based re-tagging of owned children (default `true`) |
 
@@ -41,7 +40,8 @@ Permissions are compiled when the engine is created; a rule the engine can't rou
 | Call | What it does |
 |---|---|
 | `engine.install()` | creates engine-owned tables (not needed with Prisma) |
-| `engine.migrate()` | applies migrations, adopts rows written outside baredb (every run), re-routes changed models |
+| `engine.migrate()` | applies migrations, reconciles rows written outside baredb (every run), re-routes changed models |
+| `engine.reconcile()` | compares Prisma tables with baredb's last synced copies and syncs the differences (also safe from a cron) |
 | `engine.start()` / `engine.stop()` | runs the background sequencer (for WebSocket servers) |
 | `engine.idle()` | waits until the outbox is drained (useful in tests) |
 
@@ -50,8 +50,11 @@ With the HTTP or Next.js handlers you don't call `start()`: sequencing runs inli
 ## Writing from the server
 
 ```ts
+import { engine } from "./engine";
+
 // Without permission checks: seeding, jobs, admin tools.
-await engine.systemWrite(tenantId, [
+// On engine-owned tables with several tenants, pass { tenant } as a second argument.
+await engine.systemWrite([
   { op: "create", model: "team", id: teamId, data: { id: teamId, name: "Core" } },
   { op: "update", model: "issue", id: issueId, data: { hidden: true } },
 ]);
@@ -60,29 +63,40 @@ await engine.systemWrite(tenantId, [
 await engine.resync("issue");
 await engine.resync();
 
-// Prisma tables: rows written outside baredb that clients never receive, per model.
-const untracked = await engine.untracked(); // [{ model: "uploadLink", rows: 3 }]
+// Prisma tables: sync rows written outside baredb that clients haven't received yet.
+await engine.reconcile();
 
-// Prisma apps: sync rows you wrote with Prisma Client, in the same transaction.
-await engine.track(prismaExecutor(tx), [{ model: "upload", id }]);
+// Prisma apps without the change triggers: say which rows you wrote with Prisma Client.
+await engine.changed({ upload: [upload.id] });
 ```
+
+On Prisma tables, writes made with Prisma Client, raw SQL or other services reach devices through Postgres triggers, so your write code needs no baredb calls. See [Writes made outside baredb](/docs/guides/untracked-rows).
 
 ## Mutators
 
 Mutators are optional, server-side, non-optimistic operations. They run in one transaction with permission checks, and their effects arrive through sync like any other write.
 
-```ts
-const engine = createEngine({
+```ts title="sync/engine.ts"
+import pg from "pg";
+import { createEngine } from "@baredb/server";
+import { permissions } from "./permissions";
+import { schema } from "./schema";
+
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
+
+export const engine = createEngine({
   schema,
   permissions,
   pool,
   mutators: {
     archiveProject: {
-      validate: (args) => (typeof (args as { projectId?: unknown }).projectId === "string" ? null : "projectId required"),
+      validate: (args) => {
+        return typeof (args as { projectId?: unknown }).projectId === "string" ? null : "projectId required";
+      },
       run: async (api, args) => {
         const { projectId } = args as { projectId: string };
         for (const task of await api.find("task", "projectId", projectId)) {
-          await api.apply({ op: "archive", model: "task", id: task.id as string, archivedAt: Date.now(), archivedBy: api.viewerId });
+          await api.apply({ op: "archive", model: "task", id: task.id as string, archivedAt: Date.now(), archivedBy: api.viewer });
         }
         await api.asSystem().apply({ op: "create", model: "auditEntry", id: crypto.randomUUID(), data: { projectId, action: "archive" } });
       },
@@ -91,12 +105,13 @@ const engine = createEngine({
 });
 ```
 
-The mutator API has `get(model, id)`, `find(model, field, value)`, `apply(op)` (checked), `asSystem().apply(op)` (unchecked) and `viewerId`. Clients call it with `db.call("archiveProject", { projectId })`.
+The mutator API has `get(model, id)`, `find(model, field, value)`, `apply(op)` (checked), `asSystem().apply(op)` (unchecked) and `viewer` (the viewer's id). Clients call it with `db.$call("archiveProject", { projectId })`.
 
 ## Inspecting the compiled plan
 
 ```ts
 import { compileAccess } from "@baredb/server";
+import { permissions } from "./permissions";
 
 console.log(compileAccess(permissions).explain());
 ```

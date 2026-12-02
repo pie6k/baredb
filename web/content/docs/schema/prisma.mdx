@@ -8,7 +8,7 @@ description: "Derive a fully typed baredb schema from schema.prisma, run on Pris
 
 ## Why a generator
 
-The datamodel inside Prisma Client lacks nullability, ids, defaults, referential actions and native types, and `@prisma/internals` is a heavy, unstable dependency. The `baredb-prisma` generator runs with `prisma generate` and writes Prisma's official DMMF as plain `as const` data. That data is safe to import in the browser and has literal types, so `fromPrisma` infers a fully typed schema. Nothing else is generated: entity classes are still built at runtime.
+The model metadata inside Prisma Client lacks nullability, ids, defaults, referential actions and native types, and `@prisma/internals` is a heavy, unstable dependency. The `baredb-prisma` generator runs with `prisma generate` and writes Prisma's official DMMF as plain `as const` data. That data is safe to import in the browser and has literal types, so `fromPrisma` infers a fully typed schema. Nothing else is generated: entity classes are still built at runtime.
 
 ```prisma title="prisma/schema.prisma"
 generator baredb {
@@ -17,13 +17,13 @@ generator baredb {
 }
 ```
 
-## `fromPrisma(datamodel, options)`
+## `fromPrisma(prismaModels, options)`
 
 ```ts
 import { fromPrisma } from "@baredb/prisma";
-import { datamodel } from "../generated/baredb";
+import { prismaModels } from "../generated/baredb";
 
-export const schema = fromPrisma(datamodel, {
+export const schema = fromPrisma(prismaModels, {
   exclude: ["Session", "Account"],
   omit: { TeamInvite: ["tokenHash"] },
   owned: ["UploadFile.upload"],
@@ -31,7 +31,9 @@ export const schema = fromPrisma(datamodel, {
 });
 ```
 
-Options, all typed against your datamodel (typos are compile errors):
+`prismaModels` is the generator's output, and this is the only place you use it. The schema keeps the table and column mapping of the models it syncs, so the rest of your code only passes `schema` around.
+
+Options, all typed against your Prisma models (typos are compile errors):
 
 - `exclude`: models that never sync. Relations into them are dropped; the foreign key stays a plain field.
 - `omit`: columns that never leave the server. They keep their database defaults when clients insert.
@@ -70,47 +72,68 @@ Prisma then creates and migrates every table, the engine runs no DDL, and `prism
 
 ## Storage on Prisma's tables
 
-`prismaTables(datamodel, schema)` maps each model to its table, columns and native types:
+A schema built by `fromPrisma` knows each model's table, columns and native types, and the engine reads that mapping from it. There's nothing extra to pass:
 
 ```ts
-import { prismaTables } from "@baredb/prisma";
+import pg from "pg";
+import { createEngine } from "@baredb/server";
+import { permissions } from "./permissions";
+import { schema } from "./schema";
 
-export const engine = createEngine({ schema, permissions, pool, tables: prismaTables(datamodel, schema) });
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+export const engine = createEngine({ schema, permissions, pool });
 ```
 
 Client writes go straight into Prisma's tables, with typed parameter casts, `@updatedAt` and composite keys handled. Each synced row has a metadata row in `baredb_row` (revision, routing groups, last synced value); your tables are never altered.
 
-## Syncing writes your app makes: `engine.track`
+## Syncing writes your app makes
 
-Writes made with Prisma Client are invisible to the engine until tracked:
+Writes your app makes itself, with Prisma Client, raw SQL, scripts or other services, are picked up by Postgres triggers. The generator writes them as a Prisma migration:
 
-```ts
-import { prismaExecutor } from "@baredb/prisma";
-
-await prisma.$transaction(async (tx) => {
-  await tx.teamMember.update({ where: { id }, data: { role: "ADMIN" } });
-  await engine.track(prismaExecutor(tx), [{ model: "teamMember", id }]);
-});
+```bash
+npx baredb-prisma triggers > prisma/migrations/20261202_baredb_triggers/migration.sql
+npx prisma migrate dev
 ```
 
-- Call it inside the same transaction, with `prismaExecutor(tx)` or a `pg` client. The sync log then commits or rolls back with your write.
-- `changes` lists `{ model, id }` for every row created, updated or deleted. Use the baredb model key; for composite keys, the derived id.
+Your write code then needs no baredb calls:
+
+```ts
+import { prisma } from "@/lib/prisma";
+
+await prisma.member.update({ where: { id: memberId }, data: { role: "admin" } }); // syncs on its own
+```
+
+- On every insert, update and delete, the triggers record the ids of the changed rows in a queue table, inside the same transaction as your write. If the write rolls back, so does the record.
+- They catch nested writes, `createMany` / `updateMany` / `deleteMany`, raw SQL, other services, and rows Postgres removed by `ON DELETE CASCADE` or nulled by `SET NULL`.
+- The engine works through the queue on the next pull or push, or right away when `engine.start()` runs in the background.
 - The "before" state comes from the last synced value in `baredb_row`, so move-ins, move-outs and membership changes are computed exactly as for client writes.
-- When you track a deleted parent, rows Postgres removed by `ON DELETE CASCADE` or nulled by `SET NULL` are found and synced too.
+- Prisma ignores triggers, so `prisma migrate diff` still reports no drift. Regenerate the migration when you add a synced model.
+
+**The safety net:** `await engine.reconcile()` compares your tables with baredb's last synced copies and syncs any differences. `engine.migrate()` runs it on every deploy, and you can also run it from a cron job.
+
+**Without triggers:** if you can't add triggers, tell the engine which rows changed yourself. Model keys are typed:
+
+```ts
+import { engine } from "@/sync/engine";
+
+await engine.changed({ project: [project.id], member: memberIds });
+```
+
+Called inside a transaction, it commits or rolls back with your write. Called after one, `engine.reconcile()` catches what a crash in between loses. Use the baredb model key; for composite keys, the derived id.
 
 <Callout type="warning">
-Writes that are never tracked stay stale for clients until a later tracked write touches the row, or `engine.resync(model)` runs (for example after a bulk SQL backfill); `engine.resync()` without a model covers every synced model. Rows *inserted* without tracking are invisible to clients until adopted: `engine.migrate()` adopts them on every run, and `engine.untracked()` lists them per model. The handlers warn about them on their first request in development (`warnUntracked`). See [Untracked rows](/docs/guides/untracked-rows).
+Without triggers, writes nobody reports stay stale for clients until `engine.reconcile()` runs, and rows *inserted* that way stay invisible until then. The handlers warn about such rows on their first request in development (`warnUntracked`). After a bulk SQL backfill, `engine.resync(model)` re-sends a whole model; `engine.resync()` without a model covers every synced model. See [Untracked rows](/docs/guides/untracked-rows).
 </Callout>
 
 ## `engine.migrate()` with Prisma
 
-- The first run adopts every existing row, about 2 s for 20,000 rows. Later runs adopt rows written outside baredb since (seeds, admin tools); `MigrateResult.adopted` counts them per model.
+- The first run adopts every existing row, about 2 s for 20,000 rows. Later runs reconcile your tables with baredb's copies, so rows written outside baredb and not caught by triggers (seeds run before the triggers existed, for example) are adopted too; `MigrateResult.adopted` counts them per model.
 - Later runs re-route models whose fields (from a `prisma migrate`) or permission rules changed.
 - It runs no DDL on your tables. Clients built with the old schema get `SchemaOutdatedError`.
 
 ## Limits
 
-- One engine tenant on Prisma tables (`"default"`); tenancy inside the app comes from your rules.
+- One engine tenant on Prisma tables; tenancy inside the app comes from your rules.
 - Rejected with clear errors: non-String ids, composite foreign keys, `@map` on enum values, `Bytes` and other unsupported types, and database-computed defaults (`autoincrement()`, `dbgenerated()`) on fields clients create. Omit the field or exclude the model.
 - No `archivable` option: model soft deletes as normal fields (for example `deletedAt`).
 - BigInt values beyond 2^53 lose precision on clients.

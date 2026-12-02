@@ -11,8 +11,8 @@ import type { HighlightedSnippets } from "./snippets";
 const POINTS: { icon: LucideIcon; title: string; text: string }[] = [
   {
     icon: FileCheckIcon,
-    title: "One permissions file instead of many endpoints",
-    text: "Every endpoint normally repeats the same checks: who is this user, which project are they in, are they an admin. baredb replaces all of that code with one permissions schema.",
+    title: "One set of rules instead of many endpoints",
+    text: "Every endpoint normally repeats the same checks: who is this user, which project are they in, are they an admin. baredb replaces all of that code with one set of permission rules, one small file per model.",
   },
   {
     icon: ShieldCheckIcon,
@@ -96,7 +96,7 @@ export function RemoveEndpoints({ snippets }: { snippets: HighlightedSnippets })
                   badge: "Defined once",
                   description:
                     "Who can see and change what, for every model. Every read and every write, from every device, goes through these rules.",
-                  files: ["permissions"],
+                  files: ["permissionsBase", "permissionsTodo", "permissionsIndex"],
                 },
                 {
                   id: "view",

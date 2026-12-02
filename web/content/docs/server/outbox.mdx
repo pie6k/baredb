@@ -36,6 +36,8 @@ Inline passes are serialized by the advisory lock, which caps throughput below t
 
 Per write transaction: your rows, plus one small outbox row (sharing the commit, so no extra fsync), moved to the log by the sequencer. On Prisma tables there is also one `baredb_row` upsert per synced row. No logical replication, no `LISTEN/NOTIFY`, no extensions.
 
+Writes made outside baredb take a similar path: the [change triggers](/docs/guides/untracked-rows) record the changed ids in a queue in the same transaction, and the engine drains that queue on the next pull or push (or right away with `engine.start()`), just like the outbox.
+
 ## Bootstrap splicing
 
 A bootstrap first reads the current head sync id, then opens a `REPEATABLE READ` snapshot. Everything sequenced at or before the head committed before the snapshot began, so it is in the snapshot; everything after gets a larger id and arrives as a delta. Actions seen twice are no-ops because of revisions.

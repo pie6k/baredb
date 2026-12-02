@@ -10,12 +10,13 @@ In socket-free mode there is no long-running process and no WebSocket. Clients p
 
 ```ts title="app/api/sync/[...path]/route.ts"
 import { baredbHandler } from "@baredb/server/next";
+import { getSession } from "@/lib/auth"; // your auth library
 import { engine } from "@/sync/engine";
 
 export const { GET, POST } = baredbHandler(engine, {
-  auth: async (request) => {
+  viewer: async (request) => {
     const session = await getSession(request);
-    return session ? { tenantId: "default", viewerId: session.userId } : null;
+    return session?.userId ?? null; // the id of a `user` row, or null when signed out
   },
 });
 ```
@@ -24,22 +25,29 @@ No route segment config is needed: route handlers run on Node.js by default (Pos
 
 Options:
 
-- `auth(request)` verifies the request (session cookie, bearer token) and returns `{ tenantId, viewerId }`, or `null` to refuse. `viewerId: null` gives an anonymous read-only session that sees only `public` rows.
+- `viewer(request)` checks who is signed in (session cookie, bearer token) and returns the id of their row in the viewer model, or `null`. It's the only source of identity: the server never trusts the client to say who it is. `null` answers 401. With engine-owned tables split by tenant, return `{ viewer: id, tenant: orgId }`.
+- `anonymous` (default `false`): when `true`, `null` from `viewer` gives an anonymous read-only session that sees only `$.public` rows instead of a 401.
+- `tokens: { secret }`: adds `GET …/token`, which hands out short-lived sync tokens for live updates running on another host. See [WebSocket](/docs/transports/websocket).
 - `inlineSequencing` (default `true`): sequence after pushes and before pulls. Set `false` only if a background `engine.start()` runs elsewhere.
-- `warnUntracked` (default on unless `NODE_ENV` is `production`): on the first request, warn about rows written outside baredb that clients never receive. See [Untracked rows](/docs/guides/untracked-rows).
+- `warnUntracked` (default on unless `NODE_ENV` is `production`): on the first request, warn about rows written outside baredb that clients never receive. With the [Prisma triggers](/docs/schema/prisma#syncing-writes-your-app-makes) installed there are none. See [Untracked rows](/docs/guides/untracked-rows).
 
-`createFetchHandler` takes the same options, with `authenticate` instead of `auth`.
+`createFetchHandler` takes the same options.
 
 ## Any fetch-standard runtime
 
 ```ts
-import { createFetchHandler, requestToken } from "@baredb/server";
+import { createFetchHandler, verifyJwt } from "@baredb/server";
+import { engine } from "./engine";
 
 const handler = createFetchHandler(engine, {
-  authenticate: async (request) => {
-    const userId = await verifyToken(requestToken(request)); // Authorization: Bearer … or ?token=
-    return userId ? { tenantId: "acme", viewerId: userId } : null;
-  },
+  // reads the bearer token, checks its signature and expiry
+  viewer: verifyJwt({
+    jwks: "https://auth.example.com/.well-known/jwks.json",
+    issuer: "https://auth.example.com",
+    viewer: (claims) => {
+      return claims.sub;
+    },
+  }),
 });
 
 export default { fetch: (request: Request) => handler(request) };
@@ -58,37 +66,46 @@ The pull body is `{ protocol: 2, clientId, since, knownGroups, txs? }`. Message 
 
 ## The client in socket-free mode
 
-```ts
-const sync = createSyncClient({
-  schema,
-  viewerId: userId,             // url defaults to "/api/sync", resolved against the page
-  realtime: false,
-  syncIntervalMs: 30_000, // optional polling
-});
+HTTP sync is the client's default; there's nothing to turn on or off.
 
-await sync.sync(); // push pending writes and pull, on demand
+```ts title="src/sync/db.ts"
+"use client";
+import { createDatabaseClient, indexedDb } from "@baredb/client";
+import { schema } from "./schema";
+
+export const db = createDatabaseClient({
+  schema,
+  storage: indexedDb(),
+  syncIntervalMs: 30_000, // optional polling; url defaults to "/api/sync", resolved against the page
+});
+```
+
+```ts
+await db.$sync(); // push pending writes and pull, on demand
 ```
 
 | Option | Default | Meaning |
 |---|---|---|
 | `url` | `"/api/sync"` | the sync endpoint; relative URLs resolve against the page, absolute ones are used as is |
+| `live` | `false` | `true` adds a [WebSocket](/docs/transports/websocket) for instant updates |
+| `sync` | `true` | `false` turns off the network entirely (tests, custom setups) |
 | `syncOnLoad` | `true` | pull right after start |
-| `syncOnFocus` | `!realtime` | pull when the window regains focus, becomes visible or comes back online |
+| `syncOnFocus` | `!live` | pull when the window regains focus, becomes visible or comes back online |
 | `syncIntervalMs` | off | pull every N ms |
 | `pushOnWrite` | `true` | sync right after local writes |
-| `auth` | none | `() => token`, sent as `Authorization: Bearer …` (same-origin cookies also work) |
+| `token` | none | `() => token`, sent as `Authorization: Bearer …`; for other origins and native apps (same-origin cookies need nothing) |
 | `reconnect` | | `{ minDelayMs, maxDelayMs }` for retries with backoff |
 | `onError` | | network and storage errors; the client keeps retrying |
 
-Concurrent `sync()` calls coalesce. Follower tabs ask the leader.
+Concurrent `$sync()` calls coalesce. Follower tabs ask the leader.
 
 ## Status and lifecycle
 
 ```ts
-sync.status;          // "idle" | "loading" | "bootstrapping" | "connecting" | "online" | "offline" | "outdated" | "closed"
-await sync.ready();   // "critical" (default) or "all"
-sync.role;            // "leader" | "follower"
-await sync.close();
+db.$status;           // "idle" | "loading" | "bootstrapping" | "connecting" | "online" | "offline" | "outdated" | "closed"
+await db.$ready();    // "critical" (default) or "all"; starts the client if it hasn't started yet
+db.$role;             // "leader" | "follower"
+await db.$close();
 ```
 
 `outdated` means the server runs another protocol or schema version: reload the app.
@@ -107,4 +124,4 @@ Through the fetch handler (the same code the Next.js route uses), without networ
 
 ## Mixing modes
 
-Both modes share the same log. A WebSocket server for live clients and serverless route handlers for writes can run side by side; `sync.sync()` works in realtime mode too.
+Both modes share the same log. A WebSocket server for live clients and serverless route handlers for writes can run side by side; `db.$sync()` works with `live: true` too.
