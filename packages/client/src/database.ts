@@ -198,17 +198,25 @@ class ViewerChanged extends Error {}
 
 class HttpTransport {
   private readonly doFetch: typeof fetch;
-  readonly base: string;
-  private readonly liveBase: string | null;
+  private resolvedBase: string | null = null;
+  private resolvedLiveBase: string | null | undefined;
   private syncToken: { token: string; expiresAt: number } | null = null;
 
   constructor(
     private readonly options: Pick<DatabaseClientOptions<AnySchema, {}>, "url" | "token" | "fetch" | "live">,
     private readonly schemaHash: string,
   ) {
-    this.doFetch = options.fetch ?? globalThis.fetch.bind(globalThis);
-    this.base = resolveSyncUrl(options.url);
-    this.liveBase = typeof options.live === "object" ? resolveSyncUrl(options.live.url) : null;
+    this.doFetch = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
+  }
+
+  /** Resolved on first use, not at creation: a module-level client is also evaluated during SSR (no `location`). */
+  get base(): string {
+    return (this.resolvedBase ??= resolveSyncUrl(this.options.url));
+  }
+
+  private get liveBase(): string | null {
+    if (this.resolvedLiveBase === undefined) this.resolvedLiveBase = typeof this.options.live === "object" ? resolveSyncUrl(this.options.live.url) : null;
+    return this.resolvedLiveBase;
   }
 
   private async token(): Promise<string | null> {

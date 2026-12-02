@@ -89,6 +89,6 @@ describePg("identity on the sync endpoints", () => {
       { op: "create", model: "teamMember", id: membership, data: { id: membership, userId: alice, teamId: team, role: "member" } },
     ], { tenant: "default" });
     const result = await env.engine.mutate({ tenantId: "default", viewerId: bob, clientId: "c" }, { clientId: "c", clientTxId: generateId(), ops: [{ op: "delete", model: "teamMember", id: membership }] });
-    expect(result).toMatchObject({ ok: false, rejection: { code: "Forbidden", message: expect.stringContaining("no branch of teamMember.delete holds: admin, self") } });
+    expect(result).toMatchObject({ ok: false, rejection: { code: "Forbidden", message: "teamMember.delete (admin: no, self: no)" } });
   });
 });

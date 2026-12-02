@@ -1,6 +1,6 @@
 "use client";
 
-import { createClient, type BareDb, type EntityOf } from "@baredb/client";
+import { createDatabaseClient, type BareDb, type EntityOf } from "@baredb/client";
 import { LoopbackServer } from "@baredb/client/testing";
 import { live, useLive } from "@baredb/react";
 import { CheckIcon } from "lucide-react";
@@ -21,13 +21,13 @@ function createDemo() {
   const server = new LoopbackServer(todosSchema);
   server.seed("todo", SEED);
   let db: BareDb<typeof todosSchema>;
-  const transport = server.connect((packet) => setTimeout(() => db.receive(packet), 300));
-  db = createClient({
+  const transport = server.connect((packet) => setTimeout(() => db.$receive(packet), 300));
+  db = createDatabaseClient({
     schema: todosSchema,
-    viewerId: "you",
+    sync: false,
     transport: { send: (txs) => void setTimeout(() => transport.send(txs), 300) },
   });
-  db.ingest("todo", server.snapshot("todo"));
+  db.$ingest("todo", server.snapshot("todo"));
   return db;
 }
 
@@ -35,7 +35,7 @@ function createDemo() {
 export function TodosPreview() {
   const [db] = useState(createDemo);
   const todos = useLive(() => db.todo.orderBy("createdAt").all);
-  const pending = useLive(() => db.pendingCount);
+  const pending = useLive(() => db.$pendingCount);
   return (
     <Frame>
       <List>

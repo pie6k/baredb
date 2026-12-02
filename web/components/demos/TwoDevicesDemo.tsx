@@ -1,6 +1,6 @@
 "use client";
 
-import { createClient, type BareDb, type EntityOf, type SyncPacket } from "@baredb/client";
+import { createDatabaseClient, type BareDb, type EntityOf, type SyncPacket } from "@baredb/client";
 import { LoopbackServer } from "@baredb/client/testing";
 import { live, useLive } from "@baredb/react";
 import { CheckIcon, LaptopIcon, PlusIcon, SmartphoneIcon, Trash2Icon, Undo2Icon, WifiIcon, WifiOffIcon } from "lucide-react";
@@ -37,16 +37,16 @@ function createDemo(latency: { current: number }) {
   const server = new LoopbackServer(tasksSchema);
   server.seed("task", SEED);
 
-  const makeDevice = (viewerId: string): Device => {
+  const makeDevice = (): Device => {
     let online = true;
     const outbox: SyncPacket[] = [];
     let db: TasksDb;
-    const deliver = (packet: SyncPacket) => setTimeout(() => (online ? db.receive(packet) : outbox.push(packet)), latency.current);
+    const deliver = (packet: SyncPacket) => setTimeout(() => (online ? db.$receive(packet) : outbox.push(packet)), latency.current);
     const transport = server.connect(deliver);
     const pending: Parameters<typeof transport.send>[0][] = [];
-    db = createClient({
+    db = createDatabaseClient({
       schema: tasksSchema,
-      viewerId,
+      sync: false,
       transport: {
         send: (txs) => {
           if (!online) return void pending.push(txs);
@@ -54,19 +54,19 @@ function createDemo(latency: { current: number }) {
         },
       },
     });
-    db.ingest("task", server.snapshot("task"));
+    db.$ingest("task", server.snapshot("task"));
     return {
       db,
       setOnline(next) {
         online = next;
         if (!next) return;
         for (const txs of pending.splice(0)) setTimeout(() => transport.send(txs), latency.current);
-        for (const packet of outbox.splice(0)) db.receive(packet);
+        for (const packet of outbox.splice(0)) db.$receive(packet);
       },
     };
   };
 
-  return { laptop: makeDevice("you"), phone: makeDevice("teammate") };
+  return { laptop: makeDevice(), phone: makeDevice() };
 }
 
 export function TwoDevicesDemo() {
@@ -102,8 +102,8 @@ function DeviceView({ name, icon, device, compact }: { name: string; icon: React
   const { db } = device;
   const [online, setOnline] = useState(true);
   const tasks = useLive(() => db.task.orderBy("createdAt").all);
-  const pending = useLive(() => db.pendingCount);
-  const canUndo = useLive(() => db.canUndo);
+  const pending = useLive(() => db.$pendingCount);
+  const canUndo = useLive(() => db.$canUndo);
   const [draft, setDraft] = useState("");
 
   const add = (event: FormEvent) => {
@@ -137,7 +137,7 @@ function DeviceView({ name, icon, device, compact }: { name: string; icon: React
         </Button>
       </AddForm>
       <DeviceFooter>
-        <Button size="xs" variant="ghost" disabled={!canUndo} onClick={() => db.undo()}>
+        <Button size="xs" variant="ghost" disabled={!canUndo} onClick={() => db.$undo()}>
           <Undo2Icon /> Undo
         </Button>
         <Button

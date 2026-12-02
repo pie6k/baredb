@@ -150,7 +150,7 @@ class TxWriter {
     if (!rule) throw new Rejection("Forbidden", `${kind} is not allowed on ${model}`);
     if (!(await this.interpreter.check(rule, model, row, { id: this.viewerId }))) {
       const labels = branchLabels(rule);
-      throw new Rejection("Forbidden", `Not allowed to ${kind} ${model} ${row.id}${labels.length ? ` (no branch of ${model}.${kind} holds: ${labels.join(", ")})` : ""}`);
+      throw new Rejection("Forbidden", labels.length ? `${model}.${kind} (${labels.map((label) => `${label}: no`).join(", ")})` : `Not allowed to ${kind} ${model} ${row.id}`);
     }
   }
 
