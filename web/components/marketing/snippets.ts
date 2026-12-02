@@ -170,7 +170,7 @@ export const todoRules = rules("todo", {
 import { definePermissions } from "@clientdb/server";
 import * as modelRules from "./models"; // models.ts re-exports todo.ts and the files like it
 
-// A model without rules is an error in development; mark models devices never see `serverOnly` in the schema
+// A model without rules is an error in development; mark models devices never see \`serverOnly\` in the schema
 export const permissions = definePermissions(modelRules);`,
   },
   route: {
