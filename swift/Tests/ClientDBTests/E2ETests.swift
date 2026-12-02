@@ -18,9 +18,11 @@ private enum Seed {
 @MainActor
 @Suite("E2E against the v2 server", .enabled(if: e2eURL != nil), .serialized)
 struct E2ETests {
-  func open(_ user: String, realtime: Bool = false, storage: any ClientStorage = MemoryStorage()) async throws -> ClientDB {
-    let db = try await ClientDB.open(schema: .generated, storage: storage, sync: SyncOptions(url: e2eURL!, realtime: realtime, pollInterval: nil, token: { user }))
-    try await until("\(user) online") { db.syncStatus == .online }
+  func open(_ token: String, realtime: Bool = false, load: LoadMode = .eager, storage: any ClientStorage = MemoryStorage()) async throws -> ClientDB {
+    let db = try await ClientDB.open(
+      schema: .generated, storage: storage, sync: SyncOptions(url: e2eURL!, realtime: realtime, pollInterval: nil, token: { token }), load: load)
+    try await db.ready()
+    try await until("\(token) online") { db.syncStatus == .online }
     return db
   }
 
@@ -36,6 +38,9 @@ struct E2ETests {
 
   @Test func bootstrapRespectsPermissions() async throws {
     let bob = try await open(Seed.bob)
+    #expect(bob.session.viewerId == Seed.bob)
+    #expect(!bob.session.readOnly)
+    #expect(bob.viewer(User.self)?.name == "Bob")
     #expect(bob.teams[Seed.team]?.name == "Core")
     #expect(bob.issues[Seed.issue1]?.title == "Seeded")
     #expect(bob.issues[Seed.hidden] == nil, "hidden issues are admin-only")
@@ -100,7 +105,7 @@ struct E2ETests {
     await bob.close()
   }
 
-  @Test func partialCommentsLoadOnDemand() async throws {
+  @Test func lazyCommentsLoadOnDemand() async throws {
     let bob = try await open(Seed.bob)
     let comments = bob.issues[Seed.issue1]!.comments
     try await comments.preload()
@@ -128,9 +133,59 @@ struct E2ETests {
     await check.close()
   }
 
+  @Test func lazyDatabaseLoadsWhatItReads() async throws {
+    let bob = try await open(Seed.bob, load: .lazy)
+    #expect(bob.issues.count == 0)
+    try await bob.issues.all.preload()
+    #expect(bob.issues[Seed.issue1]?.title == "Seeded")
+    #expect(bob.issues[Seed.hidden] == nil)
+    await bob.close()
+  }
+
+  @Test func serverQueriesPageThroughTheServer() async throws {
+    let bob = try await open(Seed.bob, load: .lazy)
+    let query = bob.comments.query(where: .startsWith(\.body, "a"), sortedBy: \.body, limit: 2)
+    try await query.preload()
+    #expect(query.rows.map(\.body) == ["apple", "apricot"])
+    #expect(query.hasMore)
+    try await query.loadMore()
+    #expect(query.rows.map(\.body) == ["apple", "apricot", "avocado"])
+    #expect(!query.hasMore)
+    #expect(query.status == .complete)
+    try await query.refresh()
+    #expect(query.rows.map(\.body) == ["apple", "apricot", "avocado"])
+    await #expect(throws: (any Error).self, "issues have no query rules") {
+      try await bob.issues.query(where: \.title == "Seeded", limit: 5).preload()
+    }
+    await bob.close()
+  }
+
+  @Test func syncWaitsForTheServer() async throws {
+    let alice = try await open(Seed.alice)
+    let bob = try await open(Seed.bob)
+    try await alice.issues[Seed.issue1]!.update { $0.title = "Synced" }.confirmed()
+    try await bob.sync()
+    #expect(bob.issues[Seed.issue1]?.title == "Synced")
+    try await alice.issues[Seed.issue1]!.update { $0.title = "Seeded" }.confirmed()
+    await alice.close()
+    await bob.close()
+  }
+
+  @Test func readOnlySessionRefusesWrites() async throws {
+    let reader = try await open("reader:\(Seed.bob)")
+    #expect(reader.session.readOnly)
+    #expect(reader.session.viewerId == Seed.bob)
+    #expect(reader.issues[Seed.issue1]?.title == "Seeded")
+    #expect(throws: CoreError.self) { try reader.issues.create(.init(teamId: Seed.team, title: "Nope")) }
+    #expect(throws: CoreError.self) { try reader.issues[Seed.issue1]!.update { $0.title = "Nope" } }
+    #expect(reader.pendingCount == 0)
+    await reader.close()
+  }
+
   @Test func wrongTokenIsUnauthorized() async throws {
     let db = try await ClientDB.open(schema: .generated, sync: SyncOptions(url: e2eURL!, pollInterval: nil, token: { "nobody" }))
     try await until("offline") { if case .offline = db.syncStatus { true } else { false } }
+    await #expect(throws: (any Error).self) { try await db.ready() }
     await db.close()
   }
 }

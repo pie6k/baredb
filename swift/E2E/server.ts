@@ -1,14 +1,15 @@
 /**
  * The real clientdb server (protocol v2) for the Swift end-to-end tests: the issues fixture schema and
- * permissions on a fresh Postgres database. The bearer token (or `?token=`) is the viewer's user id.
+ * permissions on a fresh Postgres database, plus query rules for comments. The bearer token (or `?token=`) is the
+ * viewer's user id; `reader:<id>` signs that user in read-only.
  * Prints `READY <port>` once listening. Run from the repo root:
  *   CLIENTDB_TEST_PG=postgres://… node --import tsx swift/E2E/server.ts
  */
 import { createServer } from "node:http";
 import pg from "pg";
 import { issuesSchema } from "@clientdb/fixtures";
-import { createEngine, createSyncServer, requestToken } from "@clientdb/server";
-import { issuesPermissions } from "../../packages/server/test/issuesPermissions";
+import { createEngine, createSyncServer, defineModelRules, definePermissions, requestToken } from "@clientdb/server";
+import { issueRules, teamMemberRules, teamRules, userRules } from "../../packages/server/test/issuesRules";
 
 const PG_URL = process.env.CLIENTDB_TEST_PG;
 if (!PG_URL) throw new Error("CLIENTDB_TEST_PG is required");
@@ -29,7 +30,13 @@ await admin.end();
 const url = new URL(PG_URL);
 url.pathname = `/${name}`;
 const pool = new pg.Pool({ connectionString: url.toString(), max: 8 });
-const engine = createEngine({ schema: issuesSchema, permissions: issuesPermissions, database: pool });
+const commentRules = defineModelRules(issuesSchema, "comment", {
+  create: { when: (comment) => comment.issue.canRead() },
+  delete: { when: (comment) => comment.issue.canRead() },
+  query: { fields: { body: ["is", "contains", "startsWith"], issueId: ["is"] }, maxLimit: 50 },
+});
+const permissions = definePermissions(issuesSchema, [userRules, teamRules, teamMemberRules, issueRules, commentRules]);
+const engine = createEngine({ schema: issuesSchema, permissions, database: pool });
 await engine.migrate();
 await engine.start();
 
@@ -44,13 +51,16 @@ await engine.systemWrite([
   { type: "create", model: "issue", id: ids.issue1, data: issue(ids.issue1, { title: "Seeded" }) },
   { type: "create", model: "issue", id: ids.hidden, data: issue(ids.hidden, { title: "Admins only", hidden: true }) },
   { type: "create", model: "comment", id: "c1", data: { id: "c1", issueId: ids.issue1, body: "first comment" } },
+  ...["apple", "apricot", "avocado", "banana"].map((body) => ({ type: "create" as const, model: "comment", id: `fruit-${body}`, data: { id: `fruit-${body}`, issueId: ids.issue1, body } })),
 ], { tenant });
 await engine.idle();
 
 const sync = createSyncServer(engine, {
   session: (request) => {
-    const token = requestToken(request);
-    return token === ids.alice || token === ids.bob ? { viewer: token, tenant } : null;
+    const token = requestToken(request) ?? "";
+    const readOnly = token.startsWith("reader:");
+    const viewer = readOnly ? token.slice("reader:".length) : token;
+    return viewer === ids.alice || viewer === ids.bob ? { viewer, tenant, readOnly } : null;
   },
 });
 const server = createServer();
