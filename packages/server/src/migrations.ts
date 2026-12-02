@@ -44,8 +44,10 @@ export function planFingerprint(engine: SyncEngine) {
   const models = Object.fromEntries(
     Object.keys(engine.schema.meta).map((model) => {
       const routes = engine.plan.routes[model] ?? null;
-      const used = Object.fromEntries([...new Set((routes ?? []).map((route) => route.kind))].sort().map((id) => [id, kinds[id]]));
-      return [model, hashString(stableStringify({ routes, kinds: used }))];
+      const fields = engine.plan.fieldRoutes[model];
+      const all = [...(routes ?? []), ...Object.values(fields ?? {}).flat()];
+      const used = Object.fromEntries([...new Set(all.map((route) => route.kind))].sort().map((id) => [id, kinds[id]]));
+      return [model, hashString(stableStringify(fields ? { routes, fields, kinds: used } : { routes, kinds: used }))];
     }),
   );
   return { kinds: hashString(stableStringify(kinds)), models };

@@ -64,6 +64,8 @@ export interface MembershipSource {
 export interface AccessPlan {
   readonly kinds: ReadonlyMap<string, GroupKind>;
   readonly routes: Readonly<Record<string, readonly Route[]>>;
+  /** Routes of the field read rules, per model and restricted field: the groups whose viewers read the field. */
+  readonly fieldRoutes: Readonly<Record<string, Readonly<Record<string, readonly Route[]>>>>;
   readonly watches: readonly Watch[];
   readonly membershipSources: readonly MembershipSource[];
   /** Viewer-row fields that affect the viewer's groups. */
@@ -163,6 +165,7 @@ class Compiler {
   readonly kinds = new Map<string, GroupKind>();
   private readonly kindStructure = new Map<string, string>();
   readonly routes: Record<string, Route[]> = {};
+  readonly fieldRoutes: Record<string, Record<string, Route[]>> = {};
   readonly watches: Watch[] = [];
   readonly membership = new Map<string, MembershipSource>();
   readonly viewerFields = new Set<string>();
@@ -386,27 +389,35 @@ class Compiler {
   compileModel(model: string) {
     const rule = this.permissions.read[model];
     if (!rule || this.schema.meta[model]!.serverOnly) return;
+    this.routes[model] = this.compileRule(model, rule, `read rule of "${model}"`);
+    const fields = this.permissions.fieldRead[model] ?? {};
+    if (Object.keys(fields).length) {
+      this.fieldRoutes[model] = Object.fromEntries(Object.entries(fields).map(([field, fieldRule]) => [field, this.compileRule(model, fieldRule, `field rule of "${model}.${field}"`)]));
+    }
+  }
+
+  private compileRule(model: string, rule: Expr, label: string): Route[] {
     const expanded = this.expand(rule, model, [], new Set(), 0);
     const conjuncts = this.dnf(expanded, false, []);
     const routes: Route[] = [];
     let denySignature: string | null = null;
     for (const atoms of conjuncts) {
-      const c = this.classify(model, atoms, `read rule of "${model}"`);
+      const c = this.classify(model, atoms, label);
       if (c.terminal.t === "authenticated" && !c.denies.length && !atoms.some((a) => a.expr.t === "authenticated")) {
         const branch = atoms.length ? describe(atomsToExpr(atoms)) : "true";
         throw new AccessCompileError(
-          `read rule of "${model}" has no viewer condition (${branch}), so every signed-in user could read it. Wrap it in and(authenticated, …) if that's intended, or use public to include anonymous sessions`,
+          `${label} has no viewer condition (${branch}), so every signed-in user could read it. Wrap it in and(authenticated, …) if that's intended, or use public to include anonymous sessions`,
         );
       }
       const signature = JSON.stringify(c.denies.map((d) => d.expr).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
       if (denySignature !== null && signature !== denySignature) {
-        throw new AccessCompileError(`read rule of "${model}": a negated membership must apply to the whole rule (every branch), e.g. and(not(…), or(…))`);
+        throw new AccessCompileError(`${label}: a negated membership must apply to the whole rule (every branch), e.g. and(not(…), or(…))`);
       }
       if (denySignature === null) {
         denySignature = signature;
         for (const deny of c.denies) {
-          const d = this.classify(model, [deny], `deny in read rule of "${model}"`);
-          if (d.terminal.t !== "members" && d.terminal.t !== "user") throw new AccessCompileError(`read rule of "${model}": deny must be a membership (${describe(deny.expr)})`);
+          const d = this.classify(model, [deny], `deny in ${label}`);
+          if (d.terminal.t !== "members" && d.terminal.t !== "user") throw new AccessCompileError(`${label}: deny must be a membership (${describe(deny.expr)})`);
           // Denies are tagged per denied user, reached through the membership rows themselves, so adding or
           // removing such a row re-routes this row (a move-out/move-in) instead of changing anyone's groups.
           const steps: AnchorStep[] = d.terminal.t === "members" ? [...d.steps, { t: "inv", inverse: d.terminal.inverse, guard: d.terminal.filter }] : d.steps;
@@ -422,7 +433,7 @@ class Compiler {
       const viewerFilter = c.viewerFilter.length ? and(c.viewerFilter) : null;
       const anchor: GroupAnchor = c.terminal.t === "user" ? { t: "user" } : c.terminal.t === "explicit" ? { t: "explicit", name: c.terminal.name } : c.terminal;
       if (anchor.t === "claim" && viewerFilter) {
-        throw new AccessCompileError(`read rule of "${model}": a claim combines only with conditions on the row (${describe(atomsToExpr(atoms))}); give the session a claim that already includes the viewer condition`);
+        throw new AccessCompileError(`${label}: a claim combines only with conditions on the row (${describe(atomsToExpr(atoms))}); give the session a claim that already includes the viewer condition`);
       }
       const structure = `${anchorDescription(anchor)}${viewerFilter ? `[${describe(viewerFilter)}]` : ""}`;
       // One group per claim, whatever names the branch carries: sessions are granted it by name.
@@ -434,7 +445,7 @@ class Compiler {
       routes.push(route);
       this.collectRouteWatches(model, route);
     }
-    this.routes[model] = dedupeRoutes(routes);
+    return dedupeRoutes(routes);
   }
 
   private addMembershipSource(anchor: Extract<GroupAnchor, { t: "members" }>) {
@@ -567,18 +578,21 @@ export function compileAccess(permissions: Permissions<any>): AccessPlan {
   for (const model of Object.keys(permissions.schema.meta)) compiler.compileModel(model);
   const kinds = compiler.kinds;
   const routes = compiler.routes;
+  const fieldRoutes = compiler.fieldRoutes;
   const watches = dedupeWatches(compiler.watches);
   const membershipSources = [...compiler.membership.values()];
   const inherit: Record<string, { parent: string; fk: string }> = {};
   for (const [model, rule] of Object.entries(permissions.read)) {
     const owner = permissions.schema.meta[model]?.owner;
-    if (!owner || rule.t !== "canRead" || rule.except.length || rule.rels.length !== 1 || rule.rels[0] !== owner.name) continue;
+    // Restricted fields are routed by the row's own field rules.
+    if (!owner || permissions.schema.meta[model]!.restrictedFields.length || rule.t !== "canRead" || rule.except.length || rule.rels.length !== 1 || rule.rels[0] !== owner.name) continue;
     inherit[model] = { parent: owner.target, fk: owner.fk };
   }
   return {
     inherit,
     kinds,
     routes,
+    fieldRoutes,
     watches,
     membershipSources,
     viewerFields: compiler.viewerFields,
@@ -594,12 +608,14 @@ export function compileAccess(permissions: Permissions<any>): AccessPlan {
         lines.push(`  ${kind.id}  ←  ${membership}${kind.viewerFilter ? `  when ${describe(kind.viewerFilter)}` : ""}`);
       }
       lines.push("", "routing (row → groups)");
+      const routeLine = (target: string, route: Route) => {
+        const path = stepsDescription(route.steps);
+        const anchor = route.userField ? `${path ? path + "." : ""}${route.userField}` : path || (kinds.get(route.kind)!.anchor.t === "members" ? "id" : "*");
+        lines.push(`  ${target}  ${route.deny ? "⊘" : "→"}  ${route.kind}(${anchor})${route.guard ? `  if ${describe(route.guard)}` : ""}${route.deny ? "  (deny)" : ""}`);
+      };
       for (const [model, list] of Object.entries(routes)) {
-        for (const route of list) {
-          const path = stepsDescription(route.steps);
-          const anchor = route.userField ? `${path ? path + "." : ""}${route.userField}` : path || (kinds.get(route.kind)!.anchor.t === "members" ? "id" : "*");
-          lines.push(`  ${model}  ${route.deny ? "⊘" : "→"}  ${route.kind}(${anchor})${route.guard ? `  if ${describe(route.guard)}` : ""}${route.deny ? "  (deny)" : ""}`);
-        }
+        for (const route of list) routeLine(model, route);
+        for (const [field, fieldList] of Object.entries(fieldRoutes[model] ?? {})) for (const route of fieldList) routeLine(`${model}.${field}`, route);
       }
       lines.push("", "membership sources");
       for (const source of membershipSources) lines.push(`  ${source.model}.{${[...source.fields].join(",")}} → G actions for viewer ${source.viewerField}`);

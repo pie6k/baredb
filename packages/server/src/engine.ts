@@ -16,14 +16,14 @@ import {
   type TransactionRejection,
   type WireTransaction,
 } from "@clientdb/core";
-import { RowLoader, type CascadeRoots, type EagerChild } from "./loader";
+import { RowLoader, viewerRow, viewerWireRow, type CascadeRoots, type EagerChild } from "./loader";
 import { DEFAULT_TENANT, type Session } from "./auth";
 import type { TableQuery } from "./pg/query";
 import type { Pool, PoolClient } from "pg";
 import { compileAccess, type AccessPlan } from "./permissions/compile";
 import { RuleInterpreter, type RowObject } from "./permissions/interpret";
 import { branchLabels, type ModelUpdateGroup, type Permissions, type Value } from "./permissions/ir";
-import { Router, claimGroups, isClaimGroup, isVisible, visibleGroups } from "./permissions/routing";
+import { Router, claimGroups, fieldTag, isClaimGroup, isVisible, rowTags } from "./permissions/routing";
 import { PgAccess } from "./pg/access";
 import { ExternalTables, NativeTables, type Queryable, type StoredRecord, type Tables } from "./pg/tables";
 import { isPool, looksPooled, openDatabase } from "./database";
@@ -56,7 +56,7 @@ export interface PushResult {
 
 export type BootstrapMessage =
   | ({ readonly t: "meta"; readonly protocol: number; readonly syncId: string; readonly groups: readonly string[]; readonly schemaHash: string } & SessionState)
-  /** Rows as arrays in schema field order, followed by `_revision` and the viewer-visible groups. */
+  /** Rows as arrays in schema field order, followed by `_revision`, the viewer-visible groups and, for models with restricted fields, the field groups. */
   | { readonly t: "rows"; readonly model: string; readonly rows: readonly unknown[][] }
   | { readonly t: "done"; readonly model: string }
   /** Load keys the eager-relation cascade of the bootstrap delivered completely. */
@@ -279,6 +279,16 @@ class TxWriter {
     throw new Rejection("Forbidden", `${model}.update ${refused.join(", ")} (${reason})`, labels);
   }
 
+  /** A viewer who can't read a restricted field can't change it either. */
+  private async allowRestricted(model: string, before: RowObject, changed: readonly string[]) {
+    if (this.system) return;
+    const unreadable: string[] = [];
+    for (const field of this.schema.meta[model]!.restrictedFields) {
+      if (changed.includes(field) && !(await this.interpreter.canReadField(model, field, before, this.viewer))) unreadable.push(field);
+    }
+    if (unreadable.length) throw new Rejection("Forbidden", `${model}.update ${unreadable.join(", ")} (the viewer can't read ${unreadable.length === 1 ? "it" : "them"})`);
+  }
+
   private async allow(model: string, kind: "create" | "delete" | "archive", row: RowObject) {
     if (this.system) return;
     const rule = this.engine.permissions.rule(model, kind);
@@ -394,6 +404,7 @@ class TxWriter {
     if (kind === "update") {
       this.checkEnforced(model, after, Object.keys(patch));
       await this.allowUpdate(model, before, after, Object.keys(patch));
+      await this.allowRestricted(model, before, Object.keys(patch));
     } else {
       await this.allow(model, "archive", before);
     }
@@ -536,7 +547,7 @@ class TxWriter {
       if (!stored) return;
       const parent = inherit[model];
       const groups = parent
-        ? ((await this.db.getStored(parent.parent, stored.row[parent.fk] as string, false))?.groups ?? [])
+        ? rowTags((await this.db.getStored(parent.parent, stored.row[parent.fk] as string, false))?.groups ?? [])
         : await this.router.rowGroups(model, stored.row);
       const dataChanged = this.written.has(`${model}:${id}`);
       const groupsChanged = !sameGroups(groups, stored.groups);
@@ -545,7 +556,7 @@ class TxWriter {
       await this.db.setGroups(model, id, groups, revision!, stored.row);
       emitted.add(`${model}:${id}`);
       actions.push({ kind: "row", model, id, revision: revision!, type: "upsert", data: stored.row, groups, oldGroups: stored.groups });
-      if (groupsChanged) await this.cascadeInherit(model, [id], groups, inherit, actions, emitted);
+      if (groupsChanged) await this.cascadeInherit(model, [id], rowTags(groups), inherit, actions, emitted);
     };
     // Rows routed by their own rules first; pure-inherit rows then read their (already updated) owner.
     for (const [model, ids] of targets) if (!inherit[model]) for (const id of ids) await reroute(model, id);
@@ -1025,11 +1036,9 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     };
   }
 
-  private wireRow(model: string, record: StoredRecord, visible: ReadonlySet<string> | null): unknown[] {
-    const meta = this.schema.meta[model]!;
-    const row: unknown[] = meta.fieldNames.map((f) => record.row[f] ?? null);
-    row.push(record.revision, visible ? visibleGroups(record.groups, visible) : record.groups);
-    return row;
+  /** A snapshot chunk row: every value and every tag, masked per viewer when served. */
+  private chunkRow(model: string, record: StoredRecord): unknown[] {
+    return [...rowArray(this.schema, model, record.row), record.revision, record.groups];
   }
 
   /** A loader for one response of the viewer, in the caller's read-only transaction (see `RowLoader`). */
@@ -1093,7 +1102,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
             else {
               this.stats.snapshotMisses++;
               const records = await this.tables.selectByGroups(client, tenantId, model, [group]);
-              chunk = { syncId: head, rows: records.map((record) => this.wireRow(model, record, null)) };
+              chunk = { syncId: head, rows: records.map((record) => this.chunkRow(model, record)) };
               await store.put(key, chunk);
             }
             const fields = meta.fieldNames.length;
@@ -1103,9 +1112,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
               if (sent.has(id) || !isVisible(row[fields + 1] as string[], visible)) continue;
               sent.add(id);
               ids.push(id);
-              const copy = row.slice();
-              copy[fields + 1] = visibleGroups(row[fields + 1] as string[], visible);
-              out.push(copy);
+              out.push(viewerWireRow(meta, row.slice(0, fields), row[fields] as number, row[fields + 1] as string[], visible));
               if (out.length >= batchSize) yield { t: "rows", model, rows: out.splice(0) };
             }
             if (out.length) yield { t: "rows", model, rows: out };
@@ -1114,7 +1121,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
           for await (const batch of this.tables.scanByGroups(client, tenantId, model, groups, batchSize)) {
             const visibleRecords = batch.filter((record) => isVisible(record.groups, visible));
             for (const record of visibleRecords) ids.push(String(record.row.id));
-            if (visibleRecords.length) yield { t: "rows", model, rows: visibleRecords.map((record) => this.wireRow(model, record, visible)) };
+            if (visibleRecords.length) yield { t: "rows", model, rows: visibleRecords.map((record) => viewerWireRow(meta, rowArray(this.schema, model, record.row), record.revision, record.groups, visible)) };
           }
         }
         counts.set(model, ids.length);
@@ -1169,7 +1176,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
 
   /**
    * The rows newly granted groups make visible: the eager models' rows in `added` (the client holds eager
-   * models whole), and the eager-relation cascade under them, as for any load. `covered` lists the load keys
+   * models whole) or whose restricted fields `added` reveals, and the eager-relation cascade under them, as for any load. `covered` lists the load keys
    * the cascade delivered completely.
    */
   private async grantedRows(tenantId: string, added: readonly string[], groups: ReadonlySet<string>, client?: PoolClient): Promise<LoadResult> {
@@ -1177,7 +1184,11 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     const eagerModels = this.eagerModels();
     const loader = this.rowLoader(client, tenantId, [...groups], new Set(eagerModels));
     const roots: CascadeRoots[] = [];
-    for (const model of eagerModels) roots.push({ model, ids: loader.addRoots(model, await this.tables.selectByGroups(client, tenantId, model, added)) });
+    for (const model of eagerModels) {
+      // Rows already delivered whose restricted fields the new groups reveal come again, with those fields.
+      const tags = [...added, ...this.schema.meta[model]!.restrictedFields.flatMap((field) => added.map((group) => fieldTag(field, group)))];
+      roots.push({ model, ids: loader.addRoots(model, await this.tables.selectByGroups(client, tenantId, model, tags)) });
+    }
     await loader.cascade(roots);
     return loader.result();
   }
@@ -1414,6 +1425,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       const [field, direction] = Array.isArray(orderBy) ? orderBy : [];
       const kind = typeof field === "string" ? meta.fields[field]?.kind : undefined;
       if (!kind || !isOrderable(kind)) throw new QueryError("Validation", `can't order ${model} by ${JSON.stringify(field)}`);
+      if (meta.restrictedFields.includes(field as string)) throw new QueryError("Forbidden", `${model}.${field} is restricted, so queries can't order by it`);
       if (direction !== "asc" && direction !== "desc") throw new QueryError("Validation", `orderBy direction must be "asc" or "desc"`);
     }
     if (after !== null && after !== undefined) {
@@ -1698,17 +1710,18 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }
 }
 
-/** Per-recipient projection: full row, id-only delete (move-out or real delete), or nothing. */
 /** A row object as a wire row: values in schema field order. */
 export function rowArray(schema: AnySchema, model: string, row: RowObject): unknown[] {
   return schema.meta[model]!.fieldNames.map((f) => row[f] ?? null);
 }
 
+/** Per-recipient projection: the row as the viewer reads it, id-only delete (move-out or real delete), or nothing. */
 export function projectFor(schema: AnySchema, action: LogAction, groups: ReadonlySet<string>): SyncAction | null {
   if (action.kind === "invalidate") return { type: "invalidate", model: action.model };
   if (action.kind !== "row") return null;
   if (action.type === "upsert" && isVisible(action.groups, groups)) {
-    return { type: "upsert", model: action.model, id: action.id, revision: action.revision, row: rowArray(schema, action.model, action.data!), groups: visibleGroups(action.groups, groups) };
+    const { row, groups: visible, fieldGroups } = viewerRow(schema.meta[action.model]!, rowArray(schema, action.model, action.data!), action.groups, groups);
+    return { type: "upsert", model: action.model, id: action.id, revision: action.revision, row, groups: visible, ...(fieldGroups ? { fieldGroups } : {}) };
   }
   if (isVisible(action.oldGroups, groups)) {
     return action.type === "upsert" ? { type: "delete", model: action.model, id: action.id, revision: action.revision, moved: true } : { type: "delete", model: action.model, id: action.id, revision: action.revision };

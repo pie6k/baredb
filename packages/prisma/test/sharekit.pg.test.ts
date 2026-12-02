@@ -142,6 +142,9 @@ describePg("ShareKit on Prisma-managed tables", () => {
     expect(bob.db.teamInvite.all).toEqual([]);
     expect(bob.db.notificationSettings.all).toEqual([]);
     expect(bob.db.upload.all.map((x) => x.id)).toEqual([upload]);
+    // uploaderEmail is restricted to team admins: members get the upload without it.
+    expect(u.uploaderEmail).toBe("client@example.com");
+    expect(bob.db.upload.get(upload)!.uploaderEmail).toBeUndefined();
   });
 
   it("writes client transactions into Prisma's tables", async () => {
@@ -269,6 +272,23 @@ describePg("ShareKit on Prisma-managed tables", () => {
     await vi_waitFor(() => bob.db.team.all.length === 0 && bob.db.upload.all.length === 0 && bob.db.uploadFile.all.length === 0);
     expect(bob.db.user.all.map((u) => u.id)).toEqual([ids.bob]);
     expect(alice.db.user.all.map((u) => u.id)).toEqual([ids.alice]);
+  });
+
+  it("masks restricted fields of Prisma Client writes, and reveals them when a member becomes an admin", async () => {
+    let membership = "";
+    await appWrite(async (tx) => {
+      membership = (await tx.teamMember.create({ data: { teamId: team1, userId: ids.bob } })).id;
+    });
+    await vi_waitFor(() => bob.db.upload.get(upload) !== undefined);
+    await appWrite((tx) => tx.upload.update({ where: { id: upload }, data: { uploaderEmail: "new@example.com" } }));
+    await vi_waitFor(() => alice.db.upload.get(upload)?.uploaderEmail === "new@example.com");
+    expect(bob.db.upload.get(upload)!.uploaderEmail).toBeUndefined();
+    const stored = await pool.query(`SELECT groups FROM clientdb_row WHERE model = 'upload' AND id = $1`, [upload]);
+    expect((stored.rows[0].groups as string[]).some((tag) => tag.startsWith("@uploaderEmail@"))).toBe(true);
+    await appWrite((tx) => tx.teamMember.update({ where: { id: membership }, data: { role: "ADMIN" } }));
+    await vi_waitFor(() => bob.db.upload.get(upload)?.uploaderEmail === "new@example.com");
+    await appWrite((tx) => tx.teamMember.update({ where: { id: membership }, data: { role: "MEMBER" } }));
+    await vi_waitFor(() => bob.db.upload.get(upload) !== undefined && bob.db.upload.get(upload)!.uploaderEmail === undefined);
   });
 
   it("captures raw SQL too, and engine.reconcile() repairs writes the triggers never saw", async () => {

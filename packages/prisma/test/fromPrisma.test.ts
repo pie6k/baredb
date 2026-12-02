@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { expectTypeOf } from "expect-type";
 import { describe, expect, it } from "vitest";
-import { storageOf, type Insert, type Row } from "@clientdb/schema";
+import { storageOf, type ClientRow, type Insert, type Row } from "@clientdb/schema";
 import { clientdbPrismaModels, fromPrisma, prismaMapping, prismaTriggersSql } from "@clientdb/prisma";
 import { prismaModels as datamodel } from "./sharekit/generated/clientdb";
 import { invoices } from "./invoices";
@@ -133,6 +133,18 @@ describe("fromPrisma (ShareKit schema)", () => {
     const schema = fromPrisma(models);
     expect(Object.keys(schema.meta.note.fields)).toEqual(["id", "body"]);
     expectTypeOf<"apiToken" extends keyof Row<typeof schema, "note"> ? true : false>().toEqualTypeOf<false>();
+  });
+
+  it("restricts the fields listed in `restricted`, which also decides secret-looking names", () => {
+    expect(sharekitSchema.meta.upload.restrictedFields).toEqual(["uploaderEmail"]);
+    expectTypeOf<ClientRow<SharekitSchema, "upload">["uploaderEmail"]>().toEqualTypeOf<string | null | undefined>();
+    expectTypeOf<ClientRow<SharekitSchema, "upload">["status"]>().toEqualTypeOf<"PENDING" | "COMPLETE" | "ABORTED">();
+    const schema = fromPrisma(datamodel, { omit: { TeamInvite: ["tokenHash"], Upload: ["uploadTokenHash", "ipHash"] }, notSecret: { Team: ["logoObjectKey"] }, restricted: { UploadFile: ["objectKey"] } });
+    expect(schema.meta.uploadFile.restrictedFields).toEqual(["objectKey"]);
+    expect(() => fromPrisma(datamodel, { omit: SECRETS, notSecret: NOT_SECRET, restricted: { Upload: ["teamId"] } })).toThrow('restricted: Upload.teamId is the key of the relation "team"; only plain fields can be restricted');
+    expect(() => fromPrisma(datamodel, { omit: SECRETS, notSecret: NOT_SECRET, restricted: { Upload: ["ipHash"] } })).toThrow("restricted: Upload.ipHash is also omitted");
+    // @ts-expect-error fields of the named model only
+    expect(() => fromPrisma(datamodel, { omit: SECRETS, notSecret: NOT_SECRET, restricted: { Upload: ["nope"] } })).toThrow('restricted: Upload has no field "nope"');
   });
 
   it("refuses owned relations whose Prisma onDelete isn't Cascade", () => {

@@ -182,7 +182,7 @@ export function observe(
     outbox: replica.outbox().map((tx) => ({ clientId: tx.clientId, clientTransactionId: tx.clientTransactionId, operations: tx.operations })),
     // The vector format keeps its wire-style key.
     settled: settled.map((s) => ({ transactionId: s.transactionId, rejection: s.rejection })),
-    persist: [...persist].map((p) => ({ model: p.model, id: p.id, row: p.row ? [...p.row] : null, revision: p.revision, groups: p.groups ? [...p.groups] : null })).sort((a, b) => (a.model + a.id < b.model + b.id ? -1 : a.model + a.id > b.model + b.id ? 1 : 0)),
+    persist: [...persist].map((p) => ({ model: p.model, id: p.id, row: p.row ? [...p.row] : null, revision: p.revision, groups: p.groups ? [...p.groups] : null, ...(p.fieldGroups ? { fieldGroups: p.fieldGroups } : {}) })).sort((a, b) => (a.model + a.id < b.model + b.id ? -1 : a.model + a.id > b.model + b.id ? 1 : 0)),
     syncId: replica.syncId,
     groups: [...replica.groups].sort(),
     canUndo: replica.canUndo,

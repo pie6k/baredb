@@ -1,4 +1,4 @@
-import type { AnyField, FieldConfig, FieldIsGenerated, FieldIsOptionalOnInsert, FieldValue } from "./fields";
+import type { AnyField, FieldConfig, FieldIsGenerated, FieldIsOptionalOnInsert, FieldIsRestricted, FieldValue } from "./fields";
 import { hashString, stableStringify } from "./hash";
 import type { AnyModel, AnyModelInput, Columns, LoadMode, ModelDef, ModelFields, ModelServerOnly } from "./model";
 import type { AnyEdge, BelongsTo, Edge, KeyColumn, OnDelete } from "./relations";
@@ -42,13 +42,15 @@ export interface ModelMeta {
   readonly loadKeys: readonly string[];
   /** Fields the database fills in (`.generated()`): never written by clients. */
   readonly generatedFields: readonly string[];
+  /** Fields only some viewers receive (`.restricted()`), each with its own read rule. */
+  readonly restrictedFields: readonly string[];
   readonly archivable: boolean;
   /** Never synced to clients (`serverOnly: true`). */
   readonly serverOnly: boolean;
   /** Fields the `id` is derived from (joined with `|`), or null when `id` is stored as such. */
   readonly idFrom: readonly string[] | null;
   readonly updatedAtFields: readonly string[];
-  /** Everything a client must agree on: fields, relations (with `onDelete` and `eager`), `load` and id prefixes. */
+  /** Everything a client must agree on: fields, relations (with `onDelete` and `eager`), `load`, id prefixes and restricted fields. */
   readonly hash: string;
   /** Fields and relations without `onDelete` and `load`: what the stored data depends on (migrations). */
   readonly shapeHash: string;
@@ -223,6 +225,7 @@ function buildMeta(models: Record<string, AnyModel>, edges: readonly AnyEdge[]):
     const load = def.options.load ?? "lazy";
     const generatedFields = fieldNames.filter((f) => fields[f]!.generated === true);
     const prefixes = fieldNames.filter((f) => fields[f]!.prefix !== undefined).map((f) => [f, fields[f]!.prefix]);
+    const restrictedFields = fieldNames.filter((f) => fields[f]!.restricted === true);
     const hash = hashString(
       stableStringify({
         shape: shapeHash,
@@ -231,9 +234,11 @@ function buildMeta(models: Record<string, AnyModel>, edges: readonly AnyEdge[]):
         eager: Object.values(modelForward).filter((r) => r.eager).map((r) => r.name),
         serverOnly: def.serverOnly === true || undefined,
         prefixes: prefixes.length ? prefixes : undefined,
+        restricted: restrictedFields.length ? restrictedFields : undefined,
       }),
     );
-    const uniqueFields = fieldNames.filter((f) => fields[f]!.unique === true);
+    // A load by a restricted value would tell a viewer which row holds it.
+    const uniqueFields = fieldNames.filter((f) => fields[f]!.unique === true && !fields[f]!.restricted);
     const loadKeys = [...new Set(["id", ...uniqueFields, ...Object.values(modelForward).map((r) => r.fk)])];
     result[name] = {
       name,
@@ -248,6 +253,7 @@ function buildMeta(models: Record<string, AnyModel>, edges: readonly AnyEdge[]):
       load,
       loadKeys,
       generatedFields,
+      restrictedFields,
       archivable: def.options.archivable === true,
       serverOnly: def.serverOnly === true,
       idFrom: def.options.idFrom ? [...def.options.idFrom] : null,
@@ -281,6 +287,11 @@ export type FieldsOf<S extends AnySchema, N extends ModelNames<S>> = S["models"]
 
 export type Row<S extends AnySchema, N extends ModelNames<S>> = {
   -readonly [K in keyof FieldsOf<S, N>]: FieldValue<FieldsOf<S, N>[K]>;
+};
+
+/** A row as a client holds it: restricted fields are `undefined` for viewers their field read rule doesn't allow. */
+export type ClientRow<S extends AnySchema, N extends ModelNames<S>> = {
+  -readonly [K in keyof FieldsOf<S, N>]: FieldIsRestricted<FieldsOf<S, N>[K]> extends true ? FieldValue<FieldsOf<S, N>[K]> | undefined : FieldValue<FieldsOf<S, N>[K]>;
 };
 
 /** Generated fields are left out: the database fills them in. */

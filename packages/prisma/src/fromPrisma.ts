@@ -41,6 +41,11 @@ export interface FromPrismaOptions<D extends PrismaDatamodel> {
   /** Fields that never sync (token hashes, secrets). Omitted columns keep their database defaults on insert. */
   readonly omit?: { readonly [N in PrismaModelName<D>]?: readonly ScalarFields<ModelNamed<D, N>>["name"][] };
   /**
+   * Fields only some viewers receive (`.restricted()`): each needs a field rule, `read: { when, fields: { key } }`.
+   * Listing a column here also decides a secret-looking name.
+   */
+  readonly restricted?: { readonly [N in PrismaModelName<D>]?: readonly ScalarFields<ModelNamed<D, N>>["name"][] };
+  /**
    * Relations (`"Model.relationField"`) whose children belong to the parent: deleted with it, and, without a
    * read rule of their own, readable exactly when the parent is.
    */
@@ -64,7 +69,11 @@ type LooksSecret<F extends string> = Lowercase<F> extends `${string}${SecretWord
 /** `Model.field` keys of synced columns that look secret and are neither omitted nor listed in `notSecret`. */
 type UndecidedSecrets<D extends PrismaDatamodel, O> = {
   [N in Exclude<Kept<D, O>, ServerOnlyOf<O>>]: {
-    [F in ScalarFields<ModelNamed<D, N>>["name"]]: LooksSecret<F> extends true ? (F extends OmittedOf<O, N, ModelNamed<D, N>> | ListedOf<O, "notSecret", N> | "id" ? never : `${N}.${F}`) : never;
+    [F in ScalarFields<ModelNamed<D, N>>["name"]]: LooksSecret<F> extends true
+      ? F extends OmittedOf<O, N, ModelNamed<D, N>> | ListedOf<O, "notSecret", N> | ListedOf<O, "restricted", N> | "id"
+        ? never
+        : `${N}.${F}`
+      : never;
   }[ScalarFields<ModelNamed<D, N>>["name"]];
 }[Exclude<Kept<D, O>, ServerOnlyOf<O>>];
 /** A type error naming the undecided columns (the runtime check names them too). */
@@ -92,15 +101,16 @@ type ScalarType<D extends PrismaDatamodel, F extends PrismaField> = F["kind"] ex
 type IsGenerated<F extends PrismaField> = F["default"] extends { readonly name: GeneratedDefault } ? true : false;
 type GeneratedDefault = "autoincrement" | "sequence" | "dbgenerated";
 
-type FieldFor<D extends PrismaDatamodel, F extends PrismaField> = Field<
+type FieldFor<D extends PrismaDatamodel, F extends PrismaField, Restricted extends boolean> = Field<
   F["isList"] extends true ? ScalarType<D, F>[] : ScalarType<D, F>,
   F["isRequired"] extends true ? false : true,
   IsGenerated<F> extends true ? false : F["hasDefaultValue"] extends true ? true : F["isUpdatedAt"] extends true ? true : false,
-  IsGenerated<F>
+  IsGenerated<F>,
+  Restricted
 >;
 
-type FieldsFor<D extends PrismaDatamodel, M extends PrismaModel, Omitted> = {
-  [F in Exclude<ScalarFields<M>, { readonly name: Omitted | "id" }> as F["name"]]: FieldFor<D, F>;
+type FieldsFor<D extends PrismaDatamodel, M extends PrismaModel, Omitted, Restricted> = {
+  [F in Exclude<ScalarFields<M>, { readonly name: Omitted | "id" }> as F["name"]]: FieldFor<D, F, F["name"] extends Restricted ? true : false>;
 } & { id: Field<string, false, true> };
 
 /** The relations of model N as `t.belongsTo` would declare them: one per foreign key to a kept model. */
@@ -118,7 +128,7 @@ type DeclaredRelationsFor<D extends PrismaDatamodel, O, N extends string> = {
 type ModelsFor<D extends PrismaDatamodel, O> = {
   [N in Kept<D, O> as Uncapitalize<N>]: ModelDef<
     Uncapitalize<N>,
-    FieldsFor<D, ModelNamed<D, N>, OmittedOf<O, N, ModelNamed<D, N>>>,
+    FieldsFor<D, ModelNamed<D, N>, OmittedOf<O, N, ModelNamed<D, N>>, ListedOf<O, "restricted", N>>,
     N extends ServerOnlyOf<O> ? true : false,
     DeclaredRelationsFor<D, O, N>
   >;
@@ -264,6 +274,7 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
   const allowed = (options?.notSecret ?? {}) as Record<string, readonly string[] | undefined>;
   const owned = new Set<string>(options?.owned ?? []);
   const omit = (options?.omit ?? {}) as Record<string, readonly string[] | undefined>;
+  const restricted = (options?.restricted ?? {}) as Record<string, readonly string[] | undefined>;
   const load = (options?.load ?? {}) as Record<string, LoadMode | undefined>;
   const serverOnly = new Set<string>(options?.serverOnly ?? []);
   if (options?.viewer && (excluded.has(options.viewer) || !datamodel.models.some((m) => m.name === options.viewer))) {
@@ -284,6 +295,7 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
   for (const m of kept) {
     const omitted = new Set([...(omit[m.name] ?? []), ...m.fields.filter((f) => f.documentation?.includes("@clientdb.omit")).map((f) => f.name)]);
     for (const name of omitted) if (!m.fields.some((f) => f.name === name)) throw new Error(`omit: ${m.name} has no field "${name}"`);
+    const restrictedFields = new Set(restricted[m.name] ?? []);
     const idFrom = idFromOf(m);
     const relationsByKey = relationsOf(m, kept, owned);
     const declared: Record<string, AnyField | BelongsTo<string, string, string, boolean, boolean, OnDelete | undefined>> = {};
@@ -291,15 +303,22 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
       if ((f.kind !== "scalar" && f.kind !== "enum") || f.name === "id" || omitted.has(f.name)) continue;
       const relation = relationsByKey.get(f.name);
       if (!relation) {
-        declared[f.name] = scalarField(datamodel, m, f);
+        const field = scalarField(datamodel, m, f);
+        declared[f.name] = restrictedFields.has(f.name) ? field.restricted() : field;
         continue;
       }
+      if (restrictedFields.has(f.name)) throw new Error(`restricted: ${m.name}.${f.name} is the key of the relation "${relation.name}"; only plain fields can be restricted`);
       const belongsTo = t.belongsTo(relation.target, {
         inverse: relation.inverse,
         foreignKey: f.name,
         ...(relation.owned ? { owned: true } : { onDelete: relation.onDelete }),
       } as never);
       declared[relation.name] = f.isRequired ? belongsTo : belongsTo.nullable();
+    }
+    for (const name of restrictedFields) {
+      if (name === "id" || idFrom?.includes(name)) throw new Error(`restricted: ${m.name}.${name} identifies the row, so it can't be restricted`);
+      if (omitted.has(name)) throw new Error(`restricted: ${m.name}.${name} is also omitted; pick one (omit keeps it on the server, restricted sends it to some viewers)`);
+      if (!m.fields.some((f) => f.name === name && (f.kind === "scalar" || f.kind === "enum"))) throw new Error(`restricted: ${m.name} has no field "${name}"`);
     }
     for (const k of idFrom ?? []) if (!m.fields.some((f) => f.name === k) || omitted.has(k)) throw new Error(`omit: ${m.name}.${k} is part of the primary key`);
     models[modelKey(m.name)] = model(declared as never, {
@@ -316,14 +335,14 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
     if (serverOnly.has(m.name)) continue;
     for (const f of m.fields) {
       if ((f.kind !== "scalar" && f.kind !== "enum") || f.name === "id" || !SECRET.test(f.name)) continue;
-      if (omit[m.name]?.includes(f.name) || allowed[m.name]?.includes(f.name) || f.documentation?.includes("@clientdb.omit")) continue;
+      if (omit[m.name]?.includes(f.name) || allowed[m.name]?.includes(f.name) || restricted[m.name]?.includes(f.name) || f.documentation?.includes("@clientdb.omit")) continue;
       undecided.push(`${m.name}.${f.name}`);
     }
   }
   if (undecided.length) {
     throw new Error(
       `fromPrisma: ${undecided.join(", ")} ${undecided.length === 1 ? "looks" : "look"} secret (the name matches ${SECRET}). ` +
-        `Add ${undecided.length === 1 ? "it" : "each"} to \`omit\` to keep it on the server, or to \`notSecret\` to send it to clients (or add \`/// @clientdb.omit\` above it in schema.prisma).`,
+        `Add ${undecided.length === 1 ? "it" : "each"} to \`omit\` to keep it on the server, to \`restricted\` to send it only to viewers a field rule allows, or to \`notSecret\` to send it to clients (or add \`/// @clientdb.omit\` above it in schema.prisma).`,
     );
   }
 

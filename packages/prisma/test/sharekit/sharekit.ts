@@ -8,6 +8,7 @@ export const sharekitSchema = fromPrisma(prismaModels, {
   exclude: ["Session", "Account", "Verification", "OutboundEmail"],
   omit: { TeamInvite: ["tokenHash"], Upload: ["uploadTokenHash", "ipHash"], UploadFile: ["multipartUploadId"] },
   notSecret: { Team: ["logoObjectKey"], UploadFile: ["objectKey"] }, // storage keys, not secrets
+  restricted: { Upload: ["uploaderEmail"] }, // team admins only
   owned: ["UploadFile.upload"],
   // Notifications stay lazy: they load per user or team when read.
   load: {
@@ -53,7 +54,9 @@ export const sharekitPermissions = definePermissions(sharekitSchema, [
     create: { when: (s, $) => $.and(s.member.userId.is($.viewer.id), isMember(s.link.team)) },
     delete: { when: (s, $) => s.member.userId.is($.viewer.id) },
   }),
-  defineModelRules(sharekitSchema, "upload", { read: (u) => isMember(u.team), update: { when: (u) => isMember(u.team), fields: ["deletedAt"] } }),
+  defineModelRules(sharekitSchema, "upload", {
+    read: { when: (u) => isMember(u.team), fields: { uploaderEmail: (u) => isAdmin(u.team) } },
+    update: { when: (u) => isMember(u.team), fields: ["deletedAt"] } }),
   defineModelRules(sharekitSchema, "uploadFile", { read: (f) => f.upload.canRead() }),
   defineModelRules(sharekitSchema, "notificationSettings", { read: (s, $) => s.userId.is($.viewer.id), update: { when: (s, $) => s.userId.is($.viewer.id), fields: ["submissionEmailCadence"] } }),
   defineModelRules(sharekitSchema, "notification", { read: (n, $) => n.userId.is($.viewer.id), delete: { when: (n, $) => n.userId.is($.viewer.id) } }),

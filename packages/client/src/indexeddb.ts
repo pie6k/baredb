@@ -1,4 +1,4 @@
-import type { PersistDelta, PersistRow, SessionState, WireRow, WireTransaction } from "@clientdb/core";
+import type { FieldGroups, PersistDelta, PersistRow, SessionState, WireRow, WireTransaction } from "@clientdb/core";
 import type { AnySchema } from "@clientdb/schema";
 import type { ClientStorage, StoredState } from "./storage";
 
@@ -20,6 +20,7 @@ interface StoredRow {
   readonly row: unknown[];
   readonly revision: number;
   readonly groups: string[] | null;
+  readonly fieldGroups?: FieldGroups;
 }
 
 interface Meta {
@@ -103,7 +104,7 @@ function indexedDbStorage(schema: AnySchema, options: IndexedDbOptions): Indexed
     for (const r of rows) {
       if (!(r.model in modelHashes)) continue;
       if (r.row === null) os.delete([r.model, r.id]);
-      else os.put({ model: r.model, id: r.id, row: [...r.row], revision: r.revision, groups: r.groups ? [...r.groups] : null } satisfies StoredRow);
+      else os.put({ model: r.model, id: r.id, row: [...r.row], revision: r.revision, groups: r.groups ? [...r.groups] : null, ...(r.fieldGroups ? { fieldGroups: r.fieldGroups } : {}) } satisfies StoredRow);
     }
   };
 
@@ -142,7 +143,7 @@ function indexedDbStorage(schema: AnySchema, options: IndexedDbOptions): Indexed
       for (const m of models) {
         if (stale.includes(m.name)) continue;
         const stored = (await request(index.getAll(m.name))) as StoredRow[];
-        if (stored.length) rows[m.name] = stored.map((r) => [...r.row, r.revision, r.groups]);
+        if (stored.length) rows[m.name] = stored.map((r) => (r.fieldGroups ? [...r.row, r.revision, r.groups, r.fieldGroups] : [...r.row, r.revision, r.groups]));
       }
       const outbox = ((await request(read.objectStore(OUTBOX).getAll())) as OutboxEntry[]).sort((a, b) => a.at - b.at).map((e) => e.tx);
       return { rows, groups: stored.groups, syncId: stored.syncId, outbox, staleModels: stale, session: stored.session };

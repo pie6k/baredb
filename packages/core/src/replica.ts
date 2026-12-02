@@ -1,5 +1,5 @@
 import type { AnySchema, ModelMeta } from "@clientdb/schema";
-import type { LoadKey, LoadResult, Operation, RowData, SyncAction, SyncPacket, TransactionRejection, WireRow, WireTransaction } from "./protocol";
+import type { FieldGroups, LoadKey, LoadResult, Operation, RowData, SyncAction, SyncPacket, TransactionRejection, WireRow, WireTransaction } from "./protocol";
 import { CoreError, assertNotGenerated, toRowArray, toRowObject, withoutGenerated } from "./rows";
 
 /* ------------------------------------------------------------------------------------------------
@@ -17,6 +17,8 @@ export class RowState {
   transactions: LocalTransaction[] | undefined = undefined;
   draft: Map<number, unknown> | undefined = undefined;
   groups: readonly string[] | null = null;
+  /** The restricted fields the viewer reads, with their groups (rows of models with restricted fields, from the server). */
+  fieldGroups: FieldGroups | null = null;
   /** Effectively archived: its own `archivedAt` is set, or its owner (transitively) is archived. */
   archived = false;
   /** Generation of the last model reload that saw this row. */
@@ -137,6 +139,8 @@ export interface PersistRow {
   readonly row: readonly unknown[] | null;
   readonly revision: number;
   readonly groups: readonly string[] | null;
+  /** Set for rows of models with restricted fields. */
+  readonly fieldGroups?: FieldGroups;
 }
 
 export interface PersistDelta {
@@ -315,7 +319,7 @@ export class Replica {
     let persist: PersistDelta | null = null;
     if (this.persistRows.size || this.persistDeleted.length || this.persistMeta) {
       const out: PersistRow[] = [...this.persistDeleted];
-      for (const row of this.persistRows) out.push({ model: row.model, id: row.id, row: row.base, revision: row.revision, groups: row.groups });
+      for (const row of this.persistRows) out.push(persistRow(row));
       persist = { rows: out, syncId: this.syncId, groups: [...this.groups] };
     }
     const result: ChangeSet = {
@@ -1043,8 +1047,10 @@ export class Replica {
    * ------------------------------------------------------------------------------------------ */
 
   /**
-   * Bulk rows from a bootstrap or local storage: `[...fields, revision, groups]`. Existing rows update only
-   * when `revision` is newer. Takes ownership of the arrays (they become row data, truncated to the fields).
+   * Bulk rows from a bootstrap or local storage: `[...fields, revision, groups]`, then `fieldGroups` for models
+   * with restricted fields. Existing rows update only when `revision` is newer, or with the same revision when
+   * the restricted fields they reveal changed. Takes ownership of the arrays (they become row data, truncated
+   * to the fields).
    */
   ingest(model: string, rows: readonly WireRow[], options: { persist?: boolean } = {}) {
     const table = this.tables[model];
@@ -1056,17 +1062,21 @@ export class Replica {
       const data = wire as unknown[];
       const revision = (data[width] as number | undefined) ?? 1;
       const groups = (data[width + 1] as string[] | null | undefined) ?? null;
+      const fieldGroups = (data[width + 2] as FieldGroups | null | undefined) ?? null;
       if (data.length > width) data.length = width;
+      hideRestricted(table.meta, data, fieldGroups);
       const id = data[0] as string;
       const existing = table.rows.get(id);
       if (existing) {
         existing.seen = table.generation;
         if (this.applyServer(existing, data, revision)) {
           existing.groups = groups;
+          existing.fieldGroups = fieldGroups;
           if (persist) this.persist(existing);
           this.recompute(existing);
         } else if (revision === existing.revision && groups) {
           existing.groups = groups;
+          this.redeliver(existing, data, fieldGroups);
           if (persist) this.persist(existing);
         }
         continue;
@@ -1075,6 +1085,7 @@ export class Replica {
       if (tomb !== undefined && tomb >= revision) continue;
       const row = this.newRow(table, id, data, data, revision);
       row.groups = groups;
+      row.fieldGroups = fieldGroups;
       row.seen = table.generation;
       row.visible = true;
       table.visibleCount++;
@@ -1099,6 +1110,17 @@ export class Replica {
       const childTable = this.tables[child.source]!;
       for (const c of childTable.bucket(childTable.meta.fieldIndex[child.fk]!, row.id)) this.updateArchived(c);
     }
+  }
+
+  /** A row re-delivered with its revision: the restricted fields it reveals may have changed. */
+  private redeliver(row: RowState, data: unknown[], fieldGroups: FieldGroups | null) {
+    if (!fieldGroups || row.base === null) return;
+    const revealed = (groups: FieldGroups | null) => Object.keys(groups ?? {}).sort().join(",");
+    const changed = revealed(fieldGroups) !== revealed(row.fieldGroups);
+    row.fieldGroups = fieldGroups;
+    if (!changed) return;
+    row.base = data;
+    this.recompute(row);
   }
 
   private applyServer(row: RowState, data: unknown[] | null, revision: number): boolean {
@@ -1132,7 +1154,10 @@ export class Replica {
       for (const g of action.add) this.groups.add(g);
       for (const g of action.remove) this.groups.delete(g);
       this.persistMeta = true;
-      if (action.remove.length) this.evictUnreachable();
+      if (action.remove.length) {
+        this.evictUnreachable();
+        this.hideUnreachableFields();
+      }
       // New groups can add rows to lazily loaded collections, so their coverage is no longer complete.
       if (action.add.length || action.remove.length) {
         this.dropCoverage();
@@ -1151,6 +1176,8 @@ export class Replica {
       const tomb = this.tombstone(action.model, action.id);
       if (tomb !== undefined && tomb >= action.revision) return;
       const data = action.row as unknown[];
+      const fieldGroups = action.fieldGroups ?? null;
+      hideRestricted(table.meta, data, fieldGroups);
       if (!row) {
         if (filter && this.isLazy(table.meta) && !this.coversRow(table, data)) {
           if (this.loadsInFlight > 0) this.ignoredUpserts.push(action);
@@ -1158,6 +1185,7 @@ export class Replica {
         }
         const created = this.newRow(table, action.id, data, data, action.revision);
         created.groups = action.groups ?? null;
+        created.fieldGroups = fieldGroups;
         created.seen = table.generation;
         this.persist(created);
         this.setVisible(created, data, true);
@@ -1167,11 +1195,13 @@ export class Replica {
       row.seen = table.generation;
       if (this.applyServer(row, data, action.revision)) {
         if (action.groups) row.groups = action.groups;
+        row.fieldGroups = fieldGroups;
         this.persist(row);
         this.recompute(row);
       } else if (action.revision === row.revision && action.groups) {
         // Same revision re-delivered through another group (e.g. a newly granted one).
         row.groups = action.groups;
+        this.redeliver(row, data, fieldGroups);
         this.persist(row);
       }
       return;
@@ -1217,6 +1247,30 @@ export class Replica {
         for (const tx of [...(row.transactions ?? [])]) {
           if (tx.sealed) this.settle(tx.id, { clientTransactionId: tx.id, code: "AccessLost", message: `Lost access to ${table.name} ${row.id}` });
         }
+        this.recompute(row);
+      }
+    }
+  }
+
+  /** Hides restricted fields the viewer read only through groups it lost. */
+  private hideUnreachableFields() {
+    for (const table of Object.values(this.tables)) {
+      if (table.meta.restrictedFields.length === 0) continue;
+      for (const row of table.rows.values()) {
+        if (!row.fieldGroups || row.base === null) continue;
+        const fieldGroups: Record<string, readonly string[]> = {};
+        let hidden = false;
+        for (const [field, groups] of Object.entries(row.fieldGroups)) {
+          const held = groups.filter((g) => this.groups.has(g));
+          if (held.length) fieldGroups[field] = held;
+          else hidden = true;
+        }
+        if (!hidden) continue;
+        row.fieldGroups = fieldGroups;
+        const base = [...row.base];
+        hideRestricted(table.meta, base, fieldGroups);
+        row.base = base;
+        this.persist(row);
         this.recompute(row);
       }
     }
@@ -1304,10 +1358,21 @@ export class Replica {
   snapshot(): PersistRow[] {
     const out: PersistRow[] = [];
     for (const table of Object.values(this.tables)) {
-      for (const row of table.rows.values()) if (row.base) out.push({ model: table.name, id: row.id, row: row.base, revision: row.revision, groups: row.groups });
+      for (const row of table.rows.values()) if (row.base) out.push(persistRow(row));
     }
     return out;
   }
+}
+
+function persistRow(row: RowState): PersistRow {
+  const out = { model: row.model, id: row.id, row: row.base, revision: row.revision, groups: row.groups };
+  return row.fieldGroups ? { ...out, fieldGroups: row.fieldGroups } : out;
+}
+
+/** Hides (`undefined`) the restricted fields `fieldGroups` doesn't list; without `fieldGroups` the row is as sent. */
+function hideRestricted(meta: ModelMeta, data: unknown[], fieldGroups: FieldGroups | null) {
+  if (!fieldGroups) return;
+  for (const field of meta.restrictedFields) if (!fieldGroups[field]?.length) data[meta.fieldIndex[field]!] = undefined;
 }
 
 export function coverageKey(model: string, field: string | null, key: unknown): string {

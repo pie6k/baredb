@@ -111,6 +111,23 @@ export const todoRules = defineModelRules(schema, "todo", {
 });
 ```
 
+Some columns only some viewers may read, such as a project's `billingEmail`. Mark them restricted (`fromPrisma(prismaModels, { restricted: { Project: ["billingEmail"] } })`, or `.restricted()` on a hand-written field) and give them a field rule: the row reaches every member, the field only admins, and everyone else gets `undefined`:
+
+```ts
+export const projectRules = defineModelRules(schema, "project", {
+  read: {
+    when: (project) => {
+      return isMember(project);
+    },
+    fields: {
+      billingEmail: (project) => {
+        return isAdmin(project);
+      },
+    },
+  },
+});
+```
+
 ```ts
 // src/sync/permissions/index.ts
 import { definePermissions } from "@clientdb/server";

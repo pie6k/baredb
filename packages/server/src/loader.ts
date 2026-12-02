@@ -1,8 +1,37 @@
 import type { LoadKey, LoadResult, QueryCursor, SyncAction } from "@clientdb/core";
-import type { AnySchema, ForwardRelationMeta } from "@clientdb/schema";
-import { isVisible, visibleGroups } from "./permissions/routing";
+import type { AnySchema, ForwardRelationMeta, ModelMeta } from "@clientdb/schema";
+import { isVisible, visibleFields, visibleGroups } from "./permissions/routing";
 import type { TableQuery } from "./pg/query";
 import type { Queryable, StoredRecord, Tables } from "./pg/tables";
+
+/**
+ * A stored row as one viewer receives it (the row must be visible to them): values in schema field order, with
+ * the restricted fields they don't read as null; their allow groups; and, for a model with restricted fields,
+ * the fields they read with the groups through which they do.
+ */
+export function viewerRow(
+  meta: ModelMeta,
+  values: readonly unknown[],
+  tags: readonly string[],
+  visible: ReadonlySet<string>,
+): { row: unknown[]; groups: string[]; fieldGroups: Record<string, string[]> | null } {
+  const groups = visibleGroups(tags, visible);
+  if (meta.restrictedFields.length === 0) return { row: [...values], groups, fieldGroups: null };
+  const fieldGroups = visibleFields(tags, visible);
+  const row = values.map((value, index) => {
+    const name = meta.fieldNames[index]!;
+    return meta.fields[name]!.restricted && !fieldGroups[name] ? null : value;
+  });
+  return { row, groups, fieldGroups };
+}
+
+/** A wire row (`[...fields, revision, groups]`, then `fieldGroups` for a model with restricted fields) for one viewer. */
+export function viewerWireRow(meta: ModelMeta, values: readonly unknown[], revision: number, tags: readonly string[], visible: ReadonlySet<string>): unknown[] {
+  const { row, groups, fieldGroups } = viewerRow(meta, values, tags, visible);
+  row.push(revision, groups);
+  if (fieldGroups) row.push(fieldGroups);
+  return row;
+}
 
 /** A row a load delivers. */
 export interface LoadedRow {
@@ -84,20 +113,16 @@ export class RowLoader {
 
   /** Everything loaded so far as the answer to `POST …/partial`. */
   result(): LoadResult {
-    const actions: SyncAction[] = this.rows.map(({ model, record }) => ({
-      type: "upsert",
-      model,
-      id: String(record.row.id),
-      revision: record.revision,
-      row: this.wireFields(model, record),
-      groups: visibleGroups(record.groups, this.visible),
-    }));
+    const actions: SyncAction[] = this.rows.map(({ model, record }) => {
+      const { row, groups, fieldGroups } = viewerRow(this.options.schema.meta[model]!, this.wireFields(model, record), record.groups, this.visible);
+      return { type: "upsert", model, id: String(record.row.id), revision: record.revision, row, groups, ...(fieldGroups ? { fieldGroups } : {}) };
+    });
     return { actions, covered: this.covered };
   }
 
-  /** A delivered row as a bootstrap wire row: fields, revision, viewer-visible groups. */
+  /** A delivered row as a bootstrap wire row. */
   wireRow(row: LoadedRow): unknown[] {
-    return [...this.wireFields(row.model, row.record), row.record.revision, visibleGroups(row.record.groups, this.visible)];
+    return viewerWireRow(this.options.schema.meta[row.model]!, this.wireFields(row.model, row.record), row.record.revision, row.record.groups, this.visible);
   }
 
   private wireFields(model: string, record: StoredRecord): unknown[] {

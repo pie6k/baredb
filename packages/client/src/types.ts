@@ -1,4 +1,4 @@
-import type { AnySchema, ClientModelNames, ForwardRelations, Insert, InverseRelations, ModelNames, Row, Update } from "@clientdb/schema";
+import type { AnySchema, ClientModelNames, ClientRow, ForwardRelations, Insert, InverseRelations, ModelNames, Row, Update } from "@clientdb/schema";
 import type { TransactionRejection } from "./protocol";
 
 /**
@@ -92,10 +92,10 @@ export interface EntityMethods<S extends AnySchema, N extends ModelNames<S>> {
   delete(options?: { readonly ensureUndoable?: false }): DeleteResult;
   /** Loads all owned descendants of lazy models (makes a following `delete()` undoable). */
   loadSubtree(): Promise<void>;
-  toJSON(): Row<S, N>;
+  toJSON(): ClientRow<S, N>;
 }
 
-export type BaseEntity<S extends AnySchema, N extends ModelNames<S>> = Row<S, N> &
+export type BaseEntity<S extends AnySchema, N extends ModelNames<S>> = ClientRow<S, N> &
   ForwardProps<S, N> &
   InverseProps<S, N> &
   EntityMethods<S, N>;
@@ -253,4 +253,4 @@ export type ReadOnlyModelAccessors<S extends AnySchema, M> = {
   readonly [N in ClientModelNames<S>]: ReadOnlyModelAccessor<ReadOnlyEntity<EntityFor<S, M, N>>>;
 };
 
-export type { Insert, Update, Row };
+export type { ClientRow, Insert, Update, Row };

@@ -44,6 +44,8 @@ export interface FieldIR {
   readonly generated: boolean;
   /** Generated uuids (the id, `uuid` defaults) are `<prefix>_<UUIDv7>`. */
   readonly prefix?: string;
+  /** Only viewers its field read rule allows receive its value; for others it is hidden (`undefined` on clients). */
+  readonly restricted?: true;
   readonly hash: string;
 }
 
@@ -90,6 +92,7 @@ export function exportSchema(s: AnySchema): SchemaIR {
         unique: config.unique === true,
         generated: config.generated === true,
         ...(config.prefix !== undefined ? { prefix: config.prefix } : {}),
+        ...(config.restricted ? { restricted: true as const } : {}),
         hash: meta.fieldHashes[name]!,
       };
     }),
@@ -147,6 +150,7 @@ function fieldFromIR(f: FieldIR, updatedAt: boolean): AnyField {
   if (f.indexed) field = field.indexed();
   if (f.unique) field = field.unique();
   if (f.generated) field = (field as never as ReturnType<typeof t.number>).generated();
+  if (f.restricted) field = field.restricted();
   return field;
 }
 

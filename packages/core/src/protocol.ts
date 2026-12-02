@@ -22,12 +22,32 @@ export interface WireTransaction {
   readonly operations: readonly Operation[];
 }
 
-/** A row as stored and bootstrapped: `[...fields, revision, groups]`. */
+/**
+ * A row as stored and bootstrapped: `[...fields, revision, groups]`, followed by its `FieldGroups` when the
+ * model has restricted fields.
+ */
 export type WireRow = readonly unknown[];
 
+/**
+ * The restricted fields of a row the viewer reads, each with the groups through which it does. A restricted
+ * field missing here is hidden: its slot in the row is null on the wire and `undefined` on the client.
+ */
+export type FieldGroups = Readonly<Record<string, readonly string[]>>;
+
 export type SyncAction =
-  /** Full row (schema field order), its revision and the groups through which the viewer sees it. */
-  | { readonly type: "upsert"; readonly model: string; readonly id: string; readonly revision: number; readonly row: readonly unknown[]; readonly groups?: readonly string[] }
+  /**
+   * Full row (schema field order), its revision and the groups through which the viewer sees it. `fieldGroups`
+   * comes with every row of a model with restricted fields.
+   */
+  | {
+      readonly type: "upsert";
+      readonly model: string;
+      readonly id: string;
+      readonly revision: number;
+      readonly row: readonly unknown[];
+      readonly groups?: readonly string[];
+      readonly fieldGroups?: FieldGroups;
+    }
   /**
    * `moved`: the row still exists but left the viewer's groups (move-out); only that row is evicted.
    * Otherwise it was deleted on the server and owned children cascade.

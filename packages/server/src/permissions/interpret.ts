@@ -42,6 +42,13 @@ export class RuleInterpreter {
     return this.eval(rule, viewer, { model, row, except: new Set(), depth: 0 });
   }
 
+  /** Whether the viewer reads a restricted field of the row: the row's read rule and the field's rule hold. */
+  async canReadField(model: string, field: string, row: RowObject, viewer: Viewer): Promise<boolean> {
+    const rule = this.permissions.fieldRead[model]?.[field];
+    if (!rule || !(await this.canRead(model, row, viewer))) return false;
+    return this.eval(rule, viewer, { model, row, except: new Set(), depth: 0 });
+  }
+
   async check(expr: Expr, model: string, row: RowObject, viewer: Viewer): Promise<boolean> {
     return this.eval(expr, viewer, { model, row, except: new Set(), depth: 0 });
   }

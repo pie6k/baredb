@@ -1,4 +1,4 @@
-import type { AccessPlan, Watch } from "./compile";
+import type { AccessPlan, Route, Watch } from "./compile";
 import type { Permissions } from "./ir";
 import { RuleInterpreter, type DataAccess, type RowObject } from "./interpret";
 
@@ -8,20 +8,61 @@ export function groupKey(kind: string, anchor: string): string {
   return `${kind}|${anchor}`;
 }
 
-/** Row tags starting with `!` are deny tags: a viewer holding the denied group must not see the row. */
-export function isVisible(rowGroups: readonly string[], viewerGroups: ReadonlySet<string>): boolean {
+const DENY = 33; /* ! */
+const FIELD = 64; /* @ */
+
+/**
+ * A restricted field's routing travels with the row's tags: `@<field>@<group>` (a deny tag `@<field>@!<group>`)
+ * for each group whose viewers read the field.
+ */
+export function fieldTag(field: string, group: string): string {
+  return `@${field}@${group}`;
+}
+
+/** The row's tags without its field tags. */
+export function rowTags(tags: readonly string[]): string[] {
+  return tags.filter((tag) => tag.charCodeAt(0) !== FIELD);
+}
+
+function visibleIn(tags: Iterable<string>, viewerGroups: ReadonlySet<string>): boolean {
   let allowed = false;
-  for (const g of rowGroups) {
-    if (g.charCodeAt(0) === 33 /* ! */) {
+  for (const g of tags) {
+    const first = g.charCodeAt(0);
+    if (first === FIELD) continue;
+    if (first === DENY) {
       if (viewerGroups.has(g.slice(1))) return false;
     } else if (!allowed && viewerGroups.has(g)) allowed = true;
   }
   return allowed;
 }
 
+/** Row tags starting with `!` are deny tags: a viewer holding the denied group must not see the row. */
+export function isVisible(rowGroups: readonly string[], viewerGroups: ReadonlySet<string>): boolean {
+  return visibleIn(rowGroups, viewerGroups);
+}
+
 /** The row's allow tags the viewer holds (what the client stores for eviction). */
 export function visibleGroups(rowGroups: readonly string[], viewerGroups: ReadonlySet<string>): string[] {
-  return rowGroups.filter((g) => g.charCodeAt(0) !== 33 && viewerGroups.has(g));
+  return rowGroups.filter((g) => g.charCodeAt(0) !== DENY && g.charCodeAt(0) !== FIELD && viewerGroups.has(g));
+}
+
+/**
+ * The restricted fields of a row the viewer reads, each with the allow groups through which it does (what the
+ * client stores to hide the field again when it loses them). Assumes the row itself is visible.
+ */
+export function visibleFields(rowGroups: readonly string[], viewerGroups: ReadonlySet<string>): Record<string, string[]> {
+  const byField = new Map<string, string[]>();
+  for (const tag of rowGroups) {
+    if (tag.charCodeAt(0) !== FIELD) continue;
+    const split = tag.indexOf("@", 1);
+    const field = tag.slice(1, split);
+    let tags = byField.get(field);
+    if (!tags) byField.set(field, (tags = []));
+    tags.push(tag.slice(split + 1));
+  }
+  const out: Record<string, string[]> = {};
+  for (const [field, tags] of byField) if (visibleIn(tags, viewerGroups)) out[field] = visibleGroups(tags, viewerGroups);
+  return out;
 }
 
 /** The groups of the claims a session holds: one global group per claim the read rules use. */
@@ -49,11 +90,21 @@ export class Router {
     this.interpreter = new RuleInterpreter(permissions, db);
   }
 
+  /** The row's tags: its groups, deny tags, and the field tags of its restricted fields. */
   async rowGroups(model: string, row: RowObject): Promise<string[]> {
     const routes = this.plan.routes[model];
     if (!routes) return [];
-    const schema = this.permissions.schema;
     const out = new Set<string>();
+    await this.routeGroups(model, row, routes, (tag) => out.add(tag));
+    for (const [field, fieldRoutes] of Object.entries(this.plan.fieldRoutes[model] ?? {})) {
+      await this.routeGroups(model, row, fieldRoutes, (tag) => out.add(fieldTag(field, tag)));
+    }
+    return [...out].sort();
+  }
+
+  private async routeGroups(model: string, row: RowObject, routes: readonly Route[], add: (tag: string) => void): Promise<void> {
+    const schema = this.permissions.schema;
+    const out = { add };
     for (const route of routes) {
       if (route.guard && !(await this.interpreter.check(route.guard, model, row, NO_VIEWER))) continue;
       const kind = this.plan.kinds.get(route.kind)!;
@@ -87,7 +138,6 @@ export class Router {
         if (anchor != null) out.add((route.deny ? "!" : "") + groupKey(route.kind, String(anchor)));
       }
     }
-    return [...out].sort();
   }
 
   /**

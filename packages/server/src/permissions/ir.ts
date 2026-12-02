@@ -6,6 +6,8 @@ import {
   type AnySchema,
   type Claim,
   type ClientModelNames,
+  type FieldIsRestricted,
+  type FieldsOf,
   type ForwardRelations,
   type InverseRelations,
   type ModelMeta,
@@ -192,7 +194,11 @@ type LiteralHint<S> = keyof (S extends AnySchema ? unknown : never);
 type Enforced<S extends AnySchema, N extends ModelNames<S>> = { [F in keyof Row<S, N>]?: Row<S, N>[F] | ViewerIdRef | LiteralHint<S> };
 
 export interface ModelPermissions<S extends AnySchema, N extends ModelNames<S>> {
-  readonly read?: Rule<S, N>;
+  /**
+   * Who may read rows: a rule, or `{ when, fields }` when the model has restricted fields. A viewer receives a
+   * row when `when` holds, and a restricted field of it only when its rule in `fields` holds too.
+   */
+  readonly read?: Rule<S, N> | ReadRule<S, N>;
   /**
    * `enforce`: fields that must equal the given value (`$.viewer.id` or a literal) on every row the viewer
    * creates, and on updates that change them: `enforce: ($) => ({ authorId: $.viewer.id })`. A write with
@@ -215,7 +221,19 @@ export interface ModelPermissions<S extends AnySchema, N extends ModelNames<S>> 
    * its operators, and the largest page. Results are still limited to rows the viewer may read. Without it the model
    * can't be queried.
    */
-  readonly query?: QueryRules<Row<S, N>>;
+  readonly query?: QueryRules<Omit<Row<S, N>, RestrictedField<S, N>>>;
+}
+
+/** Fields declared with `.restricted()`. */
+export type RestrictedField<S extends AnySchema, N extends ModelNames<S>> = {
+  [K in keyof FieldsOf<S, N>]: FieldIsRestricted<FieldsOf<S, N>[K]> extends true ? K : never;
+}[keyof FieldsOf<S, N>] &
+  string;
+
+/** A read rule with field rules: the row when `when` holds, each restricted field when its rule holds too. */
+export interface ReadRule<S extends AnySchema, N extends ModelNames<S>> {
+  readonly when: Rule<S, N>;
+  readonly fields: { readonly [F in RestrictedField<S, N>]?: Rule<S, N> };
 }
 
 /** Fields an update may change: every field but `id` and generated ones. */
@@ -440,6 +458,8 @@ export interface Permissions<S extends AnySchema = AnySchema> {
   readonly schema: S;
   readonly viewerModel: string;
   readonly read: Readonly<Record<string, Expr>>;
+  /** Field read rules per model and restricted field; a viewer reads the field when the row's and the field's rule hold. */
+  readonly fieldRead: Readonly<Record<string, Readonly<Record<string, Expr>>>>;
   readonly groups: Readonly<Record<string, ExplicitGroup>>;
   validator(model: string): ModelPermissions<AnySchema, string>["validate"] | undefined;
   rule(model: string, kind: WriteKind): Expr | null;
@@ -448,7 +468,7 @@ export interface Permissions<S extends AnySchema = AnySchema> {
   enforced(model: string): Readonly<Record<string, Value>>;
   /** The model's query rules, or null when it can't be queried. */
   query(model: string): ModelQueryRules | null;
-  /** Changes whenever any rule changes: read, write, update-group and query rules, `enforce`, `validate` and explicit groups. */
+  /** Changes whenever any rule changes: read, field read, write, update-group and query rules, `enforce`, `validate` and explicit groups. */
   readonly fingerprint: string;
 }
 
@@ -509,14 +529,20 @@ export function definePermissions<S extends AnySchema>(
     fn ? toExpr((fn as (row: unknown, helpers: unknown) => Condition)(rowRef(schema, model, "row"), $)) : null;
 
   const read: Record<string, Expr> = {};
+  const fieldRead: Record<string, Record<string, Expr>> = {};
   const writes: Record<string, Partial<Record<WriteKind, Expr>>> = {};
   const updates: Record<string, ModelUpdateGroup[]> = {};
   const enforced: Record<string, Record<string, Value>> = {};
   const queries: Record<string, ModelQueryRules> = {};
 
   for (const [model, perms] of Object.entries(byModel)) {
-    const r = record(model, perms.read as never);
-    if (r) read[model] = r;
+    const readRule = perms.read as Rule<S, never> | ReadRule<AnySchema, string> | undefined;
+    if (typeof readRule === "function") read[model] = record(model, readRule)!;
+    else if (readRule !== undefined) {
+      const fields = fieldRules(schema.meta[model]!, readRule);
+      read[model] = record(model, readRule.when as never)!;
+      fieldRead[model] = Object.fromEntries(Object.entries(fields).map(([field, rule]) => [field, record(model, rule as never)!]));
+    }
     writes[model] = {};
     for (const kind of ["create", "delete", "archive"] as const) {
       const rule = perms[kind] as { when: Rule<S, never> } | undefined;
@@ -539,7 +565,7 @@ export function definePermissions<S extends AnySchema>(
     }
   }
 
-  for (const expr of [...Object.values(read), ...Object.values(writes).flatMap((rules) => Object.values(rules)), ...Object.values(updates).flatMap((groups) => groups.map((group) => group.when))]) {
+  for (const expr of [...Object.values(read), ...Object.values(fieldRead).flatMap((fields) => Object.values(fields)), ...Object.values(writes).flatMap((rules) => Object.values(rules)), ...Object.values(updates).flatMap((groups) => groups.map((group) => group.when))]) {
     for (const name of explicitGroups(expr, new Set())) {
       if (!groups[name]) throw new Error(`definePermissions: unknown explicit group "${name}" in $.group(); define it with definePermissions(schema, rules, { groups: { ${name}: { members, affects } } })`);
     }
@@ -554,6 +580,16 @@ export function definePermissions<S extends AnySchema>(
           `(Checked outside production; pass { strict: false } to let models without rules silently not sync.)`,
       );
     }
+    for (const meta of Object.values(schema.meta)) {
+      if (meta.serverOnly || !read[meta.name]) continue;
+      const unruled = meta.restrictedFields.filter((field) => !fieldRead[meta.name]?.[field]);
+      if (unruled.length) {
+        throw new Error(
+          `definePermissions: ${unruled.map((field) => `${meta.name}.${field}`).join(", ")} ${unruled.length === 1 ? "is" : "are"} restricted but no field rule says who reads ${unruled.length === 1 ? "it" : "them"}: ` +
+            `read: { when, fields: { ${unruled[0]}: (row, $) => … } } in defineModelRules(schema, "${meta.name}", …). (Checked outside production; without strict, nobody receives ${unruled.length === 1 ? "it" : "them"}.)`,
+        );
+      }
+    }
   }
 
   const source = (fn: unknown) => (typeof fn === "function" ? fn.toString() : null);
@@ -562,6 +598,7 @@ export function definePermissions<S extends AnySchema>(
       schema: schema.hash,
       viewer,
       read,
+      fieldRead,
       writes,
       updates,
       enforced,
@@ -581,6 +618,7 @@ export function definePermissions<S extends AnySchema>(
     schema,
     viewerModel: viewer,
     read,
+    fieldRead,
     groups,
     validator: (model) => byModel[model]?.validate as ModelPermissions<AnySchema, string>["validate"] | undefined,
     rule: (model, kind) => writes[model]?.[kind] ?? null,
@@ -608,6 +646,20 @@ function updateGroups(meta: ModelMeta, update: UpdateGroup<AnySchema, string> | 
   });
 }
 
+function fieldRules(meta: ModelMeta, rule: ReadRule<AnySchema, string>): Record<string, Rule<AnySchema, string>> {
+  const caller = `defineModelRules(schema, "${meta.name}", { read })`;
+  if (typeof rule !== "object" || rule === null || typeof rule.when !== "function") throw new Error(`${caller}: read takes a rule (row, $) => condition, or { when, fields }`);
+  if (typeof rule.fields !== "object" || rule.fields === null) throw new Error(`${caller}: fields maps restricted fields to rules: fields: { key: (row, $) => condition }`);
+  const out: Record<string, Rule<AnySchema, string>> = {};
+  for (const [field, fieldRule] of Object.entries(rule.fields as Record<string, unknown>)) {
+    if (!meta.fields[field]) throw new Error(`${caller}: unknown field "${field}"`);
+    if (!meta.restrictedFields.includes(field)) throw new Error(`${caller}: "${field}" isn't restricted; only fields declared with .restricted() take a field rule`);
+    if (typeof fieldRule !== "function") throw new Error(`${caller}: the rule of "${field}" must be (row, $) => condition`);
+    out[field] = fieldRule as Rule<AnySchema, string>;
+  }
+  return out;
+}
+
 function queryRules(meta: ModelMeta, rules: ModelQueryRules): ModelQueryRules {
   const caller = `defineModelRules(schema, "${meta.name}", { query })`;
   if (!Number.isInteger(rules.maxLimit) || rules.maxLimit < 1) throw new Error(`${caller}: maxLimit must be a positive integer`);
@@ -615,6 +667,7 @@ function queryRules(meta: ModelMeta, rules: ModelQueryRules): ModelQueryRules {
   for (const [field, operators] of Object.entries(rules.fields ?? {})) {
     const kind = meta.fields[field]?.kind;
     if (!kind) throw new Error(`${caller}: unknown field "${field}"`);
+    if (meta.restrictedFields.includes(field)) throw new Error(`${caller}: "${field}" is restricted, so queries can't filter by it`);
     const supported = operatorsFor(kind);
     for (const operator of operators) {
       if (!supported.includes(operator)) throw new Error(`${caller}: "${field}" (${kind}) doesn't support "${operator}"`);

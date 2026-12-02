@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { issuesSchema } from "@clientdb/fixtures";
-import { completeRow, completeUpdate, CoreError, Replica, toRowArray } from "@clientdb/core";
+import { completeRow, completeUpdate, CoreError, Replica, toRowArray, type SyncPacket } from "@clientdb/core";
 import { createSchema, model, t } from "@clientdb/schema";
 
 const env = { now: () => 1234, newId: () => "generated" };
@@ -133,5 +133,41 @@ describe("Replica load tracking (eviction)", () => {
     // n1 has a pending write; n4 was marked covered for good (a bootstrap's coverage).
     expect([...r.tables.note!.rows.keys()].sort()).toEqual(["n1", "n4"]);
     expect(r.isCovered("note", "id", "n4")).toBe(true);
+  });
+});
+
+describe("Replica restricted fields", () => {
+  const license = model({ name: t.string(), key: t.string().restricted() }, { load: "eager" });
+  const schema = createSchema({ license });
+  const packet = (actions: SyncPacket["actions"]): SyncPacket => ({ syncId: null, actions });
+
+  it("stores fields the viewer doesn't read as undefined, and reveals them on a re-delivery of the same revision", () => {
+    const r = new Replica(schema, { clientId: "c" });
+    r.receive(packet([{ type: "groups", add: ["admin|t", "staff|*"], remove: [] }]));
+    r.ingest("license", [["l1", "Seat", null, 1, ["admin|t"], {}]]);
+    expect(r.get("license", "l1")!.data).toEqual(["l1", "Seat", undefined]);
+    r.receive(packet([{ type: "upsert", model: "license", id: "l1", revision: 1, row: ["l1", "Seat", "KEY"], groups: ["admin|t", "staff|*"], fieldGroups: { key: ["staff|*"] } }]));
+    expect(r.get("license", "l1")!.data).toEqual(["l1", "Seat", "KEY"]);
+    expect(r.snapshot()).toEqual([{ model: "license", id: "l1", row: ["l1", "Seat", "KEY"], revision: 1, groups: ["admin|t", "staff|*"], fieldGroups: { key: ["staff|*"] } }]);
+    // A newer revision that hides it again.
+    r.receive(packet([{ type: "upsert", model: "license", id: "l1", revision: 2, row: ["l1", "Seat 1", null], groups: ["admin|t"], fieldGroups: {} }]));
+    expect(r.get("license", "l1")!.data).toEqual(["l1", "Seat 1", undefined]);
+  });
+
+  it("hides a field when the viewer loses every group it read it through, and keeps the row", () => {
+    const r = new Replica(schema, { clientId: "c" });
+    r.receive(packet([{ type: "groups", add: ["admin|t", "staff|*", "customer|u"], remove: [] }]));
+    r.ingest("license", [["l1", "Seat", "KEY", 1, ["admin|t"], { key: ["staff|*", "customer|u"] }]]);
+    r.receive(packet([{ type: "groups", add: [], remove: ["staff|*"] }]));
+    expect(r.get("license", "l1")!.data).toEqual(["l1", "Seat", "KEY"]);
+    r.receive(packet([{ type: "groups", add: [], remove: ["customer|u"] }]));
+    expect(r.get("license", "l1")!.data).toEqual(["l1", "Seat", undefined]);
+    expect(r.get("license", "l1")!.fieldGroups).toEqual({});
+  });
+
+  it("restores hidden fields from storage as hidden", () => {
+    const r = new Replica(schema, { clientId: "c" });
+    r.load({ rows: { license: [["l1", "Seat", undefined, 3, ["admin|t"], {}]] }, groups: ["admin|t"], syncId: "3", outbox: [] });
+    expect(r.get("license", "l1")!.data).toEqual(["l1", "Seat", undefined]);
   });
 });
