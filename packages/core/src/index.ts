@@ -12,8 +12,25 @@ export {
   type RowChange,
   type Settled,
   type LocalTransaction,
+  type TrackedLoad,
   type TransactionMode,
   type UndoEntry,
   type UndoStep,
 } from "./replica";
+export {
+  RANGE_OPERATORS,
+  TEXT_OPERATORS,
+  WHERE_OPERATORS,
+  assertFieldValue,
+  compareFieldValues,
+  conditionMatcher,
+  isOrderable,
+  isRangeOperator,
+  isTextKind,
+  isTextOperator,
+  operatorsFor,
+  parseWhere,
+  rowMatcher,
+  validateCondition,
+} from "./where";
 export { checkVector, createReplica, normalize, observe, runStep, type Observation, type Step, type StepInput, type Vector } from "./conformance";

@@ -105,3 +105,33 @@ describe("Replica", () => {
     expect(r.canUndo).toBe(false);
   });
 });
+
+describe("Replica load tracking (eviction)", () => {
+  const note = model({ title: t.string(), folder: t.string().unique() });
+  const schema = createSchema({ note });
+  const upsert = (id: string) => ({ type: "upsert" as const, model: "note", id, revision: 1, row: [id, id, `folder-${id}`] });
+
+  it("drops a load's rows unless another load, a permanent coverage or a pending write holds them", () => {
+    const r = new Replica(schema, { clientId: "c", trackLoads: true });
+    r.beginLoad();
+    const first = r.finishLoad({ actions: [upsert("n1"), upsert("n2")], covered: [{ model: "note", field: "id", key: "n1" }] })!;
+    r.beginLoad();
+    const second = r.finishLoad({ actions: [upsert("n2"), upsert("n3")], covered: [] })!;
+    r.beginLoad();
+    r.finishLoad({ actions: [upsert("n4")], covered: [] });
+    r.markCovered("note", "id", "n4");
+    expect(r.rowCount).toBe(4);
+    expect(r.trackedLoad(first)!.keys).toEqual(new Set(["note.id=n1"]));
+
+    r.touchLoad(first);
+    expect(r.evict(3, () => false)).toEqual([second]);
+    expect([...r.tables.note!.rows.keys()].sort()).toEqual(["n1", "n2", "n4"]);
+
+    r.commit("tx1", [{ type: "update", model: "note", id: "n1", data: { title: "edited" } }]);
+    expect(r.evict(0, () => false)).toHaveLength(2);
+    expect(r.isCovered("note", "id", "n1")).toBe(false);
+    // n1 has a pending write; n4 was marked covered for good (a bootstrap's coverage).
+    expect([...r.tables.note!.rows.keys()].sort()).toEqual(["n1", "n4"]);
+    expect(r.isCovered("note", "id", "n4")).toBe(true);
+  });
+});

@@ -93,6 +93,42 @@ export interface LoadResult {
   readonly covered: readonly LoadKey[];
 }
 
+export type WhereOperator = "is" | "in" | "gt" | "gte" | "lt" | "lte" | "contains" | "startsWith" | "endsWith";
+
+/** One condition of a `where`: `field op value`. `mode: "insensitive"` only goes with the text operators. */
+export interface QueryCondition {
+  readonly field: string;
+  readonly op: WhereOperator;
+  readonly value: unknown;
+  readonly mode?: "insensitive";
+}
+
+export type QueryOrder = readonly [field: string, direction: "asc" | "desc"];
+
+/** A position in a query's order: the order field's value (null without `orderBy`) and the id of the last row of a page. */
+export interface QueryCursor {
+  readonly value: unknown;
+  readonly id: string;
+}
+
+/** Body of `POST …/query`: one page of the rows of `model` matching every condition, in order. */
+export interface QueryRequest {
+  readonly model: string;
+  readonly where: readonly QueryCondition[];
+  /** Ties (and queries without `orderBy`) are ordered by id. */
+  readonly orderBy: QueryOrder | null;
+  readonly limit: number;
+  /** The page after this position (`cursor` of the previous page), or null for the first page. */
+  readonly after: QueryCursor | null;
+}
+
+/** Answer to `POST …/query`: the matching rows (with their eager-relation cascade), their ids in order, and the next page's cursor. */
+export interface QueryResult extends LoadResult {
+  readonly ids: readonly string[];
+  /** Null when this was the last page. */
+  readonly cursor: QueryCursor | null;
+}
+
 /** NDJSON lines of `GET …/bootstrap` and `POST …/pull`. */
 export type StreamMessage =
   | { readonly t: "meta"; readonly protocol: number; readonly syncId: string; readonly groups: readonly string[]; readonly schemaHash: string; readonly viewer: SessionViewer }

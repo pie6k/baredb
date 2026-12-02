@@ -174,6 +174,25 @@ export interface ReplicaOptions {
   readonly undoLimit?: number;
   /** `"lazy"`: every model is treated as lazy (a client without an eager bootstrap). */
   readonly load?: "lazy";
+  /** Record the load keys and rows each load brought, so `evict` can drop loads as units. */
+  readonly trackLoads?: boolean;
+}
+
+/** One answered load (a batch of load keys, or a server query's pages): what `evict` drops as a unit. */
+export interface TrackedLoad {
+  readonly id: number;
+  /** Coverage keys it completed that no bootstrap or `markCovered` made permanent. */
+  readonly keys: ReadonlySet<string>;
+  /** Rows its answers delivered. */
+  readonly rows: ReadonlySet<RowState>;
+  /** Higher is more recent (`touchLoad`, `touchCoverage`). */
+  readonly lastUsed: number;
+}
+
+interface LoadRecord extends TrackedLoad {
+  readonly keys: Set<string>;
+  readonly rows: Set<RowState>;
+  lastUsed: number;
 }
 
 /* ------------------------------------------------------------------------------------------------
@@ -197,6 +216,16 @@ export class Replica {
   private readonly covered = new Map<string, LoadKey>();
   /** Loads requested and not answered yet. */
   private loadsInFlight = 0;
+  private readonly trackLoads: boolean;
+  /** Coverage keys no eviction removes (bootstraps, `markCovered`). Only kept while tracking loads. */
+  private readonly permanent = new Set<string>();
+  private readonly loads = new Map<number, LoadRecord>();
+  /** Coverage key → tracked loads that completed it. */
+  private readonly keyHolders = new Map<string, Set<number>>();
+  /** Row → number of tracked loads that delivered it. */
+  private readonly rowHolders = new Map<RowState, number>();
+  private nextLoadId = 1;
+  private usage = 0;
   /** Upserts ignored while loads were in flight: a load's answer may cover them (§7). */
   private ignoredUpserts: Extract<SyncAction, { type: "upsert" }>[] = [];
   private readonly allLazy: boolean;
@@ -222,6 +251,7 @@ export class Replica {
     this.clientId = options.clientId;
     this.undoLimit = options.undoLimit ?? 100;
     this.allLazy = options.load === "lazy";
+    this.trackLoads = options.trackLoads === true;
     for (const meta of Object.values(schema.meta)) this.tables[meta.name] = new Table(meta);
   }
 
@@ -825,12 +855,28 @@ export class Replica {
     return coverage === null || this.covered.has(coverageKey(model, null, null)) || this.covered.has(coverageKey(coverage.model, coverage.field, coverage.key));
   }
 
-  /** Records that every row of `(model, field = key)` the viewer may see is present locally. */
+  /** Records that every row of `(model, field = key)` the viewer may see is present locally; no eviction removes it. */
   markCovered(model: string, field: string | null, key: unknown) {
+    this.cover(model, field, key, null);
+  }
+
+  private cover(model: string, field: string | null, key: unknown, holder: LoadRecord | null) {
     const k = coverageKey(model, field, key);
-    if (this.covered.has(k)) return;
-    this.covered.set(k, { model, field, key: field === null ? null : key });
-    this.coverageChanged.add(k);
+    if (!this.covered.has(k)) {
+      this.covered.set(k, { model, field, key: field === null ? null : key });
+      this.coverageChanged.add(k);
+    }
+    if (!this.trackLoads) return;
+    if (!holder) {
+      this.permanent.add(k);
+      this.keyHolders.delete(k);
+      return;
+    }
+    if (this.permanent.has(k)) return;
+    holder.keys.add(k);
+    let holders = this.keyHolders.get(k);
+    if (!holders) this.keyHolders.set(k, (holders = new Set()));
+    holders.add(holder.id);
   }
 
   /** The loads that are complete for a model (what a reload of a lazy model fetches again). */
@@ -841,6 +887,110 @@ export class Replica {
   private dropCoverage() {
     for (const k of this.covered.keys()) this.coverageChanged.add(k);
     this.covered.clear();
+    this.permanent.clear();
+    this.keyHolders.clear();
+  }
+
+  /* --------------------------------------------------------------------------------------------
+   * Eviction (`trackLoads`)
+   * ------------------------------------------------------------------------------------------ */
+
+  /** Rows held in memory, visible or not. */
+  get rowCount(): number {
+    let count = 0;
+    for (const table of Object.values(this.tables)) count += table.rows.size;
+    return count;
+  }
+
+  /** The tracked load, while it hasn't been evicted. */
+  trackedLoad(id: number): TrackedLoad | undefined {
+    return this.loads.get(id);
+  }
+
+  /** Marks a tracked load as just used. */
+  touchLoad(id: number) {
+    const load = this.loads.get(id);
+    if (load) load.lastUsed = ++this.usage;
+  }
+
+  /** Marks the tracked loads that completed the coverage a read of `(model, field = key)` needs as just used. */
+  touchCoverage(model: string, field: string | null, key: unknown) {
+    if (this.loads.size === 0) return;
+    const coverage = this.coverageOf(this.table(model).meta, field, key);
+    if (!coverage) return;
+    const usage = ++this.usage;
+    for (const k of new Set([coverageKey(coverage.model, coverage.field, coverage.key), coverageKey(model, null, null)])) {
+      for (const id of this.keyHolders.get(k) ?? []) this.loads.get(id)!.lastUsed = usage;
+    }
+  }
+
+  /**
+   * Drops least recently used loads, one at a time, until at most `maxRows` rows are held, skipping those `keep`
+   * returns true for. A dropped load's coverage goes (unless another load or a bootstrap completed it too), and with
+   * it its rows, except rows that a remaining coverage or load still holds, rows of eager models (unless every model
+   * is lazy), and rows with pending writes or unsaved drafts. Returns the ids of the dropped loads.
+   */
+  evict(maxRows: number, keep: (load: TrackedLoad) => boolean): number[] {
+    const evicted: number[] = [];
+    if (this.rowCount <= maxRows) return evicted;
+    for (const load of [...this.loads.values()].sort((a, b) => a.lastUsed - b.lastUsed)) {
+      if (keep(load)) continue;
+      this.dropLoad(load);
+      evicted.push(load.id);
+      if (this.rowCount <= maxRows) break;
+    }
+    return evicted;
+  }
+
+  private dropLoad(load: LoadRecord) {
+    this.loads.delete(load.id);
+    const candidates = new Set<RowState>();
+    for (const row of load.rows) {
+      const count = (this.rowHolders.get(row) ?? 1) - 1;
+      if (count > 0) this.rowHolders.set(row, count);
+      else this.rowHolders.delete(row);
+      candidates.add(row);
+    }
+    for (const k of load.keys) {
+      const holders = this.keyHolders.get(k);
+      holders?.delete(load.id);
+      if (holders?.size) continue;
+      this.keyHolders.delete(k);
+      const coverage = this.covered.get(k);
+      if (!coverage || this.permanent.has(k)) continue;
+      this.covered.delete(k);
+      this.coverageChanged.add(k);
+      const table = this.tables[coverage.model]!;
+      if (coverage.field === null) for (const row of table.rows.values()) candidates.add(row);
+      else if (coverage.field === "id") {
+        const row = table.rows.get(String(coverage.key));
+        if (row) candidates.add(row);
+      } else for (const row of table.bucket(table.meta.fieldIndex[coverage.field]!, coverage.key)) candidates.add(row);
+    }
+    for (const row of candidates) {
+      const table = row.table;
+      if (table.rows.get(row.id) !== row || this.rowHolders.has(row) || !this.isLazy(table.meta)) continue;
+      if (row.transactions || row.draft || this.coversRow(table, row.data)) continue;
+      this.drop(row);
+      this.persistDeleted.push({ model: table.name, id: row.id, row: null, revision: 0, groups: null });
+    }
+  }
+
+  private recordLoad(into: number | undefined): LoadRecord {
+    const existing = into === undefined ? undefined : this.loads.get(into);
+    if (existing) {
+      existing.lastUsed = ++this.usage;
+      return existing;
+    }
+    const load: LoadRecord = { id: this.nextLoadId++, keys: new Set(), rows: new Set(), lastUsed: ++this.usage };
+    this.loads.set(load.id, load);
+    return load;
+  }
+
+  private holdRow(load: LoadRecord, row: RowState | undefined) {
+    if (!row || load.rows.has(row)) return;
+    load.rows.add(row);
+    this.rowHolders.set(row, (this.rowHolders.get(row) ?? 0) + 1);
   }
 
   /** Whether a covered load includes this row (by whole model, or by the value of one of its load keys). */
@@ -862,17 +1012,26 @@ export class Replica {
   /**
    * The answer to a load (`result`), or null when it failed. Marks its load keys covered, applies its rows (a
    * load's rows are always kept), then re-applies the upserts ignored meanwhile that the new coverage includes.
+   * With `trackLoads`, returns the id of the tracked load it recorded (`into`: add to that one while it exists).
    */
-  finishLoad(result: LoadResult | null) {
+  finishLoad(result: LoadResult | null, options: { into?: number } = {}): number | null {
+    let tracked: LoadRecord | null = null;
     if (result) {
-      for (const load of result.covered) this.markCovered(load.model, load.field, load.key);
-      for (const action of result.actions) this.receiveAction(action, false);
+      const record = this.trackLoads ? this.recordLoad(options.into) : null;
+      for (const load of result.covered) this.cover(load.model, load.field, load.key, record);
+      for (const action of result.actions) {
+        this.receiveAction(action, false);
+        if (record && action.type === "upsert") this.holdRow(record, this.tables[action.model]?.rows.get(action.id));
+      }
       const ignored = this.ignoredUpserts;
       this.ignoredUpserts = [];
       for (const action of ignored) this.receiveAction(action, true);
+      if (record && record.keys.size === 0 && record.rows.size === 0) this.loads.delete(record.id);
+      else tracked = record;
     }
     this.loadsInFlight = Math.max(0, this.loadsInFlight - 1);
     if (this.loadsInFlight === 0) this.ignoredUpserts = [];
+    return tracked && this.loads.has(tracked.id) ? tracked.id : null;
   }
 
   /* --------------------------------------------------------------------------------------------
@@ -1118,6 +1277,8 @@ export class Replica {
     this.syncId = null;
     this.tombstones.clear();
     this.dropCoverage();
+    this.loads.clear();
+    this.rowHolders.clear();
     this.ignoredUpserts = [];
     this.persistRows.clear();
     this.persistDeleted = [];

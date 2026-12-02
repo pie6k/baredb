@@ -184,3 +184,21 @@ A conformance vector (`spec/vector.schema.json`) lists steps. After each step, t
 - `reload`.
 
 Step kinds: `ingest`, `commit` (with optional mode), `draft`, `revertDraft`, `save` (begin, `includeDraft` the listed rows, seal), `receive`, `undo`, `redo`, `undoGroup` (nested steps, observed once), `markCovered`, `beginLoad`, `finishLoad`, `reload` (`startReload`, `beginLoad`, `finishLoad` with the packet's actions, `finishReload`) and `load`. A vector with `load: "lazy"` runs against a replica created with that option.
+
+## 9. Predicates (`where`)
+
+One evaluator decides which rows match a `where`, for local collections, for the local half of server queries, and as the reference the server's SQL agrees with. A `where` object becomes a list of conditions `{ field, op, value, mode? }`, all of which must hold:
+
+- a value → `is`; a list → `in`; an object → one condition per operator (`{ gte: 2, lt: 5 }`), with `mode` applying to its text operators.
+- Supported operators per field kind: JSON none; boolean `is`, `in`; number, timestamp and decimal also `gt`, `gte`, `lt`, `lte`; text kinds (`id`, `string`, `uuid`, `enum`) also `contains`, `startsWith`, `endsWith`. An unknown field, an unsupported operator, a value of the wrong type, or `mode` on anything but a text operator is a `Validation` error.
+- `is: null` matches null; `in` matches null only when the list holds null; ranges and text operators never match null.
+- Decimals (strings) compare by number; text by UTF-16 code unit; numbers, timestamps and booleans as such.
+- Text operators match literally. `mode: "insensitive"` lowercases both sides (`toLowerCase`).
+
+Ordering uses the same comparison, with nulls first; a descending order reverses it; ties go by id.
+
+## 10. Load tracking (eviction)
+
+A replica created with `trackLoads` records each `finishLoad` as a load: the coverage keys it completed and the rows it delivered, with a last-used counter (`touchLoad`, `touchCoverage` and every load added to it bump it). `finishLoad(result, { into })` adds to an existing load (a server query's further pages) and returns the load's id; a load with neither coverage nor rows isn't recorded. Coverage from `markCovered` (bootstraps) is permanent.
+
+`evict(maxRows, keep)` drops loads, least recently used first and skipping those `keep` names, until at most `maxRows` rows are held. Dropping a load removes each coverage key no other remaining load completed (and that isn't permanent), then every row the load delivered or a removed key matched, except rows another remaining load delivered, rows a remaining coverage matches, rows of eager models (unless every model is lazy), and rows with pending transactions or drafts. Dropped rows are persisted as deleted (`row: null`, `revision: 0`), so a later load fetches them again; removed coverage is reported in `coverage`.
