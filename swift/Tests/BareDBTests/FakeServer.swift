@@ -15,6 +15,7 @@ actor FakeServer: SyncTransport {
   var pulls: [PullRequest] = []
   var partialRequests: [String] = []
   var schemaHash: String
+  var viewer: SessionViewer? = SessionViewer(model: "user", id: "u-alice")
 
   init(schema: Schema) {
     self.schema = schema
@@ -93,7 +94,7 @@ actor FakeServer: SyncTransport {
   nonisolated func bootstrap(models: [String]?) async throws -> AsyncThrowingStream<StreamMessage, Error> { await bootstrapMessages(models) }
 
   private func bootstrapMessages(_ models: [String]?) -> AsyncThrowingStream<StreamMessage, Error> {
-    var out: [StreamMessage] = [.meta(protocol: protocolVersion, syncId: String(syncId), groups: groups, schemaHash: schemaHash)]
+    var out: [StreamMessage] = [.meta(protocol: protocolVersion, syncId: String(syncId), groups: groups, schemaHash: schemaHash, viewer: viewer)]
     for meta in schema.models where models?.contains(meta.name) ?? true {
       if meta.isPartialSource(nil) || { if case .partial = meta.load { return true } else { return false } }() { continue }
       let list = (rows[meta.name] ?? OrderedDictionary()).values.map { $0.row + [.number(Double($0.rev)), .array(groups.map(JSONValue.string))] }
@@ -121,7 +122,7 @@ actor FakeServer: SyncTransport {
     let since = Int(request.hello.since ?? "0") ?? 0
     let actions = log.filter { $0.syncId > since }.map(\.action)
     return stream([
-      .meta(protocol: protocolVersion, syncId: String(syncId), groups: groups, schemaHash: schemaHash),
+      .meta(protocol: protocolVersion, syncId: String(syncId), groups: groups, schemaHash: schemaHash, viewer: viewer),
       .actions(actions),
       .end(syncId: String(syncId), confirmed: confirmed, rejected: rejected),
     ])

@@ -2,6 +2,14 @@ import BareDBCore
 import Foundation
 import Observation
 
+/// How far `BareDB.ready(_:)` waits.
+public enum ReadyLevel: Sendable, Hashable {
+  /// Models loaded `eager:critical` are usable.
+  case critical
+  /// Every eagerly loaded model is usable.
+  case all
+}
+
 /// The local database: a replica of the viewer's rows, typed entities and live queries over it, local
 /// transactions with undo, and (optionally) persistence and sync. Lives on the main actor; IO runs in
 /// the background and lands here in batches.
@@ -18,6 +26,13 @@ public final class BareDB {
   public private(set) var canRedo = false
   /// Local transactions not yet confirmed by the server.
   public private(set) var pendingCount = 0
+  /// The viewer the server verified for this session (nil until it answered, or for anonymous sessions).
+  public internal(set) var viewer: SessionViewer?
+  /// The signed-in viewer's id, as verified by the server.
+  public var viewerId: String? { viewer?.id }
+  @ObservationIgnored private var readyReached: Set<ReadyLevel> = []
+  @ObservationIgnored private var readyWaiters: [(level: ReadyLevel, continuation: CheckedContinuation<Void, Error>)] = []
+  @ObservationIgnored private var readyFailure: Error?
 
   @ObservationIgnored public internal(set) var replica: Replica
   @ObservationIgnored let env: Env
@@ -72,6 +87,7 @@ public final class BareDB {
       _ = db.replica.take()
     }
     db.pendingRefetch = db.replica.syncId == nil ? [] : refetch
+    if db.replica.syncId != nil { db.markReady(refetch.isEmpty ? .all : .critical) }
     try await db.writeIdentity(to: storage)
     db.refreshCounters()
     if let options {
@@ -224,6 +240,17 @@ public final class BareDB {
 
   func createOp(_ model: String, _ input: RowData) throws -> (Op, String) {
     guard let meta = schema[model] else { throw CoreError(.validation, "Unknown model \(model)") }
+    var input = input
+    // `.viewer` fields hold the signed-in viewer's id; the server sets the same value.
+    for field in meta.fields where field.defaultValue == .viewer {
+      if let viewer {
+        input[field.name] = .string(viewer.id)
+      } else if field.nullable {
+        input[field.name] = .null
+      } else {
+        throw CoreError(.validation, "\"\(field.name)\" of \(model) is set from the signed-in viewer, but no viewer is known yet")
+      }
+    }
     var data = try completeRow(meta, input, env: env)
     let id = data["id"]!.stringValue!
     data["id"] = nil
@@ -320,6 +347,37 @@ public final class BareDB {
   }
 
   func report(_ error: Error) { onError?(error) }
+
+  // MARK: Ready
+
+  /// Waits until critical models (`.critical`) or everything (`.all`) is usable, from local storage or the
+  /// network. Returns at once for a database without sync; throws when sync stops (e.g. an outdated schema).
+  public func ready(_ level: ReadyLevel = .all) async throws {
+    if sync == nil || readyReached.contains(level) { return }
+    if let readyFailure { throw readyFailure }
+    try await withCheckedThrowingContinuation { readyWaiters.append((level, $0)) }
+  }
+
+  func markReady(_ level: ReadyLevel) {
+    readyReached.insert(level)
+    if level == .all { readyReached.insert(.critical) }
+    let (done, waiting) = readyWaiters.reduce(into: ([CheckedContinuation<Void, Error>](), [(level: ReadyLevel, continuation: CheckedContinuation<Void, Error>)]())) { acc, waiter in
+      if readyReached.contains(waiter.level) { acc.0.append(waiter.continuation) } else { acc.1.append(waiter) }
+    }
+    readyWaiters = waiting
+    for continuation in done { continuation.resume() }
+  }
+
+  func failReady(_ error: Error) {
+    readyFailure = error
+    let waiters = readyWaiters
+    readyWaiters = []
+    for waiter in waiters { waiter.continuation.resume(throwing: error) }
+  }
+
+  func setViewer(_ next: SessionViewer?) {
+    if viewer != next { viewer = next }
+  }
 
   /// Waits until queued storage writes are done.
   public func flushStorage() async { await storageChain?.value }

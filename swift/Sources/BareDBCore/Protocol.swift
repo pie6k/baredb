@@ -240,9 +240,27 @@ public struct PushResult: Sendable, Hashable {
   }
 }
 
+/// The viewer the server verified for this session: a row of the viewer model.
+public struct SessionViewer: Sendable, Hashable {
+  public let model: String
+  public let id: String
+
+  public init(model: String, id: String) {
+    self.model = model
+    self.id = id
+  }
+
+  /// `null` (anonymous sessions) decodes as nil.
+  static func from(_ json: JSONValue?) -> SessionViewer? {
+    guard let json, let model = json["model"]?.stringValue, let id = json["id"]?.stringValue else { return nil }
+    return SessionViewer(model: model, id: id)
+  }
+}
+
 /// NDJSON lines of `GET …/bootstrap` and `POST …/pull`.
 public enum StreamMessage: Sendable, Hashable {
-  case meta(protocol: Int, syncId: String, groups: [String], schemaHash: String)
+  /// `viewer`: who the server verified this session as (nil for anonymous sessions).
+  case meta(protocol: Int, syncId: String, groups: [String], schemaHash: String, viewer: SessionViewer?)
   case rows(model: String, rows: [WireRow])
   case done(model: String)
   case actions([SyncAction])
@@ -253,7 +271,9 @@ public enum StreamMessage: Sendable, Hashable {
   public init(json: JSONValue) throws {
     switch json["t"]?.stringValue {
     case "meta":
-      self = .meta(protocol: json["protocol"]?.intValue ?? 0, syncId: json["syncId"]?.stringValue ?? "0", groups: strings(json["groups"]), schemaHash: json["schemaHash"]?.stringValue ?? "")
+      self = .meta(
+        protocol: json["protocol"]?.intValue ?? 0, syncId: json["syncId"]?.stringValue ?? "0", groups: strings(json["groups"]), schemaHash: json["schemaHash"]?.stringValue ?? "",
+        viewer: SessionViewer.from(json["viewer"]))
     case "rows": self = .rows(model: try string(json, "model"), rows: (json["rows"]?.arrayValue ?? []).map { $0.arrayValue ?? [] })
     case "done": self = .done(model: try string(json, "model"))
     case "actions": self = .actions(try (json["actions"]?.arrayValue ?? []).map(SyncAction.init(json:)))
@@ -268,11 +288,14 @@ public enum StreamMessage: Sendable, Hashable {
 
 /// WebSocket messages.
 public enum ServerMessage: Sendable, Hashable {
+  /// First message on a connection: who the server verified it as (nil for anonymous sessions).
+  case hello(viewer: SessionViewer?)
   case packet(SyncPacket)
   case error(code: String, message: String)
 
   public init(json: JSONValue) throws {
     switch json["t"]?.stringValue {
+    case "hello": self = .hello(viewer: SessionViewer.from(json["viewer"]))
     case "packet": self = .packet(try SyncPacket(json: json["packet"] ?? [:]))
     case "error": self = .error(code: json["code"]?.stringValue ?? "Error", message: json["message"]?.stringValue ?? "")
     default: throw ProtocolError("Unknown server message \(json.serialized())")
