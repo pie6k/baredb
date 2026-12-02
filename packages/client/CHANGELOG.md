@@ -1,5 +1,12 @@
 # @clientdb/client
 
+## 0.5.0
+
+### Patch Changes
+
+- @clientdb/core@0.5.0
+  - @clientdb/schema@0.5.0
+
 ## 0.4.0
 
 ### Minor Changes
