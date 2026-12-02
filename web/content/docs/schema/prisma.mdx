@@ -1,14 +1,14 @@
 ---
 title: "Prisma as the source of truth"
 navTitle: "Prisma generator"
-description: "Derive a fully typed clientdb schema from schema.prisma, run on Prisma's tables, and sync writes your app makes with Prisma Client."
+description: "Build a fully typed clientdb schema from schema.prisma with fromPrisma, run on Prisma's tables, and sync the writes your app makes with Prisma Client."
 ---
 
-`schema.prisma` stays the source of truth: models, fields, nullability, defaults, ids and relations come from it, and the tables stay Prisma's.
+If your app already uses Prisma, `schema.prisma` stays the source of truth. Models, fields, nullability, defaults, ids and relations come from it, and the tables stay Prisma's: clientdb never runs DDL on them. You only add what Prisma can't say, such as which models load at startup.
 
-## Why a generator
+The examples use the todo app from the [quick start](/docs/quick-start): users, projects, members and todos, with comments on todos.
 
-The model metadata inside Prisma Client lacks nullability, ids, defaults, referential actions and native types, and `@prisma/internals` is a heavy, unstable dependency. The `clientdb-prisma` generator runs with `prisma generate` and writes Prisma's official DMMF as plain `as const` data. That data is safe to import in the browser and has literal types, so `fromPrisma` infers a fully typed schema. Nothing else is generated: entity classes are still built at runtime.
+## The generator
 
 ```prisma title="prisma/schema.prisma"
 generator clientdb {
@@ -17,128 +17,163 @@ generator clientdb {
 }
 ```
 
+`prisma generate` now also writes `src/generated/clientdb/index.ts`: your Prisma models as plain `as const` data. It has literal types, so `fromPrisma` can type every model and field from it, and it is safe to import in the browser. Nothing else is generated: entity classes are built at runtime.
+
+The generator fails with a clear message until clientdb's own tables are in `schema.prisma` (see [below](#clientdbs-tables-as-prisma-models)).
+
 ## `fromPrisma(prismaModels, options)`
 
-```ts
+```ts title="src/sync/schema.ts"
 import { fromPrisma } from "@clientdb/prisma";
 import { prismaModels } from "../generated/clientdb";
 
 export const schema = fromPrisma(prismaModels, {
-  exclude: ["AuditLog"],
-  omit: { TeamInvite: ["tokenHash"] },
-  notSecret: { UploadFile: ["objectKey"] },
-  owned: ["UploadFile.upload"],
-  load: { Team: "eager:critical", Comment: "partial" },
+  omit: { User: ["passwordHash"] }, // never leaves the server
+  models: {
+    User: { load: "eager" },
+    Project: { load: "eager", archivable: true },
+    Member: { load: "eager" },
+    Todo: { load: "eager", relations: { project: { owned: true } } },
+    Comment: { relations: { todo: { owned: true } } },
+  },
 });
+export type Schema = typeof schema;
 ```
 
-`prismaModels` is the generator's output, and this is the only place you use it. The schema keeps the table and column mapping of the models it syncs, so the rest of your code only passes `schema` around.
+`prismaModels` is the generator's output, and this file is the only place that uses it. The schema also remembers which table and columns each model uses, so the rest of your code, server and client, only passes `schema` around.
 
-Options, all typed against your Prisma models (typos are compile errors):
+Everything is typed against your Prisma models: a misspelled model, field or relation is a type error on that key, and a runtime error that names it.
 
-- `exclude`: models left out of the schema entirely. Relations into them are dropped; the foreign key stays a plain field. Auth models (`Session`, `Account`, `Verification`, `VerificationToken`) are excluded by default; `include: ["Account"]` syncs one anyway.
-- `serverOnly`: models that stay in the schema, so rules can read them, but never sync: they need no rules and clients get no API for them or their relations.
-- `omit`: columns that never leave the server. They keep their database defaults when clients insert; when one is required and has no default (like `User.passwordHash`), clients can read the model but not create rows of it, and the server refuses such creates with a `Validation` error that names the column. A `/// @clientdb.omit` comment above a field in schema.prisma does the same.
-- `notSecret`: columns whose names look secret (they contain `token`, `secret`, `hash`, `password`, `salt` or `key`) but are fine to send to clients, such as `UploadFile.objectKey`. Every such column must be in `omit` or `notSecret`; otherwise `fromPrisma` fails with a type error and a runtime error that name it. So adding `apiToken` to a synced model in a later migration can't leak it.
-- `owned`: [owned relations](/docs/schema#owned-relations), written `"Child.relationField"`. The relation must say `onDelete: Cascade` in schema.prisma, so deleting a parent with Prisma Client and with clientdb does the same thing; `fromPrisma` refuses it otherwise.
-- `viewer`: the model whose rows are signed-in users (default `User`); it types `db.$viewer` and `$.viewer`.
-- `load`: a [load strategy](/docs/schema#load-strategies) per model. A `"partial"` model loads by each of its foreign keys, so give each one an index (`@@index([issueId])`): Postgres doesn't index foreign keys on its own, and without one every load scans the table.
+### Top-level options
 
-The engine's own models (`clientdb_*` tables) are always skipped.
+| Option | Meaning |
+|---|---|
+| `models` | per-model options, keyed by Prisma model name (below). A model you don't list syncs lazily, with no extra options |
+| `omit` | columns that never leave the server, per model. When clients create a row, omitted columns take their database defaults; a required omitted column without a default (`User.passwordHash`) means clients can read the model but not create it. A `/// @clientdb.omit` comment above a field in `schema.prisma` does the same |
+| `notSecret` | columns whose names look secret but are fine to send (see [secret-looking columns](#secret-looking-columns)) |
+| `serverOnly` | models that stay on the server: rules can read them, your backend writes them, clients get no API for them. They need no rules |
+| `exclude` | models left out entirely. Relations into them are dropped, and their foreign keys stay plain fields |
+| `include` | auth models to sync anyway. `Session`, `Account`, `Verification` and `VerificationToken` are excluded by default |
+| `viewer` | the model whose rows are the signed-in users (default `User`); it types `db.$viewer` and `$.viewer` |
+
+### Per-model options: `models`
+
+| Option | Meaning |
+|---|---|
+| `load: "eager"` | every row of the model the user may read arrives when the client starts. Default `"lazy"`: rows load when something reads them. See [load modes](/docs/schema#load-modes) |
+| `relations` | options of the relations that hold a foreign key, by relation field name: `owned`, `eager` and `onDelete`, as on [`t.belongsTo`](/docs/schema#relations-tbelongsto) |
+| `restricted: ["inviteCode"]` | fields only some viewers receive, each with its own [field read rule](/docs/server/permissions#restricted-fields) |
+| `archivable: true` | enables `archive()` and `unarchive()`. Needs nullable `archivedAt DateTime?` and `archivedBy String?` columns |
+| `id: { prefix: "todo" }` | ids created on devices are `todo_<UUIDv7>`. Needs a single `String` id column (not `@db.Uuid`) |
+
+The checks behind these options:
+
+- `relations` only takes the side that holds the key: `Todo.project`, not `Project.todos`. Putting options on the list side is a type error that names the right field.
+- `owned: true` needs a required foreign key and `onDelete: Cascade` in `schema.prisma`, so deleting a project with Prisma Client and with clientdb removes the same rows.
+- `archivable: true` on a model without both archive columns is a type error that names the missing ones, for example `archivable needs archivedBy String? in schema.prisma`.
+
+An archivable model keeps its archive state in its own columns:
+
+```prisma title="prisma/schema.prisma"
+model Project {
+  id         String    @id @default(uuid(7))
+  name       String
+  archivedAt DateTime?
+  archivedBy String?
+  members    Member[]
+  todos      Todo[]
+}
+```
+
+`project.archive()` on a device sets both, and so does any write of your own (`prisma.project.update({ data: { archivedAt: new Date() } })`). Either way the project is hidden on every device. With `retention.archived`, the engine deletes projects archived longer than that; see [Archive and delete](/docs/server/archive-delete).
+
+### Secret-looking columns
+
+A column whose name contains `token`, `secret`, `hash`, `password`, `salt` or `key` must be listed in `omit`, in `models.<Model>.restricted`, or in `notSecret`; otherwise `fromPrisma` is a type error and a runtime error that name it. So an `apiToken` column added in a later migration can't reach browsers by accident:
+
+```ts
+notSecret: { Attachment: ["storageKey"] }, // an object storage path, fine to send
+```
 
 ## How Prisma maps
 
 | Prisma | clientdb |
 |---|---|
-| model `UploadLink` | model key `uploadLink` (camelCase, like Prisma Client) |
-| `String` / `String @db.Uuid` | `string` / `uuid` |
-| `Int`, `Float`, `BigInt` | `number` (BigInt converted; exact up to 2^53) |
-| `DateTime` | `timestamp` (epoch ms); `timestamp` without time zone is read as UTC |
-| `Boolean`, `Json`, `Decimal` | `boolean`, `json`, `string` |
-| enums | `enum` values |
-| `String[]` and other lists | arrays (`json` field) |
-| `?` optional | `.nullable()` |
-| `@default(uuid(7))`, `uuid()`, `cuid()`, `now()`, literals | client-side default (ids become UUIDv7) |
+| model `TeamMember` | model `teamMember` (camelCase, like Prisma Client) |
+| `String`, `String @db.Uuid` | `t.string()`, `t.uuid()` |
+| `Int`, `Float`, `BigInt` | `t.number()` (BigInt is exact up to 2^53) |
+| `Decimal` | `t.decimal()`: exact, sent and typed as a string such as `"49.00"` |
+| `DateTime` | `t.timestamp()`: milliseconds since 1970. A `timestamp` column without time zone is read as UTC, as Prisma writes it |
+| `Boolean`, `Json` | `t.boolean()`, `t.json()` |
+| enums | `t.enum([…])` |
+| `String[]` and other lists | arrays (a `json` field) |
+| `?` | `.nullable()` |
+| `@unique` | `.unique()`: a lazy read by it (`where({ email })`) loads that row |
+| `@default(now())`, literals | the same default, applied on the device |
+| `@default(uuid())`, `uuid(7)`, `cuid()`, `ulid()`, `nanoid()` | a UUIDv7 generated on the device |
+| `@default(autoincrement())`, `sequence()`, `dbgenerated(…)` | `.generated()`: Postgres fills it in, clients never send it |
 | `@updatedAt` | `.updatedAt()`: set on create and on every update |
-| `@id` named `id` (String) | `id` |
-| `@@id([a, b])`, or `@id` on another field | derived `id`: key fields joined with `\|`; key fields can't be updated |
-| relation with `fields: [fk]` | `belongsTo` edge; the back-relation becomes the inverse |
-| `onDelete: Cascade / SetNull / other` | `cascade` / `setNull` / `restrict` (defaults as in Prisma) |
+| `@id` on `id` | the model's `id` |
+| `@@id([a, b])`, or `@id` on another field | a derived `id`: the key fields joined with `\|`. Key fields can't be updated |
+| a relation with `fields: [projectId]` | a `belongsTo` relation; the back-relation (`Project.todos`) is its inverse |
+| `onDelete: Cascade`, `SetNull`, other | `"cascade"`, `"setNull"`, `"restrict"`, with Prisma's defaults |
 
-## Engine tables as Prisma models
+Give every foreign key of a lazy model an index (`@@index([todoId])`): lazy reads load by foreign key, and Postgres doesn't index them on its own.
+
+## clientdb's tables as Prisma models
+
+clientdb keeps its bookkeeping (the sync log, row metadata, the triggers' queue) in a few tables. Add them to `schema.prisma`, so Prisma creates and migrates every table:
 
 ```bash
-npx clientdb-prisma models >> prisma/schema.prisma
+npx clientdb-prisma models >> prisma/schema.prisma   # or a separate file in a multi-file schema
 npx prisma migrate dev --name clientdb
 ```
 
-Prisma then creates and migrates every table, the engine runs no DDL, and `prisma migrate diff` reports no drift after the engine has run (this is tested).
+The engine runs no DDL, and `prisma migrate diff` reports no drift after it has run.
 
-## Storage on Prisma's tables
+**When you upgrade clientdb**, replace that block with the current `npx clientdb-prisma models` and run `prisma migrate dev`: newer versions add columns (such as `clientdb_row.field_readers` and `clientdb_log.created_at`). Until then, `clientdb migrate` stops with an error that names the missing column.
 
-A schema built by `fromPrisma` knows each model's table, columns and native types, and the engine reads that mapping from it. There's nothing extra to pass:
+## Writes your app makes with Prisma
 
-```ts
-import { createEngine } from "@clientdb/server";
-import { permissions } from "./permissions";
-
-export const engine = createEngine({ permissions });
-```
-
-Client writes go straight into Prisma's tables, with typed parameter casts, `@updatedAt` and composite keys handled. Each synced row has a metadata row in `clientdb_row` (revision, routing groups, last synced value); your tables are never altered.
-
-## Syncing writes your app makes
-
-Writes your app makes itself, with Prisma Client, raw SQL, scripts or other services, are picked up by Postgres triggers. The generator writes them as a Prisma migration:
+The engine writes clients' changes straight into your tables. Writes your own code makes, with Prisma Client, raw SQL, scripts or other services, are picked up by Postgres triggers, which ship as a Prisma migration:
 
 ```bash
-npx clientdb-prisma triggers > prisma/migrations/20261202_clientdb_triggers/migration.sql
+npx clientdb-prisma triggers src/sync/schema.ts > prisma/migrations/20261202_clientdb_triggers/migration.sql
 npx prisma migrate dev
 ```
 
+`triggers <module>` imports your schema module (`--export name` when the schema isn't exported as `schema`) and prints the triggers for every model it maps, `serverOnly` ones included, since rules read them. It also drops the triggers of tables that no longer sync. Run it again, into a new migration, when you add or remove a model.
+
 Your write code then needs no clientdb calls:
 
-```ts
+```ts title="src/app/projects/actions.ts"
+"use server";
 import { prisma } from "@/lib/prisma";
 
-await prisma.member.update({ where: { id: memberId }, data: { role: "admin" } }); // syncs on its own
+export async function promote(memberId: string) {
+  await prisma.member.update({ where: { id: memberId }, data: { role: "admin" } }); // syncs on its own
+}
 ```
 
-- On every insert, update and delete, the triggers record the ids of the changed rows in a queue table, inside the same transaction as your write. If the write rolls back, so does the record.
-- They catch nested writes, `createMany` / `updateMany` / `deleteMany`, raw SQL, other services, and rows Postgres removed by `ON DELETE CASCADE` or nulled by `SET NULL`.
-- The engine works through the queue on the next pull or push, or right away when `engine.start()` runs in the background.
-- The "before" state comes from the last synced value in `clientdb_row`, so move-ins, move-outs and membership changes are computed exactly as for client writes.
-- Prisma ignores triggers, so `prisma migrate diff` still reports no drift. Regenerate the migration when you add a synced model.
+The triggers record each changed row in the same transaction as your write, and catch nested writes, `createMany` / `updateMany` / `deleteMany`, raw SQL and rows Postgres changed by cascade. See [Writes from your server](/docs/guides/untracked-rows) for the details, the safety net `engine.reconcile()`, and `engine.changed()` for apps that can't install triggers.
 
-**The safety net:** `await engine.reconcile()` compares your tables with clientdb's last synced copies and syncs any differences. `engine.migrate()` runs it on every deploy, and you can also run it from a cron job.
+## Deploying
 
-**Without triggers:** if you can't add triggers, tell the engine which rows changed yourself. Model keys are typed:
+Run `clientdb migrate` after Prisma's own migrations:
 
-```ts
-import { engine } from "@/sync/engine";
-
-await engine.changed({ project: [project.id], member: memberIds });
+```bash
+npx prisma migrate deploy
+npx clientdb migrate src/sync/engine.ts
 ```
 
-Called inside a transaction, it commits or rolls back with your write. Called after one, `engine.reconcile()` catches what a crash in between loses. Use the clientdb model key; for composite keys, the derived id.
+- The first run adopts every row that existed before clientdb (about 2 seconds for 20,000 rows). Later runs sync rows written outside clientdb that no trigger caught, such as seeds run before the triggers existed.
+- When a `prisma migrate` changed a model's fields, or your rules changed, it re-routes that model's rows to the right devices.
+- Until it has run for the current schema and rules, the sync routes answer `503 NotMigrated`.
 
-<Callout type="warning">
-Without triggers, writes nobody reports stay stale for clients until `engine.reconcile()` runs, and rows *inserted* that way stay invisible until then. The handlers warn about such rows on their first request in development (`warnUntracked`). After a bulk SQL backfill, `engine.resync(model)` re-sends a whole model; `engine.resync()` without a model covers every synced model. See [Untracked rows](/docs/guides/untracked-rows).
-</Callout>
-
-## `engine.migrate()` with Prisma
-
-- The first run adopts every existing row, about 2 s for 20,000 rows. Later runs reconcile your tables with clientdb's copies, so rows written outside clientdb and not caught by triggers (seeds run before the triggers existed, for example) are adopted too; `MigrateResult.reconciled` counts them per model.
-- Later runs re-route models whose fields (from a `prisma migrate`) or permission rules changed.
-- It runs no DDL on your tables. Clients built with the old schema get `SchemaOutdatedError`.
-- Until it has run against the current schema and rules, the sync route answers `503` with code `NotMigrated`, so run it in every deploy.
-- Upgrading an existing app: re-run `npx clientdb-prisma models`, then `prisma migrate dev`, to add the engine's newer tables such as `clientdb_changes` (the triggers' queue).
+See [Migrations](/docs/server/migrations).
 
 ## Limits
 
-- One engine tenant on Prisma tables; tenancy inside the app comes from your rules.
-- Rejected with clear errors: non-String ids, composite foreign keys, `@map` on enum values, `Bytes` and other unsupported types, and database-computed defaults (`autoincrement()`, `dbgenerated()`) on fields clients create. Omit the field or exclude the model.
-- No `archivable` option: model soft deletes as normal fields (for example `deletedAt`).
-- BigInt values beyond 2^53 lose precision on clients.
-
-The test fixture is ShareKit's real schema, permissions and integration tests, in `packages/prisma/test/sharekit`.
+- One engine tenant on Prisma's tables: tenancy inside your app comes from your rules.
+- `fromPrisma` refuses, with an error that names the field: ids that aren't `String`, composite foreign keys, `@map` on enum values, `Bytes` and other unsupported types, and `@default` functions it doesn't know. Omit the field, or exclude the model.
+- `BigInt` values beyond 2^53 lose precision on clients.
