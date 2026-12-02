@@ -217,6 +217,24 @@ export interface ModelAccessor<E, I, _N extends string = string> extends Collect
   query(options: QueryOptions<E>): ServerQuery<E>;
 }
 
+/** Entity members that write. */
+type EntityWriteMember = "set" | "save" | "revert" | "update" | "archive" | "unarchive" | "delete";
+
+type ReadOnlyValue<V> = V extends Collection<infer E> ? Collection<ReadOnlyEntity<E>> : V extends { readonly $model: string } ? ReadOnlyEntity<V> : V;
+
+/** An entity of a read-only client: its fields and relations, without the members that write. */
+export type ReadOnlyEntity<E> = E extends { readonly $model: string } ? { readonly [K in keyof E as K extends EntityWriteMember ? never : K]: ReadOnlyValue<E[K]> } : E;
+
+/** `db.<model>` of a read-only client: no `create`. */
+export interface ReadOnlyModelAccessor<E> extends Collection<E> {
+  /** The row with this id, archived rows included (other members of `db.issue` hide them). */
+  get(id: string): E | undefined;
+  /** Archived rows only. */
+  readonly archived: Collection<E>;
+  /** Asks the server for the rows matching `where` (the model's `query` rules say which fields and operators). */
+  query(options: QueryOptions<E>): ServerQuery<E>;
+}
+
 export type AnyModelClass = abstract new () => object;
 
 export type ModelsOption<S extends AnySchema> = { [N in ClientModelNames<S>]?: new () => EntityOf<S, N> | BaseEntity<S, N> };
@@ -229,6 +247,10 @@ type EntityFor<S extends AnySchema, M, N extends ModelNames<S>> = N extends keyo
 
 export type ModelAccessors<S extends AnySchema, M> = {
   readonly [N in ClientModelNames<S>]: ModelAccessor<EntityFor<S, M, N>, Insert<S, N>, N>;
+};
+
+export type ReadOnlyModelAccessors<S extends AnySchema, M> = {
+  readonly [N in ClientModelNames<S>]: ReadOnlyModelAccessor<ReadOnlyEntity<EntityFor<S, M, N>>>;
 };
 
 export type { Insert, Update, Row };

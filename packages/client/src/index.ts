@@ -1,20 +1,22 @@
-export { ClientView, TransactionError, EntityBase, Model, type ClientOptions } from "./client";
+export { ClientView, ReadOnlyError, TransactionError, EntityBase, Model, type ClientOptions } from "./client";
 export {
   createDatabaseClient,
   createMemoryLocks,
   SchemaOutdatedError,
   SyncRequestError,
   type ClientDb,
+  type ClientSession,
   type DatabaseApi,
   type DatabaseClientOptions,
   type MultiTabOptions,
+  type ReadOnlyClientDb,
   type SyncStatus,
   type TabLocks,
 } from "./database";
 export { onUntrackedRead, type ModelClass } from "./entity";
 export { computed, effect, signals, type AtomHooks, type ReactiveAtom, type ReactiveComputed, type Reactivity } from "./reactivity";
 export type { Operation, RowData, SyncAction, SyncPacket, Transport, TransactionRejection, WireTransaction } from "./protocol";
-export type { LoadKey, LoadResult, QueryCondition, QueryCursor, QueryRequest, QueryResult, SessionViewer, WhereOperator } from "@clientdb/core";
+export type { LoadKey, LoadResult, QueryCondition, QueryCursor, QueryRequest, QueryResult, SessionState, SessionViewer, WhereOperator } from "@clientdb/core";
 export type {
   BaseEntity,
   Collection,
@@ -27,6 +29,9 @@ export type {
   ModelsOption,
   QueryOptions,
   RangeFilter,
+  ReadOnlyEntity,
+  ReadOnlyModelAccessor,
+  ReadOnlyModelAccessors,
   Register,
   RegisterCheck,
   ServerQuery,

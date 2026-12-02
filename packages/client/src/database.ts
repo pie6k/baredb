@@ -1,9 +1,23 @@
-import { PROTOCOL_VERSION, type LoadKey, type LoadResult, type QueryRequest, type QueryResult, type TransactionRejection, type ServerMessage, type SessionViewer, type StreamMessage, type SyncPacket, type WireRow, type WireTransaction } from "@clientdb/core";
-import type { AnySchema, ModelNames, ViewerModel } from "@clientdb/schema";
-import { ClientView, sameViewer, type ClientOptions } from "./client";
+import {
+  PROTOCOL_VERSION,
+  type LoadKey,
+  type LoadResult,
+  type QueryRequest,
+  type QueryResult,
+  type TransactionRejection,
+  type ServerMessage,
+  type SessionState,
+  type SessionViewer,
+  type StreamMessage,
+  type SyncPacket,
+  type WireRow,
+  type WireTransaction,
+} from "@clientdb/core";
+import { isClaim, type AnySchema, type Claim, type ModelNames, type ViewerModel } from "@clientdb/schema";
+import { ClientView, sameSession, sameViewer, type ClientOptions } from "./client";
 import type { ReactiveAtom, ReactiveComputed, Reactivity } from "./reactivity";
 import type { ClientStorage, StorageFactory } from "./storage";
-import type { EntityOf, ModelAccessors, ModelsOption, QueryOptions, RegisterCheck, TransactionHandle, UndoResult } from "./types";
+import type { EntityOf, ModelAccessors, ModelsOption, QueryOptions, ReadOnlyEntity, ReadOnlyModelAccessors, RegisterCheck, TransactionHandle, UndoResult } from "./types";
 
 export type SyncStatus = "idle" | "loading" | "bootstrapping" | "connecting" | "online" | "offline" | "outdated" | "closed";
 
@@ -65,14 +79,28 @@ export interface DatabaseClientOptions<S extends AnySchema, M extends ModelsOpti
   readonly onError?: (error: Error) => void;
 }
 
+/** The session the server verified (`db.$session`). Reactive. */
+export interface ClientSession {
+  /** The signed-in viewer's id (null when anonymous or not known yet). */
+  readonly viewerId: string | null;
+  /** Writes throw: the client was created with `readOnly: true`, or the server reports a read-only session. */
+  readonly readOnly: boolean;
+  /** Names of the claims the server granted, sorted. */
+  readonly claims: readonly string[];
+  /** Whether the server granted the claim: `hasClaim($staff)`. */
+  hasClaim(claim: Claim | string): boolean;
+}
+
+type ViewerEntity<S extends AnySchema> = [ViewerModel<S>] extends [never] ? EntityOf<S, ModelNames<S>> : EntityOf<S, ViewerModel<S>>;
+
 /** Client members of a database client: everything except the models, prefixed with `$`. */
 export interface DatabaseApi<S extends AnySchema> {
   readonly $schema: S;
   readonly $reactivity: Reactivity;
   /** The signed-in viewer's own row (null when anonymous or not known yet). Reactive. */
-  readonly $viewer: ([ViewerModel<S>] extends [never] ? EntityOf<S, ModelNames<S>> : EntityOf<S, ViewerModel<S>>) | null;
-  /** The viewer id the server verified (null when anonymous or not known yet). */
-  readonly $viewerId: string | null;
+  readonly $viewer: ViewerEntity<S> | null;
+  /** The session the server verified: viewer id, claims, read-only. Reactive. */
+  readonly $session: ClientSession;
   readonly $clientId: string;
   readonly $canUndo: boolean;
   readonly $canRedo: boolean;
@@ -150,6 +178,15 @@ export interface DatabaseApi<S extends AnySchema> {
 }
 
 export type ClientDb<S extends AnySchema, M = {}> = DatabaseApi<S> & ModelAccessors<S, M>;
+
+/** Members of `DatabaseApi` that write: a read-only client has none of them. */
+type WriteMembers = "$transaction" | "$undo" | "$redo" | "$undoGroup" | "$canUndo" | "$canRedo" | "$call" | "$viewer";
+
+/** A client created with `readOnly: true`: no create, update, delete, archive, transactions or undo in its types. */
+export type ReadOnlyClientDb<S extends AnySchema, M = {}> = Omit<DatabaseApi<S>, WriteMembers> & {
+  /** The signed-in viewer's own row (null when anonymous or not known yet). Reactive. */
+  readonly $viewer: ReadOnlyEntity<ViewerEntity<S>> | null;
+} & ReadOnlyModelAccessors<S, M>;
 
 class Deferred {
   readonly promise: Promise<void>;
@@ -240,8 +277,12 @@ function resolveSyncUrl(url: string = DEFAULT_SYNC_URL, base: string | undefined
   return resolved.href.replace(/\/$/, "");
 }
 
-/** The server's view of who this client is, reported in `meta` (HTTP) or `hello` (WebSocket). */
+/** The server reported another viewer than the stored data's: start over. */
 class ViewerChanged extends Error {}
+
+function sessionOf(message: SessionState): SessionState {
+  return { viewer: message.viewer, claims: message.claims, readOnly: message.readOnly };
+}
 
 class HttpTransport {
   private readonly doFetch: typeof fetch;
@@ -280,11 +321,25 @@ class HttpTransport {
   /** A sync token for a WebSocket on another host, minted by the server's `GET …/token`. */
   private async liveToken(): Promise<string | null> {
     if (this.syncToken && this.syncToken.expiresAt - Date.now() > 30_000) return this.syncToken.token;
+    return this.renewLiveToken();
+  }
+
+  /** When the live socket's sync token expires (epoch ms); null when the socket isn't authenticated by one. */
+  get liveTokenExpiresAt(): number | null {
+    return this.liveBase ? (this.syncToken?.expiresAt ?? null) : null;
+  }
+
+  /** A new sync token, sent on the open socket before the old one expires so the server keeps it open. */
+  async renewLiveToken(): Promise<string> {
     const { url, headers } = await this.request("/token");
     const res = await this.doFetch(url, { headers, credentials: "include" });
     if (!res.ok) throw new SyncRequestError(res.status, `/token failed: ${res.status}`);
     this.syncToken = (await res.json()) as { token: string; expiresAt: number };
     return this.syncToken.token;
+  }
+
+  forgetLiveToken() {
+    this.syncToken = null;
   }
 
   /** WebSocket URL; browsers can't set WebSocket headers, so the token goes in the query string. */
@@ -398,8 +453,8 @@ function createDriver(host: DriverHost): Driver {
   let syncing: Promise<void> | null = null;
   let syncAgain = false;
   let pushScheduled = false;
-  /** The viewer the stored data belongs to (undefined: nothing stored or never verified). */
-  let storedViewer: SessionViewer | undefined;
+  /** The session the stored data belongs to (undefined: nothing stored or never verified). */
+  let storedSession: SessionState | undefined;
   /** Transactions sent on the current WebSocket connection. */
   const sentOnSocket = new Set<string>();
   /** Own unconfirmed transactions already written to the storage outbox. */
@@ -413,26 +468,26 @@ function createDriver(host: DriverHost): Driver {
   }
 
   /**
-   * Applies the viewer the server verified. When stored data belongs to someone else, it is deleted (in
+   * Applies the session the server verified. When stored data belongs to another viewer, it is deleted (in
    * memory and on disk) and `ViewerChanged` asks the caller to start over with a bootstrap.
    */
-  async function verifiedViewer(viewer: SessionViewer, midStream: boolean) {
-    const previous = storedViewer ?? view.viewer;
-    if (previous !== undefined && !sameViewer(previous, viewer)) {
+  async function verifiedSession(session: SessionState, midStream: boolean) {
+    const previous: SessionViewer | undefined = storedSession !== undefined ? storedSession.viewer : view.viewer;
+    if (previous !== undefined && !sameViewer(previous, session.viewer)) {
       view.clear();
       journaled.clear();
       await storage?.clear();
       channel?.postMessage({ t: "reset" } satisfies TabMessage);
-      storedViewer = undefined;
+      storedSession = undefined;
       if (midStream) {
-        view.setViewer(viewer);
+        view.setSession(session);
         throw new ViewerChanged();
       }
     }
-    view.setViewer(viewer);
-    if (storage && !sameViewer(storedViewer, viewer)) {
-      storedViewer = viewer;
-      await storage.setViewer(viewer);
+    view.setSession(session);
+    if (storage && !(storedSession && sameSession(storedSession, session))) {
+      storedSession = session;
+      await storage.setSession(session);
     }
   }
 
@@ -494,7 +549,7 @@ function createDriver(host: DriverHost): Driver {
     let syncId: string | null = null;
     for await (const message of await http.bootstrap({ models, lazy: lazy && !models })) {
       if (message.t === "meta") {
-        await verifiedViewer(message.viewer, false);
+        await verifiedSession(sessionOf(message), false);
         if (models) continue;
         syncId = message.syncId;
         view.receive({ syncId: null, actions: [{ type: "groups", add: message.groups, remove: [] }] });
@@ -526,8 +581,8 @@ function createDriver(host: DriverHost): Driver {
         pending: transactions.map((tx) => tx.clientTransactionId),
         transactions,
       })) {
-        if (message.t === "meta") await verifiedViewer(message.viewer, true);
-        else if (message.t === "actions") onServerPacket({ syncId: null, actions: message.actions });
+        if (message.t === "meta") await verifiedSession(sessionOf(message), true);
+        else if (message.t === "actions") onServerPacket({ syncId: null, actions: message.actions, ...(message.covered ? { covered: message.covered } : {}) });
         else if (message.t === "end") onServerPacket({ syncId: message.syncId ?? null, actions: [], confirmed: message.confirmed ?? [], rejected: message.rejected ?? [] });
         else if (message.t === "reset") {
           // The server's log is behind our position (e.g. a database restore): start over.
@@ -652,7 +707,26 @@ function createDriver(host: DriverHost): Driver {
     const WS = options.WebSocket ?? globalThis.WebSocket;
     const ws = new WS(await http.liveUrl());
     socket = ws;
+    let renewTimer: ReturnType<typeof setTimeout> | null = null;
+    // The server closes a token socket when its token expires: send a new one a little before.
+    const scheduleRenewal = () => {
+      const expiresAt = http.liveTokenExpiresAt;
+      if (expiresAt === null) return;
+      const remaining = expiresAt - Date.now();
+      renewTimer = setTimeout(
+        () => {
+          if (socket !== ws) return;
+          http.renewLiveToken().then((token) => {
+            if (socket !== ws || ws.readyState !== 1) return;
+            ws.send(JSON.stringify({ t: "token", token }));
+            scheduleRenewal();
+          }, report);
+        },
+        Math.max(0, remaining - Math.min(30_000, remaining / 5)),
+      );
+    };
     ws.onopen = () => {
+      scheduleRenewal();
       attempt = 0;
       retryAttempt = 0;
       sentOnSocket.clear();
@@ -671,16 +745,21 @@ function createDriver(host: DriverHost): Driver {
     ws.onmessage = (event) => {
       const message = JSON.parse(String(event.data)) as ServerMessage;
       if (message.t === "packet") onServerPacket(message.packet);
-      else if (message.t === "hello") {
-        void verifiedViewer(message.viewer, true).catch((error) => {
+      else if (message.t === "hello" || message.t === "session") {
+        void verifiedSession(sessionOf(message), true).catch((error) => {
           // Another viewer than the stored data's: start over (the socket resumes from scratch).
           if (error instanceof ViewerChanged) ws.close();
           else report(error);
         });
       } else if (message.code === "ProtocolMismatch") report(new SchemaOutdatedError("protocol", String(PROTOCOL_VERSION)));
-      else report(new Error(`${message.code}: ${message.message}`));
+      else {
+        // The server ended the session and closes the socket; the reconnect asks for a new token.
+        if (message.code === "Unauthorized") http.forgetLiveToken();
+        report(new Error(`${message.code}: ${message.message}`));
+      }
     };
     ws.onclose = () => {
+      if (renewTimer) clearTimeout(renewTimer);
       if (socket === ws) socket = null;
       if (closed || status === "outdated") return;
       setStatus("offline");
@@ -698,8 +777,8 @@ function createDriver(host: DriverHost): Driver {
     const state = (await storage?.load()) ?? null;
     if (state) {
       loadedFromStorage = true;
-      storedViewer = state.viewer;
-      if (state.viewer !== undefined) view.setViewer(state.viewer);
+      storedSession = state.session;
+      if (state.session !== undefined) view.setSession(state.session);
       view.restore({ rows: state.rows, groups: state.groups, syncId: state.syncId, outbox: state.outbox });
       for (const tx of state.outbox) journaled.add(tx.clientTransactionId);
       if (state.staleModels.length && !lazy) await bootstrap(state.staleModels).catch(report);
@@ -725,9 +804,10 @@ function createDriver(host: DriverHost): Driver {
     role = "leader";
     if (storage) {
       if (!loadedFromStorage || multiTab) await storage.writeAll(view.snapshot(), { syncId: view.replica.syncId, groups: [...view.replica.groups] });
-      if (view.viewer !== undefined && !sameViewer(storedViewer, view.viewer)) {
-        storedViewer = view.viewer;
-        await storage.setViewer(view.viewer);
+      const session = view.session;
+      if (session !== undefined && !(storedSession && sameSession(storedSession, session))) {
+        storedSession = session;
+        await storage.setSession(session);
       }
       cleanups.push(view.onPersist((delta) => void storage.write(delta).catch(report)));
     }
@@ -862,8 +942,16 @@ const autoStart = typeof window !== "undefined" && typeof document !== "undefine
  * export const db = createDatabaseClient({ schema, storage: indexedDb() });
  * const todos = db.todo.where({ projectId }).all;
  * ```
+ *
+ * With `readOnly: true` the client has no write methods in its types, and writes throw.
  */
-export function createDatabaseClient<S extends AnySchema, const M extends ModelsOption<S> = {}>(options: DatabaseClientOptions<S, M> & RegisterCheck<S, M>): ClientDb<S, M> {
+export function createDatabaseClient<S extends AnySchema, const M extends ModelsOption<S> = {}>(
+  options: DatabaseClientOptions<S, M> & { readonly readOnly: true } & RegisterCheck<S, M>,
+): ReadOnlyClientDb<S, M>;
+export function createDatabaseClient<S extends AnySchema, const M extends ModelsOption<S> = {}>(
+  options: DatabaseClientOptions<S, M> & { readonly readOnly?: false } & RegisterCheck<S, M>,
+): ClientDb<S, M>;
+export function createDatabaseClient<S extends AnySchema, const M extends ModelsOption<S> = {}>(options: DatabaseClientOptions<S, M> & RegisterCheck<S, M>): ClientDb<S, M> | ReadOnlyClientDb<S, M> {
   const networked = options.network !== false && !options.transport;
   if (networked && options.multiTab && !options.storage) throw new Error("multiTab needs storage: tabs share the outbox through it");
   const http = networked ? new HttpTransport(options, options.schema.hash) : null;
@@ -906,6 +994,22 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
   };
   const use = () => {
     if (autoStart) current()?.start();
+  };
+
+  const session: ClientSession = {
+    get viewerId() {
+      return view.session?.viewer?.id ?? null;
+    },
+    get readOnly() {
+      return options.readOnly === true || view.session?.readOnly === true;
+    },
+    get claims() {
+      return view.session?.claims ?? [];
+    },
+    hasClaim(claim) {
+      const name = isClaim(claim) ? claim.claim : claim;
+      return (view.session?.claims ?? []).includes(name);
+    },
   };
 
   const api: Record<string, unknown> = {
@@ -956,7 +1060,7 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
     $canRedo: () => view.canRedo,
     $pendingCount: () => view.replica.pendingCount,
     $lastSyncId: () => view.replica.syncId,
-    $viewerId: () => view.viewer?.id ?? null,
+    $session: () => session,
     $viewer: () => {
       const viewer = view.viewer;
       return viewer ? (view.getEntity(viewer.model, viewer.id) ?? null) : null;

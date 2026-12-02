@@ -15,6 +15,7 @@ import {
   type QueryResult,
   type RowData,
   type RowState,
+  type SessionState,
   type SessionViewer,
   type SyncPacket,
   type TrackedLoad,
@@ -41,6 +42,8 @@ export interface ClientOptions<S extends AnySchema, M extends ModelsOption<S>> {
   readonly autoSave?: false | "microtask";
   readonly undoLimit?: number;
   readonly onTransactionError?: (rejection: TransactionRejection) => void;
+  /** A client that only reads: every write throws before anything changes. */
+  readonly readOnly?: boolean;
   /**
    * `"lazy"`: no eager bootstrap; every model loads when it is read, like a lazy one, and the client keeps
    * only rows it loaded (an admin panel over every customer, say).
@@ -104,6 +107,11 @@ class Handle implements TransactionHandle {
   }
 }
 
+/** A write on a read-only client: `createDatabaseClient({ readOnly: true })`, or a session the server marks read-only. */
+export class ReadOnlyError extends Error {
+  override name = "ReadOnlyError";
+}
+
 export class TransactionError extends Error {
   constructor(readonly rejection: TransactionRejection) {
     super(`${rejection.code}: ${rejection.message}`);
@@ -132,9 +140,9 @@ let warnedMismatch = false;
 export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
   readonly replica: Replica;
   readonly reactivity: Reactivity;
-  /** The viewer the server verified (`undefined` until the server has answered; `null` = anonymous). */
-  private sessionViewer: SessionViewer | undefined = undefined;
-  private viewerAtom: ReactiveAtom | undefined;
+  /** The session the server verified (`undefined` until the server has answered). */
+  private verifiedSession: SessionState | undefined = undefined;
+  private sessionAtom: ReactiveAtom | undefined;
   private readonly environment: ClientEnvironment;
   private readonly classes: Record<string, new () => object> = {};
   private readonly membership = new Map<string, ReactiveAtom>();
@@ -188,20 +196,25 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
     return this.replica.clientId;
   }
 
+  get session(): SessionState | undefined {
+    if (this.reactivity.isTracking()) (this.sessionAtom ??= this.reactivity.atom("session")).report();
+    return this.verifiedSession;
+  }
+
+  /** The viewer the server verified (`undefined` until the server has answered; `null` = anonymous). */
   get viewer(): SessionViewer | undefined {
-    if (this.reactivity.isTracking()) (this.viewerAtom ??= this.reactivity.atom("viewer")).report();
-    return this.sessionViewer;
+    return this.session?.viewer;
   }
 
   get viewerId(): string | null {
-    return this.sessionViewer?.id ?? null;
+    return this.verifiedSession?.viewer?.id ?? null;
   }
 
-  /** Records the viewer the server verified. Anonymous sessions (`null`) are read-only. */
-  setViewer(viewer: SessionViewer) {
-    if (sameViewer(this.sessionViewer, viewer)) return;
-    this.sessionViewer = viewer;
-    this.viewerAtom?.changed();
+  /** Records the session the server verified (viewer, claims, read-only). */
+  setSession(session: SessionState) {
+    if (this.verifiedSession && sameSession(this.verifiedSession, session)) return;
+    this.verifiedSession = { viewer: session.viewer, claims: [...session.claims], readOnly: session.readOnly };
+    this.sessionAtom?.changed();
   }
 
   /** Forgets all local state (see `Replica.clear`); pending transactions settle as `AccessLost`. */
@@ -213,8 +226,8 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
     }
     this.sent.clear();
     this.flushChanges();
-    this.sessionViewer = undefined;
-    this.viewerAtom?.changed();
+    this.verifiedSession = undefined;
+    this.sessionAtom?.changed();
     this.undoAtom?.changed();
   }
 
@@ -232,6 +245,7 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
       changes.drafts.length === 0 &&
       changes.coverage.length === 0 &&
       changes.reload.length === 0 &&
+      !changes.groups &&
       !changes.persist
     )
       return;
@@ -286,6 +300,7 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
       atoms?.[row.table.meta.fieldNames.length + 1]?.changed();
     }
     for (const key of changes.coverage) this.coverageAtoms.get(key)?.changed();
+    if (changes.groups) for (const query of this.serverQueries.values()) query.invalidate();
     for (const { transactionId, rejection } of changes.settled) {
       const handle = this.handles.get(transactionId);
       this.handles.delete(transactionId);
@@ -664,7 +679,9 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
    * ------------------------------------------------------------------------------------------ */
 
   private assertWritable() {
-    if (this.sessionViewer === null) throw new Error("This client is read-only (anonymous session)");
+    if (this.options.readOnly) throw new ReadOnlyError("This client is read-only (createDatabaseClient({ readOnly: true }))");
+    const session = this.verifiedSession;
+    if (session?.readOnly) throw new ReadOnlyError(session.viewer === null ? "This client is read-only (anonymous session)" : "This client is read-only (the server's session is read-only)");
   }
 
   /** Runs `fn` as one transaction: applied immediately, sent atomically, undone as one step. */
@@ -939,6 +956,10 @@ function sameViewer(a: SessionViewer | undefined, b: SessionViewer | undefined):
   return a === b || (!!a && !!b && a.model === b.model && a.id === b.id);
 }
 
+function sameSession(a: SessionState, b: SessionState): boolean {
+  return sameViewer(a.viewer, b.viewer) && a.readOnly === b.readOnly && a.claims.length === b.claims.length && a.claims.every((claim, index) => claim === b.claims[index]);
+}
+
 function warnReactivityMismatch(name: string) {
   if (warnedMismatch || (typeof process !== "undefined" && process.env?.NODE_ENV === "production")) return;
   warnedMismatch = true;
@@ -948,5 +969,5 @@ function warnReactivityMismatch(name: string) {
   );
 }
 
-export { sameViewer };
+export { sameSession, sameViewer };
 export { EntityBase, Model };

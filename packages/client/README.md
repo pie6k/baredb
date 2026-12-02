@@ -37,7 +37,7 @@ const todo = db.todo.get(todoId)!;
 todo.update({ done: true }); // on screen now, saved in the background
 
 db.$transaction(() => {      // several changes, saved together
-  db.todo.create({ projectId, authorId: db.$viewerId!, title: "Write release notes" });
+  db.todo.create({ projectId, authorId: db.$session.viewerId!, title: "Write release notes" });
   todo.update({ title: "Ship v2" });
 });
 

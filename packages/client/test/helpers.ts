@@ -39,14 +39,14 @@ export function seedIssues(server: LoopbackServer, issueCount = 3) {
   return { users, teams, issues, issueRows };
 }
 
-export function setup(options: { loopback?: LoopbackOptions; reactivity?: Reactivity; issueCount?: number; client?: Partial<DatabaseClientOptions<IssuesSchema, ModelsOption<IssuesSchema>>> } = {}) {
+export function setup(options: { loopback?: LoopbackOptions; reactivity?: Reactivity; issueCount?: number; client?: Partial<Omit<DatabaseClientOptions<IssuesSchema, ModelsOption<IssuesSchema>>, "readOnly">> } = {}) {
   const server = new LoopbackServer(issuesSchema, options.loopback);
   const seeded = seedIssues(server, options.issueCount);
   const makeClient = (viewerId: string = ids.alice) => {
     let receive: (packet: SyncPacket) => void = () => {};
     const transport = server.connect((packet) => receive(packet));
     const db = createDatabaseClient({ schema: issuesSchema, transport, reactivity: options.reactivity ?? testReactivity, ...options.client });
-    db.$view.setViewer({ model: "user", id: viewerId });
+    db.$view.setSession({ viewer: { model: "user", id: viewerId }, claims: [], readOnly: false });
     receive = (packet) => db.$receive(packet);
     for (const model of ["user", "team", "teamMember", "issue", "comment"] as const) db.$ingest(model, server.snapshot(model));
     return db;

@@ -39,7 +39,7 @@ describe("entities and relations", () => {
   it("uses custom classes that extend the generated base", () => {
     const { server, seeded } = setup();
     const db = createDatabaseClient({ schema: issuesSchema, models: { issue: Issue }, transport: server.connect(() => {}), reactivity: testReactivity });
-    db.$view.setViewer({ model: "user", id: ids.alice });
+    db.$view.setSession({ viewer: { model: "user", id: ids.alice }, claims: [], readOnly: false });
     db.$ingest("issue", server.snapshot("issue"));
     const issue = db.issue.get(seeded.issueRows[0]!.id)!;
     expect(issue).toBeInstanceOf(Issue);

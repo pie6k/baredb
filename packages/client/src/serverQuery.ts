@@ -26,6 +26,8 @@ export type QueryRequestBase = Omit<QueryRequest, "after">;
  */
 export class ServerQueryState<E> implements ServerQuery<E> {
   private answered = false;
+  /** Answered before the session's groups changed: reads as partial until it is asked again. */
+  private stale = false;
   /** Position of the last loaded row while the server has more; null once every page is loaded. */
   private boundary: QueryCursor | null = null;
   private pages = 0;
@@ -74,12 +76,12 @@ export class ServerQueryState<E> implements ServerQuery<E> {
   private read() {
     this.atom.report();
     if (this.load !== null) this.host.touchLoad(this.load);
-    if (this.answered || this.busy || this.scheduled || this.failed || !this.host.canQuery) return;
+    if ((this.answered && !this.stale) || this.busy || this.scheduled || this.failed || !this.host.canQuery) return;
     this.scheduled = true;
     // Reads happen during renders and derivations: ask (and change the loading state) after them.
     queueMicrotask(() => {
       this.scheduled = false;
-      if (!this.answered && !this.busy) this.fetch(1).catch(() => {});
+      if ((!this.answered || this.stale) && !this.busy) this.fetch(Math.max(1, this.pages)).catch(() => {});
     });
   }
 
@@ -138,7 +140,7 @@ export class ServerQueryState<E> implements ServerQuery<E> {
 
   get status(): CollectionStatus {
     this.read();
-    if (this.answered) return "complete";
+    if (this.answered && !this.stale) return "complete";
     if (this.window().length > 0) return "partial";
     return this.scheduled || this.busy ? "loading" : "partial";
   }
@@ -186,6 +188,7 @@ export class ServerQueryState<E> implements ServerQuery<E> {
           loaded++;
         } while (loaded < pages && after !== null);
         this.answered = true;
+        this.stale = false;
         this.failed = false;
         this.boundary = after;
         this.pages = loaded;
@@ -214,16 +217,29 @@ export class ServerQueryState<E> implements ServerQuery<E> {
   }
 
   preload(): Promise<void> {
-    if (this.answered || !this.host.canQuery) return Promise.resolve();
-    if (this.busy) return this.busy.then(() => (this.answered ? undefined : this.preload()));
+    if ((this.answered && !this.stale) || !this.host.canQuery) return Promise.resolve();
+    if (this.busy) return this.busy.then(() => (this.answered && !this.stale ? undefined : this.preload()));
     this.failed = false;
-    return this.fetch(1);
+    return this.fetch(Math.max(1, this.pages));
+  }
+
+  /**
+   * The session's groups changed, so the server may answer differently: an answered query reads as partial and
+   * is asked again, now while observed, otherwise on its next read.
+   */
+  invalidate() {
+    if (!this.answered) return;
+    this.stale = true;
+    this.failed = false;
+    this.changed();
+    if (this.active && this.host.canQuery) this.refresh().catch(() => {});
   }
 
   /** Its rows are gone (evicted or cleared): it reads as not answered again, and the next read asks the server. */
   reset() {
     this.load = null;
     this.answered = false;
+    this.stale = false;
     this.boundary = null;
     this.pages = 0;
     this.failed = false;

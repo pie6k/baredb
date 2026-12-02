@@ -1,4 +1,4 @@
-import type { PersistDelta, PersistRow, SessionViewer, WireRow, WireTransaction } from "@clientdb/core";
+import type { PersistDelta, PersistRow, SessionState, WireRow, WireTransaction } from "@clientdb/core";
 import type { AnySchema } from "@clientdb/schema";
 
 /** What a client restores at startup. */
@@ -11,8 +11,8 @@ export interface StoredState {
   readonly outbox: readonly WireTransaction[];
   /** Models whose stored rows were dropped because their shape changed: re-fetch them. */
   readonly staleModels: readonly string[];
-  /** The viewer the stored data belongs to (as verified by the server when it was stored). */
-  readonly viewer: SessionViewer | undefined;
+  /** The session the stored data belongs to (as verified by the server when it was stored). */
+  readonly session: SessionState | undefined;
 }
 
 /**
@@ -29,8 +29,8 @@ export interface ClientStorage {
   outbox(): Promise<WireTransaction[]>;
   outboxPut(transactions: readonly WireTransaction[]): Promise<void>;
   outboxDelete(transactionIds: readonly string[]): Promise<void>;
-  /** Records which viewer the stored data belongs to. */
-  setViewer(viewer: SessionViewer): Promise<void>;
+  /** Records the session (viewer, claims, read-only) the stored data belongs to. */
+  setSession(session: SessionState): Promise<void>;
   /** Deletes every stored row, the outbox and the sync position (sign-out, or another viewer signed in). */
   clear(): Promise<void>;
   close(): Promise<void>;

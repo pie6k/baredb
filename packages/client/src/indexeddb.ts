@@ -1,4 +1,4 @@
-import type { PersistDelta, PersistRow, SessionViewer, WireRow, WireTransaction } from "@clientdb/core";
+import type { PersistDelta, PersistRow, SessionState, WireRow, WireTransaction } from "@clientdb/core";
 import type { AnySchema } from "@clientdb/schema";
 import type { ClientStorage, StoredState } from "./storage";
 
@@ -27,7 +27,7 @@ interface Meta {
   readonly groups: readonly string[];
   readonly schemaHash: string;
   readonly modelHashes: Record<string, string>;
-  readonly viewer?: SessionViewer;
+  readonly session?: SessionState;
 }
 
 interface OutboxEntry {
@@ -74,7 +74,7 @@ function indexedDbStorage(schema: AnySchema, options: IndexedDbOptions): Indexed
   const name = options.name ?? "clientdb";
   const factory = options.indexedDB ?? globalThis.indexedDB;
   const models = Object.values(schema.meta).filter((m) => !m.serverOnly);
-  let viewer: SessionViewer | undefined;
+  let session: SessionState | undefined;
   const modelHashes = Object.fromEntries(models.map((m) => [m.name, m.hash]));
   let db: Promise<IDBDatabase> | null = null;
   let writes = Promise.resolve();
@@ -112,7 +112,7 @@ function indexedDbStorage(schema: AnySchema, options: IndexedDbOptions): Indexed
     groups: [...m.groups],
     schemaHash: schema.hash,
     modelHashes,
-    ...(viewer !== undefined ? { viewer } : {}),
+    ...(session !== undefined ? { session } : {}),
   });
 
   return {
@@ -122,7 +122,7 @@ function indexedDbStorage(schema: AnySchema, options: IndexedDbOptions): Indexed
     async load(): Promise<StoredState | null> {
       const database = await open();
       const stored = (await request(database.transaction(META).objectStore(META).get("meta"))) as Meta | undefined;
-      viewer = stored?.viewer;
+      session = stored?.session;
       if (!stored || stored.syncId === null) return null;
       const stale = models.filter((m) => stored.modelHashes[m.name] !== m.hash).map((m) => m.name);
       const gone = Object.keys(stored.modelHashes).filter((name) => !(name in modelHashes));
@@ -145,7 +145,7 @@ function indexedDbStorage(schema: AnySchema, options: IndexedDbOptions): Indexed
         if (stored.length) rows[m.name] = stored.map((r) => [...r.row, r.revision, r.groups]);
       }
       const outbox = ((await request(read.objectStore(OUTBOX).getAll())) as OutboxEntry[]).sort((a, b) => a.at - b.at).map((e) => e.tx);
-      return { rows, groups: stored.groups, syncId: stored.syncId, outbox, staleModels: stale, viewer: stored.viewer };
+      return { rows, groups: stored.groups, syncId: stored.syncId, outbox, staleModels: stale, session: stored.session };
     },
 
     write(delta: PersistDelta) {
@@ -190,19 +190,19 @@ function indexedDbStorage(schema: AnySchema, options: IndexedDbOptions): Indexed
       await done(tx);
     },
 
-    setViewer(next) {
-      viewer = next;
+    setSession(next) {
+      session = { viewer: next.viewer, claims: [...next.claims], readOnly: next.readOnly };
       return queue(async (database) => {
         const tx = database.transaction(META, "readwrite");
         const store = tx.objectStore(META);
         const current = (await request(store.get("meta"))) as Meta | undefined;
-        store.put({ ...(current ?? meta({ syncId: null, groups: [] })), viewer: next }, "meta");
+        store.put({ ...(current ?? meta({ syncId: null, groups: [] })), session }, "meta");
         await done(tx);
       });
     },
 
     clear() {
-      viewer = undefined;
+      session = undefined;
       return queue(async (database) => {
         const tx = database.transaction([ROWS, META, OUTBOX], "readwrite");
         for (const store of [ROWS, META, OUTBOX]) tx.objectStore(store).clear();

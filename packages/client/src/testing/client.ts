@@ -15,7 +15,7 @@ export interface TestClientOptions<S extends AnySchema, M extends ModelsOption<S
   readonly mode?: LoopbackOptions["mode"];
   /** Start offline (default online); see `setOnline`. */
   readonly online?: boolean;
-  /** The signed-in viewer, as a server would report it (for `$viewer` and `$viewerId`). */
+  /** The signed-in viewer, as a server would report it (for `$viewer` and `$session`; null: anonymous, read-only). */
   readonly viewer?: { readonly model: ModelNames<S>; readonly id: string } | null;
 }
 
@@ -55,8 +55,8 @@ export function createTestClient<S extends AnySchema, const M extends ModelsOpti
         later(() => transport!.send(transactions));
       },
     },
-  } as DatabaseClientOptions<S, M> & RegisterCheck<S, M>);
-  if (viewer !== undefined) db.$view.setViewer(viewer);
+  } as DatabaseClientOptions<S, M> & { readonly readOnly?: false } & RegisterCheck<S, M>);
+  if (viewer !== undefined) db.$view.setSession({ viewer, claims: [], readOnly: viewer === null });
   const receive = (packet: SyncPacket) => {
     if (!online) return void waitingDown.push(packet);
     db.$receive(packet);
