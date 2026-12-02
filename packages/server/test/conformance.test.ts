@@ -47,10 +47,10 @@ describePg("server conformance with spec/vectors (expand rules)", () => {
               seed.push({ op: "create", model, id: data.id as string, data });
             }
           }
-          if (seed.length) await env.engine.systemWrite(tenant, seed);
+          if (seed.length) await env.engine.systemWrite(seed, { tenant });
           let error: string | null = null;
           try {
-            await env.engine.systemWrite(tenant, ops);
+            await env.engine.systemWrite(ops, { tenant });
           } catch (e) {
             error = (e as Error).message.split(":")[0]!;
           }

@@ -28,7 +28,7 @@ describePg("oracle property over HTTP pull (serverless, Next.js handlers)", () =
             try {
               const world = buildWorld(shape);
               const order = ["clientOrg", "member", "memberPrivate", "team", "teamMembership", "project", "projectShare", "task", "taskWatcher", "comment", "attachment", "timeEntry", "timeRate"];
-              await engine.systemWrite(tenant, order.flatMap((model) => world.rows[model]!.map((row) => ({ op: "create" as const, model, id: row.id as string, data: row }))));
+              await engine.systemWrite(order.flatMap((model) => world.rows[model]!.map((row) => ({ op: "create" as const, model, id: row.id as string, data: row }))), { tenant });
               await engine.sequenceNow();
               const route = baredbHandler(engine, { anonymous: true, viewer: (request) => ({ viewer: request.headers.get("x-viewer") || null, tenant }) });
               const received: { viewerId: string | null; actions: SyncAction[] }[] = [];

@@ -25,7 +25,7 @@ async function seedIssues(engine: SyncEngine, tenant: string, issues = 3) {
     ids.issues.push(id);
     ops.push({ op: "create" as const, model: "issue", id, data: { id, teamId: ids.team, title: `Issue ${i}`, hidden: false, assigneeId: null, updatedAt: i, archivedAt: null, archivedBy: null } } as never);
   }
-  await engine.systemWrite(tenant, ops);
+  await engine.systemWrite(ops, { tenant });
   await engine.idle();
   return ids;
 }
@@ -65,10 +65,10 @@ describePg("migrations", () => {
     cleanups.push(env.close);
     const tenant = "bulk";
     const ids = await seedIssues(env.engine, tenant, 3);
-    const bob = await connectClient(env.engine, { schema: issuesSchema, tenantId: tenant, viewerId: ids.bob });
+    const bob = await connectClient(env.engine, { schema: issuesSchema, tenant: tenant, viewer: ids.bob });
 
     await env.pool.query(`UPDATE m_issue SET title = upper(title) WHERE tenant_id = $1`, [tenant]);
-    expect(await env.engine.resync("issue", { tenantId: tenant })).toEqual({ rows: 3, mode: "rows" });
+    expect(await env.engine.resync("issue", { tenant })).toEqual({ rows: 3, mode: "rows" });
     await env.engine.idle();
     expect(bob.db.issue.all.map((i) => i.title).sort()).toEqual(["ISSUE 0", "ISSUE 1", "ISSUE 2"]);
 
@@ -78,7 +78,7 @@ describePg("migrations", () => {
       await env.pool.query(`INSERT INTO m_issue (tenant_id, id, "teamId", title, hidden, "assigneeId", "updatedAt", "archivedAt", "archivedBy", _rev, _groups) VALUES ($1, $2, $3, $4, false, NULL, 0, NULL, NULL, 0, '{}')`, [tenant, id, ids.team, `Bulk ${i}`]);
     }
     await env.pool.query(`DELETE FROM m_issue WHERE tenant_id = $1 AND id = $2`, [tenant, ids.issues[0]]);
-    expect(await env.engine.resync("issue", { tenantId: tenant })).toMatchObject({ mode: "invalidate" });
+    expect(await env.engine.resync("issue", { tenant })).toMatchObject({ mode: "invalidate" });
     await env.engine.idle();
     const start = Date.now();
     while (bob.db.issue.count !== 6 && Date.now() - start < 3000) await new Promise((r) => setTimeout(r, 10));
@@ -87,7 +87,7 @@ describePg("migrations", () => {
 
     // Without a model: every synced model.
     await env.pool.query(`UPDATE m_team SET name = 'RENAMED' WHERE tenant_id = $1`, [tenant]);
-    expect(await env.engine.resync(undefined, { tenantId: tenant })).toMatchObject({ mode: "invalidate" });
+    expect(await env.engine.resync(undefined, { tenant })).toMatchObject({ mode: "invalidate" });
     await env.engine.idle();
     const renamed = Date.now();
     while (bob.db.team.get(ids.team)?.name !== "RENAMED" && Date.now() - renamed < 3000) await new Promise((r) => setTimeout(r, 10));
@@ -95,7 +95,7 @@ describePg("migrations", () => {
     await expect(env.engine.resync("nope")).rejects.toThrow(/Unknown model "nope"/);
     // Engine-owned tables never hold untracked rows.
     expect(await env.engine.untracked()).toEqual([]);
-    expect((await env.engine.migrate()).adopted).toEqual({});
+    expect((await env.engine.migrate()).reconciled).toEqual({});
   });
 
   it("agency 15: a permission-rule change re-routes rows online; reconnecting clients converge to the new rules", async () => {
@@ -109,16 +109,16 @@ describePg("migrations", () => {
     const team = generateId();
     const project = generateId();
     const restricted = generateId();
-    await env.engine.systemWrite(tenant, [
+    await env.engine.systemWrite([
       ...Object.entries(m).map(([name, id]) => ({ op: "create" as const, model: "member", id, data: { id, name, role: name === "admin" ? "admin" : "staff", status: "active", orgId: null } })),
       { op: "create" as const, model: "team", id: team, data: { id: team, name: "Eng", visibility: "private" } },
       { op: "create" as const, model: "teamMembership", id: generateId(), data: { id: generateId(), teamId: team, memberId: m.lead, role: "lead" } },
       { op: "create" as const, model: "teamMembership", id: generateId(), data: { id: generateId(), teamId: team, memberId: m.member, role: "member" } },
       { op: "create" as const, model: "project", id: project, data: { id: project, teamId: team, name: "P", publicLink: false, archivedAt: null, archivedBy: null } },
       { op: "create" as const, model: "task", id: restricted, data: { id: restricted, projectId: project, title: "Restricted", sensitivity: "restricted", clientVisible: false, assigneeId: null, updatedAt: 0, archivedAt: null, archivedBy: null } },
-    ]);
+    ], { tenant });
     await env.engine.idle();
-    const clients = await Promise.all(Object.values(m).map((viewerId) => connectClient(env.engine, { schema: agencySchema, tenantId: tenant, viewerId })));
+    const clients = await Promise.all(Object.values(m).map((viewerId) => connectClient(env.engine, { schema: agencySchema, tenant: tenant, viewer: viewerId })));
     const [lead, member, outsider] = clients;
     expect(lead!.db.task.get(restricted)).toBeDefined();
     expect(member!.db.task.get(restricted)).toBeUndefined();

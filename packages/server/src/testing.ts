@@ -17,8 +17,10 @@ export interface ConnectedClient<S extends AnySchema> {
  */
 export async function connectClient<S extends AnySchema>(
   engine: SyncEngine,
-  options: { schema: S; tenantId: string; viewerId: string | null; reactivity?: Reactivity; models?: ModelsOption<S> },
+  options: { schema: S; viewer: string | null; tenant?: string; reactivity?: Reactivity; models?: ModelsOption<S> },
 ): Promise<ConnectedClient<S>> {
+  const tenantId = options.tenant ?? "default";
+  const viewerId = options.viewer;
   let connection: Connection | null = null;
   let online = true;
   const queued: Parameters<Connection["mutate"]>[0][] = [];
@@ -33,20 +35,20 @@ export async function connectClient<S extends AnySchema>(
       },
     },
     loader: async (model, field, key) => {
-      const actions = await current.partial(options.tenantId, options.viewerId, model, field, key);
+      const actions = await current.partial(tenantId, viewerId, model, field, key);
       db.$receive({ syncId: null, actions });
     },
   }) as unknown as BareDb<S>;
   // What the server would report in `meta` for this session.
-  db.$view.setViewer(engine.viewerOf(options.viewerId));
+  db.$view.setViewer(engine.viewerOf(viewerId));
   const receive = (packet: SyncPacket) => {
     if (online) db.$receive(packet);
   };
   let current = engine;
   const open = async (resume: boolean) => {
     connection = await current.connect({
-      tenantId: options.tenantId,
-      viewerId: options.viewerId,
+      tenantId,
+      viewerId,
       clientId: db.$clientId,
       send: receive,
       since: resume && db.$lastSyncId !== null ? Number(db.$lastSyncId) : null,

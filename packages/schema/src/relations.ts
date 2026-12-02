@@ -34,13 +34,13 @@ export type AnyEdge = Edge<string, string, string, string, string, boolean, bool
 type StringFieldKeys<C extends AnyModel> = {
   [K in keyof C["fields"] & string]: K extends "id"
     ? never
-    : C["fields"][K] extends Field<string, any, any>
+    : C["fields"][K] extends Field<string, any, any, any>
       ? K
       : never;
 }[keyof C["fields"] & string];
 
 type IsNullableField<C extends AnyModel, K extends keyof C["fields"]> =
-  C["fields"][K] extends Field<any, infer N, any> ? N : false;
+  C["fields"][K] extends Field<any, infer N, any, any> ? N : false;
 
 export interface BelongsToOptions<As extends string, Inv extends string, Nullable extends boolean, Own extends boolean> {
   readonly as: As;

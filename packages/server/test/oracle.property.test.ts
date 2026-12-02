@@ -20,12 +20,12 @@ describePg("oracle property: every client sees exactly what the rules allow, and
             const { engine } = env;
             const world = buildWorld(shape);
             const order = ["clientOrg", "member", "memberPrivate", "team", "teamMembership", "project", "projectShare", "task", "taskWatcher", "comment", "attachment", "timeEntry", "timeRate"];
-            await engine.systemWrite(tenant, order.flatMap((model) => world.rows[model]!.map((row) => ({ op: "create" as const, model, id: row.id as string, data: row }))));
+            await engine.systemWrite(order.flatMap((model) => world.rows[model]!.map((row) => ({ op: "create" as const, model, id: row.id as string, data: row }))), { tenant });
             await engine.idle();
 
             const viewers: Viewer[] = [];
             for (const id of [...world.memberIds, null]) {
-              viewers.push({ id, client: await connectClient(engine, { schema: agencySchema, tenantId: tenant, viewerId: id }), online: true });
+              viewers.push({ id, client: await connectClient(engine, { schema: agencySchema, tenant: tenant, viewer: id }), online: true });
             }
             const connectionViewer = new Map<Connection, string | null>();
             const refreshConnections = () => {

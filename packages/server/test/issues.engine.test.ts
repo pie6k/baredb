@@ -9,7 +9,7 @@ const tenant = "acme";
 const ids = { alice: generateId(), bob: generateId(), teamT: generateId(), teamU: generateId(), i1: generateId(), i2: generateId(), mAlice: generateId(), mBob: generateId() };
 
 async function seed(engine: SyncEngine) {
-  await engine.systemWrite(tenant, [
+  await engine.systemWrite([
     { op: "create", model: "user", id: ids.alice, data: { id: ids.alice, name: "Alice" } },
     { op: "create", model: "user", id: ids.bob, data: { id: ids.bob, name: "Bob" } },
     { op: "create", model: "team", id: ids.teamT, data: { id: ids.teamT, name: "T" } },
@@ -19,7 +19,7 @@ async function seed(engine: SyncEngine) {
     { op: "create", model: "teamMember", id: generateId(), data: { userId: ids.alice, teamId: ids.teamU, role: "admin", id: generateId() } },
     { op: "create", model: "issue", id: ids.i1, data: { id: ids.i1, teamId: ids.teamT, title: "Visible", hidden: false, assigneeId: null, updatedAt: 1, archivedAt: null, archivedBy: null } },
     { op: "create", model: "issue", id: ids.i2, data: { id: ids.i2, teamId: ids.teamT, title: "Hidden", hidden: true, assigneeId: null, updatedAt: 2, archivedAt: null, archivedBy: null } },
-  ]);
+  ], { tenant });
 }
 
 describePg("engine: users / teams / hidden issues (design doc §3.5)", () => {
@@ -34,8 +34,8 @@ describePg("engine: users / teams / hidden issues (design doc §3.5)", () => {
     close = env.close;
     await seed(env.engine);
     await env.engine.idle();
-    const alice = await connectClient(env.engine, { schema: issuesSchema, tenantId: tenant, viewerId: ids.alice });
-    const bob = await connectClient(env.engine, { schema: issuesSchema, tenantId: tenant, viewerId: ids.bob });
+    const alice = await connectClient(env.engine, { schema: issuesSchema, tenant: tenant, viewer: ids.alice });
+    const bob = await connectClient(env.engine, { schema: issuesSchema, tenant: tenant, viewer: ids.bob });
     return { engine: env.engine, alice, bob };
   }
 

@@ -61,7 +61,8 @@ export interface MutatorApi {
   apply(op: Op): Promise<void>;
   /** Applies ops without permission checks (explicit escalation, e.g. audit rows). */
   asSystem(): { apply(op: Op): Promise<void> };
-  readonly viewerId: string | null;
+  /** The verified viewer's id. */
+  readonly viewer: string | null;
 }
 
 export type Mutators = Record<string, { readonly validate?: (args: unknown) => string | null; run(api: MutatorApi, args: unknown): Promise<void> }>;
@@ -156,7 +157,7 @@ class TxWriter {
   private async validate(model: string, op: "create" | "update" | "delete" | "archive" | "unarchive", before: RowObject | null, after: RowObject | null) {
     const validator = this.engine.permissions.validator(model);
     if (!validator || this.system) return;
-    const error = await validator({ op, before, after, viewerId: this.viewerId, db: { find: (m, f, v) => this.db.find(m, f, v) } });
+    const error = await validator({ op, before, after, viewer: this.viewerId, db: { find: (m, f, v) => this.db.find(m, f, v) } });
     if (error) throw new Rejection("Validation", error);
   }
 
@@ -196,7 +197,7 @@ class TxWriter {
         const systemWriter = new TxWriter(this.engine, this.db, this.viewerId, true);
         await mutator.run(
           {
-            viewerId: this.viewerId,
+            viewer: this.viewerId,
             get: (m, id) => this.db.get(m, id),
             find: (m, f, v) => this.db.find(m, f, v),
             apply: (inner) => this.apply(inner),
@@ -221,8 +222,10 @@ class TxWriter {
     for (const name of Object.keys(data)) if (!(name in meta.fields)) throw new Rejection("Validation", `Unknown field "${name}" on ${model}`);
     for (const name of meta.fieldNames) {
       const config = meta.fields[name]!;
-      if (data[name] !== undefined) row[name] = data[name];
-      else if (config.hasDefault && name !== "id") row[name] = resolveDefault(config);
+      // `.viewer()` fields hold the verified viewer, whatever the client sent (system writes pass them).
+      if (config.defaultKind === "viewer" && !this.system && this.viewerId !== null) row[name] = this.viewerId;
+      else if (data[name] !== undefined) row[name] = data[name];
+      else if (config.hasDefault && name !== "id" && config.defaultKind !== "viewer") row[name] = resolveDefault(config);
       else if (config.nullable) row[name] = null;
       else throw new Rejection("Validation", `Missing field "${name}" on ${model}`);
     }
@@ -1081,17 +1084,16 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
 
   /**
    * Syncs rows the app wrote itself (Prisma Client, raw SQL), by id: `{ project: [id], member: ids }`. Pass
-   * the app's transaction as `db` (a `pg` client, or `prismaExecutor(tx)`) so the sync log commits with the
+   * the app's transaction as `tx` (a `pg` client, or `prismaExecutor(tx)`) so the sync log commits with the
    * write; without it the engine records the change in its own transaction, after yours. With the capture
    * triggers (`npx baredb-prisma triggers`) this happens automatically. Returns the number of log actions.
    */
-  async changed(rows: ChangedRows<S>, options: { db?: Queryable; tenantId?: string } = {}): Promise<number> {
-    const tenantId = options.tenantId ?? (this.tables.kind === "external" ? "default" : undefined);
-    if (!tenantId) throw new Error("changed() needs a tenantId with engine-owned tables");
+  async changed(rows: ChangedRows<S>, options: { tx?: Queryable; tenant?: string } = {}): Promise<number> {
+    const tenantId = options.tenant ?? "default";
     const changes = Object.entries(rows as Record<string, readonly string[] | undefined>).flatMap(([model, ids]) => (ids ?? []).map((id) => ({ model, id })));
-    if (!options.db) return this.withTenant(tenantId, (client) => this.recordChanges(client, tenantId, changes));
-    await options.db.query(`SELECT set_config('baredb.tenant', $1, true)`, [tenantId]);
-    return this.recordChanges(options.db, tenantId, changes);
+    if (!options.tx) return this.withTenant(tenantId, (client) => this.recordChanges(client, tenantId, changes));
+    await options.tx.query(`SELECT set_config('baredb.tenant', $1, true)`, [tenantId]);
+    return this.recordChanges(options.tx, tenantId, changes);
   }
 
   private async recordChanges(q: Queryable, tenantId: string, changes: readonly { readonly model: string; readonly id: string }[]): Promise<number> {
@@ -1170,9 +1172,9 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     return Object.keys(this.plan.routes).filter((model) => !captured.has(tables.mapping.models[model]!.table));
   }
 
-  /** Applies ops without permission checks (seeding, migrations, server jobs). */
-  async systemWrite(tenantId: string, ops: readonly Op[]): Promise<void> {
-    const result = await this.mutate({ tenantId, viewerId: null, clientId: null }, { clientId: "system", clientTxId: `system-${Date.now()}`, ops }, true);
+  /** Applies ops without permission checks (seeding, migrations, server jobs). `tenant` defaults to `"default"`. */
+  async systemWrite(ops: readonly Op[], options: { tenant?: string } = {}): Promise<void> {
+    const result = await this.mutate({ tenantId: options.tenant ?? "default", viewerId: null, clientId: null }, { clientId: "system", clientTxId: `system-${Date.now()}`, ops }, true);
     if (!result.ok) throw new Error(`${result.rejection.code}: ${result.rejection.message}`);
   }
 
@@ -1203,12 +1205,12 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
    * called without one: rows get fresh revisions and groups; below the threshold clients receive per-row
    * actions, above it one invalidation per tenant.
    */
-  async resync(model?: string | null, options: { tenantId?: string } = {}): Promise<{ rows: number; mode: "rows" | "invalidate" }> {
+  async resync(model?: ModelNames<S> | null, options: { tenant?: string } = {}): Promise<{ rows: number; mode: "rows" | "invalidate" }> {
     if (model == null) {
       let rows = 0;
       let mode: "rows" | "invalidate" = "rows";
       for (const name of Object.keys(this.plan.routes)) {
-        const result = await this.resync(name, options);
+        const result = await this.resync(name as ModelNames<S>, options);
         rows += result.rows;
         if (result.mode === "invalidate") mode = "invalidate";
       }
@@ -1216,7 +1218,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     }
     if (!this.schema.meta[model]) throw new Error(`Unknown model "${model}"`);
     const threshold = this.options.resyncInvalidateThreshold ?? 10_000;
-    const counts = await this.withTenant(options.tenantId ?? "*", (client) => this.tables.countByTenant(client, model, options.tenantId));
+    const counts = await this.withTenant(options.tenant ?? "*", (client) => this.tables.countByTenant(client, model, options.tenant));
     let total = 0;
     let mode: "rows" | "invalidate" = "rows";
     for (const { tenantId, n } of counts) {

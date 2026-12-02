@@ -28,7 +28,7 @@ describePg("wire protocol v2 (spec/protocol.schema.json)", () => {
     const tenant = "proto";
     const ids = { alice: generateId(), bob: generateId(), team: generateId(), i1: generateId(), i2: generateId() };
     const issue = (id: string, extra: Record<string, unknown> = {}) => ({ id, teamId: ids.team, title: id, hidden: false, assigneeId: null, updatedAt: 1, archivedAt: null, archivedBy: null, ...extra });
-    await engine.systemWrite(tenant, [
+    await engine.systemWrite([
       { op: "create", model: "user", id: ids.alice, data: { id: ids.alice, name: "Alice" } },
       { op: "create", model: "user", id: ids.bob, data: { id: ids.bob, name: "Bob" } },
       { op: "create", model: "team", id: ids.team, data: { id: ids.team, name: "T" } },
@@ -36,7 +36,7 @@ describePg("wire protocol v2 (spec/protocol.schema.json)", () => {
       { op: "create", model: "teamMember", id: "m2", data: { id: "m2", userId: ids.bob, teamId: ids.team, role: "member" } },
       { op: "create", model: "issue", id: ids.i1, data: issue(ids.i1) },
       { op: "create", model: "comment", id: "c1", data: { id: "c1", issueId: ids.i1, body: "hi" } },
-    ]);
+    ], { tenant });
     await engine.idle();
 
     const boot: unknown[] = [];

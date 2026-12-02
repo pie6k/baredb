@@ -40,7 +40,7 @@
                 "default": {
                   "oneOf": [
                     { "type": "null" },
-                    { "type": "object", "required": ["kind"], "properties": { "kind": { "enum": ["now", "uuid", "computed"] } }, "additionalProperties": false },
+                    { "type": "object", "required": ["kind"], "properties": { "kind": { "enum": ["now", "uuid", "viewer", "computed"] } }, "additionalProperties": false },
                     { "type": "object", "required": ["kind", "value"], "properties": { "kind": { "const": "value" }, "value": {} }, "additionalProperties": false }
                   ]
                 },

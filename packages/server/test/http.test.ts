@@ -11,7 +11,7 @@ import { describePg, freshEngine } from "./pg";
 const ids = { alice: generateId(), bob: generateId(), team: generateId(), mBob: generateId(), i1: generateId(), i2: generateId() };
 
 async function seed(engine: SyncEngine, tenant: string) {
-  await engine.systemWrite(tenant, [
+  await engine.systemWrite([
     { op: "create", model: "user", id: ids.alice, data: { id: ids.alice, name: "Alice" } },
     { op: "create", model: "user", id: ids.bob, data: { id: ids.bob, name: "Bob" } },
     { op: "create", model: "team", id: ids.team, data: { id: ids.team, name: "T" } },
@@ -19,7 +19,7 @@ async function seed(engine: SyncEngine, tenant: string) {
     { op: "create", model: "teamMember", id: ids.mBob, data: { id: ids.mBob, userId: ids.bob, teamId: ids.team, role: "member" } },
     { op: "create", model: "issue", id: ids.i1, data: { id: ids.i1, teamId: ids.team, title: "Visible", hidden: false, assigneeId: null, updatedAt: 1, archivedAt: null, archivedBy: null } },
     { op: "create", model: "issue", id: ids.i2, data: { id: ids.i2, teamId: ids.team, title: "Hidden", hidden: true, assigneeId: null, updatedAt: 2, archivedAt: null, archivedBy: null } },
-  ]);
+  ], { tenant });
   await engine.idle();
 }
 

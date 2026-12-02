@@ -27,7 +27,7 @@ export interface ModelIR {
   readonly fields: readonly FieldIR[];
 }
 
-export type DefaultIR = { readonly kind: "now" } | { readonly kind: "uuid" } | { readonly kind: "value"; readonly value: unknown } | { readonly kind: "computed" };
+export type DefaultIR = { readonly kind: "now" } | { readonly kind: "uuid" } | { readonly kind: "viewer" } | { readonly kind: "value"; readonly value: unknown } | { readonly kind: "computed" };
 
 export interface FieldIR {
   readonly name: string;
@@ -126,6 +126,7 @@ function fieldFromIR(f: FieldIR): AnyField {
   if (f.nullable) field = field.nullable();
   if (f.default?.kind === "now") field = (field as never as ReturnType<typeof t.timestamp>).defaultNow();
   else if (f.default?.kind === "uuid") field = (field as never as ReturnType<typeof t.string>).defaultUuid();
+  else if (f.default?.kind === "viewer") field = (field as never as ReturnType<typeof t.string>).viewer();
   else if (f.default?.kind === "value") field = field.default(f.default.value as never);
   else if (f.default?.kind === "computed") field = field.default(undefined as never);
   if (f.indexed) field = field.indexed();

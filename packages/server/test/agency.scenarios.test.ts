@@ -99,9 +99,9 @@ describePg("agency scenarios (design doc §3.13)", () => {
     const made = makeWorld();
     w = made.w;
     const t = `${tenant}-${world}`;
-    await engine.systemWrite(t, made.ops);
+    await engine.systemWrite(made.ops, { tenant: t });
     await engine.idle();
-    const connect = (viewerId: string | null) => connectClient(engine, { schema: agencySchema, tenantId: t, viewerId });
+    const connect = (viewerId: string | null) => connectClient(engine, { schema: agencySchema, tenant: t, viewer: viewerId });
     c = {
       olivia: await connect(w.m.olivia),
       adam: await connect(w.m.adam),
