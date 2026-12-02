@@ -1,8 +1,9 @@
-export { ClientView, TransactionError, EntityBase, Model, type ClientOptions, type CoverageLoad } from "./client";
+export { ClientView, TransactionError, EntityBase, Model, type ClientOptions } from "./client";
 export {
   createDatabaseClient,
   createMemoryLocks,
   SchemaOutdatedError,
+  SyncRequestError,
   type ClientDb,
   type DatabaseApi,
   type DatabaseClientOptions,
@@ -13,7 +14,7 @@ export {
 export { onUntrackedRead, type ModelClass } from "./entity";
 export { computed, effect, signals, type AtomHooks, type ReactiveAtom, type ReactiveComputed, type Reactivity } from "./reactivity";
 export type { Operation, RowData, SyncAction, SyncPacket, Transport, TransactionRejection, WireTransaction } from "./protocol";
-export type { SessionViewer } from "@clientdb/core";
+export type { LoadKey, LoadResult, SessionViewer } from "@clientdb/core";
 export type {
   BaseEntity,
   Collection,

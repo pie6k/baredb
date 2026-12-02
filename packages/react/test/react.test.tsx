@@ -240,7 +240,7 @@ describe("relations to lazy models in a list", () => {
       loader: async (loads) => {
         calls.push(loads.length);
         await new Promise((resolve) => setTimeout(resolve, 0));
-        db.$receive({ syncId: null, actions: loads.map((load) => ({ type: "upsert" as const, model: "comment", id: `c-${String(load.key)}`, revision: 1, row: [`c-${String(load.key)}`, load.key, "hi"] })) });
+        return { actions: loads.map((load) => ({ type: "upsert" as const, model: "comment", id: `c-${String(load.key)}`, revision: 1, row: [`c-${String(load.key)}`, load.key, "hi"] })), covered: [] };
       },
     });
     const teamId = generateId();

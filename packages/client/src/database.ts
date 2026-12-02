@@ -1,6 +1,6 @@
-import { PROTOCOL_VERSION, type TransactionRejection, type ServerMessage, type SessionViewer, type StreamMessage, type SyncAction, type SyncPacket, type WireRow, type WireTransaction } from "@clientdb/core";
+import { PROTOCOL_VERSION, type LoadKey, type LoadResult, type TransactionRejection, type ServerMessage, type SessionViewer, type StreamMessage, type SyncPacket, type WireRow, type WireTransaction } from "@clientdb/core";
 import type { AnySchema, ModelNames, ViewerModel } from "@clientdb/schema";
-import { ClientView, sameViewer, type ClientOptions, type CoverageLoad } from "./client";
+import { ClientView, sameViewer, type ClientOptions } from "./client";
 import type { ReactiveAtom, ReactiveComputed, Reactivity } from "./reactivity";
 import type { ClientStorage, StorageFactory } from "./storage";
 import type { EntityOf, ModelAccessors, ModelsOption, RegisterCheck, TransactionHandle, UndoResult } from "./types";
@@ -44,6 +44,7 @@ export interface DatabaseClientOptions<S extends AnySchema, M extends ModelsOpti
   readonly live?: boolean | { readonly url: string };
   readonly WebSocket?: typeof globalThis.WebSocket;
   readonly fetch?: typeof globalThis.fetch;
+  /** Backoff between retries after a failed request or a dropped WebSocket (default 250 ms, doubling up to 10 s). */
   readonly reconnect?: { readonly minDelayMs?: number; readonly maxDelayMs?: number };
   /** Persistent local storage, e.g. `indexedDb()`. With stored data the client starts offline-first and resumes. */
   readonly storage?: StorageFactory;
@@ -116,7 +117,9 @@ export interface DatabaseApi<S extends AnySchema> {
   $call(name: string, args: unknown): TransactionHandle;
   /**
    * Resolves when the eager models are usable, from local storage or the network. Starts the client if it
-   * hasn't started yet; safe to call any number of times.
+   * hasn't started yet; safe to call any number of times. While the server can't be reached it stays pending
+   * (the client retries); it rejects when the client is outdated (`SchemaOutdatedError`), the server refuses
+   * the session (`SyncRequestError` with status 401 or 403), or the `url` can't be resolved.
    */
   $ready(): Promise<void>;
   /**
@@ -169,6 +172,21 @@ export class SchemaOutdatedError extends Error {
   }
 }
 
+/** A sync request the server answered with an error status. */
+export class SyncRequestError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+
+  /** The server refused the session: retrying won't help until the user signs in again. */
+  get unauthorized(): boolean {
+    return this.status === 401 || this.status === 403;
+  }
+}
+
 /** Splits a streamed response body into JSON lines. */
 async function* ndjson(body: ReadableStream<Uint8Array>): AsyncGenerator<StreamMessage> {
   const reader = body.getReader();
@@ -203,13 +221,16 @@ type TabMessage =
 
 const DEFAULT_SYNC_URL = "/api/sync";
 
+/** A mistake in the client's options: retrying can't fix it. */
+class ConfigurationError extends Error {}
+
 /** Absolute base URL (no trailing slash); relative URLs resolve against the page's `location`. */
 function resolveSyncUrl(url: string = DEFAULT_SYNC_URL, base: string | undefined = (globalThis as { location?: { href?: string } }).location?.href): string {
   let resolved: URL;
   try {
     resolved = new URL(url, base);
   } catch {
-    throw new Error(
+    throw new ConfigurationError(
       base
         ? `createDatabaseClient: invalid url "${url}"`
         : `createDatabaseClient: url "${url}" is relative and there is no page location to resolve it against; pass an absolute URL (e.g. "https://app.example.com${url.startsWith("/") ? url : `/${url}`}")`,
@@ -260,7 +281,7 @@ class HttpTransport {
     if (this.syncToken && this.syncToken.expiresAt - Date.now() > 30_000) return this.syncToken.token;
     const { url, headers } = await this.request("/token");
     const res = await this.doFetch(url, { headers, credentials: "include" });
-    if (!res.ok) throw new Error(`/token failed: ${res.status}`);
+    if (!res.ok) throw new SyncRequestError(res.status, `/token failed: ${res.status}`);
     this.syncToken = (await res.json()) as { token: string; expiresAt: number };
     return this.syncToken.token;
   }
@@ -278,7 +299,7 @@ class HttpTransport {
     const { url, headers } = await this.request(path, params);
     const res = await this.doFetch(url, { ...init, headers: { ...headers, ...(init.headers as Record<string, string> | undefined) } });
     if (res.status === 409) throw new SchemaOutdatedError("protocol", String(PROTOCOL_VERSION));
-    if (!res.ok || !res.body) throw new Error(`${path} failed: ${res.status}${res.status === 503 ? ` (${await res.text().catch(() => "")})` : ""}`);
+    if (!res.ok || !res.body) throw new SyncRequestError(res.status, `${path} failed: ${res.status}${res.status === 503 ? ` (${await res.text().catch(() => "")})` : ""}`);
     return this.checked(ndjson(res.body));
   }
 
@@ -290,21 +311,25 @@ class HttpTransport {
     }
   }
 
-  bootstrap(models?: readonly string[]) {
-    return this.stream("/bootstrap", {}, models ? { models: models.join(",") } : undefined);
+  /** `models`: only these eager models; `lazy`: no rows at all (meta only). */
+  bootstrap(options: { models?: readonly string[]; lazy?: boolean } = {}) {
+    const params: Record<string, string> = {};
+    if (options.models) params.models = options.models.join(",");
+    if (options.lazy) params.load = "lazy";
+    return this.stream("/bootstrap", {}, params);
   }
 
   pull(body: object) {
     return this.stream("/pull", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ protocol: PROTOCOL_VERSION, ...body }) });
   }
 
-  /** Rows of lazy models for every coverage in `loads`, in one request. */
-  async partial(loads: readonly CoverageLoad[]): Promise<SyncAction[]> {
+  /** Rows of lazy models for every load key in `loads` (with their eager relations), in one request. */
+  async partial(loads: readonly LoadKey[]): Promise<LoadResult> {
     const { url, headers } = await this.request("/partial");
-    const body = { loads: loads.map((load) => ({ model: load.model, field: load.field, key: load.key === undefined ? null : String(load.key) })) };
+    const body = { loads: loads.map((load) => ({ model: load.model, field: load.field, key: load.field === null ? null : String(load.key) })) };
     const res = await this.doFetch(url, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body) });
-    if (!res.ok) throw new Error(`partial load failed: ${res.status}`);
-    return (await res.json()) as SyncAction[];
+    if (!res.ok) throw new SyncRequestError(res.status, `partial load failed: ${res.status}`);
+    return (await res.json()) as LoadResult;
   }
 }
 
@@ -338,6 +363,7 @@ interface DriverHost {
 function createDriver(host: DriverHost): Driver {
   const { view, http, storage, options } = host;
   const realtime = !!options.live;
+  const lazy = options.load === "lazy";
   const multiTab = storage && options.multiTab !== false ? { ...(typeof options.multiTab === "object" ? options.multiTab : {}) } : null;
   const tabName = multiTab ? (multiTab.name ?? `clientdb-tabs:${(storage as { name?: string }).name ?? "default"}`) : "";
   const ready = new Deferred();
@@ -353,6 +379,9 @@ function createDriver(host: DriverHost): Driver {
   let socket: WebSocket | null = null;
   let attempt = 0;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let networkStarted = false;
+  let retryAttempt = 0;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let channel: BroadcastChannel | null = null;
   let syncing: Promise<void> | null = null;
   let syncAgain = false;
@@ -447,16 +476,18 @@ function createDriver(host: DriverHost): Driver {
     void journal().catch(report);
   }
 
+  /** A full bootstrap, or a refetch of `models`. A lazy client gets only the session's meta (groups, sync id, viewer). */
   async function bootstrap(models?: readonly string[]) {
     setStatus("bootstrapping");
     let syncId: string | null = null;
-    for await (const message of await http.bootstrap(models)) {
+    for await (const message of await http.bootstrap({ models, lazy: lazy && !models })) {
       if (message.t === "meta") {
         await verifiedViewer(message.viewer, false);
         if (models) continue;
         syncId = message.syncId;
         view.receive({ syncId: null, actions: [{ type: "groups", add: message.groups, remove: [] }] });
       } else if (message.t === "rows") view.ingest(message.model, message.rows);
+      else if (message.t === "covered") view.markLoaded(message.covered);
       else if (message.t === "end" && !models) view.receive({ syncId, actions: [] });
     }
   }
@@ -513,10 +544,13 @@ function createDriver(host: DriverHost): Driver {
     syncing = (async () => {
       try {
         await pullOnce();
+        retryAttempt = 0;
+        if (retryTimer) clearTimeout(retryTimer);
+        retryTimer = null;
         if (!realtime || status !== "online") setStatus("online");
         ready.resolve();
       } catch (error) {
-        if (!(error instanceof SchemaOutdatedError) && !realtime) setStatus("offline");
+        failed(error);
         throw error;
       }
     })().finally(() => {
@@ -527,6 +561,52 @@ function createDriver(host: DriverHost): Driver {
       }
     });
     return syncing;
+  }
+
+  function backoff(attempt: number): number {
+    const min = options.reconnect?.minDelayMs ?? 250;
+    const max = options.reconnect?.maxDelayMs ?? 10_000;
+    return Math.min(max, min * 2 ** attempt) * (0.5 + Math.random() / 2);
+  }
+
+  /** A request failed: an outdated client or a refused session stops; anything else retries with backoff. */
+  function failed(error: unknown) {
+    if (closed) return;
+    if (error instanceof SchemaOutdatedError) {
+      setStatus("outdated");
+      ready.reject(error);
+      return;
+    }
+    if (!(realtime && socket)) setStatus("offline");
+    if ((error instanceof SyncRequestError && error.unauthorized) || error instanceof ConfigurationError) {
+      ready.reject(error);
+      return;
+    }
+    scheduleRetry();
+  }
+
+  function scheduleRetry() {
+    if (closed || offline || retryTimer) return;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      void resume().catch(report);
+    }, backoff(retryAttempt++));
+  }
+
+  function resume(): Promise<void> {
+    return realtime ? connect() : sync();
+  }
+
+  /** Realtime: a first visit needs the viewer's rows before the socket can resume from a sync id. */
+  async function connect() {
+    if (socket || closed || offline || role !== "leader") return;
+    try {
+      if (view.replica.syncId === null) await bootstrap();
+      await open();
+    } catch (error) {
+      failed(error);
+      throw error;
+    }
   }
 
   function installTriggers() {
@@ -562,6 +642,7 @@ function createDriver(host: DriverHost): Driver {
     socket = ws;
     ws.onopen = () => {
       attempt = 0;
+      retryAttempt = 0;
       sentOnSocket.clear();
       void pendingTxs().then((transactions) => {
         if (socket !== ws) return;
@@ -592,10 +673,7 @@ function createDriver(host: DriverHost): Driver {
       if (closed || status === "outdated") return;
       setStatus("offline");
       if (offline) return;
-      const min = options.reconnect?.minDelayMs ?? 250;
-      const max = options.reconnect?.maxDelayMs ?? 10_000;
-      const delay = Math.min(max, min * 2 ** attempt++) * (0.5 + Math.random() / 2);
-      reconnectTimer = setTimeout(() => void open().catch(report), delay);
+      reconnectTimer = setTimeout(() => void connect().catch(report), backoff(attempt++));
     };
     ws.onerror = () => {};
   }
@@ -612,20 +690,22 @@ function createDriver(host: DriverHost): Driver {
       if (state.viewer !== undefined) view.setViewer(state.viewer);
       view.restore({ rows: state.rows, groups: state.groups, syncId: state.syncId, outbox: state.outbox });
       for (const tx of state.outbox) journaled.add(tx.clientTransactionId);
-      if (state.staleModels.length) await bootstrap(state.staleModels).catch(report);
+      if (state.staleModels.length && !lazy) await bootstrap(state.staleModels).catch(report);
       ready.resolve();
-    } else {
-      await bootstrap();
+    } else if (multiTab) {
+      // A tab that ends up a follower has no network of its own: it bootstraps here. A leader retries on failure.
+      await bootstrap().catch((error: unknown) => {
+        if (error instanceof SchemaOutdatedError) throw error;
+        report(error);
+      });
     }
   }
 
   async function startNetwork() {
+    networkStarted = true;
     installTriggers();
-    if (realtime) {
-      // A first visit needs the viewer's rows before the socket can resume from a sync id.
-      if (view.replica.syncId === null) await bootstrap();
-      await open();
-    } else if (options.syncOnLoad !== false) await sync().catch(report);
+    if (realtime) await connect().catch(report);
+    else if (options.syncOnLoad !== false || view.replica.syncId === null) await sync().catch(report);
     else ready.resolve();
   }
 
@@ -724,18 +804,24 @@ function createDriver(host: DriverHost): Driver {
     reconnectNow() {
       start();
       offline = false;
+      retryAttempt = 0;
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (retryTimer) clearTimeout(retryTimer);
+      retryTimer = null;
       if (socket) socket.close();
-      else if (realtime) void open().catch(report);
+      else if (networkStarted) void resume().catch(report);
     },
     goOffline() {
       offline = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      retryTimer = null;
       socket?.close();
     },
     async close() {
       closed = true;
       for (const cleanup of cleanups.splice(0)) cleanup();
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (retryTimer) clearTimeout(retryTimer);
       socket?.close();
       setStatus("closed");
       channel?.close();
@@ -777,14 +863,7 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
   const view = new ClientView(options.schema, {
     ...options,
     transport: options.transport ?? (networked ? { send: () => driver?.onLocalTxs() } : undefined),
-    loader:
-      options.loader ??
-      (http
-        ? async (loads) => {
-            const actions = await http.partial(loads);
-            view.receive({ syncId: null, actions });
-          }
-        : undefined),
+    loader: options.loader ?? (http ? (loads: readonly LoadKey[]) => http.partial(loads) : undefined),
   } as ClientOptions<AnySchema, ModelsOption<AnySchema>>);
 
   const host: DriverHost | null = http

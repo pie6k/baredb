@@ -6,6 +6,8 @@ import {
   toRowObject,
   type ChangeSet,
   type ClientEnvironment,
+  type LoadKey,
+  type LoadResult,
   type Operation,
   type PersistDelta,
   type PersistRow,
@@ -24,13 +26,6 @@ import { signals, type ReactiveAtom, type Reactivity } from "./reactivity";
 import type { Transport } from "./protocol";
 import type { Collection, CollectionStatus, DeleteResult, ModelAccessors, ModelsOption, TransactionHandle, UndoResult } from "./types";
 
-/** One coverage to fetch: every row of `model` with `field = key` the viewer may read (`field: null`: the whole model). */
-export interface CoverageLoad {
-  readonly model: string;
-  readonly field: string | null;
-  readonly key: unknown;
-}
-
 export interface ClientOptions<S extends AnySchema, M extends ModelsOption<S>> {
   readonly schema: S;
   readonly models?: M;
@@ -41,10 +36,16 @@ export interface ClientOptions<S extends AnySchema, M extends ModelsOption<S>> {
   readonly undoLimit?: number;
   readonly onTransactionError?: (rejection: TransactionRejection) => void;
   /**
-   * Fetches rows of lazy models and receives them (`$receive`): one call per batch of
-   * coverages read in the same tick. Wired to `POST …/partial` by the database client.
+   * `"lazy"`: no eager bootstrap; every model loads when it is read, like a lazy one, and the client keeps
+   * only rows it loaded (an admin panel over every customer, say).
    */
-  readonly loader?: (loads: readonly CoverageLoad[]) => Promise<void>;
+  readonly load?: "lazy";
+  /**
+   * Fetches the rows of lazy models: one call per batch of load keys read in the same tick. Wired to
+   * `POST …/partial` by the database client. The requested load keys count as complete once it resolves,
+   * together with the result's `covered` ones.
+   */
+  readonly loader?: (loads: readonly LoadKey[]) => Promise<LoadResult>;
   /** Clock and id source (tests). */
   readonly environment?: ClientEnvironment;
 }
@@ -128,7 +129,7 @@ export class ClientView implements EntityHost, QueryHost {
   private sweepScheduled = false;
   private readonly coverageAtoms = new Map<string, ReactiveAtom>();
   private readonly loading = new Map<string, Promise<void>>();
-  private readonly pendingCoverage = new Map<string, { load: CoverageLoad; done: { promise: Promise<void>; resolve(): void; reject(error: unknown): void } }>();
+  private readonly pendingCoverage = new Map<string, { load: LoadKey; done: { promise: Promise<void>; resolve(): void; reject(error: unknown): void } }>();
   private readonly failedCoverage = new Set<string>();
   private coverageFlushScheduled = false;
   private readonly handles = new Map<string, Handle>();
@@ -148,7 +149,11 @@ export class ClientView implements EntityHost, QueryHost {
     this.reactivity = options.reactivity ?? signals;
     const environment = options.environment ?? defaultEnvironment;
     this.environment = { now: () => environment.now(), newId: () => environment.newId() };
-    this.replica = new Replica(schema, { clientId: options.clientId ?? generateId(), ...(options.undoLimit ? { undoLimit: options.undoLimit } : {}) });
+    this.replica = new Replica(schema, {
+      clientId: options.clientId ?? generateId(),
+      ...(options.undoLimit ? { undoLimit: options.undoLimit } : {}),
+      ...(options.load ? { load: options.load } : {}),
+    });
     for (const meta of Object.values(schema.meta)) {
       if (meta.name.startsWith("$")) throw new Error(`Model name "${meta.name}": names starting with $ are reserved for client members`);
       if (meta.serverOnly) continue;
@@ -459,7 +464,7 @@ export class ClientView implements EntityHost, QueryHost {
     return this.queueCoverage(k, coverage);
   }
 
-  private queueCoverage(k: string, load: CoverageLoad): Promise<void> {
+  private queueCoverage(k: string, load: LoadKey): Promise<void> {
     let resolve!: () => void;
     let reject!: (error: unknown) => void;
     const promise = new Promise<void>((res, rej) => ((resolve = res), (reject = rej)));
@@ -478,15 +483,10 @@ export class ClientView implements EntityHost, QueryHost {
     const batch = [...this.pendingCoverage.entries()];
     this.pendingCoverage.clear();
     if (batch.length === 0) return;
-    const request = this.options.loader!(batch.map(([, entry]) => entry.load));
+    const request = this.fetchLoads(batch.map(([, entry]) => entry.load));
     for (const [k, entry] of batch) {
-      const { model, field, key } = entry.load;
       const done = request
-        .then(() => {
-          this.replica.markCovered(model, field, key);
-          this.flushChanges();
-          entry.done.resolve();
-        })
+        .then(() => entry.done.resolve())
         .catch((error: unknown) => {
           this.failedCoverage.add(k);
           entry.done.reject(error);
@@ -504,8 +504,29 @@ export class ClientView implements EntityHost, QueryHost {
     });
   }
 
+  /** Runs the loader; its rows and load keys (the requested ones and the cascade's) are applied when it answers. */
+  private async fetchLoads(loads: readonly LoadKey[]): Promise<void> {
+    this.replica.beginLoad();
+    let result: LoadResult;
+    try {
+      result = await this.options.loader!(loads);
+    } catch (error) {
+      this.replica.finishLoad(null);
+      this.flushChanges();
+      throw error;
+    }
+    this.replica.finishLoad({ actions: result.actions, covered: [...loads, ...result.covered] });
+    this.flushChanges();
+  }
+
   markCovered(model: string, field: string | null, key: unknown) {
     this.replica.markCovered(model, field, key);
+    this.flushChanges();
+  }
+
+  /** Load keys a bootstrap delivered completely (its eager-relation cascade). */
+  markLoaded(loads: readonly LoadKey[]) {
+    for (const load of loads) this.replica.markCovered(load.model, load.field, load.key);
     this.flushChanges();
   }
 
@@ -739,11 +760,17 @@ export class ClientView implements EntityHost, QueryHost {
     this.flushChanges();
   }
 
+  /**
+   * After an `invalidate`: fetches the model again and drops rows the server no longer returns. An eager
+   * model reloads whole; a lazy one reloads only the loads that were complete.
+   */
   async reloadModel(model: string): Promise<void> {
-    const loader = this.options.loader;
-    if (!loader || !this.schema.meta[model]) return;
+    const meta = this.schema.meta[model];
+    if (!this.options.loader || !meta) return;
+    const loads = this.replica.isLazy(meta) ? this.replica.coveredLoads(model) : [{ model, field: null, key: null }];
+    if (loads.length === 0) return;
     const generation = this.replica.startReload(model);
-    await loader([{ model, field: null, key: undefined }]);
+    await this.fetchLoads(loads);
     this.replica.finishReload(model, generation);
     this.flushChanges();
   }

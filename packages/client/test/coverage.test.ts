@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createDatabaseClient, type CoverageLoad } from "@clientdb/client";
+import { createDatabaseClient, type LoadKey } from "@clientdb/client";
 import { agencySchema, issuesSchema } from "@clientdb/fixtures";
 import { createSchema, model, t } from "@clientdb/schema";
 import { testReactivity } from "./helpers";
@@ -8,7 +8,7 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 /** Issues on the device; their comments (a lazy model) come from a fake loader. */
 function setup(options: { fail?: boolean } = {}) {
-  const calls: CoverageLoad[][] = [];
+  const calls: LoadKey[][] = [];
   let fail = options.fail ?? false;
   const comments: Record<string, string[]> = { i1: ["first", "second"], i2: ["third"], i3: [] };
   const db = createDatabaseClient({
@@ -25,7 +25,7 @@ function setup(options: { fail?: boolean } = {}) {
           return { type: "upsert" as const, model: "comment", id, revision: 1, row: [id, load.key, body] };
         }),
       );
-      db.$receive({ syncId: null, actions });
+      return { actions, covered: [] };
     },
   });
   db.$ingest("team", [["t1", "Team"]]);
@@ -111,7 +111,7 @@ describe("collections of lazy models load themselves when read", () => {
   });
 
   it("covers each load key separately: a member's comments aren't complete because a task's are", async () => {
-    const calls: CoverageLoad[][] = [];
+    const calls: LoadKey[][] = [];
     const stored = [["c1", "k1", "m1", "on k1", false], ["c2", "k2", "m1", "on k2", false]] as const;
     const db = createDatabaseClient({
       schema: agencySchema,
@@ -123,7 +123,7 @@ describe("collections of lazy models load themselves when read", () => {
         const actions = loads.flatMap((load) =>
           stored.filter((row) => row[index[load.field!]!] === load.key).map((row) => ({ type: "upsert" as const, model: "comment", id: row[0], revision: 1, row: [...row] })),
         );
-        db.$receive({ syncId: null, actions });
+        return { actions, covered: [] };
       },
     });
     db.$ingest("member", [["m1", "Ann", "staff", "active", null]]);
@@ -143,6 +143,19 @@ describe("collections of lazy models load themselves when read", () => {
   });
 });
 
+describe("invalidate", () => {
+  it("reloads a lazy model by the loads that were complete, and an eager one whole", async () => {
+    const { db, calls } = setup();
+    await db.issue.get("i1")!.comments.preload();
+    db.$receive({ syncId: null, actions: [{ type: "invalidate", model: "comment" }] });
+    await issue_settle();
+    expect(calls.at(-1)!.map((load) => [load.model, load.field, load.key])).toEqual([["comment", "issueId", "i1"]]);
+    db.$receive({ syncId: null, actions: [{ type: "invalidate", model: "issue" }] });
+    await issue_settle();
+    expect(calls.at(-1)!.map((load) => [load.model, load.field, load.key])).toEqual([["issue", null, null]]);
+  });
+});
+
 describe("lazy models", () => {
   const account = model({ email: t.string().unique(), name: t.string() });
   const post = model({ author: t.belongsTo("account", { inverse: "posts" }), title: t.string() });
@@ -154,7 +167,7 @@ describe("lazy models", () => {
   const posts = [["p1", "a1", "Hello"]];
 
   function lazySetup() {
-    const calls: CoverageLoad[][] = [];
+    const calls: LoadKey[][] = [];
     const db = createDatabaseClient({
       schema: lazySchema,
       network: false,
@@ -167,7 +180,7 @@ describe("lazy models", () => {
           const rows = load.model === "account" ? accounts : posts;
           return rows.filter((row) => load.field === null || row[meta.fieldIndex[load.field]!] === load.key).map((row) => ({ type: "upsert" as const, model: load.model, id: row[0]!, revision: 1, row: [...row] }));
         });
-        db.$receive({ syncId: null, actions });
+        return { actions, covered: [] };
       },
     });
     return { db, calls };
