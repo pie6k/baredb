@@ -1,15 +1,20 @@
-import type { IncomingMessage, Server, ServerResponse } from "node:http";
-import type { Duplex } from "node:stream";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { Http2ServerRequest, Http2ServerResponse } from "node:http2";
+import { Readable, type Duplex } from "node:stream";
 import { WebSocketServer, type WebSocket } from "ws";
 import { PROTOCOL_VERSION, type ClientMessage, type ServerMessage } from "@clientdb/core";
-import { Readable } from "node:stream";
 import type { Connection, SyncEngine } from "./engine";
 import { authContext, requestToken, verifyJwtToken, type AuthContext, type SyncTokenOptions, type ViewerFn } from "./auth";
-import { createFetchHandler } from "./fetch";
+import { createFetchHandler, DEFAULT_BODY_LIMIT, originAllowed, type CorsOptions } from "./fetch";
 
 export interface AuthRequest {
   readonly headers: IncomingMessage["headers"];
   readonly url: URL;
+  /**
+   * The Node request, with whatever your middleware added to it (e.g. `req.session`). Absent on
+   * `syncServer.fetch`. WebSocket upgrades skip Express and Fastify middleware, so prefer the headers.
+   */
+  readonly raw?: IncomingMessage;
 }
 
 export interface SyncServerOptions {
@@ -24,31 +29,116 @@ export interface SyncServerOptions {
   readonly tokens?: SyncTokenOptions;
   /**
    * Start the engine's sequencer and log fanout (`engine.start()`), which live connections need. Default
-   * true; pass false when you start (and stop) the engine yourself.
+   * true (and `close()` stops it again); pass false when you start and stop the engine yourself.
    */
   readonly start?: boolean;
   readonly basePath?: string;
   /** Sequence inline after pushes and before pulls (default true; safe alongside a background sequencer). */
   readonly inlineSequencing?: boolean;
+  /** Answer browsers on other origins. Also refuses WebSockets from origins it doesn't allow. */
+  readonly cors?: CorsOptions;
+  /** Largest request body and WebSocket message in bytes (default 16 MiB). */
+  readonly bodyLimit?: number;
 }
 
 export type { ClientMessage, ServerMessage };
 
+/** A Node request as Express and Connect hand it over: mounted paths keep the full path in `originalUrl`. */
+export type NodeRequest = IncomingMessage & { readonly originalUrl?: string; readonly body?: unknown };
+
+/** Any server that emits Node's `upgrade` event: `node:http`, `node:https`, `app.listen()`, Hono's `serve()`. */
+export interface UpgradeServer {
+  on(event: "upgrade", listener: (request: IncomingMessage, socket: Duplex, head: Buffer) => void): unknown;
+  listenerCount(event: "upgrade"): number;
+}
+
+/** The parts of a Fastify instance the plugin uses. */
+export interface FastifyInstanceLike {
+  readonly server: UpgradeServer;
+  removeAllContentTypeParsers(): void;
+  addContentTypeParser(
+    contentType: string,
+    options: { parseAs: "buffer"; bodyLimit: number },
+    parser: (request: unknown, body: Buffer, done: (error: Error | null, body?: Buffer) => void) => void,
+  ): unknown;
+  route(options: {
+    method: ("GET" | "POST" | "OPTIONS")[];
+    url: string;
+    handler: (
+      request: { readonly raw: IncomingMessage | Http2ServerRequest; readonly body: unknown },
+      reply: { readonly raw: ServerResponse | Http2ServerResponse; hijack(): void },
+    ) => Promise<void>;
+  }): unknown;
+  addHook(name: "onClose", hook: () => Promise<void>): unknown;
+}
+
+/** A Node request as a fetch `Request`. A body a framework already read (`req.body`) is passed on as is. */
+function toFetchRequest(req: NodeRequest, body: unknown): Request {
+  const url = new URL(req.originalUrl ?? req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+  const headers = new Headers();
+  for (const [name, value] of Object.entries(req.headers)) {
+    if (name.startsWith(":") || value === undefined) continue;
+    for (const item of Array.isArray(value) ? value : [value]) headers.append(name, item);
+  }
+  if (req.method === "GET" || req.method === "HEAD") return new Request(url, { method: req.method, headers });
+  let init: BodyInit | ReadableStream | undefined;
+  if (body === undefined) init = req.readableEnded ? undefined : (Readable.toWeb(req) as ReadableStream);
+  else if (typeof body === "string" || body instanceof Uint8Array) init = body as BodyInit;
+  else init = JSON.stringify(body);
+  if (body !== undefined) {
+    headers.delete("content-length");
+    headers.delete("transfer-encoding");
+  }
+  return new Request(url, { method: req.method, headers, body: init, duplex: "half" } as RequestInit);
+}
+
+async function sendFetchResponse(res: ServerResponse, response: Response) {
+  res.statusCode = response.status;
+  response.headers.forEach((value, name) => {
+    if (name !== "set-cookie") res.setHeader(name, value);
+  });
+  const cookies = response.headers.getSetCookie();
+  if (cookies.length) res.setHeader("set-cookie", cookies);
+  if (!response.body) {
+    res.end();
+    return;
+  }
+  const reader = response.body.getReader();
+  res.on("close", () => void reader.cancel().catch(() => {}));
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done || res.destroyed) break;
+    if (!res.write(value)) {
+      await new Promise((resolve) => {
+        res.once("drain", resolve);
+        res.once("close", resolve);
+      });
+    }
+  }
+  res.end();
+}
+
 /**
- * HTTP + WebSocket front for a `SyncEngine`:
- * - `GET {base}/bootstrap`: NDJSON stream (meta, rows per model, done markers, end).
- * - `GET {base}/partial?model=&field=&key=`: JSON array of upsert actions for a partial model.
+ * HTTP + WebSocket front for a `SyncEngine` on Node:
+ * - `{base}/bootstrap`, `/pull`, `/push`, `/partial` (and `/token`): the fetch handler's endpoints.
  * - `WS  {base}/live`: hello (resume point), then packets down and transactions up.
+ *
+ * Plug it in with `attach(server)` (node:http), `middleware` (Express, Connect), `fastify` (a Fastify
+ * plugin) or `fetch` (Hono, Bun); `attachWebSocket(server)` adds the socket to a server you created.
  */
 export function createSyncServer(engine: SyncEngine, options: SyncServerOptions) {
-  const base = options.basePath ?? "/sync";
-  if (options.start !== false) void engine.start().catch((error: Error) => console.error("clientdb: engine.start() failed", error));
-  const wss = new WebSocketServer({ noServer: true });
+  const base = (options.basePath ?? "/sync").replace(/\/$/, "");
+  const bodyLimit = options.bodyLimit ?? DEFAULT_BODY_LIMIT;
+  const startsEngine = options.start !== false;
+  if (startsEngine) void engine.start().catch((error: Error) => console.error("clientdb: engine.start() failed", error));
+  const wss = new WebSocketServer({ noServer: true, maxPayload: bodyLimit });
   const sockets = new Set<WebSocket>();
+  const rawRequests = new WeakMap<Request, IncomingMessage>();
+  let closing: Promise<void> | null = null;
 
   async function auth(req: IncomingMessage): Promise<{ ctx: AuthContext; url: URL } | null> {
     const url = new URL(req.url ?? "/", "http://localhost");
-    const request = { headers: req.headers, url };
+    const request = { headers: req.headers, url, raw: req };
     const token = options.tokens ? requestToken(request) : null;
     const claims = token && options.tokens ? await verifyJwtToken(token, { secret: options.tokens.secret }) : null;
     const ctx = claims
@@ -58,60 +148,123 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
   }
 
   const fetchHandler = createFetchHandler(engine, {
-    viewer: (request) => options.viewer({ headers: Object.fromEntries(request.headers) as IncomingMessage["headers"], url: new URL(request.url) }),
+    viewer: (request) => {
+      return options.viewer({ headers: Object.fromEntries(request.headers) as IncomingMessage["headers"], url: new URL(request.url), raw: rawRequests.get(request) });
+    },
     anonymous: options.anonymous,
     tokens: options.tokens,
     inlineSequencing: options.inlineSequencing,
+    cors: options.cors,
+    bodyLimit,
   });
 
-  /** Bridges a Node request to the fetch-standard handler (bootstrap, pull, push, partial). */
-  async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
-    const url = new URL(req.url ?? "/", "http://localhost");
-    if (!url.pathname.startsWith(base)) return false;
-    const hasBody = req.method !== "GET" && req.method !== "HEAD";
-    const headers = new Headers();
-    for (const [key, value] of Object.entries(req.headers)) if (typeof value === "string") headers.set(key, value);
-    const request = new Request(new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`), {
-      method: req.method,
-      headers,
-      body: hasBody ? (Readable.toWeb(req) as ReadableStream) : undefined,
-      duplex: hasBody ? "half" : undefined,
-    } as RequestInit);
-    const response = await fetchHandler(request);
-    res.writeHead(response.status, Object.fromEntries(response.headers));
-    if (!response.body) {
-      res.end();
-      return true;
+  const servesPath = (path: string | undefined) => {
+    const { pathname } = new URL(path ?? "/", "http://localhost");
+    return pathname === base || pathname.startsWith(`${base}/`);
+  };
+
+  /** Answers one request through the fetch handler; never rejects. */
+  async function serve(req: NodeRequest, res: ServerResponse, body: unknown) {
+    try {
+      const request = toFetchRequest(req, body);
+      rawRequests.set(request, req);
+      await sendFetchResponse(res, await fetchHandler(request));
+    } catch (error) {
+      console.error("clientdb: request failed", error);
+      if (!res.headersSent) res.writeHead(500, { "content-type": "application/json" }).end(JSON.stringify({ error: "internal error" }));
+      else res.destroy();
     }
-    const reader = response.body.getReader();
-    res.on("close", () => void reader.cancel().catch(() => {}));
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!res.write(value)) await new Promise((resolve) => res.once("drain", resolve));
-    }
-    res.end();
+  }
+
+  /** Answers requests under the base path and resolves true; resolves false for any other path. */
+  async function handleRequest(req: NodeRequest, res: ServerResponse): Promise<boolean> {
+    if (!servesPath(req.originalUrl ?? req.url)) return false;
+    await serve(req, res, req.body);
     return true;
   }
 
-  function handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer) {
-    const url = new URL(req.url ?? "/", "http://localhost");
-    if (url.pathname !== `${base}/live`) return false;
-    void engine.servingProblem().then(async (problem) => {
-      if (problem) {
-        socket.write("HTTP/1.1 503 Service Unavailable\r\n\r\n");
-        socket.destroy();
-        return;
-      }
-      const authed = await auth(req);
-      if (!authed) {
-        socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
-        socket.destroy();
-        return;
-      }
-      wss.handleUpgrade(req, socket, head, (ws) => session(ws, authed.ctx));
-    });
+  /**
+   * Express / Connect middleware: answers requests under the base path, passes the rest to `next` (or
+   * answers 404 without one). Mount it before body parsers like `express.json()`; it reads the body itself.
+   */
+  function middleware(req: NodeRequest, res: ServerResponse, next?: (error?: unknown) => void): void {
+    if (servesPath(req.originalUrl ?? req.url)) void serve(req, res, req.body);
+    else if (next) next();
+    else res.writeHead(404).end();
+  }
+
+  function handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): boolean {
+    if (new URL(req.url ?? "/", "http://localhost").pathname !== `${base}/live`) return false;
+    void upgrade(req, socket, head);
     return true;
+  }
+
+  async function upgrade(req: IncomingMessage, socket: Duplex, head: Buffer) {
+    socket.on("error", () => {});
+    const refuse = (status: string) => {
+      socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+    };
+    try {
+      if (closing) return refuse("503 Service Unavailable");
+      const origin = req.headers.origin;
+      if (options.cors && origin && new URL(origin).host !== req.headers.host && !originAllowed(options.cors, origin)) return refuse("403 Forbidden");
+      if (await engine.servingProblem()) return refuse("503 Service Unavailable");
+      const authed = await auth(req);
+      if (!authed) return refuse("401 Unauthorized");
+      wss.handleUpgrade(req, socket, head, (ws) => session(ws, authed.ctx));
+    } catch (error) {
+      console.error("clientdb: WebSocket upgrade failed", error);
+      refuse("500 Internal Server Error");
+    }
+  }
+
+  /** Serves `WS {base}/live` on a server you created; leaves other upgrades to the server's other listeners. */
+  function attachWebSocket(server: UpgradeServer) {
+    server.on("upgrade", (req, socket, head) => {
+      if (!handleUpgrade(req, socket, head) && server.listenerCount("upgrade") === 1) socket.destroy();
+    });
+  }
+
+  /** Fastify plugin: `await app.register(syncServer.fastify)`. Serves the base path, the socket, and closes with the app. */
+  async function fastify(instance: FastifyInstanceLike) {
+    // Scoped to this plugin: clientdb reads raw bodies, the rest of the app keeps its own parsers.
+    instance.removeAllContentTypeParsers();
+    instance.addContentTypeParser("*", { parseAs: "buffer", bodyLimit }, (_request, body, done) => {
+      done(null, body);
+    });
+    instance.route({
+      method: ["GET", "POST", "OPTIONS"],
+      url: `${base}/*`,
+      handler: async (request, reply) => {
+        reply.hijack();
+        // HTTP/2 compatibility requests and responses have the same API the bridge uses.
+        await serve(request.raw as IncomingMessage, reply.raw as ServerResponse, request.body);
+      },
+    });
+    attachWebSocket(instance.server);
+    instance.addHook("onClose", close);
+  }
+
+  /** Closes live sockets (code 1001, so clients reconnect elsewhere) and stops the engine if this server started it. */
+  function close(): Promise<void> {
+    closing ??= (async () => {
+      await Promise.all(
+        [...sockets].map(
+          (ws) =>
+            new Promise<void>((resolve) => {
+              const timer = setTimeout(() => ws.terminate(), 1000);
+              ws.once("close", () => {
+                clearTimeout(timer);
+                resolve();
+              });
+              ws.close(1001, "server shutting down");
+            }),
+        ),
+      );
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+      if (startsEngine) await engine.stop();
+    })();
+    return closing;
   }
 
   function session(ws: WebSocket, ctx: AuthContext) {
@@ -170,20 +323,16 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
   return {
     handleRequest,
     handleUpgrade,
-    /** Wires the handlers into a Node HTTP server. */
-    attach(server: Server) {
-      server.on("request", (req, res) => {
-        void handleRequest(req, res).then((handled) => {
-          if (!handled) res.writeHead(404).end();
-        });
-      });
-      server.on("upgrade", (req, socket, head) => {
-        if (!handleUpgrade(req, socket, head)) socket.destroy();
-      });
+    middleware,
+    attachWebSocket,
+    fastify,
+    /** The fetch-standard handler (Hono, Bun): `app.all("/sync/*", (context) => syncServer.fetch(context.req.raw))`. */
+    fetch: fetchHandler,
+    /** Serves the base path and the socket on a Node HTTP server, answering 404 to every other request. */
+    attach(server: UpgradeServer & { on(event: "request", listener: (req: IncomingMessage, res: ServerResponse) => void): unknown }) {
+      server.on("request", (req, res) => middleware(req, res));
+      attachWebSocket(server);
     },
-    close() {
-      for (const ws of sockets) ws.terminate();
-      wss.close();
-    },
+    close,
   };
 }

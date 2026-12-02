@@ -27,6 +27,72 @@ export interface FetchHandlerOptions {
    * Default: on unless `NODE_ENV` is `production`.
    */
   readonly warnUntracked?: boolean;
+  /** Answer browsers on other origins (preflights included). Off by default: same-origin only. */
+  readonly cors?: CorsOptions;
+  /**
+   * Largest request body in bytes (default 16 MiB); bigger ones get 413. A pull carries every write a
+   * device made offline, so keep it well above your largest expected backlog.
+   */
+  readonly bodyLimit?: number;
+}
+
+export interface CorsOptions {
+  /** Origins allowed to call the endpoints: `"*"`, one origin, a list, or a function of the `Origin` header. */
+  readonly origin: string | readonly string[] | ((origin: string) => boolean);
+  /** Allow cookies on cross-origin requests (`credentials: "include"`). Not allowed with `origin: "*"`. Default false. */
+  readonly credentials?: boolean;
+}
+
+export const DEFAULT_BODY_LIMIT = 16 * 1024 * 1024;
+
+/** Whether `cors` lets a browser page on `origin` call the endpoints. */
+export function originAllowed(cors: CorsOptions, origin: string): boolean {
+  if (typeof cors.origin === "function") return cors.origin(origin);
+  if (typeof cors.origin === "string") return cors.origin === "*" || cors.origin === origin;
+  return cors.origin.includes(origin);
+}
+
+function corsHeaders(cors: CorsOptions | undefined, request: Request): Record<string, string> {
+  const origin = request.headers.get("origin");
+  if (!cors || !origin || !originAllowed(cors, origin)) return {};
+  if (cors.origin === "*" && !cors.credentials) return { "access-control-allow-origin": "*" };
+  return { "access-control-allow-origin": origin, vary: "Origin", ...(cors.credentials ? { "access-control-allow-credentials": "true" } : {}) };
+}
+
+class BodyError extends Error {
+  constructor(
+    readonly status: 400 | 413,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+/** The request body as JSON, refusing bodies over `limit` bytes before they are buffered. */
+async function readJson(request: Request, limit: number): Promise<unknown> {
+  const tooLarge = () => new BodyError(413, `request body is larger than ${limit} bytes`);
+  if (Number(request.headers.get("content-length")) > limit) throw tooLarge();
+  if (!request.body) throw new BodyError(400, "request body is required");
+  const reader = request.body.getReader();
+  const decoder = new TextDecoder();
+  let size = 0;
+  let text = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limit) {
+      await reader.cancel().catch(() => {});
+      throw tooLarge();
+    }
+    text += decoder.decode(value, { stream: true });
+  }
+  text += decoder.decode();
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new BodyError(400, "request body is not valid JSON");
+  }
 }
 
 const isProduction = () => (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NODE_ENV === "production";
@@ -104,8 +170,11 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
     }
     return authContext(await options.viewer(request), anonymous);
   };
+  const bodyLimit = options.bodyLimit ?? DEFAULT_BODY_LIMIT;
+  if (options.cors?.origin === "*" && options.cors.credentials) throw new Error('clientdb: cors.credentials needs explicit origins, not origin: "*"');
   let untrackedCheck: Promise<void> | null = (options.warnUntracked ?? !isProduction()) ? null : Promise.resolve();
-  return async (request) => {
+
+  const handle = async (request: Request): Promise<Response> => {
     untrackedCheck ??= Promise.all([engine.untracked(), engine.uncaptured()]).then(
       ([untracked, uncaptured]) => {
         const warning = untrackedWarning(untracked);
@@ -126,51 +195,73 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
     const route = url.pathname.split("/").filter(Boolean).pop() ?? "";
     const ctx = await resolveViewer(request, route);
     if (!ctx) return json({ t: "error", code: "Unauthorized", message: "no signed-in viewer" }, 401);
-    try {
-      if (route === "token" && request.method === "GET" && options.tokens) return json(await mintSyncToken(ctx, options.tokens));
-      if (route === "bootstrap" && request.method === "GET") {
-        const models = url.searchParams.get("models");
-        return ndjson(engine.bootstrap(ctx.tenantId, ctx.viewerId, undefined, models ? models.split(",") : undefined)[Symbol.asyncIterator]());
-      }
-      if (route === "pull" && request.method === "POST") {
-        const body = (await request.json()) as PullRequestBody;
-        if (!body?.clientId || body.since === undefined) return json({ error: "clientId and since are required" }, 400);
-        if (body.protocol !== PROTOCOL_VERSION) return json({ t: "error", code: "ProtocolMismatch", message: `server speaks protocol ${PROTOCOL_VERSION}` }, 409);
-        return ndjson(
-          engine
-            .pull({
-              tenantId: ctx.tenantId,
-              viewerId: ctx.viewerId,
-              clientId: body.clientId,
-              since: Number(body.since),
-              knownGroups: body.knownGroups ?? [],
-              clientIds: body.clientIds,
-              pending: body.pending,
-              transactions: body.transactions,
-              sequenceInline: inline,
-            })
-            [Symbol.asyncIterator](),
-        );
-      }
-      if (route === "push" && request.method === "POST") {
-        const body = (await request.json()) as PushRequestBody;
-        if (!body?.clientId || !Array.isArray(body.transactions)) return json({ error: "clientId and transactions are required" }, 400);
-        const results = await engine.push({ tenantId: ctx.tenantId, viewerId: ctx.viewerId, clientId: body.clientId, transactions: body.transactions, sequenceInline: inline });
-        return json({ results });
-      }
-      if (route === "partial" && request.method === "GET") {
-        const field = url.searchParams.get("field");
-        const actions = await engine.partial(ctx.tenantId, ctx.viewerId, url.searchParams.get("model") ?? "", field || null, url.searchParams.get("key"));
-        return json(actions);
-      }
-      if (route === "partial" && request.method === "POST") {
-        const body = (await request.json()) as PartialRequestBody;
-        if (!Array.isArray(body?.loads) || body.loads.length > 1000) return json({ error: "loads (at most 1000) are required" }, 400);
-        return json(await engine.partialMany(ctx.tenantId, ctx.viewerId, body.loads.map((load) => ({ model: String(load.model), field: load.field ?? null, key: load.key }))));
-      }
-      return json({ error: "not found" }, 404);
-    } catch (error) {
-      return json({ error: (error as Error).message }, 500);
+    if (route === "token" && request.method === "GET" && options.tokens) return json(await mintSyncToken(ctx, options.tokens));
+    if (route === "bootstrap" && request.method === "GET") {
+      const models = url.searchParams.get("models");
+      return ndjson(engine.bootstrap(ctx.tenantId, ctx.viewerId, undefined, models ? models.split(",") : undefined)[Symbol.asyncIterator]());
     }
+    if (route === "pull" && request.method === "POST") {
+      const body = (await readJson(request, bodyLimit)) as PullRequestBody;
+      if (!body?.clientId || body.since === undefined) return json({ error: "clientId and since are required" }, 400);
+      if (body.protocol !== PROTOCOL_VERSION) return json({ t: "error", code: "ProtocolMismatch", message: `server speaks protocol ${PROTOCOL_VERSION}` }, 409);
+      return ndjson(
+        engine
+          .pull({
+            tenantId: ctx.tenantId,
+            viewerId: ctx.viewerId,
+            clientId: body.clientId,
+            since: Number(body.since),
+            knownGroups: body.knownGroups ?? [],
+            clientIds: body.clientIds,
+            pending: body.pending,
+            transactions: body.transactions,
+            sequenceInline: inline,
+          })
+          [Symbol.asyncIterator](),
+      );
+    }
+    if (route === "push" && request.method === "POST") {
+      const body = (await readJson(request, bodyLimit)) as PushRequestBody;
+      if (!body?.clientId || !Array.isArray(body.transactions)) return json({ error: "clientId and transactions are required" }, 400);
+      const results = await engine.push({ tenantId: ctx.tenantId, viewerId: ctx.viewerId, clientId: body.clientId, transactions: body.transactions, sequenceInline: inline });
+      return json({ results });
+    }
+    if (route === "partial" && request.method === "GET") {
+      const field = url.searchParams.get("field");
+      const actions = await engine.partial(ctx.tenantId, ctx.viewerId, url.searchParams.get("model") ?? "", field || null, url.searchParams.get("key"));
+      return json(actions);
+    }
+    if (route === "partial" && request.method === "POST") {
+      const body = (await readJson(request, bodyLimit)) as PartialRequestBody;
+      if (!Array.isArray(body?.loads) || body.loads.length > 1000) return json({ error: "loads (at most 1000) are required" }, 400);
+      return json(await engine.partialMany(ctx.tenantId, ctx.viewerId, body.loads.map((load) => ({ model: String(load.model), field: load.field ?? null, key: load.key }))));
+    }
+    return json({ error: "not found" }, 404);
+  };
+
+  return async (request) => {
+    const cors = corsHeaders(options.cors, request);
+    if (request.method === "OPTIONS") {
+      const preflight: Record<string, string> = cors["access-control-allow-origin"]
+        ? {
+            "access-control-allow-methods": "GET, POST",
+            "access-control-allow-headers": request.headers.get("access-control-request-headers") ?? "authorization, content-type",
+            "access-control-max-age": "7200",
+          }
+        : {};
+      return new Response(null, { status: 204, headers: { ...cors, ...preflight } });
+    }
+    let response: Response;
+    try {
+      response = await handle(request);
+    } catch (error) {
+      if (error instanceof BodyError) response = json({ error: error.message }, error.status);
+      else {
+        console.error("clientdb: request failed", error);
+        response = json({ error: (error as Error).message }, 500);
+      }
+    }
+    for (const [name, value] of Object.entries(cors)) response.headers.set(name, value);
+    return response;
   };
 }
