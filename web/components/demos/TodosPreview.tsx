@@ -1,7 +1,7 @@
 "use client";
 
-import { createDatabaseClient, type BareDb, type EntityOf } from "@baredb/client";
-import { LoopbackServer } from "@baredb/client/testing";
+import type { EntityOf } from "@baredb/client";
+import { createTestClient } from "@baredb/client/testing";
 import { live, useLive } from "@baredb/react";
 import { CheckIcon } from "lucide-react";
 import { useState } from "react";
@@ -18,17 +18,7 @@ const SEED = [
 ];
 
 function createDemo() {
-  const server = new LoopbackServer(todosSchema);
-  server.seed("todo", SEED);
-  let db: BareDb<typeof todosSchema>;
-  const transport = server.connect((packet) => setTimeout(() => db.$receive(packet), 300));
-  db = createDatabaseClient({
-    schema: todosSchema,
-    sync: false,
-    transport: { send: (txs) => void setTimeout(() => transport.send(txs), 300) },
-  });
-  db.$ingest("todo", server.snapshot("todo"));
-  return db;
+  return createTestClient(todosSchema, { seed: { todo: SEED }, latencyMs: 300 }).db;
 }
 
 /** The `Todos` component from the code tab, running on a real baredb client with a simulated 300 ms server. */

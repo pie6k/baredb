@@ -4,7 +4,7 @@ navTitle: "HTTP and Next.js"
 description: "Socket-free sync over plain HTTP: the Next.js App Router handler, a fetch-standard handler for any runtime, and how the client decides when to sync."
 ---
 
-In socket-free mode there is no long-running process and no WebSocket. Clients pull on load, on focus, after writes and on an interval; a pull also carries pending writes, so one round trip pushes and pulls. Sequencing runs inline in requests, so serverless instances are safe to run concurrently.
+In socket-free mode there is no long-running process and no WebSocket. Clients pull on load, on focus, after writes and every 30 seconds while the tab is visible; a pull also carries pending writes, so one round trip pushes and pulls. Sequencing runs inline in requests, so serverless instances are safe to run concurrently.
 
 ## Next.js App Router
 
@@ -75,13 +75,16 @@ import { schema } from "./schema";
 
 export const db = createDatabaseClient({
   schema,
-  storage: indexedDb(),
-  syncIntervalMs: 30_000, // optional polling; url defaults to "/api/sync", resolved against the page
+  storage: indexedDb(), // url defaults to "/api/sync", resolved against the page
 });
 ```
 
 ```ts
 await db.$sync(); // push pending writes and pull, on demand
+
+// Run a server action (or a tRPC mutation, or a fetch), then sync: what it wrote is on this device when
+// the promise resolves. Resolves to the action's result.
+const project = await db.$action(() => createProject("Launch"));
 ```
 
 | Option | Default | Meaning |
@@ -91,7 +94,7 @@ await db.$sync(); // push pending writes and pull, on demand
 | `sync` | `true` | `false` turns off the network entirely (tests, custom setups) |
 | `syncOnLoad` | `true` | pull right after start |
 | `syncOnFocus` | `!live` | pull when the window regains focus, becomes visible or comes back online |
-| `syncIntervalMs` | off | pull every N ms |
+| `syncIntervalMs` | `30_000` without `live` | pull every N ms while the tab is visible (hidden tabs catch up on focus); `false` turns it off |
 | `pushOnWrite` | `true` | sync right after local writes |
 | `token` | none | `() => token`, sent as `Authorization: Bearer …`; for other origins and native apps (same-origin cookies need nothing) |
 | `reconnect` | | `{ minDelayMs, maxDelayMs }` for retries with backoff |

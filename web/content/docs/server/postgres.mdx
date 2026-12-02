@@ -10,16 +10,16 @@ The engine needs no logical replication, no `LISTEN/NOTIFY` and no extensions: a
 
 ## Serverless (Vercel and similar)
 
-- Use the **Node.js runtime** (the default for route handlers; `pg` needs TCP) and a small pool, `max` 3 to 5.
+- Use the **Node.js runtime** (the default for route handlers; `pg` needs TCP). On serverless hosts the engine keeps its pool small (5 connections).
 - Request-time locks are transaction-scoped, so a **transaction-mode pooler** (Neon's pooled URL, PgBouncer) works for the route handlers.
-- Run `engine.migrate()` (session advisory lock) and long-running `engine.start()` / WebSocket servers over a **direct connection**.
+- `engine.migrate()` takes a session advisory lock, so it runs on a **direct connection**: `DIRECT_URL` (or the `directUrl` option). A pooler URL is refused with a message saying so. Long-running WebSocket servers should use a direct connection too.
 
 ```ts title="sync/engine.ts"
-const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 5 }); // pooled URL is fine here
+export const engine = createEngine({ schema, permissions, database: process.env.DATABASE_URL }); // pooled URL is fine here
 ```
 
-```ts title="scripts/baredb-migrate.ts"
-const pool = new pg.Pool({ connectionString: process.env.DIRECT_DATABASE_URL, max: 1 }); // direct for migrate()
+```bash
+DIRECT_URL=postgres://…direct… npx baredb migrate src/sync/engine.ts
 ```
 
 ## Tenancy
@@ -33,7 +33,7 @@ Prisma-managed tables use a single engine tenant, and you never pass one. Teams 
 With `rowLevelSecurity: true`, every engine transaction sets `baredb.tenant`, and Postgres policies keep queries inside that tenant, as defense in depth.
 
 ```ts
-const engine = createEngine({ schema, permissions, pool, rowLevelSecurity: true });
+const engine = createEngine({ schema, permissions, database: process.env.DATABASE_URL, rowLevelSecurity: true });
 
 // Your own queries with the same guard:
 await engine.withTenant(orgId, async (client) => {
@@ -52,7 +52,7 @@ Bootstrap can be served from an optional `snapshotStore`: `MemorySnapshotStore`,
 ```ts
 import { FsSnapshotStore } from "@baredb/server";
 
-const engine = createEngine({ schema, permissions, pool, snapshotStore: new FsSnapshotStore("/var/cache/baredb") });
+const engine = createEngine({ schema, permissions, database: process.env.DATABASE_URL, snapshotStore: new FsSnapshotStore("/var/cache/baredb") });
 ```
 
 In the benchmark, an admin's 25,000-row HTTP bootstrap took 196 ms cold and 92 ms from a warm cache.

@@ -122,7 +122,7 @@ Engine-owned tables are multi-tenant: every row, log entry and membership carrie
 
 ### Archive vs hard delete
 - **Archive** (models with `archivable`) is a soft state: `archivedAt` and `archivedBy` are set, rows stay synced, and default collections hide them (`includeArchived()`, `db.x.archived`). An owned child counts as archived when an ancestor is. Archiving is governed by the `archive` rule and can be undone.
-- **Hard delete** removes the row, cascading to owned children, and applies `onDelete` to other referencing rows. It can be undone: undo restores the subtree with the original ids. Undo is only complete if the subtree was fully loaded, which `delete()` reports as `undoable` and `loadSubtree()` ensures.
+- **Hard delete** removes the row, cascading to owned children, and applies `onDelete` to other referencing rows. It can be undone: undo restores the subtree with the original ids. Undo is only complete if the subtree was on the device, which `delete()` reports as `undoable`; `delete({ fullUndo: true })` fetches the missing descendants first.
 
 ---
 
@@ -171,8 +171,7 @@ import { fromPrisma } from "@baredb/prisma";
 import { prismaModels } from "@/generated/baredb";
 
 export const schema = fromPrisma(prismaModels, {
-  exclude: ["Session", "Account", "Verification"], // never synced
-  omit: { User: ["email"] }, // secret columns never leave the server
+  omit: { User: ["email", "passwordHash"] }, // columns that never leave the server
   owned: ["Member.project"], // children that belong to their parent
   viewerFields: ["Todo.authorId"], // filled from the signed-in viewer on create
   load: { User: "eager:critical", Project: "eager:critical", Member: "eager:critical" },
@@ -180,7 +179,7 @@ export const schema = fromPrisma(prismaModels, {
 export type Schema = typeof schema;
 ```
 
-`fromPrisma` also stores how each model maps to its Prisma table, so from here on the app only passes `schema` around.
+`fromPrisma` also stores how each model maps to its Prisma table, so from here on the app only passes `schema` around. Auth models (`Session`, `Account`, `Verification`, `VerificationToken`) never sync unless listed in `include`, and a column whose name looks secret (token, secret, hash, password, salt, key) must be in `omit` or in `sync` before the schema builds.
 
 ### 3. Permissions: server only
 
@@ -191,7 +190,7 @@ One file per model. A shared base file creates the typed helpers (`$` and `rules
 import { createRules } from "@baredb/server";
 import { schema } from "../schema";
 
-export const { $, rules } = createRules(schema, { viewer: "user" });
+export const { $, rules } = createRules(schema); // the viewer is a row of the `user` model
 
 // A rule function: a typed, reusable condition on a project
 export const isMember = rules.fn("project", (project) => {
@@ -311,29 +310,35 @@ export const userRules = rules("user", {
 ```
 
 ```ts
+// src/sync/permissions/models.ts
+export * from "./member";
+export * from "./project";
+export * from "./todo";
+export * from "./user";
+```
+
+```ts
 // src/sync/permissions/index.ts
 import { definePermissions } from "@baredb/server";
-import { schema } from "../schema";
-import { memberRules } from "./member";
-import { projectRules } from "./project";
-import { todoRules } from "./todo";
-import { userRules } from "./user";
+import * as modelRules from "./models";
 
-export const permissions = definePermissions(schema, [userRules, projectRules, memberRules, todoRules]);
+export const permissions = definePermissions(modelRules);
 ```
+
+`definePermissions` takes the rule sets from the module (other exports are ignored) and the schema from them. Outside production a model with no rules is an error that names it; mark models that should never sync with `rules("auditLog", "server-only")`.
 
 ### 4. The engine and the route handler
 
 ```ts
 // src/sync/engine.ts (server only)
-import pg from "pg";
 import { createEngine } from "@baredb/server";
 import { permissions } from "./permissions";
 import { schema } from "./schema";
 
-const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
-export const engine = createEngine({ schema, permissions, pool });
+export const engine = createEngine({ schema, permissions, database: process.env.DATABASE_URL });
 ```
+
+The engine opens its own pool (5 connections on serverless hosts) on first use. In development one engine per database survives hot reloads. Without `database`, it reads `DATABASE_URL` and logs once that it did; pass a `pg.Pool` instead to manage connections yourself.
 
 ```ts
 // src/app/api/sync/[...path]/route.ts
@@ -355,14 +360,12 @@ No route segment config is needed: route handlers run on Node.js by default (Pos
 
 ### 5. Adopt existing rows (once per deploy)
 
-```ts
-// scripts/baredb-migrate.ts (run after `prisma migrate deploy`, e.g. in your release step)
-import { engine } from "../src/sync/engine";
-await engine.migrate(); // adopts rows written outside baredb; re-routes models whose shape or rules changed
-process.exit(0);
+```bash
+# after `prisma migrate deploy`, e.g. in your release step
+npx baredb migrate src/sync/engine.ts
 ```
 
-Run this against a direct (non-pooled) connection: it takes a session-level advisory lock. Every run also runs `engine.reconcile()`, which compares your tables with baredb's last synced copies and syncs any difference, such as rows inserted by seed scripts before the triggers from step 7 existed. In development, if rows written outside baredb were missed, `baredbHandler` warns on its first request: `baredb: 3 todo rows are not tracked (written outside baredb, …)`.
+`baredb migrate` imports the module, runs `engine.migrate()` and prints what it did (`baredb: migrated (applied nothing · rerouted todo · reconciled 3 todo)`). Migrations take a session-level advisory lock, so they run on a direct connection: `DIRECT_URL` when set (Prisma's convention), and a database URL that goes through a transaction pooler is refused. The handlers refuse to serve (503 `NotMigrated`) until `migrate()` has run for the current schema and rules. Every run also runs `engine.reconcile()`, which compares your tables with baredb's last synced copies and syncs any difference, such as rows inserted by seed scripts before the triggers from step 7 existed. In development, if rows written outside baredb were missed, `baredbHandler` warns on its first request: `baredb: 3 todo rows are not tracked (written outside baredb, …)`.
 
 ### 6. The client
 
@@ -420,7 +423,7 @@ const TodoRow = live(({ todo }: { todo: Todo }) => {
 export function Todos({ projectId }: { projectId: string }) {
   const todos = useLive(() => {
     return db.todo.where({ projectId }).orderBy("createdAt", "desc").limit(50).all;
-  }, [projectId]);
+  });
 
   return todos.map((todo) => {
     return <TodoRow key={todo.id} todo={todo} />;
@@ -428,7 +431,7 @@ export function Todos({ projectId }: { projectId: string }) {
 }
 ```
 
-`useLive` tracks only what its function reads: here, which todos are in the list. Reading `todo.title` or `todo.author.name` in `Todos` itself would not be tracked, and the row would keep showing its first value (e.g. the old title after a teammate renames the todo). Read per-row data inside a `live()` component, or inside `useLive`. In development, such untracked reads during render log a warning: `baredb: todo.author read during render outside useLive()/live(); this component won't update when it changes`.
+`useLive` runs its function on every render, so it always sees the current props (no dependency array), and re-renders the component only when the result changes. It tracks only what its function reads: here, which todos are in the list. Reading `todo.title` or `todo.author.name` in `Todos` itself would not be tracked, and the row would keep showing its first value (e.g. the old title after a teammate renames the todo). Read per-row data inside a `live()` component, or inside `useLive`. In development, such untracked reads during render log a warning: `baredb: todo.author read during render outside useLive()/live(); this component won't update when it changes`.
 
 ```tsx
 // writes: optimistic, then confirmed by the server
@@ -462,7 +465,20 @@ export async function createProject(name: string) {
 }
 ```
 
-Clients see the new project on their next sync, or immediately with `live: true` and `engine.start()`. Regenerate the triggers migration when you add a synced model. Apps that can't use triggers report changed ids themselves with `engine.changed(...)` (see [Prisma](#prisma)).
+Other clients see the new project on their next sync (on focus, every 30 s while the tab is visible, or at once with `live: true`). The tab that called the action can wait for it with `$action`, which runs the function and then syncs:
+
+```tsx
+// src/app/NewProjectButton.tsx
+"use client";
+import { createProject } from "@/app/actions";
+import { db } from "@/sync/db";
+
+export function NewProjectButton() {
+  return <button onClick={() => db.$action(() => createProject("Launch"))}>New project</button>;
+}
+```
+
+ Regenerate the triggers migration when you add a synced model. Apps that can't use triggers report changed ids themselves with `engine.changed(...)` (see [Prisma](#prisma)).
 
 ---
 
@@ -583,14 +599,15 @@ schema.prisma stays the source of truth: models, fields, nullability, defaults, 
 
 Options, all typed against your Prisma models (typos are compile errors):
 
-- `exclude: ["Session", …]`: models that never sync. Relations into them are dropped; the foreign key stays a plain field.
-- `omit: { Model: ["field"] }`: columns that never leave the server. They keep their database defaults when clients insert.
+- `exclude: ["AuditLog", …]`: models that never sync. Relations into them are dropped; the foreign key stays a plain field. Auth models (`Session`, `Account`, `Verification`, `VerificationToken`) are excluded by default; `include: ["Account"]` syncs one anyway.
+- `omit: { Model: ["field"] }`: columns that never leave the server. They keep their database defaults when clients insert. A `/// @baredb.omit` comment above a field in schema.prisma does the same.
+- `sync: { Model: ["field"] }`: columns whose names look secret (they match `token`, `secret`, `hash`, `password`, `salt` or `key`) that are fine to send to clients. Every such column must be in `omit` or `sync`, otherwise `fromPrisma` fails, with a type error and at runtime, naming each one. So a new `apiToken` column never reaches browsers by accident.
 - `owned: ["Child.relation"]`: owned relations.
 - `load: { Model: strategy }`.
 
 The engine's own Prisma models (`baredb_*` tables) are always skipped.
 
-**Storage on Prisma's tables.** `fromPrisma` records each model's table, columns and native types inside the schema, so `createEngine({ schema, permissions, pool })` needs nothing else. Client writes go straight into Prisma's tables, with typed parameter casts, `@updatedAt` and composite keys handled. Each synced row has a metadata row in `baredb_row` (revision, routing groups, last synced value); the app's tables are never altered. Tests check that `prisma migrate diff --exit-code` reports no drift after the engine has run.
+**Storage on Prisma's tables.** `fromPrisma` records each model's table, columns and native types inside the schema, so `createEngine({ schema, permissions, database })` needs nothing else. Client writes go straight into Prisma's tables, with typed parameter casts, `@updatedAt` and composite keys handled. Each synced row has a metadata row in `baredb_row` (revision, routing groups, last synced value); the app's tables are never altered. Tests check that `prisma migrate diff --exit-code` reports no drift after the engine has run.
 
 **Writes made outside baredb.** Writes the app makes itself (Prisma Client, raw SQL, scripts, other services) reach clients in three ways:
 
@@ -635,8 +652,8 @@ export const todoRules = rules("todo", {
 });
 ```
 
-- `createRules(schema, { viewer: "user", groups: { … } })` creates `$` and `rules` once, typed against your schema. `rules.fn(model, fn, { name? })` defines a reusable condition; its parameter type is inferred from the model name.
-- `definePermissions(schema, [userRules, todoRules, …])` merges the files. It fails if two files define the same model; in `strict` mode it also lists models that have no rules.
+- `createRules(schema, { viewer, groups })` creates `$` and `rules` once, typed against your schema. `viewer` names the model whose rows are users (default `"user"`). `rules.fn(model, fn, { name? })` defines a reusable condition; its parameter type is inferred from the model name.
+- `definePermissions(modelRules)` merges the rule sets of a module (`import * as modelRules from "./models"`) or a list. It fails if two files define the same model. Outside production it is strict: a model with no rules is an error that names it. `rules("auditLog", "server-only")` says a model never syncs; `{ strict: false }` lets models without rules silently not sync.
 - Models without a `read` rule never sync, and a missing write rule means that operation is refused.
 - `update.when` must hold for the row before **and** after the change, so nobody can move a row out of their own reach or into someone else's.
 - `fields` restricts which fields may change; a function value adds a rule for that field.
@@ -715,7 +732,8 @@ export const { $, rules } = createRules(schema, {
 
 **Engine options:**
 
-- `schema`, `permissions`, `pool` (a `pg.Pool`). A schema built with `fromPrisma` carries its Prisma table mapping; a TypeScript schema uses engine-owned `m_<model>` tables.
+- `schema`, `permissions`, `database`: a Postgres URL or a `pg.Pool` (default `DATABASE_URL`, logged once). The engine opens a URL's pool on first use (5 connections on serverless hosts) and, in development, keeps one engine per database across hot reloads. A schema built with `fromPrisma` carries its Prisma table mapping; a TypeScript schema uses engine-owned `m_<model>` tables.
+- `directUrl`: the direct (non-pooled) connection `migrate()` uses for its session lock (default `DIRECT_URL`); a pooler URL is refused.
 - `snapshotStore`, `rowLevelSecurity`, `migrations`, `mutators`.
 - `resyncInvalidateThreshold`: above it, bulk changes send `invalidate`.
 - `bulkInherit`: set-based re-tagging, default true.
@@ -727,6 +745,19 @@ Server-side helpers:
 - `engine.resync(model)` announces bulk SQL changes; `engine.resync()` does it for every synced model.
 - `engine.untracked()` lists rows written outside baredb that clients never receive (Prisma tables without triggers); `engine.reconcile()` and `engine.migrate()` adopt them.
 - `engine.idle()` waits until the outbox is drained (useful in tests).
+- `await engine.close()` stops the engine and closes the pool it opened (also `await using engine = createEngine(…)`).
+- `npx baredb migrate src/sync/engine.ts` runs `migrate()` on the module's engine, prints the result and exits.
+
+**Testing.** `createTestClient(schema, { seed, latencyMs })` from `@baredb/client/testing` returns `{ db, server, setOnline }`: a client wired to an in-memory server that starts with the seeded rows, with simulated latency and offline periods for demos. `testEngine({ schema, permissions, database })` from `@baredb/server/testing` returns an engine that is migrated and started, with a tenant of its own, `connect(viewer)` for clients, and typed `system.<model>.create/update/delete` writes that resolve once connected clients received them:
+
+```ts
+import { testEngine } from "@baredb/server/testing";
+
+const testing = await testEngine({ schema, permissions, database: process.env.TEST_DATABASE_URL });
+const bob = await testing.connect("bob");
+await testing.system.member.update("member-bob", { role: "admin" });
+expect(bob.db.todo.count).toBe(2);
+```
 
 ---
 
@@ -761,7 +792,9 @@ db.$transaction(() => {                                        // one atomic ser
   db.comment.create({ todoId: todo.id, body: "Done" });
 });
 todo.archive(); todo.unarchive(); todo.isArchived;
-await todo.loadSubtree(); const { undoable } = todo.delete();         // hard delete, cascades owned children
+const { undoable } = todo.delete();                  // hard delete, cascades owned children
+await todo.delete({ fullUndo: true });               // first fetch owned children not on the device, so undo is complete
+await db.$action(() => createProject("Launch"));     // run a server action, then sync; resolves to its result
 
 // Undo / redo (local history of this client's transactions)
 db.$undo(); db.$redo(); db.$canUndo; db.$canRedo;
@@ -771,6 +804,7 @@ db.$undoGroup(() => { … });                           // several transactions 
 - **Undo** sends inverse transactions; undoing a hard delete restores the subtree with the original ids. A field someone else changed in the meantime is left alone and reported in `UndoResult.skipped`. Rejected transactions leave the undo stack.
 - **Saving** is explicit by default; `autoSave: "microtask"` saves field assignments automatically. Writes are batched per microtask; `db.$flush()` sends them now.
 - **Readiness:** `await db.$ready("critical" | "all")` starts the client if needed and resolves when those models are usable, from IndexedDB or the network. It is safe to call more than once; with `DatabaseProvider` you rarely need it.
+- **Rejected writes** are never silent. A rejection undoes its optimistic changes, rejects `handle.confirmed` with a `TransactionError`, and calls `onTransactionError` and every `db.$onTransactionError(listener)` (React: `useTransactionErrors(listener)`). When nothing handles it (no handler or listener, `confirmed` never awaited), it is logged: always in development, `Forbidden` and `Validation` in production too.
 - **Other client state:** `db.$status`, `db.$pendingCount`, `db.$lastSyncId`, `db.$groups`, `db.$clientId`. `await db.$clear()` deletes local data and pending writes (call it on sign-out).
 - **Queries** are interned by spec while observed and released when nothing observes them. Without `orderBy`, the order is unspecified.
 - **Anonymous sessions:** with `anonymous: true` on the handler, a request whose `viewer` callback returns `null` gets a read-only session that sees only `$.public` rows.
@@ -791,8 +825,8 @@ db.$undoGroup(() => { … });                           // several transactions 
 
 | | Socket-free (default) | Live (`live: true`) |
 |---|---|---|
-| Server | `baredbHandler` in Next.js, or `createFetchHandler(engine, { viewer })` on any fetch-standard runtime; no `engine.start()` | `createSyncServer(engine, { viewer })` on Node (HTTP + WebSocket `/live`), usually with `engine.start()` |
-| Delivery | on load, focus/visibility/online, after writes, every `syncIntervalMs`, or `await db.$sync()` | pushed instantly; catch-up on reconnect |
+| Server | `baredbHandler` in Next.js, or `createFetchHandler(engine, { viewer })` on any fetch-standard runtime; no `engine.start()` | `createSyncServer(engine, { viewer })` on Node (HTTP + WebSocket `/live`); it starts the engine (`start: false` to do it yourself) |
+| Delivery | on load, focus/visibility/online, after writes, every 30 s while the tab is visible (`syncIntervalMs`), `await db.$sync()`, or `db.$action(fn)` | pushed instantly; catch-up on reconnect |
 | Writes | `POST …/pull` carries pending writes and pulls in one round trip | over the socket, resent after reconnect |
 
 Both modes share the same log, so mixed deployments work (e.g. a WebSocket server plus serverless writers). `db.$sync()` also works in live mode. Concurrent `$sync()` calls coalesce.
@@ -819,7 +853,7 @@ Rows travel as arrays in schema field order; the full message catalogue is `spec
 - `schema`;
 - `url` (default `"/api/sync"`; relative URLs resolve against the page), `token` (a function returning a token, sent as `Authorization: Bearer …` over HTTP and as `?token=` on the WebSocket; same-origin cookies also work; servers read it with `requestToken(request)`);
 - `storage` (multi-tab coordination turns on automatically with it);
-- `live` (`true`, or `{ url }` for a live server on another host), `sync: false` (no network: tests and custom setups), `syncOnLoad` (default true), `syncOnFocus` (default true unless `live`), `syncIntervalMs`, `pushOnWrite` (default true);
+- `live` (`true`, or `{ url }` for a live server on another host), `sync: false` (no network: tests and custom setups), `syncOnLoad` (default true), `syncOnFocus` (default true unless `live`), `syncIntervalMs` (default 30 000 while the tab is visible, unless `live`; `false` turns it off), `pushOnWrite` (default true);
 - `reconnect: { minDelayMs, maxDelayMs }`, `onError` (network or storage errors; the client keeps retrying and `db.$status` shows `offline` or `outdated`);
 - `models`, `reactivity`, `autoSave`, `undoLimit`, `onTransactionError`.
 
@@ -845,9 +879,9 @@ Rows travel as arrays in schema field order; the full message catalogue is `spec
 
 - No logical replication, no `LISTEN/NOTIFY` requirement, no extensions: the engine uses an outbox table, sequences and advisory locks. It works on Neon, including scale-to-zero and branch restores, and on any managed Postgres.
 - **Serverless (Vercel and similar):**
-  - Use the Node.js runtime (the default for route handlers; `pg` needs TCP) and a small pool (`max` 3–5).
+  - Use the Node.js runtime (the default for route handlers; `pg` needs TCP). The engine sizes its pool for serverless (5 connections) when it opens one from a URL.
   - Request-time locks are transaction-scoped, so a transaction-mode pooler (Neon's pooled URL, PgBouncer) works.
-  - Run `engine.migrate()` (session advisory lock) and long-running `engine.start()` / WebSocket servers over a direct connection.
+  - `engine.migrate()` (session advisory lock) uses `DIRECT_URL`, and refuses a pooled URL. Run long-running WebSocket servers over a direct connection too.
 - **Cost per write transaction:** the app's rows plus one outbox row, moved to the log by the sequencer. On Prisma tables, there is also one `baredb_row` upsert per synced row, and writes made outside baredb add roughly one `baredb_changes` insert per changed row (done per statement by the triggers).
 
 ## Migrations

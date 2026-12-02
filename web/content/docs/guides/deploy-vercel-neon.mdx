@@ -11,21 +11,19 @@ With HTTP sync (the client's default), baredb runs entirely in Next.js route han
 | Variable | Neon URL | Used by |
 |---|---|---|
 | `DATABASE_URL` | pooled (`-pooler` host) | the engine in route handlers |
-| `DIRECT_DATABASE_URL` | direct | `engine.migrate()` and `prisma migrate deploy` |
+| `DIRECT_URL` | direct | `engine.migrate()` and `prisma migrate deploy` (Prisma's `directUrl`) |
 
-Request-time locks are transaction-scoped, so the pooled URL (PgBouncer in transaction mode) works for every request. `engine.migrate()` takes a session advisory lock and needs the direct URL.
+Request-time locks are transaction-scoped, so the pooled URL (PgBouncer in transaction mode) works for every request. `engine.migrate()` takes a session advisory lock, so it uses `DIRECT_URL`, and refuses a pooled URL.
 
 ```ts title="src/sync/engine.ts"
-import pg from "pg";
 import { createEngine } from "@baredb/server";
 import { permissions } from "./permissions";
 import { schema } from "./schema";
 
-const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
-export const engine = createEngine({ schema, permissions, pool });
+export const engine = createEngine({ schema, permissions, database: process.env.DATABASE_URL });
 ```
 
-Keep `max` small (3 to 5): each serverless instance has its own pool.
+On Vercel the engine keeps its pool small (5 connections), since each serverless instance has its own.
 
 ## The route handler
 
@@ -51,23 +49,12 @@ Run migrations before the new build starts serving:
 ```json title="package.json"
 {
   "scripts": {
-    "vercel-build": "prisma migrate deploy && tsx scripts/baredb-migrate.ts && next build"
+    "vercel-build": "prisma migrate deploy && baredb migrate src/sync/engine.ts && next build"
   }
 }
 ```
 
-```ts title="scripts/baredb-migrate.ts"
-import pg from "pg";
-import { createEngine } from "@baredb/server";
-import { permissions } from "../src/sync/permissions";
-import { schema } from "../src/sync/schema";
-
-const pool = new pg.Pool({ connectionString: process.env.DIRECT_DATABASE_URL, max: 1 });
-const engine = createEngine({ schema, permissions, pool });
-const { reconciled, rerouted } = await engine.migrate();
-console.log("baredb:", { reconciled, rerouted });
-await pool.end();
-```
+`baredb migrate` imports your engine module, runs `engine.migrate()` on `DIRECT_URL`, prints what it did (for example `baredb: migrated (applied nothing · rerouted todo · reconciled 3 todo)`) and closes the connection.
 
 `prisma migrate deploy` also installs baredb's [change triggers](/docs/schema/prisma#syncing-writes-your-app-makes), since they ship as a Prisma migration. `migrate()` adopts and reconciles rows written outside baredb, re-routes models whose shape or rules changed, and is safe to run on every deploy.
 

@@ -24,7 +24,7 @@ type Todo = EntityOf<Schema, "todo">;
 function Todos({ projectId }: { projectId: string }) {
   const todos = useLive(() => {
     return db.todo.where({ projectId }).orderBy("createdAt", "desc").all;
-  }, [projectId]);
+  });
   return todos.map((todo) => <TodoRow key={todo.id} todo={todo} />);
 }
 

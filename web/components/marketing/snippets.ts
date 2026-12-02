@@ -60,9 +60,9 @@ model Todo {
 import { fromPrisma } from "@baredb/prisma";
 import { prismaModels } from "@/generated/baredb"; // written by the generator above
 
+// Auth models (Session, Account, …) never sync. Columns that look secret need a decision:
 export const schema = fromPrisma(prismaModels, {
-  exclude: ["Session"],              // models never sent to devices
-  omit: { User: ["passwordHash"] },  // columns that stay on the server
+  omit: { User: ["passwordHash"] },  // stays on the server
   viewerFields: ["Todo.authorId"],   // filled from the signed-in viewer
 });
 export type Schema = typeof schema;`,
@@ -106,7 +106,7 @@ export type Schema = typeof schema;`,
 import { createRules } from "@baredb/server";
 import { schema } from "../schema";
 
-export const { $, rules } = createRules(schema, { viewer: "user" });
+export const { $, rules } = createRules(schema); // the viewer is a row of your user model
 
 // Permission helpers: typed conditions, reused by the rules of every model
 export const isMember = rules.fn("project", (project) => {
@@ -155,27 +155,22 @@ export const todoRules = rules("todo", {
     lang: "ts",
     code: `
 import { definePermissions } from "@baredb/server";
-import { schema } from "../schema";
-import { memberRules } from "./member"; // member.ts, project.ts and user.ts look like todo.ts
-import { projectRules } from "./project";
-import { todoRules } from "./todo";
-import { userRules } from "./user";
+import * as modelRules from "./models"; // models.ts re-exports todo.ts and the files like it
 
-export const permissions = definePermissions(schema, [userRules, projectRules, memberRules, todoRules]);`,
+// A model without rules is an error in development; rules("session", "server-only") keeps one off devices
+export const permissions = definePermissions(modelRules);`,
   },
   route: {
     title: "src/app/api/sync/[...path]/route.ts",
     lang: "ts",
     code: `
-import pg from "pg";
 import { createEngine } from "@baredb/server";
 import { baredbHandler } from "@baredb/server/next";
 import { getSession } from "@/lib/auth"; // your auth, e.g. Better Auth
 import { permissions } from "@/sync/permissions";
 import { schema } from "@/sync/schema";
 
-const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
-const engine = createEngine({ schema, permissions, pool });
+const engine = createEngine({ schema, permissions, database: process.env.DATABASE_URL });
 
 export const { GET, POST } = baredbHandler(engine, {
   // Who is asking: the signed-in user's id, or null
@@ -228,25 +223,22 @@ export const Todos = live(({ projectId }: { projectId: string }) => {
     title: "src/app/Todos.tsx · useLive()",
     lang: "tsx",
     code: `
-import { useLive } from "@baredb/react";
+import { live, useLive } from "@baredb/react";
 import { db, type Todo } from "@/sync/db";
 
 // useLive() re-renders the component when the value it returns changes
 export function Todos({ projectId }: { projectId: string }) {
-  const todos = useLive(() => db.todo.where({ projectId }).orderBy("createdAt").all, [projectId]);
+  const todos = useLive(() => db.todo.where({ projectId }).orderBy("createdAt").all);
   return <ul>{todos.map((todo) => <TodoRow key={todo.id} todo={todo} />)}</ul>;
 }
 
-function TodoRow({ todo }: { todo: Todo }) {
-  const done = useLive(() => todo.done, [todo]);
-  const title = useLive(() => todo.title, [todo]);
-  return (
-    <li>
-      <input type="checkbox" checked={done} onChange={() => todo.update({ done: !done })} />
-      {title}
-    </li>
-  );
-}`,
+// Rows read several fields: live() tracks them all
+const TodoRow = live(({ todo }: { todo: Todo }) => (
+  <li>
+    <input type="checkbox" checked={todo.done} onChange={() => todo.update({ done: !todo.done })} />
+    {todo.title}
+  </li>
+));`,
   },
 
   normalQuery: {
@@ -399,8 +391,8 @@ import { Spinner } from "@/components/ui";
 
 export function Comments({ todo }: { todo: Todo }) {
   // The first read fetches this todo's comments
-  const bodies = useLive(() => todo.comments.all.map((comment) => comment.body), [todo]);
-  const isLoading = useLive(() => todo.comments.isLoading, [todo]);
+  const bodies = useLive(() => todo.comments.all.map((comment) => comment.body));
+  const isLoading = useLive(() => todo.comments.isLoading);
 
   if (isLoading) {
     return <Spinner />;
@@ -485,13 +477,13 @@ export const ProjectCard = live(({ project }: { project: Project }) => (
     title: "src/app/ProjectCard.tsx · useLive()",
     lang: "tsx",
     code: `
-import { useLive } from "@baredb/react";
+import { live, useLive } from "@baredb/react";
 import type { Project, Todo } from "@/sync/models";
 
 export function ProjectCard({ project }: { project: Project }) {
-  const name = useLive(() => project.name, [project]);
-  const progress = useLive(() => project.progress, [project]);
-  const openTodos = useLive(() => project.openTodos.all, [project]);
+  const name = useLive(() => project.name);
+  const progress = useLive(() => project.progress);
+  const openTodos = useLive(() => project.openTodos.all);
 
   return (
     <section>
@@ -503,10 +495,9 @@ export function ProjectCard({ project }: { project: Project }) {
   );
 }
 
-function OpenTodo({ todo }: { todo: Todo }) {
-  const title = useLive(() => todo.title, [todo]);
-  return <button onClick={() => todo.toggle()}>{title}</button>;
-}`,
+const OpenTodo = live(({ todo }: { todo: Todo }) => (
+  <button onClick={() => todo.toggle()}>{todo.title}</button>
+));`,
   },
 
   libReact: {
@@ -523,8 +514,8 @@ export const Progress = live(({ project }: { project: Project }) => (
 
 // Or with the useLive() hook: re-renders when the returned value changes
 export function ProgressWithHook({ project }: { project: Project }) {
-  const done = useLive(() => project.todos.where({ done: true }).count, [project]);
-  const total = useLive(() => project.todos.count, [project]);
+  const done = useLive(() => project.todos.where({ done: true }).count);
+  const total = useLive(() => project.todos.count);
   return <progress value={done} max={total} />;
 }`,
   },
@@ -671,11 +662,11 @@ export const TodoRow = live(({ todo }: { todo: Todo }) => (
 
 // Or with the useLive() hook
 export function TodoRowWithHook({ todo }: { todo: Todo }) {
-  const done = useLive(() => todo.done, [todo]);
+  const { done, title } = useLive(() => ({ done: todo.done, title: todo.title }));
   return (
     <label>
       <input type="checkbox" checked={done} onChange={() => todo.update({ done: !done })} />
-      {todo.title}
+      {title}
     </label>
   );
 }`,

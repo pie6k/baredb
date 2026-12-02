@@ -12,7 +12,7 @@ With no options, the client uses its own fine-grained signals. `@baredb/react` g
 
 | | Tracks | Use it for |
 |---|---|---|
-| `useLive(fn, deps)` | only what `fn` reads | picking data: lists, counts, lookups |
+| `useLive(fn)` | only what `fn` reads | picking data: lists, counts, lookups |
 | `live(Component)` | everything the component reads while rendering | components that render entity fields and relations, such as list rows |
 
 ### `useLive`
@@ -21,8 +21,8 @@ With no options, the client uses its own fine-grained signals. `@baredb/react` g
 import { useLive } from "@baredb/react";
 
 function TeamIssues({ team }: { team: Team }) {
-  const issues = useLive(() => team.issues.where({ hidden: false }).orderBy("updatedAt", "desc").all, [team]);
-  const count = useLive(() => team.issues.count, [team]);
+  const issues = useLive(() => team.issues.where({ hidden: false }).orderBy("updatedAt", "desc").all);
+  const count = useLive(() => team.issues.count);
   return (
     <section>
       <h2>{team.name} · {count}</h2>
@@ -32,7 +32,7 @@ function TeamIssues({ team }: { team: Team }) {
 }
 ```
 
-`useLive(fn, deps)` subscribes the component to whatever `fn` reads and re-renders only when the result changes. Pass the values `fn` closes over as `deps`, as with `useMemo`.
+`useLive(fn)` subscribes the component to whatever `fn` reads and re-renders only when the result changes. There is no dependency array: `fn` runs on every render, so it always sees the current props, and queries are cached by their filters, so running `db.issue.where({ teamId })` again finds the same live query. Expensive derivations belong in `computed()`.
 
 ### `live()`
 
@@ -52,7 +52,7 @@ const IssueRow = live(({ issue }: { issue: Issue }) => (
 ));
 
 function IssueList({ teamId }: { teamId: string }) {
-  const issues = useLive(() => db.issue.where({ teamId }).orderBy("updatedAt", "desc").all, [teamId]);
+  const issues = useLive(() => db.issue.where({ teamId }).orderBy("updatedAt", "desc").all);
   return <ul>{issues.map((issue) => <IssueRow key={issue.id} issue={issue} />)}</ul>;
 }
 ```

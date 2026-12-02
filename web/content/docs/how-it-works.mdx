@@ -21,7 +21,7 @@ Your components read from that local copy, like reading a variable:
 ```tsx
 const todos = useLive(() => {
   return db.todo.where({ projectId }).orderBy("createdAt", "desc").all;
-}, [projectId]);
+});
 ```
 
 No request, no loading state, no cache to manage. Filtering and sorting happen in memory and stay fast with 100,000 rows. When the data changes, the component re-renders on its own.

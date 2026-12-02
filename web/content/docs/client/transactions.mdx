@@ -53,23 +53,28 @@ for (const { model, id, field } of result?.skipped ?? []) {
 If the server refuses a transaction, the whole transaction is dropped from the pending stack, so its optimistic changes disappear. Then:
 
 - `handle.confirmed` rejects with a `TransactionError`;
-- the client's `onTransactionError` callback is called;
+- the client's `onTransactionError` option and every `db.$onTransactionError(listener)` are called;
 - its undo entry is removed.
 
-```ts
-// src/sync/db.ts
-"use client";
-import { createDatabaseClient } from "@baredb/client";
-import { toast } from "@/components/toast";
-import { schema } from "./schema";
+Rejections are never silent. When nothing handles one (no `onTransactionError`, no listener, and nobody awaited `confirmed`), the client logs it: always in development, and `Forbidden` and `Validation` rejections in production too. So a wrong permission rule shows up in the console instead of as "my checkbox unticks itself".
 
-export const db = createDatabaseClient({
-  schema,
-  onTransactionError: (rejection) => {
+To show them to users, listen where your UI lives. In React:
+
+```tsx
+// src/app/TransactionErrorToasts.tsx
+"use client";
+import { useTransactionErrors } from "@baredb/react";
+import { toast } from "@/components/toast";
+
+export function TransactionErrorToasts() {
+  useTransactionErrors((rejection) => {
     toast.error(`${rejection.code}: ${rejection.message}`);
-  },
-});
+  });
+  return null;
+}
 ```
+
+Render it inside `DatabaseProvider`. Outside React, `const stop = db.$onTransactionError((rejection) => { … })` returns an unsubscribe function, and the `onTransactionError` option of `createDatabaseClient` does the same for the client's whole life.
 
 | Code | Meaning |
 |---|---|

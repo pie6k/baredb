@@ -9,8 +9,8 @@ export interface TestClientOptions<S extends AnySchema, M extends ModelsOption<S
   readonly seed?: { readonly [N in ModelNames<S>]?: readonly RowData[] };
   /** A server to share with other test clients (e.g. two devices); default: a new one. */
   readonly server?: LoopbackServer;
-  /** Simulated network delay, each way (demos). Tests leave it out. */
-  readonly latencyMs?: number;
+  /** Simulated network delay, each way (demos); a function is read on every message. Tests leave it out. */
+  readonly latencyMs?: number | (() => number);
   /** `manual`: server packets wait for `server.deliver()` (tests of in-flight states). */
   readonly mode?: LoopbackOptions["mode"];
   /** Start offline (default online); see `setOnline`. */
@@ -40,7 +40,10 @@ export function createTestClient<S extends AnySchema, const M extends ModelsOpti
   let online = initiallyOnline;
   const waitingUp: WireTransaction[][] = [];
   const waitingDown: SyncPacket[] = [];
-  const later = (fn: () => void) => (latencyMs > 0 ? void setTimeout(fn, latencyMs) : fn());
+  const later = (fn: () => void) => {
+    const delay = typeof latencyMs === "function" ? latencyMs() : latencyMs;
+    return delay > 0 ? void setTimeout(fn, delay) : fn();
+  };
   let transport: ReturnType<LoopbackServer["connect"]> | null = null;
   const db = createDatabaseClient({
     ...(clientOptions as Omit<DatabaseClientOptions<S, M>, "schema">),
