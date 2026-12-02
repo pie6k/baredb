@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://baredb.dev/spec/protocol.schema.json",
+  "$id": "https://clientdb.com/spec/protocol.schema.json",
   "title": "clientdb wire protocol v2",
   "description": "Every message exchanged between clients and the server. See spec/protocol.md.",
   "$defs": {

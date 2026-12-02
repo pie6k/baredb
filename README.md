@@ -1,6 +1,6 @@
 # clientdb v2
 
-**clientdb: your Postgres, right in the client. Instant, and safe by one permissions file.** Docs: [baredb.dev](https://baredb.dev).
+**clientdb: your Postgres, right in the client. Instant, and safe by one permissions file.** Docs: [clientdb.com](https://clientdb.com).
 
 A type-safe sync engine for Postgres apps. Clients hold a fast, reactive, offline-capable copy of exactly the rows they may read. The server derives what each client receives from one typed permissions definition. There are no per-endpoint queries and no hand-written invalidation.
 

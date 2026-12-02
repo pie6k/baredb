@@ -697,7 +697,7 @@ struct TodosView: View {
     lang: "kotlin",
     code: `
 // Jetpack Compose on Android. Models are generated from your schema, data is kept in SQLite.
-import dev.clientdb.compose.collectAsState
+import com.clientdb.compose.collectAsState
 import app.generated.clientdb.Project
 import app.generated.clientdb.Todo
 
