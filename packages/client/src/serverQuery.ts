@@ -37,6 +37,8 @@ export class ServerQueryState<E> implements ServerQuery<E> {
   private active = false;
   /** The tracked load holding this query's rows (eviction). */
   load: number | null = null;
+  /** `reset()` calls so far: pages requested before the last one don't count as answers. */
+  private resets = 0;
   private readonly atom: ReactiveAtom;
   private cache: { rows: readonly RowState[]; version: number; window: readonly RowState[]; list: readonly E[] | null } | null = null;
   private version = 0;
@@ -178,11 +180,13 @@ export class ServerQueryState<E> implements ServerQuery<E> {
   /** Loads the first `pages` pages again and replaces the result with them. */
   private fetch(pages: number): Promise<void> {
     return this.exclusive(async () => {
+      const resets = this.resets;
       try {
         let after: QueryCursor | null = null;
         let loaded = 0;
         do {
           const { result, load } = await this.host.runQuery({ ...this.request, after }, this.load);
+          if (resets !== this.resets) return;
           this.load = load ?? this.load;
           after = result.cursor;
           loaded++;
@@ -204,7 +208,9 @@ export class ServerQueryState<E> implements ServerQuery<E> {
     return this.exclusive(async () => {
       const after = this.boundary;
       if (!this.answered || after === null) return;
+      const resets = this.resets;
       const { result, load } = await this.host.runQuery({ ...this.request, after }, this.load);
+      if (resets !== this.resets) return;
       this.load = load ?? this.load;
       this.boundary = result.cursor;
       this.pages++;
@@ -237,6 +243,7 @@ export class ServerQueryState<E> implements ServerQuery<E> {
 
   /** Its rows are gone (evicted or cleared): it reads as not answered again, and the next read asks the server. */
   reset() {
+    this.resets++;
     this.load = null;
     this.answered = false;
     this.stale = false;

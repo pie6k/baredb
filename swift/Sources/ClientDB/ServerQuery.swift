@@ -25,6 +25,8 @@ public final class ServerQuery<T: Entity>: AnyServerQuery {
   private var failure: String?
   private var scheduled = false
   private var busy = false
+  /// `reset()` calls so far: pages requested before the last one don't count as answers.
+  @ObservationIgnored private var resets = 0
   @ObservationIgnored private var queue: Task<Result<Void, Error>, Never>?
   @ObservationIgnored private weak var db: ClientDB?
   @ObservationIgnored private let base: LiveQuery<T>
@@ -113,6 +115,7 @@ public final class ServerQuery<T: Entity>: AnyServerQuery {
   private func fetch(pages: Int) async throws {
     try await exclusive { [self] in
       guard let db else { return }
+      let resetsBefore = resets
       do {
         var after: QueryCursor?
         var loaded = 0
@@ -120,6 +123,7 @@ public final class ServerQuery<T: Entity>: AnyServerQuery {
           var page = request
           page.after = after
           after = try await db.runQuery(page).cursor
+          if resetsBefore != resets { return }
           loaded += 1
         } while loaded < pages && after != nil
         answered = true
@@ -141,7 +145,10 @@ public final class ServerQuery<T: Entity>: AnyServerQuery {
       guard let db, answered, let after = boundary else { return }
       var page = request
       page.after = after
-      boundary = try await db.runQuery(page).cursor
+      let resetsBefore = resets
+      let cursor = try await db.runQuery(page).cursor
+      if resetsBefore != resets { return }
+      boundary = cursor
       pages += 1
     }
   }
@@ -167,6 +174,7 @@ public final class ServerQuery<T: Entity>: AnyServerQuery {
 
   /// Its rows are gone (the local data was cleared): it reads as not answered again.
   func reset() {
+    resets += 1
     answered = false
     stale = false
     boundary = nil

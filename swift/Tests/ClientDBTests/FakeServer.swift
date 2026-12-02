@@ -174,7 +174,24 @@ actor FakeServer: SyncTransport {
 
   nonisolated func push(clientId: String, transactions: [WireTransaction]) async throws -> [PushResult] { [] }
 
-  nonisolated func partial(_ loads: [LoadKey]) async throws -> LoadResult { await partialResult(loads) }
+  /// Partial and query requests wait here while answers are held.
+  private var heldRequests: [CheckedContinuation<Void, Never>]?
+  var heldCount: Int { heldRequests?.count ?? 0 }
+  func holdAnswers() { heldRequests = [] }
+  func releaseAnswers() {
+    let waiting = heldRequests ?? []
+    heldRequests = nil
+    for request in waiting { request.resume() }
+  }
+  private func waitWhileHeld() async {
+    guard heldRequests != nil else { return }
+    await withCheckedContinuation { heldRequests?.append($0) }
+  }
+
+  nonisolated func partial(_ loads: [LoadKey]) async throws -> LoadResult {
+    await waitWhileHeld()
+    return await partialResult(loads)
+  }
 
   private func upserts(_ model: String, where matches: ([JSONValue]) -> Bool) -> [SyncAction] {
     (rows[model] ?? OrderedDictionary()).values.filter { matches($0.row) }.map {
@@ -191,7 +208,10 @@ actor FakeServer: SyncTransport {
     return LoadResult(actions: actions, covered: [])
   }
 
-  nonisolated func query(_ request: QueryRequest) async throws -> QueryResult { await queryResult(request) }
+  nonisolated func query(_ request: QueryRequest) async throws -> QueryResult {
+    await waitWhileHeld()
+    return await queryResult(request)
+  }
 
   private func queryResult(_ request: QueryRequest) -> QueryResult {
     queries.append(request)

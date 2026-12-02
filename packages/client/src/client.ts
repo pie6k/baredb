@@ -161,6 +161,8 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
   private readonly activeServerQueries = new Set<ServerQueryState<object>>();
   /** Coverage key → observed collections that read through it (they keep their loads from eviction). */
   private readonly observedCoverage = new Map<string, number>();
+  /** `clear()` calls so far: answers to requests made before the last one are discarded. */
+  private clears = 0;
   /** Rows observed through `get(id)` (they keep the loads holding them from eviction). */
   private readonly observedRows = new Set<RowState>();
   private readonly handles = new Map<string, Handle>();
@@ -226,6 +228,7 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
 
   /** Forgets all local state (see `Replica.clear`); pending transactions settle as `AccessLost`. */
   clear() {
+    this.clears++;
     this.replica.clear();
     for (const [key, query] of this.serverQueries) {
       query.reset();
@@ -570,6 +573,7 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
 
   /** Runs the loader; its rows and load keys (the requested ones and the cascade's) are applied when it answers. */
   private async fetchLoads(loads: readonly LoadKey[]): Promise<void> {
+    const clears = this.clears;
     this.replica.beginLoad();
     let result: LoadResult;
     try {
@@ -579,6 +583,7 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
       this.flushChanges();
       throw error;
     }
+    if (clears !== this.clears) return this.discardLoad();
     const load = this.replica.finishLoad({ actions: result.actions, covered: [...loads, ...result.covered] });
     this.evict(load);
     this.flushChanges();
@@ -620,6 +625,7 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
   }
 
   async runQuery(request: QueryRequest, into: number | null): Promise<{ result: QueryResult; load: number | null }> {
+    const clears = this.clears;
     this.replica.beginLoad();
     let result: QueryResult;
     try {
@@ -629,10 +635,20 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
       this.flushChanges();
       throw error;
     }
+    if (clears !== this.clears) {
+      this.discardLoad();
+      return { result, load: null };
+    }
     const load = this.replica.finishLoad(result, into === null ? {} : { into });
     this.evict(load);
     this.flushChanges();
     return { result, load };
+  }
+
+  /** An answer to a request made before `clear()`: it may hold another viewer's rows. */
+  private discardLoad() {
+    this.replica.finishLoad(null);
+    this.flushChanges();
   }
 
   touchLoad(load: number) {

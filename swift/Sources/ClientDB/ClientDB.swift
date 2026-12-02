@@ -65,6 +65,8 @@ public final class ClientDB {
   @ObservationIgnored private var coverageFlushScheduled = false
   /// The preview `preview(_:)` is running: writes join it instead of starting transactions.
   @ObservationIgnored private var openPreview: String?
+  /// `clearLocalData()` calls so far: answers to requests made before the last one are discarded.
+  @ObservationIgnored private var clears = 0
   /// The session the stored rows belong to (nil: nothing stored, or never verified).
   @ObservationIgnored var storedSession: SessionState?
   /// Called with errors from storage and sync (they also surface through `syncStatus`).
@@ -176,6 +178,7 @@ public final class ClientDB {
 
   /// Forgets every row and the session, in memory (`clear()`, or the server reports another viewer).
   func clearLocalData() {
+    clears += 1
     replica.clear()
     for (_, query) in serverQueries { query.value?.reset() }
     flush()
@@ -660,6 +663,7 @@ public final class ClientDB {
   /// server answers.
   func fetchLoads(_ loads: [LoadKey]) async throws {
     guard let sync else { throw SyncError.notConnected }
+    let clearsBefore = clears
     replica.beginLoad()
     let result: LoadResult
     do {
@@ -669,7 +673,8 @@ public final class ClientDB {
       flush()
       throw error
     }
-    replica.finishLoad(LoadResult(actions: result.actions, covered: loads + result.covered))
+    // An answer to a request made before the local data was cleared may hold another viewer's rows.
+    replica.finishLoad(clearsBefore == clears ? LoadResult(actions: result.actions, covered: loads + result.covered) : nil)
     flush()
   }
 
@@ -720,6 +725,7 @@ public final class ClientDB {
   /// Sends one page request and applies its answer as a load.
   func runQuery(_ request: QueryRequest) async throws -> QueryResult {
     guard let sync else { throw SyncError.notConnected }
+    let clearsBefore = clears
     replica.beginLoad()
     let result: QueryResult
     do {
@@ -729,7 +735,7 @@ public final class ClientDB {
       flush()
       throw error
     }
-    replica.finishLoad(result.load)
+    replica.finishLoad(clearsBefore == clears ? result.load : nil)
     flush()
     return result
   }

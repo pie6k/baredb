@@ -398,6 +398,27 @@ struct SyncTests {
     await db.close()
   }
 
+  @Test func answersRequestedBeforeAClearAreDiscarded() async throws {
+    let server = FakeServer(schema: .generated)
+    await server.seed("team", ["id": "t1", "name": "Core"])
+    let db = try await open(server, load: .lazy)
+    try await db.ready()
+    let search = db.teams.query(limit: 5)
+    await server.holdAnswers()
+    _ = db.teams["t1"]
+    _ = search.rows
+    for _ in 0..<400 where await server.heldCount < 2 { try? await Task.sleep(for: .milliseconds(5)) }
+    #expect(await server.heldCount == 2)
+    await db.clear()
+    await server.releaseAnswers()
+    try? await Task.sleep(for: .milliseconds(50))
+    #expect(db.replica.get("team", "t1") == nil)
+    #expect(search.status != .complete)
+    try await search.preload()
+    #expect(search.rows.map(\.id) == ["t1"])
+    await db.close()
+  }
+
   @Test func invalidatedModelsReload() async throws {
     let server = FakeServer(schema: .generated)
     await server.seed("team", ["id": "t1", "name": "Core"])

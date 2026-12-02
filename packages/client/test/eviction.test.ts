@@ -97,6 +97,23 @@ describe("eviction", () => {
     expect(has("order", "o1")).toBe(false);
   });
 
+  it("discards answers to loads and query pages requested before the local data was cleared", async () => {
+    const { db, server, has } = setup(100);
+    const search = db.customer.query({ where: { email: { endsWith: "@acme.com" } }, limit: 2 });
+    const release = server.hold();
+    void db.customer.get("c3");
+    const preloading = search.preload();
+    await until(() => server.loads.length === 1 && server.queries.length === 1);
+    db.$view.clear();
+    release();
+    await preloading;
+    expect(has("customer", "c1") || has("customer", "c3")).toBe(false);
+    expect(search.status).not.toBe("complete");
+    await search.preload();
+    expect(search.status).toBe("complete");
+    expect(search.all.map((row) => row.id)).toEqual(["c1", "c2"]);
+  });
+
   it("keeps rows with unsent writes or drafts, dropping the rest of their load", async () => {
     const { db, has, open } = setup(5);
     const first = await open("c1");
