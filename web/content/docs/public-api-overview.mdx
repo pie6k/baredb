@@ -52,7 +52,7 @@ export const team = model(
     watermark: t.boolean().default(false),
     updatedAt: t.timestamp().updatedAt(),
   },
-  { load: "eager" },
+  { load: "eager", archivable: true },
 );
 
 export const teamMember = model(
@@ -152,6 +152,7 @@ export const schema: Schema = builtSchema;
 - `assignee: t.belongsTo("user", …)` adds the `assigneeId` column, the `license.assignee` relation and the `user.licenses` collection.
 - `owned: true`: a license lives and dies with its subscription, and is readable exactly when its subscription is, unless it has a read rule of its own.
 - A nullable relation is set to null when its target is deleted; a required one blocks the delete. `onDelete` overrides either.
+- `archivable: true` adds `archivedAt` and `archivedBy`, and `team.archive()`: an archived team is hidden on every device, with its members, and kept in the database.
 - `serverOnly` models stay on the server: rules can use them, clients get no API for them.
 - The viewer model, whose rows are the signed-in users, is `user` unless `createSchema(models, { viewer: "member" })` names another.
 
@@ -183,7 +184,7 @@ export const schema = fromPrisma(prismaModels, {
   omit: { Payment: ["stripePaymentIntentId"] }, // never leaves the server
   models: {
     User: { load: "eager" },
-    Team: { load: "eager" },
+    Team: { load: "eager", archivable: true },
     TeamMember: {
       load: "eager",
       relations: { team: { owned: true }, user: { eager: true } },
@@ -219,6 +220,7 @@ export type Schema = typeof schema;
 - Fields and relations inside `models` are checked against your Prisma models: a misspelled one is a type error on that key. A misspelled model name is reported when the schema builds.
 - `relations` takes the relation fields that hold the foreign key (`TeamMember.user`), with the same options as `t.belongsTo`. Putting one on the list side (`User.memberships`) is a type error, just as `belongsTo` only goes on the child.
 - Inverse names, `onDelete`, `@unique`, `Decimal` and `@default(autoincrement())` come from `schema.prisma`, so they aren't repeated here.
+- `archivable: true` stores archives in the model's own `archivedAt DateTime?` and `archivedBy String?` columns. Framecast's `Team` has both; on a model without them, `archivable` is a type error that names the missing columns.
 - A column whose name looks secret (token, secret, hash, password, salt, key) must be in `omit`, `restricted` or `notSecret`, so a new `apiToken` column can't reach browsers by accident. `License.key` passes because it's restricted.
 
 See [Prisma](/docs/schema/prisma) for the mapping.
@@ -387,7 +389,7 @@ export const teamRules = defineModelRules(schema, "team", {
       },
     },
   ],
-  delete: {
+  archive: {
     when: (team, $) => {
       return team.createdById.is($.viewer.id);
     },
@@ -552,7 +554,7 @@ import { permissions } from "./permissions";
 export const engine = createEngine({
   permissions,
   hooks,
-  retention: { log: "30d" },
+  retention: { log: "30d", archived: "90d" },
 });
 ```
 
@@ -863,8 +865,8 @@ export function discardTeamSettings(team: DB["Team"]) {
   team.revert();
 }
 
-export function deleteTeam(team: DB["Team"]) {
-  team.delete(); // its members go with it: they are owned by the team
+export function archiveTeam(team: DB["Team"]) {
+  team.archive(); // hidden on every device with its members, kept in the database; team.unarchive() brings it back
 }
 
 export function undoLastChange() {
@@ -1040,7 +1042,7 @@ export const hooks: EngineHooks = {
 };
 ```
 
-`retention` on the engine (see [Server setup](#nextjs)) prunes the sync log after 30 days; the shortest allowed is `"1h"`. A client last synced before the oldest kept entry loads afresh, keeping its unsent changes. For [archivable](/docs/server/archive-delete) models, `archived: "90d"` also deletes rows archived longer than that. Pruning runs on every `clientdb migrate`, hourly in a process that called `engine.start()`, and whenever you call `engine.prune()`.
+`retention` on the engine (see [Server setup](#nextjs)) prunes the sync log after 30 days; the shortest allowed is `"1h"`. A client last synced before the oldest kept entry loads afresh, keeping its unsent changes. `archived: "90d"` deletes teams archived for more than 90 days, with their members, and the deletes reach every device (see [Archive and delete](/docs/server/archive-delete)). Pruning runs on every `clientdb migrate`, hourly in a process that called `engine.start()`, and whenever you call `engine.prune()`.
 
 ```bash
 # deploy step, after Prisma's own migrations
