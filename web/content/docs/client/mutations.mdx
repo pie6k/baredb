@@ -1,116 +1,195 @@
 ---
 title: "Writing data"
 navTitle: "Writing data"
-description: "Create, update, edit-then-save, archive and delete. Every write is optimistic and returns a handle you can await."
+description: "Create, update, edit-then-save, delete and server logic with $action. Every write is optimistic and returns a handle you can await."
 ---
 
-Every write changes the data on the user's device immediately and is sent to your server in the background. Each returns a `TransactionHandle`, so you can await the server's verdict when it matters and ignore it when it doesn't.
+Every write changes the data on the user's device immediately and is sent to your server in the background. Each returns a `TransactionHandle`, so you can await the server's verdict when it matters and ignore it when it doesn't. The examples use the todo app from the [quick start](/docs/quick-start).
 
 ## Create
 
 ```ts
-const issue = db.issue.create({ teamId, title: "New" }); // the entity, visible at once
+import { db } from "@/sync/db";
+
+const todo = db.todo.create({ projectId, authorId: db.$session.viewerId!, title: "Write release notes" }); // visible at once
 ```
 
-Omitted fields take their defaults; `id` is generated as a UUIDv7. A missing required field throws a `Validation` error synchronously.
+- Omitted fields take their defaults. A missing required field throws a `Validation` error synchronously.
+- The `id` is generated on the device, a UUIDv7, so the entity has it at once. A model whose id is declared `t.uuid({ prefix: "pay" }).id()` (or `id: { prefix: "pay" }` in `fromPrisma`) gets ids such as `pay_01932c…`. You may pass an `id` yourself.
+- Fields Postgres fills in (`.generated()`, or `@default(autoincrement())` with Prisma) can't be written: they're left out of the create and update types, and arrive with the server's row.
+- Rules never fill in a field: when a rule `enforce`s `authorId: $.viewer.id`, pass it yourself, as above.
 
 ## Update
 
 ```ts
-const handle = issue.update({ title: "Renamed" });
-await handle.confirmed; // resolves when the server confirms, rejects with a TransactionError if it refuses
+import type { Todo } from "@/sync/db";
+
+export async function rename(todo: Todo, title: string) {
+  const handle = todo.update({ title });
+  await handle.confirmed; // resolves when the server confirms, rejects with a TransactionError if it refuses
+}
 ```
+
+The server checks an update against the model's `update` rules. Rules can give different fields to different people, as [field groups](/docs/server/permissions): any member may change `title` and `done`, only an admin `isPrivate`. An update that changes fields from several groups needs every one of them to allow it; otherwise it's refused as a whole, and the error names the field that wasn't allowed.
 
 ## Edit, then save or revert
 
 Assigning a field records a draft: the entity shows the new value, but nothing is sent until you save. This suits forms.
 
 ```ts
-issue.title = "Draft";
-issue.isDirty;       // true
-issue.dirtyFields;   // ["title"]
-issue.save();        // one transaction with the changed fields (or null if nothing changed)
-issue.revert();      // or drop the draft
+import type { Todo } from "@/sync/db";
+
+export function editTitle(todo: Todo, title: string) {
+  todo.title = title;
+  todo.isDirty; // true
+  todo.dirtyFields; // ["title"]
+}
+
+export function saveOrRevert(todo: Todo, save: boolean) {
+  if (save) {
+    todo.save(); // one transaction with the changed fields (or null if nothing changed)
+  } else {
+    todo.revert(); // drops the draft
+  }
+}
 ```
 
-`issue.set({ ... })` assigns several fields at once. Saving is explicit by default; `createDatabaseClient({ schema, autoSave: "microtask" })` saves field assignments automatically.
-
-## Archive
-
-For models with `archivable`:
-
-```ts
-issue.archive();
-issue.unarchive();
-issue.isArchived;
-```
-
-Archived rows stay synced; default collections hide them.
+`todo.set({ … })` assigns several fields at once. Saving is explicit by default; `createDatabaseClient({ schema, autoSave: "microtask" })` saves field assignments automatically.
 
 ## Delete
 
 A hard delete removes the row, cascades to owned children and applies `onDelete` to other referencing rows:
 
 ```ts
-const { handle, undoable, unloadedDescendants } = issue.delete(); // at once
-issue.isDeleted;
+import type { Todo } from "@/sync/db";
 
-await issue.delete({ ensureUndoable: true }); // fetches owned children not on the device first, then deletes
+export async function remove(todo: Todo) {
+  const { handle, undoable, unloadedDescendants } = todo.delete(); // gone from the screen at once
+  todo.isDeleted; // true
+  return { handle, undoable, unloadedDescendants };
+}
+
+export async function removeUndoably(todo: Todo) {
+  await todo.delete({ ensureUndoable: true }); // loads owned comments not on the device first, then deletes
+}
 ```
 
-Deletes can be undone, restoring the subtree with the original ids. Undo is only complete if the subtree was on the device, which `undoable` reports; `ensureUndoable: true` fetches what's missing before deleting, so the row disappears after that round trip instead of at once. See [Archive vs delete](/docs/server/archive-delete).
+Deletes can be undone, restoring the subtree with the original ids. Undo is only complete if the subtree was on the device, which `undoable` reports: a todo's comments are lazy, so they may not be. `ensureUndoable: true` fetches what's missing before deleting, so the row disappears after that round trip instead of at once.
+
+Models declared with `archivable: true` can also be archived (`todo.archive()`, `todo.unarchive()`, `todo.isArchived`): hidden everywhere, kept in the database. See [Archive vs delete](/docs/server/archive-delete).
 
 ## The transaction handle
 
 ```ts
+import type { TransactionRejection } from "@clientdb/client";
+
 interface TransactionHandle {
   readonly id: string;
   readonly status: "pending" | "sent" | "confirmed" | "rejected";
   readonly sent: Promise<void>;
-  readonly confirmed: Promise<void>;   // rejects with TransactionError
+  readonly confirmed: Promise<void>; // rejects with TransactionError
   readonly rejection: TransactionRejection | null;
 }
 ```
 
-Writes are batched per microtask; `db.$flush()` sends them now.
+Writes are batched per microtask; `db.$flush()` sends them now. To send several writes as one atomic transaction, see [Transactions and undo](/docs/client/transactions).
 
-## Server mutators
+## Server logic with `$action`
 
-For logic that must run on the server (aggregates, side effects), call a mutator. It is not optimistic: its results arrive through sync.
+clientdb doesn't run business logic on the server for you. Logic that must run there (charging a card, sending an email, checks across many rows) stays in your own server actions, tRPC procedures or API routes, writing with Prisma. The [triggers](/docs/guides/untracked-rows) bring those writes to every device.
 
-```ts
-await db.$call("archiveProject", { projectId }).confirmed;
+Wrap the call in `db.$action`. It runs your function, then waits for a sync that started after the function returned, so the rows it wrote are on this device when the promise resolves:
+
+```tsx title="src/app/projects/InviteButton.tsx"
+"use client";
+import { db } from "@/sync/db";
+import { inviteTeammate } from "./actions"; // a server action: writes the member with Prisma, sends the email
+
+export function InviteButton({ projectId, email }: { projectId: string; email: string }) {
+  return (
+    <button
+      onClick={async () => {
+        await db.$action(() => {
+          return inviteTeammate(projectId, email);
+        });
+        // the new member is in db.member now
+      }}
+    >
+      Invite
+    </button>
+  );
+}
 ```
 
-See [Engine › Mutators](/docs/server/engine#mutators).
+It resolves to your function's result and rejects with its error. If only the sync afterwards fails, it still resolves: the client retries in the background and reports the error through `$status` and `onError`.
+
+To show the outcome before the server answers, pass `optimistic`. The writes inside it change rows on this device only: never sent, stored or undoable. They're undone if your function fails, and replaced by the synced rows once they arrive:
+
+```ts title="src/app/projects/completeAll.ts"
+import { db, type Todo } from "@/sync/db";
+import { completeTodos } from "./actions"; // a server action that marks the todos done and notifies the project
+
+export function completeAll(todos: readonly Todo[]) {
+  return db.$action(
+    () => {
+      return completeTodos(todos.map((todo) => todo.id));
+    },
+    {
+      optimistic: () => {
+        for (const todo of todos) {
+          todo.update({ done: true });
+        }
+      },
+    },
+  );
+}
+```
+
+`optimistic` also receives the client with its write methods (`optimistic: (db) => { … }`), so a read-only client can show a preview too.
+
+## Read-only clients
+
+A client created with `readOnly: true` only reads: its types have no `create`, `update`, `delete`, drafts, transactions or undo, and a write that gets through anyway throws a `ReadOnlyError` before anything changes. Use it for screens that must never write, such as an admin panel that browses every customer:
+
+```ts title="src/sync/adminDb.ts"
+"use client";
+import { createDatabaseClient } from "@clientdb/client";
+import { schema } from "./schema";
+
+export const adminDb = createDatabaseClient({ schema, url: "/api/admin/sync", readOnly: true });
+```
+
+A session can be read-only too: when your server's `session()` callback returns `readOnly: true` (a suspended account, say), the server refuses its writes, and `db.$session.readOnly` turns `true`, so the client throws `ReadOnlyError` instead of showing writes the server would undo.
 
 ## Custom entity classes
 
 Entity classes are generated at runtime from the schema, with field accessors and relations on a shared prototype, and rows stored compactly as arrays. Extend them with ordinary classes:
 
-```ts
+```ts title="src/sync/db.ts"
+"use client";
 import { Model, createDatabaseClient } from "@clientdb/client";
-import { issuesSchema } from "./schema";
+import { schema } from "./schema";
 
-class Issue extends Model(issuesSchema, "issue") {
+export class Todo extends Model(schema, "todo") {
   get isMine() {
-    return this.assigneeId === db.$viewer?.id;
+    return this.authorId === db.$session.viewerId;
   }
-  rename(title: string) {
-    return this.update({ title });
+
+  toggle() {
+    return this.update({ done: !this.done });
   }
 }
 
-export const db = createDatabaseClient({ schema: issuesSchema, models: { issue: Issue } });
+export const db = createDatabaseClient({ schema, models: { todo: Todo } });
 
-// Makes relations return your classes everywhere (team.issues → Issue[]). List the same classes here and in
-// `models`: a class in only one of them is a type error, since relations and db.issue would disagree.
+// Makes relations return your classes everywhere (project.todos → Todo[]). List the same classes here and in
+// `models`: a class in only one of them is a type error, since relations and db.todo would disagree.
 declare module "@clientdb/client" {
   interface Register {
-    schema: typeof issuesSchema;
-    models: { issue: Issue };
+    schema: typeof schema;
+    models: { todo: Todo };
   }
 }
 ```
 
-Instances are created by the client (`db.issue.create(...)`), never with `new`. Getters on custom classes are reactive like everything else.
+Instances are created by the client (`db.todo.create(…)`), never with `new`. Getters on custom classes are reactive like everything else.

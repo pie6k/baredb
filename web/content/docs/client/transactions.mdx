@@ -6,15 +6,23 @@ description: "Group writes into one atomic server transaction, undo and redo the
 
 ## Transactions
 
-Wrap several writes in `db.$transaction` to send them as one atomic server transaction. Either all apply or none do.
+Wrap several writes in `db.$transaction` to send them as one atomic server transaction. Either all apply or none do. The examples use the todo app from the [quick start](/docs/quick-start).
 
-```ts
-const handle = db.$transaction(() => {
-  const issue = db.issue.create({ teamId, title: "Bug report" });
-  db.comment.create({ issueId: issue.id, body: "Steps to reproduce…" });
-  other.update({ assigneeId: me.id });
-});
-await handle.confirmed;
+```ts title="src/app/projects/splitTodo.ts"
+import { db, type Todo } from "@/sync/db";
+
+export async function splitTodo(todo: Todo, secondTitle: string) {
+  const viewerId = db.$session.viewerId;
+  if (!viewerId) {
+    throw new Error("Not signed in");
+  }
+  const handle = db.$transaction(() => {
+    const second = db.todo.create({ projectId: todo.projectId, authorId: viewerId, title: secondTitle });
+    db.comment.create({ todoId: second.id, authorId: viewerId, body: `Split from "${todo.title}"` });
+    todo.update({ title: `${todo.title} (part 1)` });
+  });
+  await handle.confirmed;
+}
 ```
 
 Writes outside `db.$transaction` are still transactions, one per call.
@@ -24,15 +32,17 @@ Writes outside `db.$transaction` are still transactions, one per call.
 The client keeps a local history of this client's transactions.
 
 ```ts
-db.$undo();      // UndoResult | null
+import { db } from "@/sync/db";
+
+db.$undo(); // UndoResult | null
 db.$redo();
-db.$canUndo;     // reactive
+db.$canUndo; // reactive
 db.$canRedo;
 
 db.$undoGroup(() => {
   // several transactions as one undo step
-  firstIssue.update({ title: "A" });
-  secondIssue.update({ title: "B" });
+  todo.update({ done: true });
+  otherTodo.update({ done: true });
 });
 ```
 
@@ -42,6 +52,8 @@ db.$undoGroup(() => {
 - The stack holds 100 entries by default; set `undoLimit` on the client to change it.
 
 ```ts
+import { db } from "@/sync/db";
+
 const result = db.$undo();
 for (const { model, id, field } of result?.skipped ?? []) {
   console.log(`${model} ${id}: ${field} was changed by someone else; left as is`);
@@ -60,8 +72,7 @@ Rejections are never silent. When nothing handles one (no `onTransactionError`, 
 
 To show them to users, listen where your UI lives. In React:
 
-```tsx
-// src/app/TransactionErrorToasts.tsx
+```tsx title="src/app/TransactionErrorToasts.tsx"
 "use client";
 import { useTransactionErrors } from "@clientdb/react";
 import { toast } from "@/components/toast";
@@ -78,8 +89,9 @@ Render it inside `DatabaseProvider`. Outside React, `const stop = db.$onTransact
 
 | Code | Meaning |
 |---|---|
-| `Forbidden` | a write rule or field rule refused it; the message names the branches that failed, e.g. `Forbidden: todo.update (author: no, editor: no)` |
-| `Validation` | unknown field or model, missing required field, a mutator or `validate()` error, or a changed primary-key field |
+| `Forbidden` | a write rule refused it, or an update changed a field no group of the `update` rules allows; the message names the branches that failed, e.g. `Forbidden: todo.delete (author: no, admin: no)` |
+| `ReadOnly` | the session is read-only: the route says `readOnly: true`, `session()` returned it, or the session is anonymous |
+| `Validation` | unknown field or model, a missing required field, a `validate()` error, a generated field or a changed primary-key field |
 | `Conflict` | create with an existing id, or a delete restricted by references |
 | `NotFound` | update or delete of a row that doesn't exist |
 | `AccessLost` | the client lost read access to a row it had pending writes on (issued locally on eviction) |

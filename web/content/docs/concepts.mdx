@@ -40,23 +40,29 @@ Read rules compile into **group kinds**, such as `team.member(teamId)` or `team.
 - Every viewer has a set of groups they belong to.
 - A row reaches a viewer exactly when the two intersect.
 
-Membership comes from rows: a `teamMember` row with `userId = viewer` puts the viewer in `team.member|<teamId>`. So the server knows which viewers a write affects without evaluating rules per viewer. Details in [Groups and routing](/docs/server/groups).
+Membership comes from rows: a `teamMember` row with `userId = viewer` puts the viewer in `team.member|<teamId>`. So the server knows which viewers a write affects without evaluating rules per viewer. A [claim](/docs/guides/permission-recipes#staff-and-other-facts-about-the-session) is a group too (`claim:staff`): the session callback grants it to a session, with no rows involved. Details in [Groups and routing](/docs/server/groups).
+
+A restricted field has its own read rule, so the server also records which groups may read it. A viewer in the row's groups but in none of the field's receives the row with that field left out (`undefined` on the client).
 
 ## Move-in and move-out
 
 Access changes in two ways, and both produce precise deltas:
 
-- **A membership change** (promotion, removal, new member) sends the viewer a `groups` action. For added groups the viewer receives their rows; for removed groups the client evicts every row that no longer intersects its groups.
+- **A membership change** (promotion, removal, new member) sends the viewer a `groups` action. For added groups the viewer receives their rows; for removed groups the client evicts every row that no longer intersects its groups. A claim the session callback stops granting works the same way.
 - **A row move** (a hidden issue, a changed team) re-tags the row. Viewers who gain it receive the full row; viewers who lose it receive an id-only delete marked `moved`.
 
 See [Move-in and move-out](/docs/server/access-changes).
 
-## Bootstrap, catch-up and partial loads
+## Bootstrap, catch-up and lazy loads
 
-- **Bootstrap** is a streamed NDJSON response: `meta` (sync id, groups, schema hash), then rows per model with `eager:critical` models first, then the end marker. `db.$ready("critical")` resolves after the critical models, `db.$ready("all")` after everything.
+- **Bootstrap** is a streamed NDJSON response: `meta` (sync id, groups, schema hash, and the session: viewer, claims, read-only), then the rows of every `eager` model, then the end marker. `db.$ready()` resolves once they are usable.
 - **Catch-up** happens on reconnect or pull. It sends the group delta, a snapshot of newly granted groups, then the log range **compacted** to the latest action per row, so clients never see superseded intermediate states.
-- **Partial loads** fetch rows of a `partial` model by parent (any of its foreign keys), or a whole `lazy` model, the first time a collection reads them (`issue.comments.all`). Reads in the same tick share one request. `preload()` starts a fetch early, as an optimisation.
+- **Lazy loads** fetch rows of a `lazy` model by a **load key** the first time a read needs them: an id (`get(id)`), a foreign key (`issue.comments`), a unique field (`where({ email })`), or the whole model (`db.comment.all`). Reads in the same tick share one request (`POST …/partial`). `preload()` starts a fetch early, as an optimisation. The client remembers which load keys it holds completely, and deltas keep them current.
+- **Eager-relation cascades**: when a load brings a parent row, the children of its `eager: true` relations come in the same response, and the load keys they complete (`issue.comments` of each issue) are marked as held. A cascade stops at 5,000 rows; what it didn't deliver loads when it's read.
+- **Server queries** (`db.issue.query({ where, orderBy, limit })`) ask `POST …/query` for one page of matching rows the viewer may read. The rows become ordinary rows on the device; the query keeps the page boundaries.
+- **Eviction**: with `eviction: { maxRows }`, the client drops the loads used longest ago as units once it holds more rows, and forgets that it held their load keys. Loads something observes, eager models and rows with unsent writes stay.
 - **Invalidation**: after a bulk server-side change above a threshold, the server sends `invalidate` and the client re-fetches that model.
+- **Retention**: with `retention.log`, the server deletes old log entries. A client that last synced before the oldest kept entry gets a reset and loads afresh, keeping its unsent writes.
 
 ## Revisions and tombstones
 
@@ -68,7 +74,7 @@ The client keeps, per row, the **server base** and the stack of **pending transa
 
 ## Schema hashes
 
-The schema has a stable hash (also per model and per field) over fields, relations including `onDelete`, and `load` strategies. A client whose hash differs from the server's gets `SchemaOutdatedError` and must reload: by design there is no support for old clients. See [Migrations](/docs/server/migrations).
+The schema has a stable hash (also per model and per field) over fields, relations including `onDelete` and `eager`, and load modes. A client whose hash differs from the server's gets `SchemaOutdatedError` and must reload: by design there is no support for old clients. See [Migrations](/docs/server/migrations).
 
 ## The layers of the client
 

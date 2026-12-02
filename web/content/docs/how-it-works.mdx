@@ -10,6 +10,8 @@ description: "The whole idea in two minutes. No sync theory needed."
 
 Your data stays in your Postgres, as it is today. When someone opens your app, clientdb downloads the rows **they are allowed to see** into their browser (or iPhone) and keeps them there, saved to disk so the next visit starts instantly, even offline.
 
+You choose what comes up front: small models, such as a user's projects and todos, arrive when the app opens. Bigger ones, such as comments, arrive the first time something reads them, and stay.
+
 Alice and Bob get different copies: each one only ever receives what your permissions say they may read.
 
 ## 2. Reading is instant, because the data is already there
@@ -19,12 +21,17 @@ Alice and Bob get different copies: each one only ever receives what your permis
 Your components read from that local copy, like reading a variable:
 
 ```tsx
+import { useLive } from "@clientdb/react";
+import { db } from "@/sync/db";
+
 const todos = useLive(() => {
   return db.todo.where({ projectId }).orderBy("createdAt", "desc").all;
 });
 ```
 
 No request, no loading state, no cache to manage. Filtering and sorting happen in memory and stay fast with 100,000 rows. When the data changes, the component re-renders on its own.
+
+For data that isn't on the device yet, the same read starts loading it, and the component shows what's there until the rest arrives.
 
 ## 3. Writing is instant too, and your server still decides
 

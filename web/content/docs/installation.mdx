@@ -20,10 +20,10 @@ npm install @clientdb/schema @clientdb/client @clientdb/server @clientdb/prisma 
 
 | Package | What it's for |
 |---|---|
-| `@clientdb/schema` | models, fields and relations, shared by server and clients |
-| `@clientdb/client` | the database on the device |
-| `@clientdb/server` | permission rules, the sync engine and the route handler (`@clientdb/server/next`) |
-| `@clientdb/prisma` | builds the schema from your Prisma models; the generator and triggers |
+| `@clientdb/schema` | models, fields, relations and claims, shared by server and clients |
+| `@clientdb/client` | the database on the device; test helpers in `@clientdb/client/testing` |
+| `@clientdb/server` | permission rules, the sync engine, the route handler (`@clientdb/server/next`), test helpers (`@clientdb/server/testing`) and the `clientdb` command |
+| `@clientdb/prisma` | builds the schema from your Prisma models; the generator, the bookkeeping models and the triggers (`clientdb-prisma`) |
 | `@clientdb/react` | `live()`, `useLive()` and `DatabaseProvider` |
 | `@clientdb/mobx` | instead of, or next to, `@clientdb/react`: makes the data MobX-observable (`mobx` is a peer dependency) |
 

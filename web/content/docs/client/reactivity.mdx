@@ -8,7 +8,7 @@ Every entity field, relation, collection, load status and dirty flag is reactive
 
 ## Built-in signals (default)
 
-With no options, the client uses its own fine-grained signals. `@clientdb/react` gives you two ways to subscribe a component:
+With no options, the client uses its own fine-grained signals. The examples use the todo app from the [quick start](/docs/quick-start). `@clientdb/react` gives you two ways to subscribe a component:
 
 | | Tracks | Use it for |
 |---|---|---|
@@ -17,45 +17,67 @@ With no options, the client uses its own fine-grained signals. `@clientdb/react`
 
 ### `useLive`
 
-```tsx
+```tsx title="src/app/projects/OpenTodos.tsx"
+"use client";
 import { useLive } from "@clientdb/react";
+import type { Project } from "@/sync/db";
 
-function TeamIssues({ team }: { team: Team }) {
-  const issues = useLive(() => team.issues.where({ hidden: false }).orderBy("updatedAt", "desc").all);
-  const count = useLive(() => team.issues.count);
+export function OpenTodos({ project }: { project: Project }) {
+  const titles = useLive(() => {
+    return project.todos.where({ done: false }).orderBy("updatedAt", "desc").all.map((todo) => todo.title);
+  });
+  const count = useLive(() => {
+    return project.todos.count;
+  });
   return (
     <section>
-      <h2>{team.name} · {count}</h2>
-      {issues.map((issue) => <IssueRow key={issue.id} issue={issue} />)}
+      <h2>
+        {project.name} · {titles.length} of {count} open
+      </h2>
+      <ul>
+        {titles.map((title, index) => {
+          return <li key={index}>{title}</li>;
+        })}
+      </ul>
     </section>
   );
 }
 ```
 
-`useLive(fn)` subscribes the component to whatever `fn` reads and re-renders only when the result changes. There is no dependency array: `fn` runs on every render, so it always sees the current props, and queries are cached by their filters, so running `db.issue.where({ teamId })` again finds the same live query. Expensive derivations belong in `computed()`.
+`useLive(fn)` subscribes the component to whatever `fn` reads and re-renders only when the result changes. There is no dependency array: `fn` runs on every render, so it always sees the current props, and queries are cached by their filters, so running `db.todo.where({ projectId })` again finds the same live query. Expensive derivations belong in `db.$computed`.
 
 ### `live()`
 
-`useLive` tracks what its function reads, not what the component reads afterwards from the returned entities. Rendering `issue.title` or `issue.comments.count` from a `useLive` result in the same component is a read nobody observes: the component keeps showing the first value. Wrap such components in `live()`:
+`useLive` tracks what its function reads, not what the component reads afterwards from the returned entities. Rendering `todo.title` or `todo.author.name` from a `useLive` result in the same component is a read nobody observes: the component keeps showing the first value. Wrap such components in `live()`:
 
-```tsx
+```tsx title="src/app/projects/TodoList.tsx"
+"use client";
 import { live, useLive } from "@clientdb/react";
-import type { EntityOf } from "@clientdb/client";
-import { db } from "@/sync/db";
+import { db, type Todo } from "@/sync/db";
 
-type Issue = EntityOf<Schema, "issue">;
+const TodoRow = live(({ todo }: { todo: Todo }) => {
+  return (
+    <li>
+      {todo.title} · {todo.author?.name ?? "Unknown"} · {todo.done ? "done" : "open"}
+    </li>
+  );
+});
 
-const IssueRow = live(({ issue }: { issue: Issue }) => (
-  <li>
-    {issue.title} · {issue.assignee?.name ?? "Unassigned"} · {issue.comments.count} comments
-  </li>
-));
-
-function IssueList({ teamId }: { teamId: string }) {
-  const issues = useLive(() => db.issue.where({ teamId }).orderBy("updatedAt", "desc").all);
-  return <ul>{issues.map((issue) => <IssueRow key={issue.id} issue={issue} />)}</ul>;
+export function TodoList({ projectId }: { projectId: string }) {
+  const todos = useLive(() => {
+    return db.todo.where({ projectId }).orderBy("updatedAt", "desc").all;
+  });
+  return (
+    <ul>
+      {todos.map((todo) => {
+        return <TodoRow key={todo.id} todo={todo} />;
+      })}
+    </ul>
+  );
 }
 ```
+
+`Todo` and `Project` are the entity types, exported from `src/sync/db.ts` as in the [quick start](/docs/quick-start#7-the-client): `type DB = EntitiesOf<Schema>; export type Todo = DB["Todo"];`.
 
 `live(Component)` tracks every entity field, relation and collection read while rendering (like MobX `observer`) and memoizes the component on its props (shallow comparison, as `memo`). Only the row whose data changed re-renders. It is safe under StrictMode, supports hooks inside, and works with the MobX adapter too (through `DatabaseProvider`).
 
@@ -64,7 +86,7 @@ function IssueList({ teamId }: { teamId: string }) {
 In development, reading an entity field or relation during render outside `useLive` and `live()` logs a one-time warning per `model.property`:
 
 ```text
-clientdb: upload.files read during render outside useLive()/live(); this component won't update when it changes. Read it inside useLive(() => …), or wrap the component in live() (observer() with MobX).
+clientdb: project.todos read during render outside useLive()/live(); this component won't update when it changes. Read it inside useLive(() => …), or wrap the component in live() (observer() with MobX).
 ```
 
 Fix it by moving the read into `useLive`, or wrapping the component in `live()`.
@@ -73,21 +95,32 @@ Fix it by moving the read into `useLive`, or wrapping the component in `live()`.
 
 Pass the MobX adapter, and everything becomes MobX-observable. Wrap components in `observer()` and read data directly:
 
-```ts
-// src/sync/db.ts
+```ts title="src/sync/db.ts"
 "use client";
-import { createDatabaseClient } from "@clientdb/client";
+import { createDatabaseClient, type EntitiesOf } from "@clientdb/client";
 import { mobxReactivity } from "@clientdb/mobx";
-import { schema } from "./schema";
+import { schema, type Schema } from "./schema";
 
 export const db = createDatabaseClient({ schema, reactivity: mobxReactivity() });
+
+export type DB = EntitiesOf<Schema>;
+export type Todo = DB["Todo"];
+export type Project = DB["Project"];
 ```
 
-```tsx
+```tsx title="src/app/projects/OpenTodos.tsx"
+"use client";
 import { observer } from "mobx-react-lite";
+import type { Project } from "@/sync/db";
 
-const TeamIssues = observer(function TeamIssues({ team }: { team: Team }) {
-  return team.issues.where({ hidden: false }).all.map((issue) => <IssueRow key={issue.id} issue={issue} />);
+export const OpenTodos = observer(function OpenTodos({ project }: { project: Project }) {
+  return (
+    <ul>
+      {project.todos.where({ done: false }).all.map((todo) => {
+        return <li key={todo.id}>{todo.title}</li>;
+      })}
+    </ul>
+  );
 });
 ```
 
@@ -97,10 +130,9 @@ Don't use `useLive` inside `observer` components: with MobX reactivity it throws
 
 ## `DatabaseProvider`
 
-Wrap your app in `DatabaseProvider` once. With a `ready` prop, it renders `fallback` until the client is ready (here: until the critical models are usable), so components can read data right away. It also gives `useLive` and `live()` the client's reactivity, MobX included:
+Wrap your app in `DatabaseProvider` once. With `ready`, it renders `fallback` until the eager models are usable, so components can read them right away (lazy models show their own loading state). It also gives `useLive` and `live()` the client's reactivity, MobX included:
 
-```tsx
-// src/app/providers.tsx
+```tsx title="src/app/providers.tsx"
 "use client";
 import { DatabaseProvider } from "@clientdb/react";
 import { Spinner } from "@/components/spinner";
@@ -108,7 +140,7 @@ import { db } from "@/sync/db";
 
 export function Providers({ children }: { children: React.ReactNode }) {
   return (
-    <DatabaseProvider db={db} ready="critical" fallback={<Spinner />}>
+    <DatabaseProvider db={db} ready fallback={<Spinner />}>
       {children}
     </DatabaseProvider>
   );
@@ -123,7 +155,9 @@ export function Providers({ children }: { children: React.ReactNode }) {
 import { db } from "@/sync/db";
 
 const titles = db.$computed(() => {
-  return db.issue.all.map((issue) => issue.title);
+  return db.todo.all.map((todo) => {
+    return todo.title;
+  });
 });
 const stop = db.$effect(() => {
   console.log(titles.get());

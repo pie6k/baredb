@@ -6,7 +6,7 @@ import { SITE_URL } from "../components/site";
 
 /** The docs, in reading order. A slug is the path under `/docs`; `""` is the introduction. */
 const NAV: readonly { title: string; slugs: readonly string[] }[] = [
-  { title: "Get started", slugs: ["", "how-it-works", "quick-start", "thinking-in-clientdb", "installation"] },
+  { title: "Get started", slugs: ["", "how-it-works", "quick-start", "thinking-in-clientdb", "public-api-overview", "installation"] },
   {
     title: "Guides",
     slugs: [
@@ -45,10 +45,6 @@ const NAV: readonly { title: string; slugs: readonly string[] }[] = [
   },
 ];
 
-/** Drafts reachable only by URL: not in the sidebar, pager, search, sitemap or llms.txt, and not indexed. */
-const UNLISTED: readonly string[] = ["public-api-overview"];
-const UNLISTED_SECTION = "Draft";
-
 const CONTENT_DIR = path.join(process.cwd(), "content", "docs");
 
 export interface DocMeta {
@@ -59,7 +55,6 @@ export interface DocMeta {
   navTitle: string;
   description: string;
   section: string;
-  unlisted: boolean;
 }
 
 export interface Heading {
@@ -128,8 +123,7 @@ function extractHeadings(source: string): Heading[] {
 export function getDoc(slug: string): Doc | null {
   const cached = cache.get(slug);
   if (cached) return cached;
-  const unlisted = UNLISTED.includes(slug);
-  const section = unlisted ? { title: UNLISTED_SECTION } : NAV.find((s) => s.slugs.includes(slug));
+  const section = NAV.find((s) => s.slugs.includes(slug));
   if (!section) return null;
   const file = fileOf(slug);
   const { data, content } = matter(readFileSync(file, "utf8"));
@@ -140,7 +134,6 @@ export function getDoc(slug: string): Doc | null {
     navTitle: String(data.navTitle ?? data.title),
     description: String(data.description ?? ""),
     section: section.title,
-    unlisted,
     file: path.relative(CONTENT_DIR, file),
     source: content,
     headings: extractHeadings(content),
@@ -149,14 +142,9 @@ export function getDoc(slug: string): Doc | null {
   return doc;
 }
 
-/** Listed pages, in reading order. */
+/** Every page, in reading order. */
 export function allSlugs(): string[] {
   return NAV.flatMap((section) => section.slugs);
-}
-
-/** Every page that gets built, unlisted drafts included. */
-export function builtSlugs(): string[] {
-  return [...allSlugs(), ...UNLISTED];
 }
 
 export function getNav(): NavSection[] {

@@ -8,24 +8,22 @@ clientdb keeps each user's data **in their browser**, and keeps it **in sync wit
 
 That one idea changes how you build an app:
 
-- **Your UI reads data like local variables.** There's nothing to fetch and nothing to wait for, so there are no loading spinners. Lists, filters and counts are instant, even with 100,000 items.
+- **Your UI reads data like local variables.** The data is already on the device, so there's nothing to fetch and no spinner per component. Lists, filters and counts are instant, even with 100,000 items. You choose which data loads up front; the rest arrives the first time something reads it.
 - **Your UI writes data like local variables.** A change shows on screen immediately and is saved in the background. Undo comes for free.
 - **Your backend shrinks to one file.** Instead of an API route for every read and write, you describe who may see and change what, once. clientdb enforces it on the server for every request.
 - **Everyone stays up to date.** When someone changes something, everyone else who can see it gets the change, in every open tab and device. When someone loses access, the data disappears from their devices too.
 
 ```tsx title="A component, start to finish"
-import type { EntityOf } from "@clientdb/client";
 import { live, useLive } from "@clientdb/react";
-import { db } from "@/sync/db";
-import type { Schema } from "@/sync/schema";
-
-type Todo = EntityOf<Schema, "todo">;
+import { db, type Todo } from "@/sync/db";
 
 function Todos({ projectId }: { projectId: string }) {
   const todos = useLive(() => {
     return db.todo.where({ projectId }).orderBy("createdAt", "desc").all;
   });
-  return todos.map((todo) => <TodoRow key={todo.id} todo={todo} />);
+  return todos.map((todo) => {
+    return <TodoRow key={todo.id} todo={todo} />;
+  });
 }
 
 const TodoRow = live(({ todo }: { todo: Todo }) => {
@@ -62,6 +60,7 @@ It's less of a fit for public, content-heavy sites (a blog, a store catalogue) w
 <Cards>
   <Card href="/docs/how-it-works" title="How it works, in 5 pictures">The whole model in two minutes.</Card>
   <Card href="/docs/quick-start" title="Quick start">Add clientdb to your existing Next.js + Prisma app.</Card>
+  <Card href="/docs/public-api-overview" title="API overview">Every part of the API in one example app.</Card>
   <Card href="/docs/server/permissions" title="Permissions">Who may see and change what.</Card>
   <Card href="/docs/client/queries" title="Reading data">Queries, relations and live updates in React.</Card>
 </Cards>

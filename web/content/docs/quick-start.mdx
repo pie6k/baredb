@@ -13,7 +13,7 @@ Here's what you'll add, and why:
 | Step | What | Why |
 |---|---|---|
 | 1 | A Prisma generator and a few bookkeeping tables | clientdb reads your models from `schema.prisma` and needs a place to track what it has synced |
-| 2 | `schema.ts` | picks which models and columns go to browsers |
+| 2 | `schema.ts` | picks which models and columns go to browsers, and which load up front |
 | 3 | a `permissions/` folder, one file per model | says who may read and write what (this replaces your API checks) |
 | 4 | the engine and a route handler | the one endpoint browsers talk to |
 | 5 | a triggers migration | so changes your server makes with Prisma (or SQL) reach browsers too, without changing that code |
@@ -55,12 +55,23 @@ import { prismaModels } from "../generated/clientdb";
 
 export const schema = fromPrisma(prismaModels, {
   omit: { User: ["passwordHash"] }, // stays on the server
-  load: { User: "eager:critical", Project: "eager:critical", Member: "eager:critical" },
+  models: {
+    User: { load: "eager" },
+    Project: { load: "eager" },
+    Member: { load: "eager" },
+    Todo: { load: "eager" },
+    // comments belong to their todo: deleted with it, and readable when it is
+    Comment: { relations: { todo: { owned: true } } },
+  },
 });
 export type Schema = typeof schema;
 ```
 
-Everything is typed against your Prisma models: a misspelled model or field is a compile error. `schema` also remembers which table and columns each model uses, so it's the only thing the rest of your code passes around. Auth models such as `Session` and `Account` never sync. A column whose name looks secret (token, secret, hash, password, salt, key) must be listed in `omit` (stays on the server) or `notSecret` (fine to send) before the schema builds, so a new `apiToken` column never reaches browsers by accident. `owned` marks children that belong to their parent; see [Prisma](/docs/schema/prisma) for the mapping.
+- **`load: "eager"`**: every row of the model this user may read arrives when the app starts, so reading it never waits. Use it for models that stay small per user.
+- **Lazy, the default**: the rest load when something reads them. Comments arrive per todo, the first time `todo.comments` is read.
+- **`owned: true`**: a comment is deleted with its todo and needs no read rule of its own. The relation must say `onDelete: Cascade` in `schema.prisma`.
+
+Everything is typed against your Prisma models: a misspelled field or relation is a compile error. `schema` also remembers which table and columns each model uses, so it's the only thing the rest of your code passes around. Auth models such as `Session` and `Account` never sync. A column whose name looks secret (token, secret, hash, password, salt, key) must be listed in `omit` (stays on the server) or `notSecret` (fine to send) before the schema builds, so a new `apiToken` column never reaches browsers by accident. See [Prisma](/docs/schema/prisma) for the mapping.
 
 ## 3. Permissions, server only
 
@@ -140,7 +151,7 @@ export const todoRules = defineModelRules(schema, "todo", {
 });
 ```
 
-`$.anyOf` passes when any one of its branches does. Each key is a short label for a branch, and an array means every condition in it must hold. The labels show up in errors, for example `Forbidden: todo.delete (author: no, admin: no)`. `enforce` lists fields that must equal a value. Here every todo this user creates must have their own id as `authorId`, so nobody can create a todo in someone else's name. The browser sends `authorId: db.$viewerId` itself; a write with any other value is rejected with `Forbidden: todo.authorId must equal the viewer's id`. Rules only check, they never change data.
+`$.anyOf` passes when any one of its branches does. Each key is a short label for a branch, and an array means every condition in it must hold. The labels show up in errors, for example `Forbidden: todo.delete (author: no, admin: no)`. `enforce` lists fields that must equal a value. Here every todo this user creates must have their own id as `authorId`, so nobody can create a todo in someone else's name. The browser sends `authorId: db.$session.viewerId` itself; a write with any other value is rejected with `Forbidden: todo.authorId must equal the viewer's id`. Rules only check, they never change data.
 
 ```ts title="src/sync/permissions/member.ts"
 import { defineModelRules } from "@clientdb/server";
@@ -215,14 +226,19 @@ import { auth } from "@/lib/auth"; // e.g. Better Auth
 import { engine } from "@/sync/engine";
 
 export const { GET, POST } = clientdbHandler(engine, {
-  viewer: async (request) => {
+  session: async (request) => {
     const session = await auth.api.getSession({ headers: request.headers });
-    return session?.user.id ?? null; // the id of a `user` row, or null when signed out
+    if (!session) {
+      return null; // signed out: the request is refused with 401
+    }
+    return { viewer: session.user.id }; // the id of the signed-in user's `User` row
   },
 });
 ```
 
-`viewer(request)` is the only place clientdb learns who is signed in: the browser never says who it is, your server does. Returning `null` answers 401. The handler serves `GET …/bootstrap`, `POST …/pull`, `POST …/push` and `GET …/partial`. Same-origin requests carry the session cookie.
+`session(request)` is the only place clientdb learns who is signed in: the browser never says who it is, your server does. It's called on every request, so signing out takes effect at once. It can also return `readOnly: true` for a user who may read but not write, and claims such as "staff" (see [Permission recipes](/docs/guides/permission-recipes#staff-and-other-facts-about-the-session)). Same-origin requests carry the session cookie.
+
+The handler serves every endpoint the client uses: `…/bootstrap` (the first load), `…/pull` and `…/push` (sync), `…/partial` (lazy loads) and `…/query` (server queries).
 
 No route segment config is needed: route handlers run on Node.js by default (Postgres needs TCP), and a handler that reads the request is always dynamic. Don't add `export const runtime` or `export const dynamic`: Next 16 rejects both when `cacheComponents` is on, which `create-next-app` enables by default.
 
@@ -231,11 +247,11 @@ No route segment config is needed: route handlers run on Node.js by default (Pos
 Your app keeps writing with Prisma in tRPC routers, server actions and webhooks. For browsers to see those changes, clientdb ships Postgres triggers that note which rows changed. They come as a regular Prisma migration:
 
 ```bash
-npx clientdb-prisma triggers > prisma/migrations/20261202_clientdb_triggers/migration.sql
+npx clientdb-prisma triggers src/sync/schema.ts > prisma/migrations/20261202_clientdb_triggers/migration.sql
 npx prisma migrate dev
 ```
 
-After that, your write code needs no clientdb calls at all:
+`triggers` reads your schema module and covers every model it syncs. After that, your write code needs no clientdb calls at all:
 
 ```ts title="src/app/projects/actions.ts"
 "use server";
@@ -246,7 +262,7 @@ export async function addTodo(projectId: string, authorId: string, title: string
 }
 ```
 
-The triggers catch nested writes, `createMany` / `updateMany` / `deleteMany`, raw SQL, other services and rows removed by `ON DELETE CASCADE`. They are part of the same transaction as the write, so nothing is lost if it rolls back. The engine picks the changes up on the next pull or push. Regenerate the migration when you add a synced model.
+The triggers catch nested writes, `createMany` / `updateMany` / `deleteMany`, raw SQL, other services and rows removed by `ON DELETE CASCADE`. They are part of the same transaction as the write, so nothing is lost if it rolls back. The engine picks the changes up on the next pull or push. Run the command again, into a new migration, when you add or remove a synced model.
 
 Other browsers see the change on their next sync: on focus, every 30 seconds while the tab is visible, or at once with live updates. The tab that called the action can wait for it with `db.$action`, which runs the function and then syncs:
 
@@ -256,11 +272,21 @@ import { addTodo } from "./actions";
 import { db } from "@/sync/db";
 
 export function AddTodo({ projectId, userId }: { projectId: string; userId: string }) {
-  return <button onClick={() => db.$action(() => addTodo(projectId, userId, "New todo"))}>Add</button>;
+  return (
+    <button
+      onClick={() => {
+        db.$action(() => {
+          return addTodo(projectId, userId, "New todo");
+        });
+      }}
+    >
+      Add
+    </button>
+  );
 }
 ```
 
-As a safety net, `await engine.reconcile()` compares your tables with what clientdb last synced and sends any differences. `engine.migrate()` runs it too (next step), and you can also run it from a cron job. See [Prisma](/docs/schema/prisma#syncing-writes-your-app-makes).
+As a safety net, `await engine.reconcile()` compares your tables with what clientdb last synced and sends any differences. `engine.migrate()` runs it too (next step), and you can also run it from a cron job. See [Writes from your server](/docs/guides/untracked-rows).
 
 ## 6. Adopt existing rows, once per deploy
 
@@ -281,18 +307,23 @@ The first run adopts every row that existed before clientdb. Every later run als
 
 ```ts title="src/sync/db.ts"
 "use client";
-import { createDatabaseClient, indexedDb } from "@clientdb/client";
-import { schema } from "./schema";
+import { createDatabaseClient, indexedDb, type EntitiesOf } from "@clientdb/client";
+import { schema, type Schema } from "./schema";
 
 export const db = createDatabaseClient({
   schema,
   storage: indexedDb(), // keeps data and unsent changes on the device; tabs share one connection
 });
+
+/** Every model's entity type, by name: `DB["Todo"]`, `DB["Project"]`. */
+export type DB = EntitiesOf<Schema>;
+export type Todo = DB["Todo"];
+export type Project = DB["Project"];
 ```
 
 That's all the configuration. The client syncs with `/api/sync` over plain HTTP: on load, when the window regains focus, after writes and on an interval. Creating it at module level is safe: it does nothing until it's first used in the browser. The local data is kept per signed-in user automatically.
 
-Wrap your app in `DatabaseProvider`. It waits until the critical models are loaded (from IndexedDB or the network) and shows the fallback meanwhile:
+Wrap your app in `DatabaseProvider`. With `ready`, it shows the fallback until the eager models are loaded, from IndexedDB or the network:
 
 ```tsx title="src/app/providers.tsx"
 "use client";
@@ -302,7 +333,7 @@ import { db } from "@/sync/db";
 
 export function Providers({ children }: { children: React.ReactNode }) {
   return (
-    <DatabaseProvider db={db} ready="critical" fallback={<Spinner />}>
+    <DatabaseProvider db={db} ready fallback={<Spinner />}>
       {children}
     </DatabaseProvider>
   );
@@ -313,12 +344,8 @@ Then read models straight from `db` in any component:
 
 ```tsx title="src/app/projects/[projectId]/todos.tsx"
 "use client";
-import type { EntityOf } from "@clientdb/client";
 import { live, useLive } from "@clientdb/react";
-import { db } from "@/sync/db";
-import type { Schema } from "@/sync/schema";
-
-type Todo = EntityOf<Schema, "todo">;
+import { db, type Todo } from "@/sync/db";
 
 // live() tracks every field and relation read while rendering: the checkbox and author stay current.
 const TodoRow = live(({ todo }: { todo: Todo }) => {
@@ -341,16 +368,24 @@ export function Todos({ projectId }: { projectId: string }) {
     return db.todo.where({ projectId }).orderBy("createdAt", "desc").limit(50).all;
   });
 
-  return <ul>{todos.map((todo) => <TodoRow key={todo.id} todo={todo} />)}</ul>;
+  return (
+    <ul>
+      {todos.map((todo) => {
+        return <TodoRow key={todo.id} todo={todo} />;
+      })}
+    </ul>
+  );
 }
 ```
 
 `useLive` tracks only what its function reads: here, which todos are in the list. Reading `todo.done` or `todo.author.name` in `Todos` itself would not be tracked, and the row would keep showing its first value. Read per-row data inside a `live()` component, or inside `useLive`. In development, such untracked reads during render log a warning. See [Reactivity](/docs/client/reactivity).
 
 ```ts
-// writes: optimistic, then confirmed by the server
+// writes: on screen at once, then confirmed by the server
 await todo.update({ title: "Ship it" }).confirmed;
 ```
+
+Comments aren't eager, so the first read of `todo.comments` loads that todo's comments. Until they arrive, `todo.comments.status` is `"loading"`; see [Reading data](/docs/client/queries#lazy-models-load-when-read).
 
 On sign-out, call `await db.$clear()` to delete the local data and unsent changes, so the next person on a shared computer doesn't see them.
 
