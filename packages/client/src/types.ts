@@ -56,8 +56,17 @@ export interface EntityMethods<S extends AnySchema, N extends ModelNames<S>> {
   update(data: Update<S, N>): TransactionHandle;
   archive(): TransactionHandle;
   unarchive(): TransactionHandle;
-  /** Hard delete. `undoable` is false when partially loaded descendants were never fetched (see `loadSubtree`). */
+  /**
+   * Hard delete, applied at once and sent in the background; owned children go with it. `undoable` is false
+   * when owned descendants of partially loaded models weren't on the device, so undo can't restore them.
+   */
   delete(): DeleteResult;
+  /**
+   * `fullUndo: true` first fetches the owned descendants that aren't on the device (one request), then
+   * deletes, so undo restores the whole subtree. The row disappears once they arrived.
+   */
+  delete(options: { readonly fullUndo: true }): Promise<DeleteResult>;
+  delete(options?: { readonly fullUndo?: false }): DeleteResult;
   /** Loads all partially loaded owned descendants (makes a following `delete()` undoable). */
   loadSubtree(): Promise<void>;
   toJSON(): Row<S, N>;
