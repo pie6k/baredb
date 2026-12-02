@@ -20,7 +20,6 @@ The packages aren't on npm yet. Add the clientdb repository to your monorepo and
 
 ```tsx
 // src/app/Progress.tsx
-import * as mobx from "mobx";
 import { makeAutoObservable } from "mobx";
 import { observer } from "mobx-react-lite";
 import { createDatabaseClient } from "@clientdb/client";
@@ -28,7 +27,7 @@ import { mobxReactivity } from "@clientdb/mobx";
 import type { Project } from "@/sync/db";
 import { schema } from "@/sync/schema";
 
-export const db = createDatabaseClient({ schema, reactivity: mobxReactivity(mobx) });
+export const db = createDatabaseClient({ schema, reactivity: mobxReactivity() });
 
 class ProjectStats {
   constructor(private project: Project) {

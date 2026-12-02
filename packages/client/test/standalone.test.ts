@@ -13,6 +13,21 @@ function seeded(reactivity?: ReturnType<typeof mobxReactivity>) {
   return { db, teamId };
 }
 
+describe("db.$computed() and db.$effect()", () => {
+  it("follow the client's reactivity, signals or MobX (mobxReactivity() uses the app's mobx)", () => {
+    for (const reactivity of [undefined, mobxReactivity()]) {
+      const { db, teamId } = seeded(reactivity);
+      const name = db.$computed(() => db.team.get(teamId)?.name);
+      const seen: (string | undefined)[] = [];
+      const stop = db.$effect(() => void seen.push(name.get()));
+      db.team.get(teamId)!.update({ name: "Renamed" });
+      stop();
+      db.team.get(teamId)!.update({ name: "After stop" });
+      expect(seen).toEqual(["Team", "Renamed"]);
+    }
+  });
+});
+
 describe("standalone computed() and effect()", () => {
   it("track a client on the built-in signals", () => {
     const { db, teamId } = seeded();
@@ -41,7 +56,7 @@ describe("standalone computed() and effect()", () => {
     try {
       const stop = effect(() => void db.team.get(teamId)?.name);
       stop();
-      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/Import computed and effect from @clientdb\/mobx/));
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/Use db\.\$computed\(\) and db\.\$effect\(\)/));
     } finally {
       warn.mockRestore();
     }

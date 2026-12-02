@@ -785,7 +785,7 @@ function warnReactivityMismatch(name: string) {
   warnedMismatch = true;
   console.warn(
     `clientdb: an effect() or computed() from @clientdb/client read data of a client that uses ${name} reactivity, so it won't re-run when that data changes. ` +
-      `Import computed and effect from @clientdb/${name} instead.`,
+      `Use db.$computed() and db.$effect(), which follow the client's reactivity.`,
   );
 }
 

@@ -1,7 +1,8 @@
+import * as mobxModule from "mobx";
 import { autorun, computed as mobxComputed } from "mobx";
 import type { ReactiveComputed, Reactivity } from "@clientdb/client";
 
-/** The subset of the `mobx` module the adapter needs; pass the module itself: `mobxReactivity(mobx)`. */
+/** The subset of the `mobx` module the adapter needs. */
 export interface MobxModule {
   createAtom(name: string, onBecomeObserved?: () => void, onBecomeUnobserved?: () => void): { reportObserved(): boolean; reportChanged(): void };
   computed<T>(fn: () => T, options?: { equals?: (a: T, b: T) => boolean; name?: string }): { get(): T };
@@ -14,9 +15,10 @@ export interface MobxModule {
 /**
  * Makes every client surface (entity fields, relations, collections, load status, dirty flags)
  * MobX-observable. Components wrapped in `observer()` read entities directly; no hooks are needed.
- * Public client types are identical with either reactivity.
+ * Public client types are identical with either reactivity. Uses the app's `mobx` (a peer dependency);
+ * pass a module only to use another copy.
  */
-export function mobxReactivity(mobx: MobxModule): Reactivity {
+export function mobxReactivity(mobx: MobxModule = mobxModule as unknown as MobxModule): Reactivity {
   const globalState = mobx._getGlobalState?.();
   return {
     name: "mobx",

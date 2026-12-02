@@ -76,12 +76,11 @@ Pass the MobX adapter, and everything becomes MobX-observable. Wrap components i
 ```ts
 // src/sync/db.ts
 "use client";
-import * as mobx from "mobx";
 import { createDatabaseClient } from "@clientdb/client";
 import { mobxReactivity } from "@clientdb/mobx";
 import { schema } from "./schema";
 
-export const db = createDatabaseClient({ schema, reactivity: mobxReactivity(mobx) });
+export const db = createDatabaseClient({ schema, reactivity: mobxReactivity() });
 ```
 
 ```tsx
@@ -118,21 +117,20 @@ export function Providers({ children }: { children: React.ReactNode }) {
 
 ## Outside React
 
-`computed` and `effect` work anywhere. Import them from `@clientdb/client` with the default signals:
+`db.$computed` and `db.$effect` work anywhere, with whichever reactivity the client uses:
 
 ```ts
-import { computed, effect } from "@clientdb/client";
 import { db } from "@/sync/db";
 
-const titles = computed(() => {
+const titles = db.$computed(() => {
   return db.issue.all.map((issue) => issue.title);
 });
-const stop = effect(() => {
+const stop = db.$effect(() => {
   console.log(titles.get());
 });
 ```
 
-With a MobX client, import the same names from `@clientdb/mobx` (or use MobX's own `computed` and `autorun`). In development, using the functions that don't match the client's reactivity logs a warning once.
+With a MobX client, MobX's own `computed` and `autorun` work too.
 
 ## Performance notes
 

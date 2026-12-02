@@ -520,7 +520,6 @@ export function ProgressWithHook({ project }: { project: Project }) {
     title: "src/app/Progress.tsx",
     lang: "tsx",
     code: `
-import * as mobx from "mobx";
 import { makeAutoObservable } from "mobx";
 import { observer } from "mobx-react-lite";
 import { createDatabaseClient } from "@clientdb/client";
@@ -529,7 +528,7 @@ import type { Project } from "@/sync/db";
 import { schema } from "@/sync/schema";
 
 // One option, and every entity, relation and query is MobX-observable
-export const db = createDatabaseClient({ schema, reactivity: mobxReactivity(mobx) });
+export const db = createDatabaseClient({ schema, reactivity: mobxReactivity() });
 
 class ProjectStats {
   constructor(private project: Project) {
@@ -614,15 +613,14 @@ export function Todos(props: { project: Project }) {
     title: "src/main.ts",
     lang: "ts",
     code: `
-import { computed, effect } from "@clientdb/client";
 import { db } from "./sync/db";
 
-// computed() and effect() work anywhere, without a UI library
-const left = computed(() => {
+// db.$computed() and db.$effect() work anywhere, without a UI library
+const left = db.$computed(() => {
   return db.todo.where({ done: false }).count;
 });
 
-effect(() => {
+db.$effect(() => {
   document.title = \`\${left.get()} todos left\`;
 });`,
   },

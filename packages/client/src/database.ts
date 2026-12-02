@@ -1,7 +1,7 @@
 import { PROTOCOL_VERSION, type TransactionRejection, type ServerMessage, type SessionViewer, type StreamMessage, type SyncAction, type SyncPacket, type WireRow, type WireTransaction } from "@clientdb/core";
 import type { AnySchema, ModelNames, ViewerModel } from "@clientdb/schema";
 import { ClientView, sameViewer, type ClientOptions, type CoverageLoad } from "./client";
-import type { ReactiveAtom, Reactivity } from "./reactivity";
+import type { ReactiveAtom, ReactiveComputed, Reactivity } from "./reactivity";
 import type { ClientStorage, StorageFactory } from "./storage";
 import type { EntityOf, ModelAccessors, ModelsOption, RegisterCheck, TransactionHandle, UndoResult } from "./types";
 
@@ -101,6 +101,17 @@ export interface DatabaseApi<S extends AnySchema> {
    * ```
    */
   $action<T>(fn: () => T | Promise<T>): Promise<T>;
+  /**
+   * A derived value over this client's data, recomputed when what it read changes; works with whichever
+   * reactivity the client uses (built-in signals or MobX).
+   *
+   * ```ts
+   * const openCount = db.$computed(() => db.todo.where({ done: false }).count);
+   * ```
+   */
+  $computed<T>(fn: () => T, equals?: (a: T, b: T) => boolean): ReactiveComputed<T>;
+  /** Runs `fn` now and whenever this client's data it read changes, with the client's reactivity. Returns a disposer. */
+  $effect(fn: () => void): () => void;
   /** Calls a server-side mutator. */
   $call(name: string, args: unknown): TransactionHandle;
   /**
@@ -821,6 +832,8 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
     $reactivity: view.reactivity,
     $view: view,
     $transaction: (fn: () => void) => view.tx(fn).handle,
+    $computed: <T>(fn: () => T, equals?: (a: T, b: T) => boolean) => view.reactivity.computed(fn, equals),
+    $effect: (fn: () => void) => view.reactivity.effect(fn),
     $undo: () => view.undo(),
     $onTransactionError: (listener: (rejection: TransactionRejection) => void) => view.onTransactionError(listener),
     $redo: () => view.redo(),

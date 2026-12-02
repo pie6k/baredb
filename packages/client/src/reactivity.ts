@@ -244,7 +244,7 @@ export const signals: Reactivity = {
 
 /**
  * A derived value over clientdb data (built-in signals), recomputed lazily when what it read changes.
- * With MobX reactivity, import `computed` from `@clientdb/mobx` instead.
+ * `db.$computed()` does the same with whichever reactivity the client uses.
  *
  * ```ts
  * const openCount = computed(() => db.todo.where({ done: false }).count);
@@ -257,7 +257,7 @@ export function computed<T>(fn: () => T, equals?: (a: T, b: T) => boolean): Reac
 
 /**
  * Runs `fn` now and again whenever clientdb data it read changes (built-in signals). Returns a disposer.
- * With MobX reactivity, import `effect` from `@clientdb/mobx` instead.
+ * `db.$effect()` does the same with whichever reactivity the client uses.
  */
 export function effect(fn: () => void): () => void {
   return signals.effect(fn);

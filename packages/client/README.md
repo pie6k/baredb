@@ -50,7 +50,7 @@ db.$transaction(() => {      // several changes, saved together
 db.$undo();
 ```
 
-Everything is reactive: use [`@clientdb/react`](../react) or [`@clientdb/mobx`](../mobx), or `computed()` and `effect()` from this package without a UI library.
+Everything is reactive: use [`@clientdb/react`](../react) or [`@clientdb/mobx`](../mobx), or `db.$computed()` and `db.$effect()` without a UI library.
 
 ## What's inside
 
