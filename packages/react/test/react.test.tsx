@@ -4,10 +4,18 @@ import { observer } from "mobx-react-lite";
 import * as mobx from "mobx";
 import { StrictMode, useState } from "react";
 import { describe, expect, it } from "vitest";
-import { createDatabaseClient, type Reactivity } from "@clientdb/client";
+import {
+  createDatabaseClient,
+  type QueryRequest,
+  type QueryResult,
+  type Reactivity,
+  type ReadOnlyClientDb,
+  type SyncAction,
+  type WireTransaction,
+} from "@clientdb/client";
 import { issuesSchema, type IssuesSchema } from "@clientdb/fixtures";
 import { mobxReactivity } from "@clientdb/mobx";
-import { DatabaseProvider, live, useDatabase, useLive } from "@clientdb/react";
+import { DatabaseProvider, live, useDatabase, useLive, useTransactionErrors } from "@clientdb/react";
 import { generateId } from "@clientdb/schema";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -228,6 +236,149 @@ describe("DatabaseProvider", () => {
     } finally {
       console.error = error;
     }
+  });
+});
+
+describe("server queries", () => {
+  /** Answers server queries with two matching issues once `release()` is called. */
+  function heldQueries(teamId: string) {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const requests: QueryRequest[] = [];
+    const query = async (request: QueryRequest): Promise<QueryResult> => {
+      requests.push(request);
+      await gate;
+      const rows = [
+        ["q1", teamId, "Bug: login", false, null, 100, null, null],
+        ["q2", teamId, "Bug: logout", false, null, 101, null, null],
+      ];
+      const actions: SyncAction[] = rows.map((row) => ({ type: "upsert", model: "issue", id: row[0] as string, revision: 1, row }));
+      return { actions, covered: [], ids: rows.map((row) => row[0] as string), cursor: null };
+    };
+    return { query, requests, release };
+  }
+
+  const settle = () => {
+    return act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  };
+
+  it("useLive reads a query: asks the server once, renders loading, then the complete result, then local changes", async () => {
+    const teamId = generateId();
+    const server = heldQueries(teamId);
+    const db = createDatabaseClient({ schema: issuesSchema, network: false, query: server.query });
+    db.$ingest("team", [[teamId, "Team"]]);
+    function Search() {
+      const text = useLive(() => {
+        const results = db.issue.query({ where: { title: { startsWith: "Bug" } }, orderBy: ["title", "asc"], limit: 10 });
+        return `${results.status}: ${results.all.map((issue) => issue.title).join(", ")}`;
+      });
+      return <p>{text}</p>;
+    }
+    const view = render(
+      <DatabaseProvider db={db}>
+        <Search />
+      </DatabaseProvider>,
+    );
+    expect(view.container.textContent).toBe("loading: ");
+    await settle();
+    expect(server.requests).toHaveLength(1);
+    expect(server.requests[0]).toMatchObject({ model: "issue", limit: 10 });
+    server.release();
+    await settle();
+    expect(view.container.textContent).toBe("complete: Bug: login, Bug: logout");
+    act(() => {
+      db.issue.get("q1")!.update({ title: "Fixed: login" });
+    });
+    expect(view.container.textContent).toBe("complete: Bug: logout");
+    expect(server.requests).toHaveLength(1);
+  });
+
+  it("live() components read a query's status and rows", async () => {
+    const teamId = generateId();
+    const server = heldQueries(teamId);
+    const db = createDatabaseClient({ schema: issuesSchema, network: false, query: server.query });
+    db.$ingest("team", [[teamId, "Team"]]);
+    const Search = live(function Search() {
+      const results = db.issue.query({ where: { title: { startsWith: "Bug" } }, limit: 10 });
+      if (results.isLoading) return <p>Searching…</p>;
+      return <p>{results.count} found</p>;
+    });
+    const view = render(<Search />);
+    expect(view.container.textContent).toBe("Searching…");
+    server.release();
+    await settle();
+    expect(view.container.textContent).toBe("2 found");
+    act(() => {
+      db.issue.get("q1")!.update({ title: "Fixed: login" });
+    });
+    await settle();
+    expect(view.container.textContent).toBe("1 found");
+    expect(server.requests).toHaveLength(1);
+  });
+});
+
+describe("read-only clients", () => {
+  it("are accepted by DatabaseProvider, useDatabase() and useTransactionErrors()", async () => {
+    const db = createDatabaseClient({ schema: issuesSchema, network: false, readOnly: true });
+    const teamId = generateId();
+    db.$ingest("team", [[teamId, "Team"]]);
+    type ReadOnlyDb = ReadOnlyClientDb<IssuesSchema>;
+    function TeamName() {
+      const database = useDatabase<ReadOnlyDb>();
+      useTransactionErrors(() => {});
+      return <p>{useLive(() => database.team.get(teamId)?.name)}</p>;
+    }
+    const view = render(
+      <DatabaseProvider db={db} ready={false}>
+        <TeamName />
+      </DatabaseProvider>,
+    );
+    expect(view.container.textContent).toBe("Team");
+  });
+});
+
+describe("useTransactionErrors", () => {
+  it("calls the latest listener for every rejected transaction until unmounted", async () => {
+    const sent: WireTransaction[] = [];
+    const db = createDatabaseClient({ schema: issuesSchema, transport: { send: (transactions) => void sent.push(...transactions) }, onTransactionError: () => {} });
+    const teamId = generateId();
+    db.$ingest("team", [[teamId, "Team"]]);
+    const seen: string[] = [];
+    function Toasts({ prefix }: { prefix: string }) {
+      useTransactionErrors((rejection) => {
+        seen.push(`${prefix} ${rejection.code}: ${rejection.message}`);
+      });
+      return null;
+    }
+    const reject = async (message: string) => {
+      const sending = sent.length;
+      db.team.get(teamId)!.update({ name: message });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(sent).toHaveLength(sending + 1);
+      act(() => {
+        db.$receive({ syncId: null, actions: [], rejected: [{ clientTransactionId: sent.at(-1)!.clientTransactionId, code: "Forbidden", message }] });
+      });
+    };
+    const view = render(
+      <DatabaseProvider db={db}>
+        <Toasts prefix="first" />
+      </DatabaseProvider>,
+    );
+    await reject("no rename");
+    view.rerender(
+      <DatabaseProvider db={db}>
+        <Toasts prefix="second" />
+      </DatabaseProvider>,
+    );
+    await reject("still no rename");
+    expect(db.team.get(teamId)!.name).toBe("Team");
+    view.unmount();
+    await reject("after unmount");
+    expect(seen).toEqual(["first Forbidden: no rename", "second Forbidden: still no rename"]);
   });
 });
 
