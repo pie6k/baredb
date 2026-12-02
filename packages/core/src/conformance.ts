@@ -1,5 +1,5 @@
 import type { AnySchema } from "@clientdb/schema";
-import type { Operation, SyncPacket, WireRow, WireTransaction } from "./protocol";
+import type { LoadResult, Operation, SyncPacket, WireRow, WireTransaction } from "./protocol";
 import { Replica, type PersistRow, type Settled, type TransactionMode } from "./replica";
 import { CoreError } from "./rows";
 
@@ -14,6 +14,8 @@ export interface Vector {
   readonly schema: string;
   readonly clientId: string;
   readonly undoLimit?: number;
+  /** `"lazy"`: the replica treats every model as lazy (`ReplicaOptions.load`). */
+  readonly load?: "lazy";
   readonly steps: readonly Step[];
 }
 
@@ -31,6 +33,10 @@ export type StepInput =
   | { readonly do: "redo"; readonly transactionId: string }
   | { readonly do: "undoGroup"; readonly steps: readonly StepInput[] }
   | { readonly do: "markCovered"; readonly model: string; readonly field: string | null; readonly key: unknown }
+  | { readonly do: "beginLoad" }
+  /** The answer to a load in flight; null when it failed. */
+  | { readonly do: "finishLoad"; readonly result: LoadResult | null }
+  /** `startReload`, the load's answer (`finishLoad` without coverage), `finishReload`. */
   | { readonly do: "reload"; readonly model: string; readonly packet: SyncPacket }
   | { readonly do: "load"; readonly rows: Readonly<Record<string, readonly WireRow[]>>; readonly groups: readonly string[]; readonly syncId: string | null; readonly outbox: readonly WireTransaction[] };
 
@@ -58,8 +64,8 @@ export interface Observation {
   readonly reload: readonly string[];
 }
 
-export function createReplica(schema: AnySchema, vector: Pick<Vector, "clientId" | "undoLimit">): Replica {
-  return new Replica(schema, { clientId: vector.clientId, ...(vector.undoLimit ? { undoLimit: vector.undoLimit } : {}) });
+export function createReplica(schema: AnySchema, vector: Pick<Vector, "clientId" | "undoLimit" | "load">): Replica {
+  return new Replica(schema, { clientId: vector.clientId, ...(vector.undoLimit ? { undoLimit: vector.undoLimit } : {}), ...(vector.load ? { load: vector.load } : {}) });
 }
 
 /** Runs one step and returns what an implementation must observe afterwards. */
@@ -123,9 +129,14 @@ function perform(replica: Replica, step: StepInput, extra: { skipped?: Observati
     }
     case "markCovered":
       return replica.markCovered(step.model, step.field, step.key);
+    case "beginLoad":
+      return replica.beginLoad();
+    case "finishLoad":
+      return replica.finishLoad(step.result);
     case "reload": {
       const generation = replica.startReload(step.model);
-      replica.receive(step.packet);
+      replica.beginLoad();
+      replica.finishLoad({ actions: step.packet.actions, covered: [] });
       replica.finishReload(step.model, generation);
       return;
     }

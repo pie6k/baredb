@@ -11,7 +11,7 @@ The replica is built from the schema IR (`clientdb.schema.json`, `spec/schema-ir
 - **Rows** are arrays in model field order; `id` is always field 0.
 - **Owned children** of a model are the relations with `owned: true` whose `parent` is that model.
 - **Indexes:** a model is indexed on every foreign key, every unique field and every declared index's first field. Buckets hold every *known* row (visible or not), keyed by its current `data` (§2).
-- **Coverage:** an `eager` model is always covered. For a `lazy` model, a read of `(field = key)` needs the coverage `(model, field, key)` when `field` is one of the model's `loadKeys` (`id`, the unique fields, then the `fk` of every relation whose `child` is the model), and the whole-model coverage `(model, null)` otherwise. The whole-model coverage covers every read of the model.
+- **Coverage:** an `eager` model is always covered. For a `lazy` model, a read of `(field = key)` needs the coverage `(model, field, key)` when `field` is one of the model's `loadKeys` (`id`, the unique fields, then the `fk` of every relation whose `child` is the model), and the whole-model coverage `(model, null)` otherwise. The whole-model coverage covers every read of the model. A replica created with `load: "lazy"` (a client that bootstraps no rows) treats every model as lazy.
 
 ## 2. Row state
 
@@ -139,9 +139,10 @@ The operations are then committed as transaction `transactionId` in mode `undo`,
 - **groups(add, remove):** update the viewer's groups.
   - If any were removed, *evict*: every row with non-null `groups` and a `base` whose groups no longer intersect the viewer's gets `base = null` and `revision = 0`, and each of its sealed pending transactions is settled with rejection `AccessLost`.
   - If any were added or removed, drop all coverage.
-- **invalidate(model):** report `reload: [model]`. The shell then calls `startReload` (bumps the model's generation), fetches the rows (each received row is stamped with the generation), and calls `finishReload`, which sets `base = null, revision = 0` on rows not seen.
+- **invalidate(model):** report `reload: [model]`. The shell then calls `startReload` (bumps the model's generation), fetches the rows (each received row is stamped with the generation) as a load (below), and calls `finishReload`, which sets `base = null, revision = 0` on rows not seen. An eager model is fetched whole; a lazy one by the coverage it has (`coveredLoads(model)`), and not at all without any.
 - **upsert(model, id, revision, row, groups?):**
   - skip if a tombstone ≥ `revision` exists;
+  - skip an unknown row of a lazy model (§1) unless a coverage matches it: the whole-model coverage, or `(model, field, row[field])` for one of its `loadKeys`. While a load is in flight, a skipped upsert is kept and applied again (with the same rule) when the load finishes, as the load's coverage may now match it;
   - unknown row → create it visible;
   - known row with `revision` > its `revision` → set `base`, `revision` and `groups` (if given);
   - known row with equal `revision` and groups given → update groups only.
@@ -152,6 +153,8 @@ The operations are then committed as transaction `transactionId` in mode `undo`,
 **load(state)** ingests the persisted rows (in schema model order, without reporting persistence), sets `groups` and `syncId`, then commits each outbox transaction again in mode `replay` with its original `clientId`, **re-expanding its operations against the loaded rows**. An operation that no longer applies locally is kept in the transaction without local effects; the server decides.
 
 **Coverage:** `markCovered(model, field, key)` records that every visible row of `(model, field = key)` is present (`field` null means the whole model). Which coverage a read needs is in §1.
+
+**Loads:** a fetch of lazy rows is bracketed by `beginLoad()` and `finishLoad(result)`. `result` is the server's `{ actions, covered }` with the requested load keys added to `covered`, or null when the fetch failed. `finishLoad` marks every `covered` load key, applies `actions` like `receive` but without the upsert skip above (the rows were asked for), then applies the upserts skipped during the load again. Several loads may be in flight; the skipped upserts are dropped when the last one finishes.
 
 ## 8. Change sets and conformance
 
@@ -180,4 +183,4 @@ A conformance vector (`spec/vector.schema.json`) lists steps. After each step, t
 - `skipped` (undo and redo) and `unloaded` (commits containing a delete), when present;
 - `reload`.
 
-Step kinds: `ingest`, `commit` (with optional mode), `draft`, `revertDraft`, `save` (begin, `includeDraft` the listed rows, seal), `receive`, `undo`, `redo`, `undoGroup` (nested steps, observed once), `markCovered`, `reload` (`startReload`, receive, `finishReload`) and `load`.
+Step kinds: `ingest`, `commit` (with optional mode), `draft`, `revertDraft`, `save` (begin, `includeDraft` the listed rows, seal), `receive`, `undo`, `redo`, `undoGroup` (nested steps, observed once), `markCovered`, `beginLoad`, `finishLoad`, `reload` (`startReload`, `beginLoad`, `finishLoad` with the packet's actions, `finishReload`) and `load`. A vector with `load: "lazy"` runs against a replica created with that option.

@@ -11,6 +11,7 @@
     "schema": { "type": "string", "description": "File under spec/schemas/." },
     "clientId": { "type": "string" },
     "undoLimit": { "type": "integer" },
+    "load": { "const": "lazy", "description": "Create the replica with load: \"lazy\" (every model lazy)." },
     "steps": { "type": "array", "items": { "$ref": "#/$defs/Step" } }
   },
   "$defs": {
@@ -18,12 +19,13 @@
       "type": "object",
       "required": ["do"],
       "properties": {
-        "do": { "enum": ["ingest", "commit", "draft", "revertDraft", "save", "receive", "undo", "redo", "undoGroup", "markCovered", "reload", "load"] },
+        "do": { "enum": ["ingest", "commit", "draft", "revertDraft", "save", "receive", "undo", "redo", "undoGroup", "markCovered", "beginLoad", "finishLoad", "reload", "load"] },
         "expect": { "$ref": "#/$defs/Observation" },
         "packet": { "$ref": "protocol.schema.json#/$defs/SyncPacket" },
         "operations": { "type": "array", "items": { "$ref": "protocol.schema.json#/$defs/Operation" } },
         "outbox": { "type": "array", "items": { "$ref": "protocol.schema.json#/$defs/WireTransaction" } },
-        "steps": { "type": "array", "items": { "$ref": "#/$defs/Step" } }
+        "steps": { "type": "array", "items": { "$ref": "#/$defs/Step" } },
+        "result": { "oneOf": [{ "type": "null" }, { "$ref": "protocol.schema.json#/$defs/LoadResult" }], "description": "finishLoad: the load's answer with the requested load keys in covered, or null when it failed." }
       }
     },
     "Observation": {

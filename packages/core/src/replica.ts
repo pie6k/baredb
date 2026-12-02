@@ -1,5 +1,5 @@
 import type { AnySchema, ModelMeta } from "@clientdb/schema";
-import type { Operation, RowData, SyncAction, SyncPacket, TransactionRejection, WireRow, WireTransaction } from "./protocol";
+import type { LoadKey, LoadResult, Operation, RowData, SyncAction, SyncPacket, TransactionRejection, WireRow, WireTransaction } from "./protocol";
 import { CoreError, assertNotGenerated, toRowArray, toRowObject, withoutGenerated } from "./rows";
 
 /* ------------------------------------------------------------------------------------------------
@@ -172,6 +172,8 @@ interface Prev {
 export interface ReplicaOptions {
   readonly clientId: string;
   readonly undoLimit?: number;
+  /** `"lazy"`: every model is treated as lazy (a client without an eager bootstrap). */
+  readonly load?: "lazy";
 }
 
 /* ------------------------------------------------------------------------------------------------
@@ -191,7 +193,13 @@ export class Replica {
   private open: LocalTransaction | null = null;
   /** model → id → revision of the server delete. */
   private readonly tombstones = new Map<string, Map<string, number>>();
-  private readonly covered = new Set<string>();
+  /** Coverage key → the load it stands for. */
+  private readonly covered = new Map<string, LoadKey>();
+  /** Loads requested and not answered yet. */
+  private loadsInFlight = 0;
+  /** Upserts ignored while loads were in flight: a load's answer may cover them (§7). */
+  private ignoredUpserts: Extract<SyncAction, { type: "upsert" }>[] = [];
+  private readonly allLazy: boolean;
   private readonly undoStack: UndoEntry[] = [];
   private readonly redoStack: UndoEntry[] = [];
   private undoGroupEntry: UndoEntry | null = null;
@@ -213,6 +221,7 @@ export class Replica {
   ) {
     this.clientId = options.clientId;
     this.undoLimit = options.undoLimit ?? 100;
+    this.allLazy = options.load === "lazy";
     for (const meta of Object.values(schema.meta)) this.tables[meta.name] = new Table(meta);
   }
 
@@ -797,12 +806,17 @@ export class Replica {
    * Coverage (lazy models)
    * ------------------------------------------------------------------------------------------ */
 
+  /** Whether rows of the model arrive only through loads: a lazy model, or any model of a lazy replica. */
+  isLazy(meta: ModelMeta): boolean {
+    return this.allLazy || meta.load === "lazy";
+  }
+
   /**
    * What a read of `(model, field = key)` loads: itself when `field` is a load key of a lazy model, else the whole
    * model (`field` null). Null for eager models: their rows are all on the device.
    */
-  coverageOf(meta: ModelMeta, field: string | null, key: unknown): Coverage | null {
-    if (meta.load !== "lazy") return null;
+  coverageOf(meta: ModelMeta, field: string | null, key: unknown): LoadKey | null {
+    if (!this.isLazy(meta)) return null;
     return field !== null && meta.loadKeys.includes(field) ? { model: meta.name, field, key } : { model: meta.name, field: null, key: null };
   }
 
@@ -815,13 +829,50 @@ export class Replica {
   markCovered(model: string, field: string | null, key: unknown) {
     const k = coverageKey(model, field, key);
     if (this.covered.has(k)) return;
-    this.covered.add(k);
+    this.covered.set(k, { model, field, key: field === null ? null : key });
     this.coverageChanged.add(k);
   }
 
+  /** The loads that are complete for a model (what a reload of a lazy model fetches again). */
+  coveredLoads(model: string): LoadKey[] {
+    return [...this.covered.values()].filter((load) => load.model === model);
+  }
+
   private dropCoverage() {
-    for (const k of this.covered) this.coverageChanged.add(k);
+    for (const k of this.covered.keys()) this.coverageChanged.add(k);
     this.covered.clear();
+  }
+
+  /** Whether a covered load includes this row (by whole model, or by the value of one of its load keys). */
+  private coversRow(table: Table, data: readonly unknown[]): boolean {
+    if (this.covered.size === 0) return false;
+    if (this.covered.has(coverageKey(table.name, null, null))) return true;
+    for (const field of table.meta.loadKeys) {
+      const value = data[table.meta.fieldIndex[field]!];
+      if (value !== null && value !== undefined && this.covered.has(coverageKey(table.name, field, value))) return true;
+    }
+    return false;
+  }
+
+  /** A load was requested; upserts of rows it may cover are kept aside until `finishLoad`. */
+  beginLoad() {
+    this.loadsInFlight++;
+  }
+
+  /**
+   * The answer to a load (`result`), or null when it failed. Marks its load keys covered, applies its rows (a
+   * load's rows are always kept), then re-applies the upserts ignored meanwhile that the new coverage includes.
+   */
+  finishLoad(result: LoadResult | null) {
+    if (result) {
+      for (const load of result.covered) this.markCovered(load.model, load.field, load.key);
+      for (const action of result.actions) this.receiveAction(action, false);
+      const ignored = this.ignoredUpserts;
+      this.ignoredUpserts = [];
+      for (const action of ignored) this.receiveAction(action, true);
+    }
+    this.loadsInFlight = Math.max(0, this.loadsInFlight - 1);
+    if (this.loadsInFlight === 0) this.ignoredUpserts = [];
   }
 
   /* --------------------------------------------------------------------------------------------
@@ -895,7 +946,7 @@ export class Replica {
   }
 
   receive(packet: SyncPacket) {
-    for (const action of packet.actions) this.receiveAction(action);
+    for (const action of packet.actions) this.receiveAction(action, true);
     for (const id of packet.confirmed ?? []) this.settle(id, null);
     for (const rejection of packet.rejected ?? []) this.settle(rejection.clientTransactionId, rejection);
     if (packet.syncId !== null && packet.syncId !== this.syncId) {
@@ -904,7 +955,8 @@ export class Replica {
     }
   }
 
-  private receiveAction(action: SyncAction) {
+  /** `filter`: an upsert of a lazy model's row this replica doesn't hold is kept only when a covered load includes it. */
+  private receiveAction(action: SyncAction, filter: boolean) {
     if (action.type === "groups") {
       for (const g of action.add) this.groups.add(g);
       for (const g of action.remove) this.groups.delete(g);
@@ -926,6 +978,10 @@ export class Replica {
       if (tomb !== undefined && tomb >= action.revision) return;
       const data = action.row as unknown[];
       if (!row) {
+        if (filter && this.isLazy(table.meta) && !this.coversRow(table, data)) {
+          if (this.loadsInFlight > 0) this.ignoredUpserts.push(action);
+          return;
+        }
         const created = this.newRow(table, action.id, data, data, action.revision);
         created.groups = action.groups ?? null;
         created.seen = table.generation;
@@ -1062,6 +1118,7 @@ export class Replica {
     this.syncId = null;
     this.tombstones.clear();
     this.dropCoverage();
+    this.ignoredUpserts = [];
     this.persistRows.clear();
     this.persistDeleted = [];
     this.persistMeta = false;
@@ -1075,13 +1132,6 @@ export class Replica {
     }
     return out;
   }
-}
-
-/** A unit of loading: the rows of `model` with `field = key`, or all of them when `field` is null. */
-export interface Coverage {
-  readonly model: string;
-  readonly field: string | null;
-  readonly key: unknown;
 }
 
 export function coverageKey(model: string, field: string | null, key: unknown): string {

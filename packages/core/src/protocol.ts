@@ -77,11 +77,29 @@ export interface PullRequest extends Hello {
 /** The viewer the server verified for this session: a row of the viewer model, or null (anonymous). */
 export type SessionViewer = { readonly model: string; readonly id: string } | null;
 
+/**
+ * A unit of loading: every row of `model` with `field = key` the viewer may read, or every row of the model
+ * when `field` is null (`key` is then null). `field` is one of the model's load keys.
+ */
+export interface LoadKey {
+  readonly model: string;
+  readonly field: string | null;
+  readonly key: unknown;
+}
+
+/** Answer to `POST …/partial`: the loaded rows (with their eager-relation cascade) and every load key they complete. */
+export interface LoadResult {
+  readonly actions: readonly SyncAction[];
+  readonly covered: readonly LoadKey[];
+}
+
 /** NDJSON lines of `GET …/bootstrap` and `POST …/pull`. */
 export type StreamMessage =
   | { readonly t: "meta"; readonly protocol: number; readonly syncId: string; readonly groups: readonly string[]; readonly schemaHash: string; readonly viewer: SessionViewer }
   | { readonly t: "rows"; readonly model: string; readonly rows: readonly WireRow[] }
   | { readonly t: "done"; readonly model: string }
+  /** Load keys the bootstrap's eager-relation cascade delivered completely. */
+  | { readonly t: "covered"; readonly covered: readonly LoadKey[] }
   | { readonly t: "actions"; readonly actions: readonly SyncAction[] }
   | { readonly t: "end"; readonly syncId?: string; readonly confirmed?: readonly string[]; readonly rejected?: readonly TransactionRejection[] }
   | { readonly t: "reset"; readonly reason: string }

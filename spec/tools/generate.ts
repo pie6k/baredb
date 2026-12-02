@@ -49,7 +49,7 @@ const update = (model: string, id: string, data: Record<string, unknown>): Opera
 const del = (model: string, id: string): Operation => ({ type: "delete", model, id });
 const create = (model: keyof typeof meta, data: Record<string, unknown>): Operation => ({ type: "create", model, id: data.id as string, data });
 
-const scenarios: { name: string; description: string; schema?: string; steps: StepInput[] }[] = [
+const scenarios: { name: string; description: string; schema?: string; load?: "lazy"; steps: StepInput[] }[] = [
   { name: "ingest", description: "Bulk ingest creates visible rows with revisions and groups.", steps: seed },
   {
     name: "create-confirm",
@@ -241,6 +241,51 @@ const scenarios: { name: string; description: string; schema?: string; steps: St
     ],
   },
   {
+    name: "lazy-upserts",
+    description: "An upsert for a lazy row not held is kept only when a coverage matches it; held rows keep updating and deletes always apply.",
+    steps: [
+      ...withComments,
+      { do: "receive", packet: { syncId: "2", actions: [full("comment", comment("c9", "i3"), 2)] } },
+      { do: "receive", packet: { syncId: "3", actions: [full("comment", comment("c8", "i1"), 3)] } },
+      { do: "receive", packet: { syncId: "4", actions: [full("comment", comment("c3", "i2", "edited"), 4), { type: "delete", model: "comment", id: "c1", revision: 5 }] } },
+      { do: "receive", packet: { syncId: "5", actions: [full("comment", comment("c3", "i3", "moved to an issue not loaded"), 6)] } },
+    ],
+  },
+  {
+    name: "load-coverage",
+    description: "A load marks its covered load keys (the requested ones and the cascade's), which then let new rows in.",
+    steps: [
+      ...seed,
+      { do: "beginLoad" },
+      { do: "finishLoad", result: { actions: [full("comment", comment("c1", "i1"), 1)], covered: [{ model: "comment", field: "issueId", key: "i1" }] } },
+      { do: "receive", packet: { syncId: "2", actions: [full("comment", comment("c2", "i1"), 2), full("comment", comment("c3", "i2"), 3)] } },
+    ],
+  },
+  {
+    name: "load-in-flight",
+    description: "Upserts skipped while a load is in flight apply when its coverage matches them, and are dropped when it fails.",
+    steps: [
+      ...seed,
+      { do: "beginLoad" },
+      { do: "receive", packet: { syncId: "2", actions: [full("comment", comment("c5", "i3"), 5)] } },
+      { do: "finishLoad", result: { actions: [full("comment", comment("c4", "i3"), 4)], covered: [{ model: "comment", field: "issueId", key: "i3" }] } },
+      { do: "beginLoad" },
+      { do: "receive", packet: { syncId: "3", actions: [full("comment", comment("c6", "i2"), 6)] } },
+      { do: "finishLoad", result: null },
+    ],
+  },
+  {
+    name: "lazy-replica",
+    description: "With load: lazy every model is lazy: rows come in only through loads and the coverage they mark.",
+    load: "lazy",
+    steps: [
+      { do: "receive", packet: { syncId: "1", actions: [{ type: "groups", add: ["g"], remove: [] }, full("team", team("t1", "A"), 1, ["g"]), full("user", user("u1", "Alice"), 1, ["g"])] } },
+      { do: "beginLoad" },
+      { do: "finishLoad", result: { actions: [full("team", team("t1", "A"), 1, ["g"])], covered: [{ model: "team", field: null, key: null }, { model: "user", field: "id", key: "u2" }] } },
+      { do: "receive", packet: { syncId: "2", actions: [full("team", team("t2", "B"), 2, ["g"]), full("user", user("u1", "Alice"), 2, ["g"]), full("user", user("u2", "Bob"), 3, ["g"])] } },
+    ],
+  },
+  {
     name: "load-replays-outbox",
     description: "Loading persisted state re-expands the outbox: a pending delete hides owned children and nulls references again.",
     steps: [
@@ -362,7 +407,7 @@ for (let i = 1; i <= 20; i++) scenarios.push({ name: `random-${String(i).padStar
 mkdirSync(`${root}/vectors`, { recursive: true });
 for (const file of readdirSync(`${root}/vectors`)) rmSync(`${root}/vectors/${file}`);
 for (const scenario of scenarios) {
-  const vector = { name: scenario.name, description: scenario.description, schema: scenario.schema ?? "issues.json", clientId: "client-a" };
+  const vector = { name: scenario.name, description: scenario.description, schema: scenario.schema ?? "issues.json", clientId: "client-a", ...(scenario.load ? { load: scenario.load } : {}) };
   const replica = createReplica(schemas[vector.schema]!, vector);
   const steps: Step[] = scenario.steps.map((step) => ({ ...step, expect: runStep(replica, step) }));
   const out: Vector = { ...vector, steps };
