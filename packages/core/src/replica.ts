@@ -353,11 +353,12 @@ export class Replica {
    * Visible state
    * ------------------------------------------------------------------------------------------ */
 
-  private replay(row: RowState, withDraft: boolean): { exists: boolean; data: unknown[] } {
+  private replay(row: RowState, withDraft: boolean, withPreviews = true): { exists: boolean; data: unknown[] } {
     let exists = row.base !== null;
     let data = (row.base ?? row.data).slice();
     if (row.transactions) {
       for (const tx of row.transactions) {
+        if (!withPreviews && tx.mode === "preview") continue;
         for (const effect of tx.effects.get(row) ?? []) {
           if (effect.kind === "create") {
             exists = true;
@@ -817,9 +818,11 @@ export class Replica {
             if (!step.silent) skipped.push({ model: step.model, id: step.id, field: "*" });
             break;
           }
+          // A preview is not a change by someone else: compare with what the row shows without previews.
+          const current = row.transactions?.some((tx) => tx.mode === "preview") ? this.replay(row, true, false).data : row.data;
           const data: RowData = {};
           for (const [name, value] of Object.entries(step.after)) {
-            if (Object.is(row.data[row.table.meta.fieldIndex[name]!], value)) data[name] = step.before[name];
+            if (Object.is(current[row.table.meta.fieldIndex[name]!], value)) data[name] = step.before[name];
             else if (!step.silent) skipped.push({ model: step.model, id: step.id, field: name });
           }
           if (Object.keys(data).length) operations.push({ type: "update", model: step.model, id: step.id, data });

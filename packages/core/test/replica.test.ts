@@ -206,6 +206,17 @@ describe("Previews (local-only transactions)", () => {
     expect(r.get("issue", "i1")!.data[2]).toBe("Typing");
   });
 
+  it("does not count as someone else's change when undoing a write to the same field", () => {
+    const r = seeded();
+    r.commit("tx1", [{ type: "update", model: "issue", id: "i1", data: { title: "Mine" } }]);
+    r.commit("p1", [{ type: "update", model: "issue", id: "i1", data: { title: "Preview" } }], "preview");
+    const undone = r.undo("tx2")!;
+    expect(undone.skipped).toEqual([]);
+    expect(undone.transaction!.operations).toEqual([{ type: "update", model: "issue", id: "i1", data: { title: "i1" } }]);
+    r.discardPreview("p1");
+    expect(r.get("issue", "i1")!.data[2]).toBe("i1");
+  });
+
   it("is dropped without a settlement when its rows' groups are lost or the replica is cleared", () => {
     const r = seeded();
     r.commit("p1", [{ type: "update", model: "issue", id: "i1", data: { title: "Preview" } }], "preview");
