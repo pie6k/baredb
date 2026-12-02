@@ -23,7 +23,7 @@ export type {
   Collection,
   CollectionStatus,
   DeleteResult,
-  EntityOf,
+  EntitiesOf,
   FieldFilter,
   Filter,
   ModelAccessor,

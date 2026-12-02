@@ -37,6 +37,17 @@ type RegisterMismatch<S, M> = [S] extends [RegisteredSchema]
  */
 export type RegisterCheck<S, M> = [RegisterMismatch<S, M>] extends [never] ? unknown : { readonly "list the same classes in Register and in models": RegisterMismatch<S, M> };
 
+/**
+ * Every model's entity type, keyed by the model's name in PascalCase: its fields (restricted ones `T | undefined`),
+ * relations and methods, or the class registered for it in `Register`.
+ *
+ * ```ts
+ * type DB = EntitiesOf<Schema>;
+ * function assignSeat(license: DB["License"], member: DB["TeamMember"]) { … }
+ * ```
+ */
+export type EntitiesOf<S extends AnySchema> = { readonly [N in ClientModelNames<S> & string as Capitalize<N>]: EntityOf<S, N> };
+
 export type EntityOf<S extends AnySchema, N extends string> = [S] extends [RegisteredSchema]
   ? N extends keyof RegisteredModels
     ? RegisteredModels[N]

@@ -170,7 +170,7 @@ The data is already on the device, so reading it is a plain function call: no fe
 ```ts
 // src/sync/db.ts
 "use client";
-import { createDatabaseClient, indexedDb, type EntityOf } from "@clientdb/client";
+import { createDatabaseClient, indexedDb, type EntitiesOf } from "@clientdb/client";
 import { schema, type Schema } from "./schema";
 
 // Talks to /api/sync, the endpoint from step 3. Who the user is comes from the server.
@@ -179,8 +179,9 @@ export const db = createDatabaseClient({
   storage: indexedDb(), // keeps the data on the device
 });
 
-export type Todo = EntityOf<Schema, "todo">;
-export type Project = EntityOf<Schema, "project">;
+export type DB = EntitiesOf<Schema>;
+export type Todo = DB["Todo"];
+export type Project = DB["Project"];
 ```
 
 ```tsx

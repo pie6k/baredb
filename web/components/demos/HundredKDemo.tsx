@@ -1,6 +1,6 @@
 "use client";
 
-import { createDatabaseClient, type ClientDb, type Collection, type EntityOf } from "@clientdb/client";
+import { createDatabaseClient, type ClientDb, type Collection, type EntitiesOf } from "@clientdb/client";
 import { LoopbackServer } from "@clientdb/client/testing";
 import { live, useLive } from "@clientdb/react";
 import { ChevronDownIcon, SearchIcon, ZapIcon } from "lucide-react";
@@ -11,7 +11,7 @@ import { theme } from "../../ui/theme";
 import { ASSIGNEES, bigSchema, STATUSES } from "./demoSchemas";
 
 type BigDb = ClientDb<typeof bigSchema>;
-type Issue = EntityOf<typeof bigSchema, "issue">;
+type Issue = EntitiesOf<typeof bigSchema>["Issue"];
 type Status = (typeof STATUSES)[number];
 
 const ROWS = 100_000;

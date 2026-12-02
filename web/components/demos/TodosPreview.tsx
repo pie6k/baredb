@@ -1,6 +1,6 @@
 "use client";
 
-import type { EntityOf } from "@clientdb/client";
+import type { EntitiesOf } from "@clientdb/client";
 import { createTestClient } from "@clientdb/client/testing";
 import { live, useLive } from "@clientdb/react";
 import { CheckIcon } from "lucide-react";
@@ -9,7 +9,7 @@ import styled from "styled-components";
 import { theme } from "../../ui/theme";
 import { todosSchema } from "./demoSchemas";
 
-type Todo = EntityOf<typeof todosSchema, "todo">;
+type Todo = EntitiesOf<typeof todosSchema>["Todo"];
 
 const SEED = [
   { id: "p1", title: "Sketch the landing page", done: true, createdAt: 1 },

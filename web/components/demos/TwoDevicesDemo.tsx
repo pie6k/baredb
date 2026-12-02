@@ -1,6 +1,6 @@
 "use client";
 
-import type { ClientDb, EntityOf } from "@clientdb/client";
+import type { ClientDb, EntitiesOf } from "@clientdb/client";
 import { createTestClient } from "@clientdb/client/testing";
 import { live, useLive } from "@clientdb/react";
 import { CheckIcon, LaptopIcon, PlusIcon, SmartphoneIcon, Trash2Icon, Undo2Icon, WifiIcon, WifiOffIcon } from "lucide-react";
@@ -11,7 +11,7 @@ import { theme } from "../../ui/theme";
 import { tasksSchema } from "./demoSchemas";
 
 type TasksDb = ClientDb<typeof tasksSchema>;
-type Task = EntityOf<typeof tasksSchema, "task">;
+type Task = EntitiesOf<typeof tasksSchema>["Task"];
 
 const SEED = [
   { id: "t1", title: "Design the onboarding flow", done: true, createdAt: 1 },

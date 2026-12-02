@@ -1,12 +1,12 @@
 "use client";
-import { createDatabaseClient, type EntityOf } from "@clientdb/client";
+import { createDatabaseClient, type EntitiesOf } from "@clientdb/client";
 import { issuesSchema, type IssuesSchema } from "@clientdb/fixtures";
 import { DatabaseProvider, live, useLive } from "@clientdb/react";
 
 // Default url "/api/sync", resolved against the page. Creating the client does no IO (safe during SSR).
 const db = createDatabaseClient({ schema: issuesSchema, token: () => "alice" });
 
-type Team = EntityOf<IssuesSchema, "team">;
+type Team = EntitiesOf<IssuesSchema>["Team"];
 
 const TeamRow = live(({ team }: { team: Team }) => {
   return (
