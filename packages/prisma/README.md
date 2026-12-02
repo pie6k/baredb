@@ -53,3 +53,7 @@ export type Schema = typeof schema;
 A column whose name looks secret (token, secret, hash, password, salt, key) must be in `omit` or in `sync` before the schema builds, so a new `apiToken` column can't leak to devices. A `/// @clientdb.omit` comment in `schema.prisma` works like `omit`.
 
 See [Prisma](https://clientdb.com/docs/schema/prisma) and the [quick start](https://clientdb.com/docs/quick-start). Full documentation: [clientdb.com/docs](https://clientdb.com/docs).
+
+## License
+
+FSL-1.1-ALv2 (the Functional Source License): you can use it for any purpose, such as running the backend of your own apps, except offering it to others as a competing product or service. Each version becomes Apache-2.0 two years after its release. See [LICENSE](LICENSE) and the [overview of clientdb's licenses](../../LICENSE.md).

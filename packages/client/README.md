@@ -60,3 +60,7 @@ Everything is reactive: use [`@clientdb/react`](../react) or [`@clientdb/mobx`](
 - `createTestClient` (`@clientdb/client/testing`): a client wired to an in-memory server, for tests. See [Testing](https://clientdb.com/docs/guides/testing).
 
 Full documentation: [clientdb.com/docs](https://clientdb.com/docs).
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).

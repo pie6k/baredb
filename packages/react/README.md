@@ -45,3 +45,7 @@ const TodoRow = live(({ todo }: { todo: Todo }) => (
 - `useTransactionErrors(listener)`: tells the user when the server refused a change.
 
 See [Reactivity](https://clientdb.com/docs/client/reactivity). Full documentation: [clientdb.com/docs](https://clientdb.com/docs).
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).

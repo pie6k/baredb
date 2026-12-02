@@ -34,3 +34,7 @@ const mismatch = checkVector(schemaFromIR(schemaIR), vector);
 ```
 
 The semantics are written down in [`spec/replica.md`](../../spec/replica.md) and [`spec/protocol.md`](../../spec/protocol.md).
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).

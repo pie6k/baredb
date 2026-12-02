@@ -2,7 +2,7 @@
   "name": "@clientdb/schema",
   "description": "clientdb schema: models, fields and relations in TypeScript, shared by server and clients",
   "version": "0.3.0",
-  "license": "SEE LICENSE IN LICENSE",
+  "license": "Apache-2.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/pie6k/clientdb.git",

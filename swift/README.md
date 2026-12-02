@@ -140,3 +140,7 @@ CLIENTDB_UPDATE_GOLDEN=1 swift test --filter Golden    # after a generator chang
 ```
 
 On Linux, `URLSession` WebSockets need a libcurl built with WebSocket support (Ubuntu's is not); without one, realtime falls back to polling. CI builds one so the e2e job covers the live path.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).

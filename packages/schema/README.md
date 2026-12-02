@@ -52,3 +52,7 @@ export type Schema = typeof schema;
 `exportSchema(schema)` writes the schema as JSON (`clientdb.schema.json`), which the [Swift client](../../swift) generates its models from.
 
 See [Schema](https://clientdb.com/docs/schema). Full documentation: [clientdb.com/docs](https://clientdb.com/docs).
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).

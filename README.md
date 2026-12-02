@@ -357,3 +357,7 @@ yarn web dev                               # the website and docs (web/), on htt
 - `swift/`: the Swift client; `swift test`, and `swift/E2E/run.sh` against the real server.
 - `web/`: the website and documentation. The docs are MDX files in `web/content/docs/`.
 - `packages/fixtures`: test schemas shared by the test suites.
+
+## License
+
+The client side is Apache-2.0: `@clientdb/client`, `@clientdb/react`, `@clientdb/mobx`, `@clientdb/schema`, `@clientdb/core` and the Swift package. The server engine, `@clientdb/server` and `@clientdb/prisma` with their commands, is FSL-1.1-ALv2: you can run it as the backend of your own apps, commercial or not, but not offer it to others as a competing product, and each version becomes Apache-2.0 two years after its release. Details in [LICENSE.md](LICENSE.md).

@@ -87,3 +87,7 @@ In your deploy step, after your Prisma migrations, run `npx clientdb migrate <mo
 - The `clientdb` command: `clientdb migrate`.
 
 Full documentation: [clientdb.com/docs](https://clientdb.com/docs).
+
+## License
+
+FSL-1.1-ALv2 (the Functional Source License): you can use it for any purpose, such as running the backend of your own apps, except offering it to others as a competing product or service. Each version becomes Apache-2.0 two years after its release. See [LICENSE](LICENSE) and the [overview of clientdb's licenses](../../LICENSE.md).
