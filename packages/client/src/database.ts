@@ -93,8 +93,18 @@ export interface ClientSession {
 
 type ViewerEntity<S extends AnySchema> = [ViewerModel<S>] extends [never] ? EntityOf<S, ModelNames<S>> : EntityOf<S, ViewerModel<S>>;
 
+export interface ActionOptions<S extends AnySchema, M = {}> {
+  /**
+   * Shows the action's outcome before the server answers. Runs before `fn`; the writes inside it (`update`,
+   * `create`, `delete`) change rows on this device only: never sent, stored or undoable. They are undone when
+   * `fn` fails, and replaced by the synced rows once the sync after `fn` completed. The argument is the client
+   * with its write methods, so read-only clients can preview too.
+   */
+  readonly optimistic?: (db: ClientDb<S, M>) => void;
+}
+
 /** Client members of a database client: everything except the models, prefixed with `$`. */
-export interface DatabaseApi<S extends AnySchema> {
+export interface DatabaseApi<S extends AnySchema, M = {}> {
   readonly $schema: S;
   readonly $reactivity: Reactivity;
   /** The signed-in viewer's own row (null when anonymous or not known yet). Reactive. */
@@ -123,14 +133,18 @@ export interface DatabaseApi<S extends AnySchema> {
    */
   $onTransactionError(listener: (rejection: TransactionRejection) => void): () => void;
   /**
-   * Runs `fn` (a server action, a tRPC mutation, a `fetch`) straight away, then syncs, so the changes it made
-   * on the server are on this device when the promise resolves. Resolves to `fn`'s result.
+   * Runs `fn` (a server action, a tRPC mutation, a `fetch`), then waits for a sync that started after it
+   * returned, so the changes it made on the server are on this device when the promise resolves. Resolves to
+   * `fn`'s result, and rejects with `fn`'s error. When only that sync fails, it still resolves: the client
+   * retries in the background and reports the error through `$status` and `onError`.
    *
    * ```ts
-   * const project = await db.$action(() => createProject("Launch"));
+   * const project = await db.$action(() => {
+   *   return createProject("Launch");
+   * });
    * ```
    */
-  $action<T>(fn: () => T | Promise<T>): Promise<T>;
+  $action<T>(fn: () => T | Promise<T>, options?: ActionOptions<S, M>): Promise<T>;
   /**
    * A derived value over this client's data, recomputed when what it read changes; works with whichever
    * reactivity the client uses (built-in signals or MobX).
@@ -150,8 +164,9 @@ export interface DatabaseApi<S extends AnySchema> {
    */
   $ready(): Promise<void>;
   /**
-   * Pushes pending writes and pulls everything since the last sync (one round trip). Concurrent calls
-   * coalesce. Follower tabs ask the leader.
+   * Pushes pending writes and brings this device up to date with everything the server committed before the
+   * call: resolves after a pull that started after it (with a pull in flight, the next one; calls made meanwhile
+   * share it). With a live socket, a barrier on the socket instead of a pull. Follower tabs ask the leader.
    */
   $sync(): Promise<void>;
   /** Drops the WebSocket and reconnects immediately. */
@@ -175,13 +190,13 @@ export interface DatabaseApi<S extends AnySchema> {
   readonly $view: ClientView;
 }
 
-export type ClientDb<S extends AnySchema, M = {}> = DatabaseApi<S> & ModelAccessors<S, M>;
+export type ClientDb<S extends AnySchema, M = {}> = DatabaseApi<S, M> & ModelAccessors<S, M>;
 
 /** Members of `DatabaseApi` that write: a read-only client has none of them. */
 type WriteMembers = "$transaction" | "$undo" | "$redo" | "$undoGroup" | "$canUndo" | "$canRedo" | "$viewer";
 
 /** A client created with `readOnly: true`: no create, update, delete, archive, transactions or undo in its types. */
-export type ReadOnlyClientDb<S extends AnySchema, M = {}> = Omit<DatabaseApi<S>, WriteMembers> & {
+export type ReadOnlyClientDb<S extends AnySchema, M = {}> = Omit<DatabaseApi<S, M>, WriteMembers> & {
   /** The signed-in viewer's own row (null when anonymous or not known yet). Reactive. */
   readonly $viewer: ReadOnlyEntity<ViewerEntity<S>> | null;
 } & ReadOnlyModelAccessors<S, M>;
@@ -274,6 +289,8 @@ function resolveSyncUrl(url: string = DEFAULT_SYNC_URL, base: string | undefined
   }
   return resolved.href.replace(/\/$/, "");
 }
+
+const randomId = () => Math.random().toString(36).slice(2);
 
 /** The server reported another viewer than the stored data's: start over. */
 class ViewerChanged extends Error {}
@@ -409,6 +426,8 @@ interface Driver {
   readonly status: SyncStatus;
   readonly role: "leader" | "follower";
   sync(): Promise<void>;
+  /** Resolves once a pull that starts after the call succeeds, however many retries that takes (or on close). */
+  afterSync(): Promise<void>;
   reconnectNow(): void;
   goOffline(): void;
   close(): Promise<void>;
@@ -448,8 +467,16 @@ function createDriver(host: DriverHost): Driver {
   let retryAttempt = 0;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let channel: BroadcastChannel | null = null;
-  let syncing: Promise<void> | null = null;
-  let syncAgain = false;
+  /** The pull (or live barrier) in flight, and the one queued behind it, shared by every caller meanwhile. */
+  let pulling: Promise<void> | null = null;
+  let queuedPull: Promise<void> | null = null;
+  let pullsStarted = 0;
+  /** `afterSync()` callers: resolved by the first pull numbered above `after` that succeeds. */
+  const syncWaiters = new Set<{ readonly after: number; readonly resolve: () => void }>();
+  /** The socket once its `hello` is sent, and its barriers waiting for `synced` (resolved with false when it closes). */
+  let liveSocket: WebSocket | null = null;
+  const barriers = new Map<string, (answered: boolean) => void>();
+  let connecting: Promise<void> | null = null;
   let pushScheduled = false;
   /** The session the stored data belongs to (undefined: nothing stored or never verified). */
   let storedSession: SessionState | undefined;
@@ -593,20 +620,35 @@ function createDriver(host: DriverHost): Driver {
     }
   }
 
-  async function sync(): Promise<void> {
+  /**
+   * Resolves after a pull that started after the call: with a pull in flight, the next one (shared by every
+   * caller until it starts). A live socket answers with a barrier instead of a pull.
+   */
+  function sync(): Promise<void> {
     start();
-    if (closed) return;
+    if (closed) return Promise.resolve();
     if (role === "follower" && channel) {
-      const id = Math.random().toString(36).slice(2);
+      const id = randomId();
       const done = new Promise<void>((resolve) => followerSyncs.set(id, resolve));
       channel.postMessage({ t: "sync", id } satisfies TabMessage);
       return done;
     }
-    if (syncing) {
-      syncAgain = true;
-      return syncing;
-    }
-    syncing = (async () => {
+    if (queuedPull) return queuedPull;
+    if (!pulling) return runPull();
+    queuedPull = pulling
+      .catch(() => {})
+      .then(() => {
+        queuedPull = null;
+        return runPull();
+      });
+    return queuedPull;
+  }
+
+  function runPull(): Promise<void> {
+    if (closed) return Promise.resolve();
+    const number = ++pullsStarted;
+    pulling = (async () => {
+      if (await liveBarrier()) return;
       try {
         await pullOnce();
         retryAttempt = 0;
@@ -618,14 +660,38 @@ function createDriver(host: DriverHost): Driver {
         failed(error);
         throw error;
       }
-    })().finally(() => {
-      syncing = null;
-      if (syncAgain) {
-        syncAgain = false;
-        void sync().catch(report);
-      }
-    });
-    return syncing;
+    })()
+      .then(() => {
+        for (const waiter of syncWaiters) {
+          if (waiter.after >= number) continue;
+          syncWaiters.delete(waiter);
+          waiter.resolve();
+        }
+      })
+      .finally(() => {
+        pulling = null;
+      });
+    return pulling;
+  }
+
+  /**
+   * Live: sends this tab's unsent transactions, then `{ t: "sync" }`; the server answers `synced` once everything
+   * committed before it is delivered on this socket. False without an open socket, or when it closes first.
+   */
+  async function liveBarrier(): Promise<boolean> {
+    const ws = liveSocket;
+    if (!ws) return false;
+    await deliver();
+    if (liveSocket !== ws) return false;
+    const id = randomId();
+    const answered = new Promise<boolean>((resolve) => barriers.set(id, resolve));
+    ws.send(JSON.stringify({ t: "sync", id }));
+    return answered;
+  }
+
+  function endBarriers() {
+    for (const resolve of barriers.values()) resolve(false);
+    barriers.clear();
   }
 
   function backoff(attempt: number): number {
@@ -663,15 +729,21 @@ function createDriver(host: DriverHost): Driver {
   }
 
   /** Realtime: a first visit needs the viewer's rows before the socket can resume from a sync id. */
-  async function connect() {
-    if (socket || closed || offline || role !== "leader") return;
-    try {
-      if (view.replica.syncId === null) await bootstrap();
-      await open();
-    } catch (error) {
-      failed(error);
-      throw error;
-    }
+  function connect(): Promise<void> {
+    if (connecting) return connecting;
+    if (socket || closed || offline || role !== "leader") return Promise.resolve();
+    connecting = (async () => {
+      try {
+        if (view.replica.syncId === null) await bootstrap();
+        await open();
+      } catch (error) {
+        failed(error);
+        throw error;
+      }
+    })().finally(() => {
+      connecting = null;
+    });
+    return connecting;
   }
 
   function installTriggers() {
@@ -736,14 +808,20 @@ function createDriver(host: DriverHost): Driver {
           for (const tx of transactions) sentOnSocket.add(tx.clientTransactionId);
           ws.send(JSON.stringify({ t: "transactions", transactions }));
         }
+        liveSocket = ws;
         setStatus("online");
         ready.resolve();
+        // An `$action` whose sync failed is still waiting for one.
+        if (syncWaiters.size) void sync().catch(report);
       }, report);
     };
     ws.onmessage = (event) => {
       const message = JSON.parse(String(event.data)) as ServerMessage;
       if (message.t === "packet") onServerPacket(message.packet);
-      else if (message.t === "hello" || message.t === "session") {
+      else if (message.t === "synced") {
+        barriers.get(message.id)?.(true);
+        barriers.delete(message.id);
+      } else if (message.t === "hello" || message.t === "session") {
         void verifiedSession(sessionOf(message), true).catch((error) => {
           // Another viewer than the stored data's: start over (the socket resumes from scratch).
           if (error instanceof ViewerChanged) ws.close();
@@ -759,6 +837,10 @@ function createDriver(host: DriverHost): Driver {
     ws.onclose = () => {
       if (renewTimer) clearTimeout(renewTimer);
       if (socket === ws) socket = null;
+      if (liveSocket === ws) {
+        liveSocket = null;
+        endBarriers();
+      }
       if (closed || status === "outdated") return;
       setStatus("offline");
       if (offline) return;
@@ -890,6 +972,10 @@ function createDriver(host: DriverHost): Driver {
       return role;
     },
     sync,
+    afterSync() {
+      if (closed) return Promise.resolve();
+      return new Promise<void>((resolve) => syncWaiters.add({ after: pullsStarted, resolve }));
+    },
     onLocalTxs,
     reconnectNow() {
       start();
@@ -919,6 +1005,9 @@ function createDriver(host: DriverHost): Driver {
       closedSignal.resolve();
       for (const resolve of followerSyncs.values()) resolve();
       followerSyncs.clear();
+      endBarriers();
+      for (const waiter of syncWaiters) waiter.resolve();
+      syncWaiters.clear();
       if (started) await journal().catch(() => {});
       await storage?.close().catch(() => {});
     },
@@ -1027,9 +1116,36 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
     $flush: () => view.flush(),
     $ready: () => current()?.ready() ?? Promise.resolve(),
     $sync: () => current()?.sync() ?? Promise.resolve(),
-    $action: async <T>(fn: () => T | Promise<T>): Promise<T> => {
-      const result = await fn();
-      await (current()?.sync() ?? Promise.resolve());
+    $action: async <T>(fn: () => T | Promise<T>, actionOptions: ActionOptions<S, M> = {}): Promise<T> => {
+      const { optimistic } = actionOptions;
+      const preview = optimistic
+        ? view.preview(() => {
+            optimistic(api as unknown as ClientDb<S, M>);
+          })
+        : null;
+      let result: T;
+      try {
+        result = await fn();
+      } catch (error) {
+        if (preview) view.discardPreview(preview);
+        throw error;
+      }
+      const running = current();
+      const synced = running
+        ? await running.sync().then(
+            () => true,
+            (error: unknown) => {
+              host?.report(error);
+              return false;
+            },
+          )
+        : true;
+      if (preview && synced) view.discardPreview(preview);
+      else if (preview) {
+        void running!.afterSync().then(() => {
+          view.discardPreview(preview);
+        });
+      }
       return result;
     },
     $reconnectNow: () => current()?.reconnectNow(),

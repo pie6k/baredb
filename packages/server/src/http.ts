@@ -52,6 +52,8 @@ interface LiveSession {
 
 export type { ClientMessage, ServerMessage };
 
+type QueuedMessage = Extract<ClientMessage, { readonly t: "transactions" | "sync" }>;
+
 /** A Node request as Express and Connect hand it over: mounted paths keep the full path in `originalUrl`. */
 export type NodeRequest = IncomingMessage & { readonly originalUrl?: string; readonly body?: unknown };
 
@@ -309,11 +311,22 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
     let connection: Connection | null = null;
     let checkTimer: ReturnType<typeof setTimeout> | null = null;
     let checking: Promise<void> = Promise.resolve();
-    const pending: ClientMessage[] = [];
+    /** Messages that arrived before the connection was ready, in order. */
+    const pending: QueuedMessage[] = [];
     const send = (message: ServerMessage) => {
       if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(message));
     };
     const alive = setInterval(() => ws.ping(), 25_000);
+    const handle = (open: Connection, message: QueuedMessage) => {
+      if (message.t === "transactions") {
+        void open.mutate(message.transactions);
+        return;
+      }
+      open.barrier().then(
+        () => send({ t: "synced", id: message.id }),
+        (error: Error) => console.error("clientdb: sync barrier failed", error),
+      );
+    };
 
     const end = (message: string) => {
       send({ t: "error", code: "Unauthorized", message });
@@ -368,7 +381,7 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
           send: (packet) => send({ t: "packet", packet }),
         });
         if (connection.session !== current) await engine.updateSession(connection, current);
-        for (const queued of pending.splice(0)) if (queued.t === "transactions") void connection.mutate(queued.transactions);
+        for (const queued of pending.splice(0)) handle(connection, queued);
         return;
       }
       if (message.t === "token") {
@@ -381,9 +394,13 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
         });
         return;
       }
-      if (message.t === "transactions") {
+      if (message.t === "transactions" || message.t === "sync") {
+        if (message.t === "sync" && typeof message.id !== "string") {
+          send({ t: "error", code: "BadMessage", message: "sync needs an id" });
+          return;
+        }
         if (!connection) pending.push(message);
-        else void connection.mutate(message.transactions);
+        else handle(connection, message);
       }
     });
     ws.on("close", () => {

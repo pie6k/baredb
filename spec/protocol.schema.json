@@ -224,7 +224,8 @@
       "oneOf": [
         { "allOf": [{ "type": "object", "required": ["t"], "properties": { "t": { "const": "hello" } } }, { "$ref": "#/$defs/Hello" }] },
         { "type": "object", "required": ["t", "transactions"], "properties": { "t": { "const": "transactions" }, "transactions": { "type": "array", "items": { "$ref": "#/$defs/WireTransaction" } } }, "additionalProperties": false },
-        { "type": "object", "description": "A renewed sync token, before the one the socket opened with expires.", "required": ["t", "token"], "properties": { "t": { "const": "token" }, "token": { "type": "string" } }, "additionalProperties": false }
+        { "type": "object", "description": "A renewed sync token, before the one the socket opened with expires.", "required": ["t", "token"], "properties": { "t": { "const": "token" }, "token": { "type": "string" } }, "additionalProperties": false },
+        { "type": "object", "description": "A barrier: the server answers synced with the same id once everything committed before it is delivered on this socket.", "required": ["t", "id"], "properties": { "t": { "const": "sync" }, "id": { "type": "string" } }, "additionalProperties": false }
       ]
     },
     "ServerMessage": {
@@ -244,6 +245,7 @@
           "additionalProperties": false
         },
         { "type": "object", "required": ["t", "packet"], "properties": { "t": { "const": "packet" }, "packet": { "$ref": "#/$defs/SyncPacket" } }, "additionalProperties": false },
+        { "type": "object", "description": "Answers the client's sync barrier with its id.", "required": ["t", "id"], "properties": { "t": { "const": "synced" }, "id": { "type": "string" } }, "additionalProperties": false },
         { "type": "object", "required": ["t", "code", "message"], "properties": { "t": { "const": "error" }, "code": { "type": "string" }, "message": { "type": "string" } }, "additionalProperties": false }
       ]
     },

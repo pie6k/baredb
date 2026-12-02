@@ -20,10 +20,20 @@ JSON everywhere; streams are NDJSON (one JSON value per line). Message shapes ar
 | `GET /partial?model=&field=&key=` | `LoadResult` JSON `{ actions, covered }`: `upsert` actions for the visible rows of `(model, field = key)` (or the whole model without `field`) and the eager-relation cascade under them; `covered` lists the load keys the response delivered completely (see below). `field` must be one of the model's `loadKeys`; other loads return nothing. |
 | `POST /partial`, body `{ loads: [{ model, field, key }] }` | The same for several loads at once (a client's reads in one tick), rows deduplicated; one cascade row limit for the whole response |
 | `POST /query`, body `QueryRequest` | `QueryResult` JSON `{ actions, covered, ids, cursor }`: one page of a server query (see below). Outside the model's query rules: 403 `{ t: "error", code: "Forbidden", message }`; malformed or over `maxLimit`: 400 with `code: "Validation"`. |
-| `WS /live` | client sends `hello` (a `Hello`), then `transactions`, and `token` to renew a sync token; server sends `hello` (the verified session) first, then `packet`, `session` and `error` |
+| `WS /live` | client sends `hello` (a `Hello`), then `transactions`, `token` to renew a sync token, and `sync` barriers; server sends `hello` (the verified session) first, then `packet`, `session`, `synced` and `error` |
 | `GET /token` | `{ token, expiresAt }`: a short-lived sync token carrying the verified session (servers with `tokens`) |
 
 With inline sequencing (the default for HTTP servers), bootstraps, pulls, partial loads and queries first sequence pending changes (capture triggers and external tables), so a server without a background sequencer still answers from current data.
+
+### Sync barriers
+
+A client that must observe everything the server committed before some moment (`$sync()`, the sync after `$action`) asks with a request that **starts after that moment**: a pull over HTTP, or on a live socket a barrier, `{ t: "sync", id }` with an id of its choosing. The server answers `{ t: "synced", id }` once:
+
+1. the transactions the socket sent before the barrier are applied (their confirmations or rejections are sent first);
+2. pending changes are sequenced, as for an HTTP request with inline sequencing;
+3. every log entry up to the head at that point is delivered on this socket.
+
+Every packet the barrier covers therefore arrives before `synced`. A barrier sent before the connection is ready waits for it, in order with the socket's `transactions`. When the socket closes before `synced`, the client pulls over HTTP instead.
 
 **Auth:** HTTP requests send `Authorization: Bearer <token>`. WebSocket clients send `?token=` because browsers can't set WebSocket headers. Cookies work for same-origin HTTP. The server derives the session from these credentials only, and reports it back in every `meta` (and in the WebSocket `hello`) as three fields:
 

@@ -5,7 +5,7 @@ import express from "express";
 import Fastify from "fastify";
 import { Hono } from "hono";
 import { WebSocket as NodeWebSocket } from "ws";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { createDatabaseClient } from "@clientdb/client";
 import { issuesSchema } from "@clientdb/fixtures";
 import { generateId } from "@clientdb/schema";
@@ -266,5 +266,62 @@ describePg("Node.js servers", () => {
       ws.onerror = () => resolve("refused");
     });
     expect(refused).toBe("refused");
+  });
+
+  describe("sync barriers on a live socket", () => {
+    /** A live client on an engine with no background sequencer: only a barrier (or a request) delivers writes. */
+    async function quietLiveClient() {
+      const { engine, origin } = await boot(setups["node:http"]!, { start: false });
+      await engine.stop();
+      const pulls: string[] = [];
+      const db = createDatabaseClient({
+        schema: issuesSchema,
+        url: `${origin}/api/sync`,
+        live: true,
+        token: () => ids.alice,
+        reconnect: { minDelayMs: 20, maxDelayMs: 100 },
+        fetch: (input, init) => {
+          if (String(input).endsWith("/pull")) pulls.push(String(input));
+          return fetch(input, init);
+        },
+      });
+      cleanups.push(() => db.$close());
+      await db.$ready();
+      await until(() => db.$status === "online");
+      return { engine, db, pulls };
+    }
+
+    const rename = (engine: SyncEngine, title: string) => {
+      return engine.systemWrite([{ type: "update", model: "issue", id: ids.issue, data: { title } }], { tenant });
+    };
+
+    it("$sync() resolves once writes committed before it are delivered on the socket, without a pull", async () => {
+      const { engine, db, pulls } = await quietLiveClient();
+      await rename(engine, "Committed before");
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(db.issue.get(ids.issue)?.title).toBe("First");
+      await db.$sync();
+      expect(db.issue.get(ids.issue)?.title).toBe("Committed before");
+      expect(pulls).toEqual([]);
+    });
+
+    it("$sync() sends this tab's writes first and resolves with them confirmed", async () => {
+      const { db } = await quietLiveClient();
+      db.issue.get(ids.issue)!.update({ title: "Mine" });
+      expect(db.$pendingCount).toBe(1);
+      await db.$sync();
+      expect(db.$pendingCount).toBe(0);
+      expect(db.issue.get(ids.issue)?.title).toBe("Mine");
+    });
+
+    it("$action resolves once the backend's writes are on the device", async () => {
+      const { engine, db } = await quietLiveClient();
+      const result = await db.$action(async () => {
+        await rename(engine, "From the backend");
+        return "done";
+      });
+      expect(result).toBe("done");
+      expect(db.issue.get(ids.issue)?.title).toBe("From the backend");
+    });
   });
 });

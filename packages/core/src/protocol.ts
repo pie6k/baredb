@@ -180,11 +180,15 @@ export type ClientMessage =
   | ({ readonly t: "hello" } & Hello)
   | { readonly t: "transactions"; readonly transactions: readonly WireTransaction[] }
   /** A renewed sync token for a connection opened with one (before the current one expires). */
-  | { readonly t: "token"; readonly token: string };
+  | { readonly t: "token"; readonly token: string }
+  /** A barrier: the server answers `synced` with the same id once everything committed before it is delivered. */
+  | { readonly t: "sync"; readonly id: string };
 export type ServerMessage =
   /** First message on a WebSocket: the session the server verified this connection as. */
   | ({ readonly t: "hello" } & SessionState)
   /** The session changed on a periodic check or a token renewal (claims, read-only). */
   | ({ readonly t: "session" } & SessionState)
   | { readonly t: "packet"; readonly packet: SyncPacket }
+  /** Answers the client's `sync` barrier: every packet it needed came before this message. */
+  | { readonly t: "synced"; readonly id: string }
   | { readonly t: "error"; readonly code: string; readonly message: string };

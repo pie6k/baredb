@@ -163,6 +163,8 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
   private flushScheduled = false;
   private readonly autoSaveRows = new Set<RowState>();
   private openHandle: Handle | null = null;
+  /** The open transaction is a preview: writes skip the read-only check. */
+  private previewing = false;
   private readonly persistListeners = new Set<(delta: PersistDelta) => void>();
   private readonly rejectionListeners = new Set<(rejection: TransactionRejection) => void>();
   private readonly outboxListeners = new Set<() => void>();
@@ -679,6 +681,7 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
    * ------------------------------------------------------------------------------------------ */
 
   private assertWritable() {
+    if (this.previewing) return;
     if (this.options.readOnly) throw new ReadOnlyError("This client is read-only (createDatabaseClient({ readOnly: true }))");
     const session = this.verifiedSession;
     if (session?.readOnly) throw new ReadOnlyError(session.viewer === null ? "This client is read-only (anonymous session)" : "This client is read-only (the server's session is read-only)");
@@ -710,6 +713,40 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
     }
     this.afterSeal(handle, sealed !== null);
     return { result: result!, handle };
+  }
+
+  /**
+   * Runs `fn` as a preview (`spec/replica.md` §4.3): its writes change rows on this device only, are never sent,
+   * stored or undoable, and work on read-only clients. Write handles inside it settle at once. Returns the
+   * preview's id for `discardPreview`, or null when `fn` wrote nothing.
+   */
+  preview(fn: () => void): string | null {
+    if (this.openHandle) throw new Error("A preview can't run inside a transaction");
+    const id = this.environment.newId();
+    const handle = new Handle(id);
+    this.replica.begin(id, "preview");
+    this.openHandle = handle;
+    this.previewing = true;
+    let sealed;
+    try {
+      this.reactivity.batch(fn);
+      sealed = this.replica.seal();
+    } catch (error) {
+      this.replica.abort();
+      throw error;
+    } finally {
+      this.openHandle = null;
+      this.previewing = false;
+      this.flushChanges();
+    }
+    handle.settle(null);
+    return sealed ? id : null;
+  }
+
+  /** Removes a preview: rows only it created disappear, the others show their synced state. */
+  discardPreview(id: string) {
+    this.replica.discardPreview(id);
+    this.flushChanges();
   }
 
   private afterSeal(handle: Handle, sealed: boolean) {

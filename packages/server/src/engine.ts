@@ -657,6 +657,16 @@ export class Connection {
     return this.mutations;
   }
 
+  /**
+   * A barrier (the socket's `sync`): resolves once the transactions this connection received so far are applied
+   * and everything committed before the call is delivered to it.
+   */
+  async barrier(): Promise<void> {
+    await this.mutations;
+    await this.engine.sequenceNow();
+    await this.enqueue(async () => {});
+  }
+
   project(action: LogAction): SyncAction | null {
     return projectFor(this.engine.schema, action, this.groups);
   }

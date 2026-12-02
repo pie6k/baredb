@@ -1,6 +1,7 @@
 export { ClientView, ReadOnlyError, TransactionError, EntityBase, Model, type ClientOptions } from "./client";
 export {
   createDatabaseClient,
+  type ActionOptions,
   createMemoryLocks,
   SchemaOutdatedError,
   SyncRequestError,
