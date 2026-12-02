@@ -55,7 +55,7 @@ describePg("HTTP + WebSocket transport", () => {
     await new Promise<void>((resolve) => server.listen(0, resolve));
     cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
     cleanups.push(() => sync.close());
-    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/sync`;
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/sync`;
     const client = (viewerId: string | null, schemaOverride = issuesSchema) => {
       const c = createDatabaseClient({ schema: schemaOverride, url, live: true, token: () => viewerId ?? "anon", reconnect: { minDelayMs: 20, maxDelayMs: 100 } });
       cleanups.push(() => c.$close());

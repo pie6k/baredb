@@ -4,7 +4,7 @@ navTitle: "Node.js servers"
 description: "Run the sync endpoints and the realtime WebSocket on a plain Node.js server: node:http, Express, Fastify or Hono, with CORS, body limits and graceful shutdown."
 ---
 
-On a long-running Node.js server, `createSyncServer` serves the same HTTP endpoints as the [Next.js handler](/docs/transports/http) (`/bootstrap`, `/pull`, `/push`, `/partial`) plus the [WebSocket](/docs/transports/websocket) at `/live`, all under one base path (`/sync` by default). It also starts the engine's background sequencer, which live clients need.
+On a long-running Node.js server, `createSyncServer` serves the same HTTP endpoints as the [Next.js handler](/docs/transports/http) (`/bootstrap`, `/pull`, `/push`, `/partial`) plus the [WebSocket](/docs/transports/websocket) at `/live`, all under one base path (`/api/sync` by default, which is where clients look unless you set their `url`). It also starts the engine's background sequencer, which live clients need.
 
 Every example below uses the same engine module and auth:
 
@@ -70,7 +70,7 @@ const server = app.listen(4000);
 syncServer.attachWebSocket(server);
 ```
 
-The middleware answers requests under the base path and calls `next()` for everything else. Mounted as `app.use("/sync", syncServer.middleware)` it works the same. It also works with Connect and anything else that passes `(request, response, next)`. A body parser that runs first is fine too, but its own size limit (100 KB for `express.json()`) then applies.
+The middleware answers requests under the base path and calls `next()` for everything else. Mounted as `app.use("/api/sync", syncServer.middleware)` it works the same. It also works with Connect and anything else that passes `(request, response, next)`. A body parser that runs first is fine too, but its own size limit (100 KB for `express.json()`) then applies.
 
 ## Fastify
 
@@ -114,7 +114,7 @@ const syncServer = createSyncServer(engine, {
 });
 
 const app = new Hono();
-app.all("/sync/*", (context) => {
+app.all("/api/sync/*", (context) => {
   return syncServer.fetch(context.req.raw);
 });
 
@@ -126,11 +126,11 @@ syncServer.attachWebSocket(server);
 
 ## Options
 
-`createSyncServer` takes the [handler options](/docs/transports/http#nextjs-app-router) (`viewer`, `anonymous`, `tokens`, `inlineSequencing`) and:
+`createSyncServer` takes the [handler options](/docs/transports/http#nextjs-app-router) (`viewer`, `anonymous`, `tokens`, `inlineSequencing`, `warnUntracked`) and:
 
 | Option | Default | Meaning |
 |---|---|---|
-| `basePath` | `"/sync"` | where the endpoints and `/live` are served |
+| `basePath` | `"/api/sync"` | where the endpoints and `/live` are served; the same as the client's default `url` |
 | `cors` | off | `{ origin, credentials? }`: let browser pages on other origins call the endpoints |
 | `bodyLimit` | 16 MiB | largest request body and WebSocket message; bigger ones get 413 |
 | `start` | `true` | start the engine's sequencer now and stop it in `close()`; `false` if you do both yourself |
@@ -158,7 +158,7 @@ import { schema } from "./schema";
 
 export const db = createDatabaseClient({
   schema,
-  url: "https://api.example.com/sync",
+  url: "https://api.example.com/api/sync",
   live: true,
   token: () => {
     return getToken();

@@ -16,4 +16,4 @@ port=$(grep '^READY' "$log" | awk '{print $2}')
 [ -n "$port" ] || { cat "$log"; exit 1; }
 echo "server on port $port"
 cd swift
-CLIENTDB_E2E_URL="http://127.0.0.1:$port/sync" swift test --filter "${E2E_FILTER:-E2E}" "$@"
+CLIENTDB_E2E_URL="http://127.0.0.1:$port/api/sync" swift test --filter "${E2E_FILTER:-E2E}" "$@"

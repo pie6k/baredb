@@ -115,7 +115,7 @@ const setups: Record<string, Setup> = {
     app.get("/health", (context) => {
       return context.text("ok");
     });
-    app.all("/sync/*", (context) => {
+    app.all("/api/sync/*", (context) => {
       return syncServer.fetch(context.req.raw);
     });
     const server = serve({ fetch: app.fetch, port: 0 }) as Server;
@@ -145,7 +145,7 @@ describePg("Node.js servers", () => {
     cleanups.push(server.close);
     const origin = `http://127.0.0.1:${server.port}`;
     const client = (viewerId: string) => {
-      const db = createDatabaseClient({ schema: issuesSchema, url: `${origin}/sync`, live: true, token: () => viewerId, reconnect: { minDelayMs: 20, maxDelayMs: 100 } });
+      const db = createDatabaseClient({ schema: issuesSchema, url: `${origin}/api/sync`, live: true, token: () => viewerId, reconnect: { minDelayMs: 20, maxDelayMs: 100 } });
       cleanups.push(() => db.$close());
       return db;
     };
@@ -166,7 +166,7 @@ describePg("Node.js servers", () => {
       await alice.issue.get(ids.issue)!.update({ title: "Live" }).confirmed;
       await until(() => bob.issue.get(ids.issue)?.title === "Live");
 
-      const push = await fetch(`${origin}/sync/push`, {
+      const push = await fetch(`${origin}/api/sync/push`, {
         method: "POST",
         headers: { authorization: `Bearer ${ids.alice}`, "content-type": "application/json" },
         body: JSON.stringify({
@@ -185,7 +185,7 @@ describePg("Node.js servers", () => {
 
   it("answers CORS preflights and cross-origin requests from allowed origins only", async () => {
     const { origin } = await boot(setups.express!, { cors: { origin: ["https://app.example.com"], credentials: true } });
-    const preflight = await fetch(`${origin}/sync/pull`, {
+    const preflight = await fetch(`${origin}/api/sync/pull`, {
       method: "OPTIONS",
       headers: { origin: "https://app.example.com", "access-control-request-method": "POST", "access-control-request-headers": "authorization,content-type" },
     });
@@ -194,16 +194,16 @@ describePg("Node.js servers", () => {
     expect(preflight.headers.get("access-control-allow-credentials")).toBe("true");
     expect(preflight.headers.get("access-control-allow-headers")).toBe("authorization,content-type");
 
-    const allowed = await fetch(`${origin}/sync/bootstrap`, { headers: { origin: "https://app.example.com" } });
+    const allowed = await fetch(`${origin}/api/sync/bootstrap`, { headers: { origin: "https://app.example.com" } });
     expect(allowed.status).toBe(401);
     expect(allowed.headers.get("access-control-allow-origin")).toBe("https://app.example.com");
     await allowed.body?.cancel();
 
-    const other = await fetch(`${origin}/sync/pull`, { method: "OPTIONS", headers: { origin: "https://evil.example.com", "access-control-request-method": "POST" } });
+    const other = await fetch(`${origin}/api/sync/pull`, { method: "OPTIONS", headers: { origin: "https://evil.example.com", "access-control-request-method": "POST" } });
     expect(other.headers.get("access-control-allow-origin")).toBeNull();
 
     const socket = await new Promise<string>((resolve) => {
-      const ws = new NodeWebSocket(`${origin.replace("http", "ws")}/sync/live?token=${ids.alice}`, { origin: "https://evil.example.com" });
+      const ws = new NodeWebSocket(`${origin.replace("http", "ws")}/api/sync/live?token=${ids.alice}`, { origin: "https://evil.example.com" });
       ws.on("open", () => resolve("open"));
       ws.on("unexpected-response", (_request, response) => resolve(String(response.statusCode)));
     });
@@ -213,14 +213,14 @@ describePg("Node.js servers", () => {
   for (const name of ["node:http", "fastify"]) {
     it(`${name}: refuses bodies over the limit and answers 500 when viewer throws`, async () => {
       const { origin } = await boot(setups[name]!, { bodyLimit: 1024 });
-      const big = await fetch(`${origin}/sync/push`, {
+      const big = await fetch(`${origin}/api/sync/push`, {
         method: "POST",
         headers: { authorization: `Bearer ${ids.alice}`, "content-type": "application/json" },
         body: JSON.stringify({ clientId: "c", transactions: [], padding: "x".repeat(4096) }),
       });
       expect(big.status).toBe(413);
 
-      const broken = await fetch(`${origin}/sync/push`, {
+      const broken = await fetch(`${origin}/api/sync/push`, {
         method: "POST",
         headers: { authorization: "Bearer boom", "content-type": "application/json" },
         body: JSON.stringify({ clientId: "c", transactions: [] }),
@@ -253,7 +253,7 @@ describePg("Node.js servers", () => {
     });
     expect(otherUpgrades).toEqual(["/other"]);
 
-    const alice = createDatabaseClient({ schema: issuesSchema, url: `http://127.0.0.1:${port}/sync`, live: true, token: () => ids.alice, reconnect: { minDelayMs: 20, maxDelayMs: 100 } });
+    const alice = createDatabaseClient({ schema: issuesSchema, url: `http://127.0.0.1:${port}/api/sync`, live: true, token: () => ids.alice, reconnect: { minDelayMs: 20, maxDelayMs: 100 } });
     cleanups.push(() => alice.$close());
     await alice.$ready();
     await until(() => alice.$status === "online");
@@ -261,7 +261,7 @@ describePg("Node.js servers", () => {
     await syncServer.close();
     await until(() => alice.$status !== "online");
     const refused = await new Promise<string>((resolve) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${port}/sync/live?token=${ids.alice}`);
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/api/sync/live?token=${ids.alice}`);
       ws.onopen = () => resolve("open");
       ws.onerror = () => resolve("refused");
     });

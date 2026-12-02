@@ -44,7 +44,7 @@ describePg("IndexedDB persistence and multi-tab", () => {
     await new Promise<void>((resolve) => server.listen(0, resolve));
     cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
     cleanups.push(() => sync.close());
-    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/sync`;
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/sync`;
     const idb = new IDBFactory();
     let fetchCount = 0;
     const bootstrapUrls: string[] = [];

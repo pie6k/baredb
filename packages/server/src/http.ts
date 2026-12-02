@@ -32,9 +32,12 @@ export interface SyncServerOptions {
    * true (and `close()` stops it again); pass false when you start and stop the engine yourself.
    */
   readonly start?: boolean;
+  /** Where the endpoints and `/live` are served (default `"/api/sync"`, the client's default `url`). */
   readonly basePath?: string;
   /** Sequence inline after pushes and before pulls (default true; safe alongside a background sequencer). */
   readonly inlineSequencing?: boolean;
+  /** Warn on the first request about rows written outside clientdb (default: on unless `NODE_ENV` is `production`). */
+  readonly warnUntracked?: boolean;
   /** Answer browsers on other origins. Also refuses WebSockets from origins it doesn't allow. */
   readonly cors?: CorsOptions;
   /** Largest request body and WebSocket message in bytes (default 16 MiB). */
@@ -127,7 +130,7 @@ async function sendFetchResponse(res: ServerResponse, response: Response) {
  * plugin) or `fetch` (Hono, Bun); `attachWebSocket(server)` adds the socket to a server you created.
  */
 export function createSyncServer(engine: SyncEngine, options: SyncServerOptions) {
-  const base = (options.basePath ?? "/sync").replace(/\/$/, "");
+  const base = (options.basePath ?? "/api/sync").replace(/\/$/, "");
   const bodyLimit = options.bodyLimit ?? DEFAULT_BODY_LIMIT;
   const startsEngine = options.start !== false;
   if (startsEngine) void engine.start().catch((error: Error) => console.error("clientdb: engine.start() failed", error));
@@ -154,6 +157,7 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
     anonymous: options.anonymous,
     tokens: options.tokens,
     inlineSequencing: options.inlineSequencing,
+    warnUntracked: options.warnUntracked,
     cors: options.cors,
     bodyLimit,
   });
@@ -326,7 +330,7 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
     middleware,
     attachWebSocket,
     fastify,
-    /** The fetch-standard handler (Hono, Bun): `app.all("/sync/*", (context) => syncServer.fetch(context.req.raw))`. */
+    /** The fetch-standard handler (Hono, Bun): `app.all("/api/sync/*", (context) => syncServer.fetch(context.req.raw))`. */
     fetch: fetchHandler,
     /** Serves the base path and the socket on a Node HTTP server, answering 404 to every other request. */
     attach(server: UpgradeServer & { on(event: "request", listener: (req: IncomingMessage, res: ServerResponse) => void): unknown }) {

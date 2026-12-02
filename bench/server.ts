@@ -158,7 +158,7 @@ async function main() {
     const server = createServer();
     sync.attach(server);
     await new Promise<void>((resolve) => server.listen(0, resolve));
-    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/sync`;
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/sync`;
     const httpBootstrap = async () => {
       const t0 = performance.now();
       const client = createDatabaseClient({ schema: issuesSchema, url, live: true, token: () => alice });

@@ -24,7 +24,7 @@ const syncServer = createSyncServer(engine, {
       return claims.sub; // or look up the user row by an external id
     },
   }),
-  basePath: "/sync", // default
+  basePath: "/api/sync", // default, the client's default url
 });
 
 const server = createServer();
@@ -44,7 +44,7 @@ import { schema } from "./schema";
 
 export const db = createDatabaseClient({
   schema,
-  url: "https://api.example.com/sync",
+  url: "https://api.example.com/api/sync",
   live: true,
   token: () => {
     return getToken(); // Authorization header over HTTP, ?token= on the socket
@@ -74,7 +74,7 @@ export const { GET, POST } = clientdbHandler(engine, {
 ```
 
 ```ts
-export const db = createDatabaseClient({ schema, live: { url: "wss://live.example.com/sync" } });
+export const db = createDatabaseClient({ schema, live: { url: "wss://live.example.com/api/sync" } });
 ```
 
 The client fetches a token from `/api/sync/token` and refreshes it by itself, so long-lived credentials never end up in WebSocket URLs.
