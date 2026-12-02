@@ -28,7 +28,6 @@ export const schema = fromPrisma(prismaModels, {
   omit: { TeamInvite: ["tokenHash"] },
   sync: { UploadFile: ["objectKey"] },
   owned: ["UploadFile.upload"],
-  viewerFields: ["Issue.authorId"],
   load: { Team: "eager:critical", Comment: { partial: ["issueId"] } },
 });
 ```
@@ -41,7 +40,6 @@ Options, all typed against your Prisma models (typos are compile errors):
 - `omit`: columns that never leave the server. They keep their database defaults when clients insert. A `/// @clientdb.omit` comment above a field in schema.prisma does the same.
 - `sync`: columns whose names look secret (they contain `token`, `secret`, `hash`, `password`, `salt` or `key`) but are fine to send to clients, such as `UploadFile.objectKey`. Every such column must be in `omit` or `sync`; otherwise `fromPrisma` fails with a type error and a runtime error that name it. So adding `apiToken` to a synced model in a later migration can't leak it.
 - `owned`: [owned relations](/docs/schema#owned-relations), written `"Child.relationField"`.
-- `viewerFields`: String fields filled from the signed-in viewer, written `"Model.field"` (like `.viewer()` in a TypeScript schema). They're left out of `create` input; pair them with an `enforce` rule so the server sets them.
 - `load`: a [load strategy](/docs/schema#load-strategies) per model.
 
 The engine's own models (`clientdb_*` tables) are always skipped.

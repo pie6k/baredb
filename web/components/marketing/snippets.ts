@@ -63,7 +63,6 @@ import { prismaModels } from "@/generated/clientdb"; // written by the generator
 // Auth models (Session, Account, …) never sync. Columns that look secret need a decision:
 export const schema = fromPrisma(prismaModels, {
   omit: { User: ["passwordHash"] },  // stays on the server
-  viewerFields: ["Todo.authorId"],   // filled from the signed-in viewer
 });
 export type Schema = typeof schema;`,
   },
@@ -84,7 +83,7 @@ const member = model("member", {
 const todo = model("todo", {
   id: t.id(),
   projectId: t.uuid(),
-  authorId: t.uuid().viewer(), // filled from the signed-in viewer
+  authorId: t.uuid(),
   title: t.string(),
   done: t.boolean().default(false),
   isPrivate: t.boolean().default(false),
@@ -140,7 +139,7 @@ export const todoRules = rules("todo", {
     when: (todo) => {
       return isMember(todo.project);
     },
-    enforce: { authorId: $.viewer.id }, // set on the server on create, whatever the device sent
+    enforce: { authorId: $.viewer.id }, // must equal the signed-in user, or the write is rejected
   },
   update: {
     when: (todo) => {
@@ -327,7 +326,6 @@ import { fromPrisma } from "@clientdb/prisma";
 import { prismaModels } from "@/generated/clientdb";
 
 export const schema = fromPrisma(prismaModels, {
-  viewerFields: ["Todo.authorId"],
   load: {
     Comment: { partial: ["todoId"] }, // too many to load up front: fetched per todo, the first time they are read
   },
@@ -356,7 +354,7 @@ todo.update({ done: true });              // on screen now, saved in the backgro
 todo.project.todos.where({ done: false }).count; // already counts the change
 
 db.$transaction(() => {                            // several changes, saved together
-  db.todo.create({ projectId: todo.projectId, title: "Write release notes" });
+  db.todo.create({ projectId: todo.projectId, authorId: db.$viewerId!, title: "Write release notes" });
   todo.update({ title: "Ship v2" });
 });
 

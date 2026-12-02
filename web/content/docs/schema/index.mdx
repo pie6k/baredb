@@ -51,7 +51,7 @@ export const issuesSchema = schema({ user, team, teamMember, issue, comment }, (
 | `t.enum([...])` | one of the listed strings |
 | `t.json<T>()` | any JSON value, typed as `T` |
 
-Modifiers: `.nullable()`, `.default(value)` or `.default(() => value)`, `.indexed()`, and `.viewer()` for a string or uuid field filled from the signed-in viewer (left out of `create` input; pair it with an [`enforce`](/docs/server/permissions) rule). Every foreign key is indexed automatically.
+Modifiers: `.nullable()`, `.default(value)` or `.default(() => value)` and `.indexed()`. Every foreign key is indexed automatically. A field such as `authorId` is an ordinary field: the client passes it on create (`authorId: db.$viewerId`), and an [`enforce`](/docs/server/permissions) rule checks it.
 
 ## Relations
 

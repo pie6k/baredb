@@ -77,7 +77,7 @@ struct IssuesView: View {
 }
 ```
 
-Fields declared with `.viewer()` (e.g. `authorId`) are not part of `Insert`: the database sets them to `db.viewerId`, and the server to the verified viewer.
+`Insert` has every field, including fields like `authorId`: pass `db.viewerId` yourself. The server's rules check the value (`enforce: { authorId: $.viewer.id }`) and reject a write that names someone else; they never fill it in.
 
 `db.syncStatus` is `bootstrapping`, `syncing`, `online`, `offline(reason)` (retried with backoff) or `outdated` (the server runs another protocol or schema version; update the app). Concurrency: the store and entities live on the main actor; network IO and JSON decoding run off it.
 

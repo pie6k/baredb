@@ -92,6 +92,8 @@ try db.transaction { tx in
 try db.undo()                               // reports fields someone else changed meanwhile
 ```
 
+`Insert` has every field. Pass fields such as an author yourself, for example `authorId: db.viewerId!`: the server's rules check the value (`enforce: { authorId: $.viewer.id }`) and reject a write that names someone else, but never fill it in.
+
 ## Forms: drafts
 
 ```swift

@@ -59,7 +59,7 @@ If the server refuses a transaction, the whole transaction is dropped from the p
 Each transaction runs in one Postgres transaction:
 
 1. Every operation is validated against the schema (field names are checked by name, so a client built for another schema can't write the wrong column).
-2. Write rules run against the before and after rows: `when` must hold for both, `fields` restricts what may change, `enforce` fills fields on create, `validate` runs custom checks.
+2. Write rules run against the before and after rows: `when` must hold for both, `fields` restricts what may change, `enforce` checks that fields equal their required value, `validate` runs custom checks.
 3. Rows are written, their routing groups and any membership changes computed, and one outbox entry appended.
 
 Serialization failures and deadlocks are retried automatically.

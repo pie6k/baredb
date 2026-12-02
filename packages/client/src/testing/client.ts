@@ -15,7 +15,7 @@ export interface TestClientOptions<S extends AnySchema, M extends ModelsOption<S
   readonly mode?: LoopbackOptions["mode"];
   /** Start offline (default online); see `setOnline`. */
   readonly online?: boolean;
-  /** The signed-in viewer, as a server would report it (for `.viewer()` fields and `$viewer`). */
+  /** The signed-in viewer, as a server would report it (for `$viewer` and `$viewerId`). */
   readonly viewer?: { readonly model: ModelNames<S>; readonly id: string } | null;
 }
 

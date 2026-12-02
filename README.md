@@ -171,7 +171,6 @@ import { prismaModels } from "@/generated/clientdb";
 export const schema = fromPrisma(prismaModels, {
   omit: { User: ["email", "passwordHash"] }, // columns that never leave the server
   owned: ["Member.project"], // children that belong to their parent
-  viewerFields: ["Todo.authorId"], // filled from the signed-in viewer on create
   load: { User: "eager:critical", Project: "eager:critical", Member: "eager:critical" },
 });
 export type Schema = typeof schema;
@@ -225,7 +224,7 @@ export const todoRules = rules("todo", {
     when: (todo) => {
       return isMember(todo.project);
     },
-    enforce: { authorId: $.viewer.id }, // set on the server, whatever the client sent
+    enforce: { authorId: $.viewer.id }, // must equal the viewer's id, or the write is rejected
   },
   update: {
     when: (todo) => {
@@ -500,7 +499,7 @@ const todo = model(
   {
     id: t.id(),
     projectId: t.uuid(),
-    authorId: t.uuid().viewer(), // filled from the signed-in viewer, not part of create input
+    authorId: t.uuid(),
     assigneeId: t.uuid().nullable(),
     title: t.string(),
     done: t.boolean().default(false),
@@ -655,7 +654,7 @@ export const todoRules = rules("todo", {
 - Models without a `read` rule never sync, and a missing write rule means that operation is refused.
 - `update.when` must hold for the row before **and** after the change, so nobody can move a row out of their own reach or into someone else's.
 - `fields` restricts which fields may change; a function value adds a rule for that field.
-- `enforce` (on `create` only) sets fields on the server for every row the viewer creates, whatever the client sent, e.g. the author. It only fills values; it never refuses a write. Fields filled from the viewer are marked in the schema (`.viewer()`, or `viewerFields` with Prisma), so `create` input doesn't include them.
+- `enforce` lists fields that must equal a value: `$.viewer.id` or a literal such as `"open"`. It applies to every row the viewer creates and to updates that change those fields. A write with another value is rejected with `Forbidden` naming the field, e.g. `todo.authorId must equal the viewer's id`. Permissions only check; they never fill in or overwrite data, so the client passes the value itself: `db.todo.create({ projectId, title, authorId: db.$viewerId! })`. For anything more flexible ("the author, or an admin") write the condition in `when` with `todo.authorId.is($.viewer.id)`.
 - `validate` runs arbitrary async checks (aggregates, uniqueness) in the write transaction.
 
 **Rule language** (fully typed through your relations):
@@ -782,7 +781,7 @@ db.todo.archived; db.todo.includeArchived();
 db.$viewer?.name;                                     // the signed-in viewer's own row, verified by the server
 
 // Writes (optimistic; each returns a TransactionHandle: id, status, sent, confirmed, rejection)
-const todo = db.todo.create({ projectId, title: "New" });
+const todo = db.todo.create({ projectId, authorId: db.$viewerId!, title: "New" }); // pass every field; rules check them
 await todo.update({ title: "Renamed" }).confirmed;
 todo.title = "Draft"; todo.isDirty; todo.dirtyFields; todo.save(); todo.revert();  // assign, then save or revert
 db.$transaction(() => {                                        // one atomic server transaction

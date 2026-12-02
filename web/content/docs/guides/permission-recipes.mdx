@@ -96,8 +96,8 @@ export const draftRules = rules("draft", {
     return draft.authorId.is($.viewer.id);
   },
   create: {
-    when: (draft) => {
-      return draft.authorId.is($.viewer.id);
+    when: () => {
+      return $.authenticated;
     },
     enforce: { authorId: $.viewer.id },
   },
@@ -120,7 +120,7 @@ export const notificationRules = rules("notification", {
 });
 ```
 
-`enforce` sets the author on the server, whatever the client sent.
+`enforce` means "must equal": the client creates drafts with `authorId: db.$viewerId`, and a draft created with anyone else's id is rejected with `Forbidden: draft.authorId must equal the viewer's id`. `update.when` holds before and after the change, so the author can't hand a draft to someone else either.
 
 ## Children inherit their parent's access
 

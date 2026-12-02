@@ -55,7 +55,6 @@ import { prismaModels } from "../generated/clientdb";
 
 export const schema = fromPrisma(prismaModels, {
   omit: { User: ["passwordHash"] }, // stays on the server
-  viewerFields: ["Todo.authorId"], // filled from the signed-in viewer on create
   load: { User: "eager:critical", Project: "eager:critical", Member: "eager:critical" },
 });
 export type Schema = typeof schema;
@@ -126,7 +125,7 @@ export const todoRules = rules("todo", {
 });
 ```
 
-`$.anyOf` passes when any one of its branches does. Each key is a short label for a branch, and an array means every condition in it must hold. The labels show up in errors, for example `Forbidden: todo.delete (author: no, admin: no)`. `enforce` sets fields on the server for every todo this user creates, whatever the browser sent, so nobody can create a todo in someone else's name.
+`$.anyOf` passes when any one of its branches does. Each key is a short label for a branch, and an array means every condition in it must hold. The labels show up in errors, for example `Forbidden: todo.delete (author: no, admin: no)`. `enforce` lists fields that must equal a value. Here every todo this user creates must have their own id as `authorId`, so nobody can create a todo in someone else's name. The browser sends `authorId: db.$viewerId` itself; a write with any other value is rejected with `Forbidden: todo.authorId must equal the viewer's id`. Rules only check, they never change data.
 
 ```ts title="src/sync/permissions/project.ts"
 import { rules, isAdmin, isMember } from "./base";

@@ -171,7 +171,7 @@ rules("model", {
 - **Models without a `read` rule never sync**, and a missing write rule means that operation is refused.
 - **`update.when` must hold before and after the change**, so nobody can move a row out of their own reach or into someone else's.
 - **`fields`** restricts which fields may change; a function value adds a rule for that field.
-- **`enforce`** (on `create` only) sets fields on the server for every row the viewer creates, whatever the client sent, for example the author. It only fills values and never refuses a write. Mark such fields in the schema with `.viewer()` (or `viewerFields` with Prisma), so they aren't part of `create` input.
+- **`enforce`** lists fields that must equal a value: `$.viewer.id` or a literal, such as `enforce: { authorId: $.viewer.id, status: "open" }`. It applies to every row the viewer creates and to updates that change those fields. Undoing a delete recreates rows, so restored rows are checked the same way. A write with another value is rejected with `Forbidden` naming the field, for example `todo.authorId must equal the viewer's id`. Rules only check; they never fill in or overwrite data, so the client passes every field itself (`authorId: db.$viewerId`) and shows the right value at once. For a condition with alternatives, such as "the author, or an admin", use `when` with `todo.authorId.is($.viewer.id)` instead.
 - **`validate`** runs arbitrary async checks (aggregates, uniqueness) inside the write transaction. `viewer` is the viewer's id.
 
 ## The rule language
