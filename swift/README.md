@@ -78,7 +78,7 @@ func openDatabase() async throws -> ClientDB {
       token: { await Session.current.token() } // your auth; the server decides who the user is
     )
   )
-  try await db.ready(.critical) // usable from the device copy, or the network on first launch
+  try await db.ready() // usable from the device copy, or the network on first launch
   return db
 }
 ```
@@ -90,7 +90,7 @@ import SwiftUI
 
 struct TodosView: View {
   @Environment(ClientDB.self) private var db
-  @Live(.sorted(by: \.createdAt)) var todos: [Todo]
+  @Live(.where(\.done == false).sorted(by: \.createdAt)) var todos: [Todo]
 
   var body: some View {
     List(todos) { todo in
@@ -101,7 +101,7 @@ struct TodosView: View {
     }
     .toolbar {
       Button("Add") {
-        guard let projectID = todos.first?.projectId, let viewerID = db.viewerId else { return }
+        guard let projectID = todos.first?.projectId, let viewerID = db.session.viewerId else { return }
         _ = try? db.todos.create(.init(title: "New todo", projectId: projectID, authorId: viewerID))
       }
     }
@@ -109,14 +109,18 @@ struct TodosView: View {
 }
 ```
 
-`Insert` has every field, including `authorId`: pass `db.viewerId` yourself. The server's rules check the value (`enforce: { authorId: $.viewer.id }`) and reject a write that names someone else; they never fill it in.
+`Insert` has every field the client may write, including `authorId`: pass `db.session.viewerId` yourself. The server's rules check the value (`enforce: { authorId: $.viewer.id }`) and reject a write that names someone else; they never fill it in.
 
 More in the [Swift guide](https://clientdblib.vercel.app/docs/swift):
 
-- Queries: `db.todos.query(.where(\.done == false).sorted(by: \.createdAt))` and relations like `project.todos` stay current as data changes.
+- Queries chain and stay current as data changes: `db.todos.where(\.done == false).sorted(by: \.createdAt).limit(20)`, relations like `project.todos`, and `db.live(Query<Todo>.where(\.projectId == id))` for a query built elsewhere.
+- Server queries search rows that aren't on the device: `db.todos.query(where: .contains(\.title, "launch", caseInsensitive: true), sortedBy: \.createdAt, .descending, limit: 20)` returns a `ServerQuery` with `rows`, `status`, `hasMore`, `loadMore()` and `refresh()`. The model's `query` rules on the server say which fields and operators are allowed.
 - Writes: `create`, `update`, `archive`, `delete`, `db.transaction { … }` for several changes saved together, and `db.undo()`.
 - Forms: `todo.edit { … }` keeps unsaved edits on top of the row, then `save()` or `revert()`.
-- Partially loaded models fetch the first time they're read: `todo.comments.isLoading`, `todo.comments.preload()`.
+- Server actions: `try await db.action(optimistic: { db in try db.todos[id]!.update { $0.done = true } }) { try await api.complete(id) }` shows the change at once and drops it once the server's own write has synced. `db.preview { … }` and `db.discardPreview(_:)` do the same by hand.
+- Loading: models are `eager` (loaded at sign-in) or `lazy` (fetched by the key a read uses, like `todo.comments`, or whole on other reads). `todo.comments.status`, `todo.comments.preload()`. `ClientDB.open(…, load: .lazy)` makes every model lazy.
+- Session: `db.session` has the signed-in `viewer`, its `claims` and `readOnly`; `db.viewer(User.self)` is the viewer's row. Writes in a read-only session (or with `open(…, readOnly: true)`) throw `CoreError` `.readOnly`. Restricted fields the viewer may not read are `nil`, with `todo.isHidden(\.secret)`; generated fields are read-only.
+- `try await db.sync()` returns once the device has everything the server had when it was called. `await db.clear()` deletes the local data and loads it again (signing out); a different viewer's stored data is deleted automatically.
 - `db.syncStatus` is `bootstrapping`, `syncing`, `online`, `offline(reason)` (retried with backoff) or `outdated` (the server runs a newer protocol or schema; update the app).
 
 Add your own logic in extensions of the generated classes; never edit the generated files:
