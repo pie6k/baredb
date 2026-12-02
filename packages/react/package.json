@@ -1,14 +1,39 @@
 {
   "name": "@baredb/react",
-  "version": "0.0.0-dev",
+  "version": "0.0.0",
   "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pie6k/baredb.git",
+    "directory": "packages/react"
+  },
+  "homepage": "https://baredb.dev",
   "type": "module",
   "sideEffects": false,
   "exports": {
     ".": "./src/index.ts"
   },
+  "files": [
+    "dist",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    }
+  },
+  "scripts": {
+    "build": "tsdown"
+  },
   "dependencies": {
     "@baredb/client": "workspace:*"
+  },
+  "peerDependencies": {
+    "react": ">=18"
   },
   "devDependencies": {
     "@baredb/fixtures": "workspace:*",
@@ -22,8 +47,5 @@
     "mobx-react-lite": "^5.1.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
-  },
-  "peerDependencies": {
-    "react": ">=18"
   }
 }

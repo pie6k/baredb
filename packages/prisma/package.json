@@ -1,7 +1,13 @@
 {
   "name": "@baredb/prisma",
-  "version": "0.0.0-dev",
+  "version": "0.0.0",
   "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pie6k/baredb.git",
+    "directory": "packages/prisma"
+  },
+  "homepage": "https://baredb.dev",
   "type": "module",
   "sideEffects": false,
   "exports": {
@@ -10,20 +16,37 @@
   "bin": {
     "baredb-prisma": "./bin/baredb-prisma.mjs"
   },
+  "files": [
+    "dist",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    },
+    "bin": {
+      "baredb-prisma": "./dist/cli.js"
+    }
+  },
+  "scripts": {
+    "generate": "cd test/sharekit && prisma generate --config prisma.config.ts",
+    "build": "tsdown"
+  },
   "dependencies": {
     "@baredb/schema": "workspace:*",
     "@baredb/server": "workspace:*",
-    "@prisma/generator-helper": "^7.10.1",
-    "tsx": "^4.23.15"
+    "@prisma/generator-helper": "^7.10.1"
   },
   "devDependencies": {
     "@baredb/client": "workspace:*",
     "@prisma/adapter-pg": "^7.10.1",
     "@prisma/client": "^7.10.1",
     "pg": "^8.23.1",
-    "prisma": "^7.10.1"
-  },
-  "scripts": {
-    "generate": "cd test/sharekit && prisma generate --config prisma.config.ts"
+    "prisma": "^7.10.1",
+    "tsx": "^4.23.15"
   }
 }

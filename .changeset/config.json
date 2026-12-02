@@ -1,0 +1,11 @@
+{
+  "$schema": "https://unpkg.com/@changesets/config@3.1.1/schema.json",
+  "changelog": "@changesets/cli/changelog",
+  "commit": false,
+  "fixed": [["@baredb/schema", "@baredb/core", "@baredb/client", "@baredb/react", "@baredb/mobx", "@baredb/server", "@baredb/prisma"]],
+  "linked": [],
+  "access": "public",
+  "baseBranch": "main",
+  "updateInternalDependencies": "patch",
+  "ignore": ["@baredb/fixtures", "@baredb/web"]
+}
