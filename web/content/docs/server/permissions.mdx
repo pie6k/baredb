@@ -1,185 +1,261 @@
 ---
 title: "Permissions"
-description: "One file per model that says who may see and change what. It replaces the permission checks in your API routes."
+description: "One file per model that says who may see and change what: read rules, restricted fields, write rules with field groups, server query rules and claims."
 ---
 
-In a usual app, every API route checks permissions on its own: "is this user a member of this team?", "only admins may hide issues". With clientdb there are no per-feature routes, so those checks live in one place instead: a `permissions` folder with one file per model.
+In a usual app, every API route checks permissions on its own: "is this user a member of this project?", "only admins may rename it". With clientdb there are no per-feature routes, so those checks live in one place instead: a `permissions` folder with one file per model.
 
 It answers two questions for each model:
 
-- **Who may read it?** Each user's device only ever receives the rows their `read` rule allows. If the answer changes (someone is promoted, an issue is hidden), clientdb adds or removes rows on their devices to match.
-- **Who may change it, and how?** Every write from a browser is checked on your server against `create`, `update`, `delete` and `archive` rules before it's saved. A refused write is undone on the user's screen.
+- **Who may read it?** Each user's device only ever receives the rows their `read` rule allows. When the answer changes (someone joins a project, a todo turns private), clientdb adds or removes rows on their devices to match.
+- **Who may change it, and how?** Every write from a device is checked on your server against the `create`, `update`, `delete` and `archive` rules before it's saved. A refused write is undone on the user's screen.
 
-Rules are written in TypeScript, typed against your models and relations, so `issue.team.members` autocompletes and a typo is a compile error.
+Rules are written in TypeScript and typed against your models and relations, so `todo.project.members` autocompletes and a typo is a compile error. The examples use the todo app from the [quick start](/docs/quick-start), with one addition: each project has an invite code that only its admins receive.
 
-Each model gets its own file. A rule receives the row and `$`, the permission helpers: `$.viewer` is the signed-in user, and `$.anyOf`, `$.and` and the others combine conditions. Nothing is shared between files except what you import yourself.
+```ts title="src/sync/schema.ts"
+import { fromPrisma } from "@clientdb/prisma";
+import { prismaModels } from "../generated/clientdb";
 
-Conditions you reuse across models are defined with `defineRule`, next to the model they are about. The parameter type comes from the model name:
+export const schema = fromPrisma(prismaModels, {
+  omit: { User: ["passwordHash"] },
+  models: {
+    User: { load: "eager" },
+    Project: { load: "eager", restricted: ["inviteCode"] },
+    Member: { load: "eager" },
+    Todo: { load: "eager" },
+    Comment: { relations: { todo: { owned: true } } },
+  },
+});
+export type Schema = typeof schema;
+```
 
-```ts title="sync/permissions/team.ts"
+## One file per model
+
+A rule receives the row and `$`, the permission helpers: `$.viewer.id` is the signed-in user, and `$.anyOf`, `$.and` and the others combine conditions. Nothing is shared between files except what you import.
+
+Conditions you reuse across models are defined once with `defineRule`, next to the model they're about. The row's type comes from the model name:
+
+```ts title="src/sync/permissions/project.ts"
 import { defineModelRules, defineRule } from "@clientdb/server";
+import { $support } from "../claims";
 import { schema } from "../schema";
 
-export const isMember = defineRule(
-  schema,
-  "team",
-  (team, $) => {
-    return team.members.some((member) => {
-      return member.userId.is($.viewer.id);
-    });
-  },
-  { name: "team.member" },
-);
+export const isMember = defineRule(schema, "project", (project, $) => {
+  return project.members.some((member) => {
+    return member.userId.is($.viewer.id);
+  });
+});
 
 export const isAdmin = defineRule(
   schema,
-  "team",
-  (team, $) => {
-    return team.members.some((member) => {
+  "project",
+  (project, $) => {
+    return project.members.some((member) => {
       return $.and(member.userId.is($.viewer.id), member.role.is("admin"));
     });
   },
-  { name: "team.admin" },
+  { name: "project.admin" }, // optional: a readable, stable id for a widely shared condition
 );
 
-export const teamRules = defineModelRules(schema, "team", {
-  read: (team) => {
-    return isMember(team);
+export const projectRules = defineModelRules(schema, "project", {
+  read: {
+    when: (project, $) => {
+      return $.anyOf({ member: isMember(project), support: $support });
+    },
+    fields: {
+      inviteCode: (project) => {
+        return isAdmin(project);
+      },
+    },
+  },
+  create: {
+    when: (project, $) => {
+      return $.authenticated;
+    },
+  },
+  update: {
+    when: (project) => {
+      return isAdmin(project);
+    },
+    fields: ["name", "inviteCode"],
+  },
+  archive: {
+    when: (project) => {
+      return isAdmin(project);
+    },
   },
 });
 ```
 
 Other models import the conditions they need:
 
-```ts title="sync/permissions/issue.ts"
+```ts title="src/sync/permissions/todo.ts"
 import { defineModelRules } from "@clientdb/server";
 import { schema } from "../schema";
-import { isAdmin, isMember } from "./team";
+import { isAdmin, isMember } from "./project";
 
-export const issueRules = defineModelRules(schema, "issue", {
-  read: (issue, $) => {
+export const todoRules = defineModelRules(schema, "todo", {
+  read: (todo, $) => {
     return $.anyOf({
-      visible: [issue.hidden.is(false), isMember(issue.team)],
-      hidden: [issue.hidden, isAdmin(issue.team)],
+      shared: [todo.isPrivate.is(false), isMember(todo.project)],
+      author: todo.authorId.is($.viewer.id),
+      admin: isAdmin(todo.project),
     });
   },
   create: {
-    when: (issue) => {
-      return isMember(issue.team);
+    when: (todo) => {
+      return isMember(todo.project);
     },
+    enforce: ($) => ({ authorId: $.viewer.id }),
   },
-  update: {
-    when: (issue) => {
-      return isMember(issue.team);
-    },
-    fields: {
-      title: true,
-      assigneeId: true,
-      teamId: true,
-      hidden: (issue) => {
-        return isAdmin(issue.team);
+  update: [
+    {
+      fields: ["title", "done"],
+      when: (todo) => {
+        return isMember(todo.project);
       },
     },
-  },
-  archive: {
-    when: (issue) => {
-      return isMember(issue.team);
+    {
+      fields: ["isPrivate"],
+      when: (todo, $) => {
+        return $.anyOf({ author: todo.authorId.is($.viewer.id), admin: isAdmin(todo.project) });
+      },
     },
-  },
+  ],
   delete: {
-    when: (issue) => {
-      return isMember(issue.team);
+    when: (todo, $) => {
+      return $.anyOf({ author: todo.authorId.is($.viewer.id), admin: isAdmin(todo.project) });
     },
+  },
+  // what server queries (`db.todo.query(…)`) may filter on, and the largest page
+  query: {
+    fields: { title: ["contains", "startsWith"], done: ["is"], createdAt: ["gte", "lt"] },
+    maxLimit: 100,
   },
 });
 ```
 
-```ts title="sync/permissions/team-member.ts"
+```ts title="src/sync/permissions/member.ts"
 import { defineModelRules } from "@clientdb/server";
 import { schema } from "../schema";
-import { isAdmin, isMember } from "./team";
+import { isAdmin, isMember } from "./project";
 
-export const teamMemberRules = defineModelRules(schema, "teamMember", {
+export const memberRules = defineModelRules(schema, "member", {
   read: (member) => {
-    return isMember(member.team);
+    return isMember(member.project);
   },
-  create: {
-    when: (member) => {
-      return isAdmin(member.team);
-    },
-  },
+  // no create rule: invitations are accepted by a server action, which writes the member row
   update: {
     when: (member) => {
-      return isAdmin(member.team);
+      return isAdmin(member.project);
     },
     fields: ["role"],
   },
   delete: {
     when: (member, $) => {
-      return $.anyOf({
-        admin: isAdmin(member.team),
-        self: member.userId.is($.viewer.id),
-      });
+      return $.anyOf({ admin: isAdmin(member.project), leaving: member.userId.is($.viewer.id) });
     },
   },
 });
 ```
 
-```ts title="sync/permissions/comment.ts"
+```ts title="src/sync/permissions/comment.ts"
 import { defineModelRules } from "@clientdb/server";
 import { schema } from "../schema";
 
-// comment is owned by issue, so it needs no read rule: it is readable exactly when its issue is
+// comment is owned by todo, so it needs no read rule: it is readable exactly when its todo is
 export const commentRules = defineModelRules(schema, "comment", {
   create: {
     when: (comment) => {
-      return comment.issue.canRead();
+      return comment.todo.canRead();
     },
+    enforce: ($) => ({ authorId: $.viewer.id }),
   },
   delete: {
-    when: (comment) => {
-      return comment.issue.canRead();
+    when: (comment, $) => {
+      return comment.authorId.is($.viewer.id);
     },
   },
 });
 ```
 
-`user` follows the same pattern (a user reads itself or teammates). Finally, one file combines them:
+`user` follows the same pattern: a user reads their own row and their teammates' (see the [quick start](/docs/quick-start#3-permissions-server-only)). Finally, one file combines them:
 
-```ts title="sync/permissions/index.ts"
+```ts title="src/sync/permissions/index.ts"
 import { definePermissions } from "@clientdb/server";
 import { schema } from "../schema";
 import { commentRules } from "./comment";
-import { issueRules } from "./issue";
-import { teamRules } from "./team";
-import { teamMemberRules } from "./team-member";
+import { memberRules } from "./member";
+import { projectRules } from "./project";
+import { todoRules } from "./todo";
 import { userRules } from "./user";
 
-export const permissions = definePermissions(schema, [userRules, teamRules, teamMemberRules, issueRules, commentRules]);
+export const permissions = definePermissions(schema, [userRules, projectRules, memberRules, todoRules, commentRules]);
 ```
 
-A module works too: `definePermissions(schema, modelRules)`, after `import * as modelRules from "./models"`, takes every rule set it exports and ignores the rest (conditions such as `isMember`). Viewers are rows of the schema's viewer model: the `user` model, unless the schema names another (`schema(models, relations, { viewer: "member" })`, or `viewer: "Member"` in `fromPrisma`); `$.viewer.id` is the id your `viewer(request)` callback returns.
+A module works too: `definePermissions(schema, modelRules)`, after `import * as modelRules from "./rules"`, takes every rule set it exports and ignores the rest (such as `isMember`).
 
-`definePermissions` fails if two files define rules for the same model, or if a rule set or condition was built from another schema. Outside production it is also strict: a model with no rules is an error that names it, so a new model can't silently stay off devices. Say so on purpose by marking the model `serverOnly: true` in the schema (`serverOnly: ["AuditLog"]` in `fromPrisma`), or pass `{ strict: false }` to let models without rules simply not sync.
+`definePermissions` refuses two rule sets for one model, and rule sets or conditions built from another schema. Outside production it is also strict: a model with no rules is an error that names it, so a new model can't silently stay off devices. Mark models that never sync `serverOnly` in the schema, or pass `{ strict: false }` to let models without rules simply not sync. Owned models, like `comment` here, inherit their owner's read rule.
 
 ## Rule shapes
 
-```ts
-defineModelRules(schema, "model", {
-  read: (row, $) => { return condition; },                                    // which viewers receive the row
-  create: { when: (row, $) => { return condition; }, enforce: ($) => ({ authorId: $.viewer.id }) },
-  update: { when: (row, $) => { return condition; }, fields: ["title"] },     // or { title: true, hidden: (row, $) => { return condition; } }
-  delete: { when: (row, $) => { return condition; } },
-  archive: { when: (row, $) => { return condition; } },                       // archive and unarchive
-  validate: async ({ operation, before, after, viewer, db }) => { return null; }, // or an error message
-});
+| Rule | Shape | Meaning |
+|---|---|---|
+| `read` | `(row, $) => condition` | which viewers receive the row. Without it, the model never syncs |
+| `read` | `{ when, fields: { inviteCode: (row, $) => condition } }` | the form for models with [restricted fields](#restricted-fields) |
+| `create` | `{ when, enforce? }` | who may create rows; `enforce` lists fields that must equal a value |
+| `update` | `{ when, fields }`, or a list of them | who may change which fields ([field groups](#update-field-groups)) |
+| `delete` | `{ when }` | who may delete rows |
+| `archive` | `{ when }` | who may archive and unarchive rows of an [archivable](/docs/server/archive-delete) model |
+| `query` | `{ fields, maxLimit }` | what [server queries](#server-queries) may filter on |
+| `validate` | `async ({ operation, before, after, viewer, db }) => message \| null` | any check, in the write's transaction; return a message to refuse |
+
+- **A missing write rule refuses that operation.** No `delete` rule: nobody deletes from a device; your backend still can.
+- **`when` must hold before and after the change**, for updates, so nobody can move a row out of their reach or into someone else's.
+- **`enforce`** lists fields that must equal `$.viewer.id` or a literal: `enforce: ($) => ({ authorId: $.viewer.id, status: "open" })`, or `enforce: { status: "open" }` without the viewer. It applies to every row the viewer creates, and to updates that change those fields. A write with another value is refused with `Forbidden`, naming the field: `todo.authorId must equal the viewer's id`. Rules only check, they never fill anything in: the device sends `authorId: db.$session.viewerId` itself, so the right value shows at once.
+- **`validate`** is for what conditions can't express, such as "at most 50 todos per project". `viewer` is the viewer's id, and `db.find(model, field, value)` reads rows.
+
+### Update field groups
+
+`update` takes a list of field groups, each with its own condition. In `todoRules` above, any member may change `title` and `done`; only the author or an admin may change `isPrivate`.
+
+An update passes when every field it changes belongs to a group whose `when` holds, before and after the change. A member who isn't the author and changes `done` and `isPrivate` together is refused as a whole, and the error names `isPrivate`. `updatedAt` fields belong to every group. One group needs no list: `update: { when, fields }`.
+
+### Restricted fields
+
+A read rule decides which rows a viewer receives. A restricted field narrows that for one field: the viewer receives the row when `when` holds, and the field's value only when its own rule holds too. Everyone else receives the row without it.
+
+- Declare the field restricted in the schema: `.restricted()` in TypeScript, `restricted: ["inviteCode"]` in `fromPrisma`.
+- Then the model's read rule takes the `{ when, fields }` form, and every restricted field needs a rule there. Only restricted fields take one: a field rule on any other field is a type error.
+- On the client, a restricted field is typed `T | undefined`: `project.inviteCode` is `undefined` on a plain member's device.
+- Viewers who can't read a field can't change it either. A restricted field can't be a load key or appear in `query.fields`: looking rows up by it could reveal it.
+- A restricted field with no rule in `fields` is an error from `definePermissions` outside production, and reaches nobody in production.
+
+When someone becomes an admin, the invite codes arrive on their devices; when they stop being one, the codes are removed.
+
+### Server queries
+
+`db.todo.query({ where, orderBy, limit })` asks the server for rows that aren't on the device (see [Reading data](/docs/client/queries#server-queries-rows-that-arent-on-the-device)). A model can only be queried when its rules say how:
+
+- `fields` lists the fields `where` may filter on, each with its operators: `is`, `in`, ranges (`gt`, `gte`, `lt`, `lte`), and on text `contains`, `startsWith` and `endsWith`. A query on another field or operator is refused with a `QueryError` that names it.
+- `maxLimit` is the largest page a query may ask for.
+- Results are still limited to rows the viewer may read, so `query` never widens access; it only says which searches are allowed.
+
+## Claims: facts about the session
+
+A claim is a fact about the signed-in session that isn't a row, such as "has an active support login". Declare it once, in a file the server and the client both import:
+
+```ts title="src/sync/claims.ts"
+import { declareClaim } from "@clientdb/schema";
+
+export const $support = declareClaim("support");
 ```
 
-- **Models without a `read` rule never sync**, and a missing write rule means that operation is refused.
-- **`update.when` must hold before and after the change**, so nobody can move a row out of their own reach or into someone else's.
-- **`fields`** restricts which fields may change; a function value adds a rule for that field.
-- **`enforce`** lists fields that must equal a value: `$.viewer.id` or a literal, such as `enforce: ($) => ({ authorId: $.viewer.id, status: "open" })`. Without `$`, a plain object works too: `enforce: { status: "open" }`. It applies to every row the viewer creates and to updates that change those fields. Undoing a delete recreates rows, so restored rows are checked the same way. A write with another value is rejected with `Forbidden` naming the field, for example `todo.authorId must equal the viewer's id`. Rules only check; they never fill in or overwrite data, so the client passes every field itself (`authorId: db.$viewerId`) and shows the right value at once. For a condition with alternatives, such as "the author, or an admin", use `when` with `todo.authorId.is($.viewer.id)` instead.
-- **`validate`** runs arbitrary async checks (aggregates, uniqueness) inside the write transaction. `viewer` is the viewer's id.
+- Your [session callback](/docs/transports/http#the-session) grants it: `claims: [$support(isOnShift)]` (the claim is granted when the argument is true, the default).
+- A rule uses it as a condition anywhere: alone, in `$.anyOf`, `$.and` and `$.or`. In `projectRules` above, support staff read every project.
+- The client asks for it: `db.$session.hasClaim($support)`.
+
+clientdb checks the session again on every request, and on a live connection every few minutes. When the callback stops granting a claim, the rows readable only through it leave that device. See [Permission recipes](/docs/guides/permission-recipes#staff-and-other-facts-about-the-session).
 
 ## The rule language
 
@@ -187,82 +263,55 @@ Fully typed through your relations:
 
 | Expression | Meaning |
 |---|---|
-| `row.field.is(value)` / `.is($.viewer.id)` | equality |
-| `.isNot`, `.in([...])`, `.notIn([...])` | comparisons with literals |
+| `row.field.is(value)`, `.is($.viewer.id)` | equality |
+| `.isNot(value)`, `.in([…])`, `.notIn([…])` | comparisons with literals |
 | `.isNull()`, `.notNull()` | null checks |
-| `row.flag` / `row.flag.is(false)` | a boolean field used directly, or its negation, e.g. `[issue.hidden, …]` |
-| `row.relation.field…` | follow to-one relations |
-| `row.collection.some((child) => { … })` | membership through child rows |
+| `row.flag`, `row.flag.is(false)` | a boolean field used directly, or its negation |
+| `row.relation.field` | follows to-one relations: `todo.project.name` |
+| `row.collection.some((child) => { … })` | a matching child row exists: `project.members.some(…)` |
 | `$.anyOf({ label: condition, other: [a, b] })` | "or" with labeled branches; an array means all of its conditions must hold |
 | `$.and(a, b)`, `$.or(a, b)` | unlabeled "and" and "or" |
-| `$.not(condition)` | only for [deny rules](#deny-rules) that apply to the whole rule |
-| `$.public` | everyone, including anonymous read-only sessions |
-| `$.authenticated` | every signed-in viewer (one global group) |
-| `row.relation.canRead()` | reuse another model's read rule |
-| `canRead({ except: ["label"] })` | reuse it without some labeled branches or named rule functions |
-| `defineRule(schema, "team", (team, $) => { … }, { name })` | a reusable condition, called as `isMember(issue.team)`; `name` (optional) gives it a readable, stable group id |
-| `$.viewer.row.field` | compare the viewer's own fields with literals, e.g. `$.viewer.row.role.in(["staff"])` |
-| `$.group("auditors")`, `$.group("guests", project.id)` | an [explicit group](/docs/server/groups#explicit-groups) |
+| `$staff` (a claim) | the session holds the claim |
+| `$.authenticated` | every signed-in viewer |
+| `$.public` | everyone, anonymous visitors included |
+| `row.relation.canRead()` | the related row's own read rule: `comment.todo.canRead()` |
+| `canRead({ except: ["admin"] })` | that read rule without some labeled branches or named rules |
+| `defineRule(schema, "project", (project, $) => { … }, { name })` | a reusable condition, called as `isMember(todo.project)` |
+| `$.named("project.member", condition)` | gives a condition a stable, readable id, as `defineRule`'s `name` does |
+| `$.viewer.row.field` | the viewer's own fields: `$.viewer.row.email.is("…")` |
+| `$.group("auditors")`, `$.group("guests", todo.projectId)` | an [explicit group](/docs/server/groups#explicit-groups) |
+| `$.not(condition)` | only for [deny rules](#deny-rules) |
 
 The labels in `$.anyOf` show up in `explain()` and in errors, so a refused write says which branches failed:
 
 ```text
-Forbidden: teamMember.delete (admin: no, self: no)
+Forbidden: todo.delete (author: no, admin: no)
 ```
 
 ## Why some read rules are rejected
 
-clientdb has to know, for every change, which users should receive it, without re-running your rules for every user. So read rules must describe access in terms of **who the user is related to**: a team they're a member of, a project they own, their own user row. Rules shaped like that are checked when the server starts; a rule that can't be turned into "these users may see this row" fails right away with `AccessCompileError` and a message explaining why, instead of leaking data later.
+clientdb has to know, for every change, which users should receive it, without running your rules once per user. So read rules must describe access in terms of **who the user is related to**: a project they're a member of, a todo they wrote, their own user row, a claim they hold. Rules are checked when the server starts; a rule that can't be turned into "these users may see this row" fails right away with `AccessCompileError` and a message that says why, instead of leaking data later.
 
 Write rules have no such limit: they run on the server for each write, so they can check anything.
 
 The full list of rejected shapes, and how clientdb turns rules into deliveries, is in [Under the hood: groups and routing](/docs/server/groups).
 
-## Every signed-in user: `$.authenticated`
+## Every signed-in user, and anonymous visitors
 
-Every read branch needs a viewer condition. A rule like `read: (issue) => { return issue.hidden.is(false); }` would let every signed-in user read the row (on Prisma tables, every user of the app), so it is a compile error. Say so explicitly when that is what you mean:
+Every read branch needs a condition on the viewer. A rule like `read: (todo) => { return todo.isPrivate.is(false); }` would let every signed-in user of the app read every public todo, so it is a compile error. Say so explicitly when that is what you mean:
 
-```ts title="sync/permissions/announcement.ts"
-import { defineModelRules } from "@clientdb/server";
-import { schema } from "../schema";
-
-export const announcementRules = defineModelRules(schema, "announcement", {
-  read: (announcement, $) => {
-    return $.and($.authenticated, announcement.draft.is(false)); // any signed-in user, never anonymous
-  },
-});
+```ts
+read: (todo, $) => {
+  return $.and($.authenticated, todo.isPrivate.is(false)); // any signed-in user, never anonymous
+},
 ```
 
-`$.authenticated` compiles to one global group for signed-in viewers. Negating it is rejected. Use `$.public` instead to include anonymous sessions.
-
-## Public data and anonymous sessions
-
-```ts title="sync/permissions/post.ts"
-import { defineModelRules } from "@clientdb/server";
-import { schema } from "../schema";
-import { isMember } from "./team";
-
-export const postRules = defineModelRules(schema, "post", {
-  // Published posts are readable by everyone, signed in or not; drafts only by the team.
-  read: (post, $) => {
-    return $.anyOf({
-      published: [post.published, $.public],
-      team: isMember(post.team),
-    });
-  },
-});
-```
-
-When your `viewer(request)` callback returns `null` and the handler sets `anonymous: true`, the session is read-only and sees only `$.public` rows. Without `anonymous: true`, `null` is answered with 401.
+`$.public` includes anonymous visitors too. When your session callback returns `null` and the handler sets `anonymous: true`, the request gets an anonymous, read-only session that sees only `$.public` rows. Without `anonymous: true`, `null` is answered with 401.
 
 ## Deny rules
 
-`$.not` is only for rules that withhold a row from some viewers whatever else allows it, such as a block list: `$.and($.not(blockedByViewer), isMember(document.team))`. See [Deny lists](/docs/guides/permission-recipes#deny-lists). Everywhere else, negate a field with `.is(false)`.
-
-## Field-level read access
-
-There isn't any: read rules are per row. Put sensitive fields in their own model with a stricter rule, or, with Prisma, `omit` them so they never leave the server. Write rules can be per field.
+`$.not` is only for rules that withhold a row whatever else allows it, such as a block list: `$.and($.not(blockedByViewer), isMember(todo.project))`. See [Deny lists](/docs/guides/permission-recipes#deny-lists). Everywhere else, negate a field with `.is(false)`.
 
 ## Testing your rules
 
-`compileAccess(permissions).explain()` prints how clientdb understood your rules, branch labels included. To check what each user actually receives, see [Testing](/docs/guides/testing). clientdb's own test suite checks the engine against a reference implementation of the rules: after any sequence of changes, every simulated user must hold exactly what the rules allow.
+`compileAccess(permissions).explain()` prints how clientdb understood your rules, branch labels included. To check what each user actually receives and which writes are refused, see [Testing](/docs/guides/testing). clientdb's own test suite checks the engine against a reference implementation of the rules: after any sequence of changes, every simulated user must hold exactly what the rules allow.
