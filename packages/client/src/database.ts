@@ -426,7 +426,10 @@ interface Driver {
   readonly status: SyncStatus;
   readonly role: "leader" | "follower";
   sync(): Promise<void>;
-  /** Resolves once a pull that starts after the call succeeds, however many retries that takes (or on close). */
+  /**
+   * Resolves once a pull that starts after the call succeeds, however many retries that takes, or once syncing
+   * stops (closed, outdated client, refused session).
+   */
   afterSync(): Promise<void>;
   reconnectNow(): void;
   goOffline(): void;
@@ -459,6 +462,8 @@ function createDriver(host: DriverHost): Driver {
   let status: SyncStatus = "idle";
   let role: "leader" | "follower" = multiTab ? "follower" : "leader";
   let closed = false;
+  /** An outdated client or a refused session: no retries until something starts syncing again. */
+  let stopped = false;
   let offline = false;
   let socket: WebSocket | null = null;
   let attempt = 0;
@@ -668,6 +673,7 @@ function createDriver(host: DriverHost): Driver {
       if (await liveBarrier()) return;
       try {
         await pullOnce();
+        stopped = false;
         retryAttempt = 0;
         if (retryTimer) clearTimeout(retryTimer);
         retryTimer = null;
@@ -722,15 +728,19 @@ function createDriver(host: DriverHost): Driver {
     if (closed) return;
     if (error instanceof SchemaOutdatedError) {
       setStatus("outdated");
-      ready.reject(error);
-      return;
+      return stop(error);
     }
     if (!(realtime && socket)) setStatus("offline");
-    if ((error instanceof SyncRequestError && error.unauthorized) || error instanceof ConfigurationError) {
-      ready.reject(error);
-      return;
-    }
+    if ((error instanceof SyncRequestError && error.unauthorized) || error instanceof ConfigurationError) return stop(error);
     scheduleRetry();
+  }
+
+  /** Syncing stopped until something new starts it (a focus, `$reconnectNow`): nothing waits for a sync meanwhile. */
+  function stop(error: unknown) {
+    stopped = true;
+    ready.reject(error);
+    for (const waiter of syncWaiters) waiter.resolve();
+    syncWaiters.clear();
   }
 
   function scheduleRetry() {
@@ -827,6 +837,7 @@ function createDriver(host: DriverHost): Driver {
           ws.send(JSON.stringify({ t: "transactions", transactions }));
         }
         liveSocket = ws;
+        stopped = false;
         setStatus("online");
         ready.resolve();
         // An `$action` whose sync failed is still waiting for one.
@@ -848,8 +859,11 @@ function createDriver(host: DriverHost): Driver {
           if (error instanceof ViewerChanged) ws.close();
           else report(error);
         });
-      } else if (message.code === "ProtocolMismatch") report(new SchemaOutdatedError("protocol", String(PROTOCOL_VERSION)));
-      else {
+      } else if (message.code === "ProtocolMismatch") {
+        const error = new SchemaOutdatedError("protocol", String(PROTOCOL_VERSION));
+        failed(error);
+        report(error);
+      } else {
         // The server ended the session and closes the socket; the reconnect asks for a new token.
         if (message.code === "Unauthorized") http.forgetLiveToken();
         report(new Error(`${message.code}: ${message.message}`));
@@ -994,7 +1008,7 @@ function createDriver(host: DriverHost): Driver {
     },
     sync,
     afterSync() {
-      if (closed) return Promise.resolve();
+      if (closed || stopped) return Promise.resolve();
       return new Promise<void>((resolve) => syncWaiters.add({ after: pullsStarted, resolve }));
     },
     onLocalTxs,

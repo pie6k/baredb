@@ -67,6 +67,8 @@ final class SyncClient {
   private let options: SyncOptions
   private var transport: any SyncTransport { options.transport }
   private var running = true
+  /// An outdated client or a refused session: no retries until a sync succeeds again.
+  private var stopped = false
   private var pushScheduled = false
   private var live: (any LiveConnection)?
   /// The live connection once its `hello` is sent; barriers go through it.
@@ -150,7 +152,7 @@ final class SyncClient {
       } catch is ViewerChanged {
         continue
       } catch {
-        if !handle(error) { return }
+        if !failed(error) { return }
       }
       guard running else { return }
       attempt += 1
@@ -158,26 +160,35 @@ final class SyncClient {
     }
   }
 
-  /// Reports an error; returns false when sync must stop retrying (an outdated client, or a refused session).
+  /// A sync failed: reports it and sets the status. Returns false when sync must stop retrying (an outdated client,
+  /// or a refused session).
   @discardableResult
-  private func handle(_ error: Error) -> Bool {
+  func failed(_ error: Error) -> Bool {
     db?.report(error)
     if let error = error as? SyncError {
       switch error {
       case .schemaOutdated, .server(code: "ProtocolMismatch", _), .server(code: "SchemaOutdated", _):
         setStatus(.outdated(error.description))
         running = false
-        db?.failReady(error)
+        stopSyncing(error)
         return false
       case .unauthorized:
         setStatus(.offline(error.description))
-        db?.failReady(error)
+        stopSyncing(error)
         return false
       default: break
       }
     }
     setStatus(.offline(String(describing: error)))
     return true
+  }
+
+  /// Syncing stopped until something new succeeds: nothing waits for a sync meanwhile.
+  private func stopSyncing(_ error: Error) {
+    stopped = true
+    db?.failReady(error)
+    for waiter in syncWaiters { waiter.continuation.resume() }
+    syncWaiters = []
   }
 
   private static func isUnsupported(_ error: Error) -> Bool {
@@ -191,7 +202,7 @@ final class SyncClient {
       while running && !Task.isCancelled {
         try? await Task.sleep(for: interval)
         guard running else { return }
-        do { try await sync() } catch { handle(error) }
+        do { try await sync() } catch { failed(error) }
       }
     }
   }
@@ -265,9 +276,10 @@ final class SyncClient {
     }
   }
 
-  /// Returns once a pull that starts after the call succeeds, however many retries that takes (or on stop).
+  /// Returns once a pull that starts after the call succeeds, however many retries that takes, or once syncing
+  /// stops (closed, outdated client, refused session).
   func afterSync() async {
-    guard running else { return }
+    guard running, !stopped else { return }
     let after = pullsStarted
     await withCheckedContinuation { syncWaiters.append((after, $0)) }
   }
@@ -295,6 +307,7 @@ final class SyncClient {
         if let failure { caller.continuation.resume(throwing: failure) } else { caller.continuation.resume() }
       }
       if failure == nil {
+        stopped = false
         let (resumed, remaining) = syncWaiters.partitioned { $0.after < number }
         syncWaiters = remaining
         for waiter in resumed { waiter.continuation.resume() }
@@ -351,7 +364,7 @@ final class SyncClient {
     Task {
       try? await Task.sleep(for: options.pushDelay)
       pushScheduled = false
-      do { try await sync() } catch { handle(error) }
+      do { try await sync() } catch { failed(error) }
     }
   }
 

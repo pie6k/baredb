@@ -140,7 +140,14 @@ actor FakeServer: SyncTransport {
     return stream(out)
   }
 
-  nonisolated func pull(_ request: PullRequest) async throws -> AsyncThrowingStream<StreamMessage, Error> { await pullMessages(request) }
+  /// Pulls fail with this (e.g. `.unauthorized`: the server refuses the session).
+  var pullFailure: SyncError?
+  func setPullFailure(_ failure: SyncError?) { pullFailure = failure }
+
+  nonisolated func pull(_ request: PullRequest) async throws -> AsyncThrowingStream<StreamMessage, Error> {
+    if let failure = await pullFailure { throw failure }
+    return await pullMessages(request)
+  }
 
   private func settle(_ transactions: [WireTransaction]) -> (confirmed: [String], rejected: [TransactionRejection]) {
     var confirmed: [String] = []

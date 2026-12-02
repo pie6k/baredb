@@ -21,7 +21,7 @@ const until = async (predicate: () => boolean, timeoutMs = 2000) => {
  * snapshot), then waits while `hold()` holds answers. Pull bodies are recorded.
  */
 function issueServer() {
-  const state = { title: "Old", revision: 1, syncId: 1, failing: false };
+  const state = { title: "Old", revision: 1, syncId: 1, failingWith: null as number | null };
   const pulls: { transactions: readonly WireTransaction[] }[] = [];
   let gate: Promise<void> | null = null;
 
@@ -31,7 +31,7 @@ function issueServer() {
   const fetch: typeof globalThis.fetch = async (input, init) => {
     const path = new URL(String(input)).pathname;
     if (path.endsWith("/pull")) pulls.push(JSON.parse(String(init?.body)) as { transactions: readonly WireTransaction[] });
-    if (state.failing) return new Response("down", { status: 503 });
+    if (state.failingWith !== null) return new Response("down", { status: state.failingWith });
     const row = issueRow();
     const revision = state.revision;
     const syncId = String(state.syncId);
@@ -119,7 +119,7 @@ describe("$sync()", () => {
 
   it("rejects when its pull fails", async () => {
     const { server, db } = await ready();
-    server.state.failing = true;
+    server.state.failingWith = 503;
     await expect(db.$sync()).rejects.toThrow(/503/);
     expect(db.$status).toBe("offline");
   });
@@ -154,7 +154,7 @@ describe("$action", () => {
   it("resolves when only the following sync fails, reports it, and gets the data on a later retry", async () => {
     const errors: Error[] = [];
     const { server, db, issue } = await ready({ onError: (error) => errors.push(error) });
-    server.state.failing = true;
+    server.state.failingWith = 503;
     const result = await db.$action(async () => {
       server.write("Committed");
       return "ok";
@@ -162,7 +162,7 @@ describe("$action", () => {
     expect(result).toBe("ok");
     expect(errors.map((error) => error.message)).toEqual([expect.stringMatching(/503/)]);
     expect(db.$status).toBe("offline");
-    server.state.failing = false;
+    server.state.failingWith = null;
     await until(() => issue.title === "Committed");
     expect(db.$status).toBe("online");
   });
@@ -241,7 +241,7 @@ describe("$action optimistic previews", () => {
 
   it("stay until a later sync succeeds when the one after fn fails", async () => {
     const { server, db, issue } = await ready();
-    server.state.failing = true;
+    server.state.failingWith = 503;
     await db.$action(
       async () => {
         server.write("Real");
@@ -253,8 +253,23 @@ describe("$action optimistic previews", () => {
       },
     );
     expect(issue.title).toBe("Preview");
-    server.state.failing = false;
+    server.state.failingWith = null;
     await until(() => issue.title === "Real");
+  });
+
+  it.each([
+    { status: 401, syncStatus: "offline" },
+    { status: 409, syncStatus: "outdated" },
+  ])("are removed when syncing stops ($status): no later sync would remove them", async ({ status, syncStatus }) => {
+    const { server, db, issue } = await ready();
+    server.state.failingWith = status;
+    await db.$action(async () => {}, {
+      optimistic: () => {
+        issue.update({ title: "Preview" });
+      },
+    });
+    await until(() => issue.title === "Old");
+    expect(db.$status).toBe(syncStatus);
   });
 
   it("work on read-only clients through the callback's argument", async () => {

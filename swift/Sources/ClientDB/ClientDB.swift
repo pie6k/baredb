@@ -370,7 +370,7 @@ public final class ClientDB {
       try await sync.sync()
       if let preview { discardPreview(preview) }
     } catch {
-      report(error)
+      sync.failed(error)
       if let preview {
         Task { [weak self] in
           await sync.afterSync()

@@ -623,6 +623,20 @@ struct SyncTests {
     await db.close()
   }
 
+  @Test func actionsDropTheirPreviewWhenSyncStops() async throws {
+    let server = FakeServer(schema: .generated)
+    await server.seed("team", ["id": "t1", "name": "Core"])
+    let db = try await open(server)
+    try await db.ready()
+    try await db.action(optimistic: { db in try db.teams["t1"]!.update { $0.name = "Renaming…" } }) {
+      await server.setPullFailure(.unauthorized)
+    }
+    await eventually { db.teams["t1"]?.name == "Core" }
+    #expect(db.teams["t1"]?.name == "Core", "no later sync would remove the preview")
+    #expect(db.syncStatus == .offline("Unauthorized"))
+    await db.close()
+  }
+
   @Test func readyThrowsWhenSyncStops() async throws {
     let server = FakeServer(schema: .generated)
     await server.setSchemaHash("other")
