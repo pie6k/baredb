@@ -52,7 +52,7 @@ describePg("migrations", () => {
     const env = await freshEngine(issuesSchema, issuesPermissions);
     cleanups.push(env.close);
     await env.engine.migrate();
-    const changed = createSchema({ ...issuesModels, user: model({ name: t.string(), avatar: t.string().nullable() }) }) as unknown as typeof issuesSchema;
+    const changed = createSchema({ ...issuesModels, user: model({ name: t.string(), avatar: t.string().nullable() }, { load: "eager" }) }) as unknown as typeof issuesSchema;
     const { createEngine, defineModelRules, definePermissions } = await import("@clientdb/server");
     // A deploy rebuilds the rules from the new schema; the engine takes its schema from them.
     const permissions = definePermissions(changed, [defineModelRules(changed, "user", { read: (user, $) => user.id.is($.viewer.id) })], { strict: false });

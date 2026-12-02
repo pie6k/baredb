@@ -88,7 +88,7 @@ describePg("IndexedDB persistence and multi-tab", () => {
 
     // Reopen: data and the pending write come from IndexedDB (no new bootstrap), then catch up and send.
     const second = client(ids.bob);
-    await second.$ready("critical");
+    await second.$ready();
     expect(bootstraps()).toBe(2); // the second bootstrap was Alice's first run
     expect(second.issue.get(offlineIssue.id)?.title).toBe("Written offline");
     await until(() => second.issue.get(ids.i1)?.title === "Changed while closed" && second.$pendingCount === 0);
@@ -100,7 +100,7 @@ describePg("IndexedDB persistence and multi-tab", () => {
     const first = client(ids.bob);
     await first.$ready();
     await first.$close();
-    const changed = createSchema({ ...issuesModels, user: model({ name: t.string(), avatar: t.string().nullable() }) }) as unknown as typeof issuesSchema;
+    const changed = createSchema({ ...issuesModels, user: model({ name: t.string(), avatar: t.string().nullable() }, { load: "eager" }) }) as unknown as typeof issuesSchema;
     const second = client(ids.bob, { schema: changed });
     await second.$ready().catch(() => {});
     expect(bootstraps()).toBe(2);
@@ -134,7 +134,7 @@ describePg("IndexedDB persistence and multi-tab", () => {
     const tabA = client(ids.bob, { multiTab });
     await tabA.$ready();
     const tabB = client(ids.bob, { multiTab });
-    await tabB.$ready("critical");
+    await tabB.$ready();
     await until(() => tabA.$role === "leader");
     expect(tabB.$role).toBe("follower");
 
@@ -164,7 +164,7 @@ describePg("IndexedDB persistence and multi-tab", () => {
     const leader = client(ids.bob, { multiTab, realtime: false });
     await leader.$ready();
     const follower = client(ids.bob, { multiTab, realtime: false });
-    await follower.$ready("critical");
+    await follower.$ready();
     await until(() => leader.$role === "leader");
     const written = follower.issue.create({ teamId: ids.team, title: "From a socket-free follower" });
     await until(() => follower.$pendingCount === 0);

@@ -1,25 +1,30 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://clientdb.com/spec/schema-ir.schema.json",
-  "title": "clientdb.schema.json (schema IR v1)",
+  "title": "clientdb.schema.json (schema IR v2)",
   "description": "Language-neutral schema. Field order is the wire order of row arrays; hashes must match the server's.",
   "type": "object",
   "required": ["format", "version", "hash", "models", "relations"],
   "properties": {
     "format": { "const": "clientdb.schema" },
-    "version": { "const": 1 },
+    "version": { "const": 2 },
     "hash": { "type": "string" },
     "models": {
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["name", "hash", "load", "serverOnly", "archivable", "idFrom", "updatedAt", "indexes", "fields"],
+        "required": ["name", "hash", "load", "loadKeys", "serverOnly", "archivable", "idFrom", "updatedAt", "indexes", "fields"],
         "properties": {
           "name": { "type": "string" },
-          "hash": { "type": "string", "description": "Covers the model's fields, its relations (with onDelete) and load. Clients compare it, never recompute it." },
+          "hash": { "type": "string", "description": "Covers the model's fields, its relations (with onDelete and eager), load and id prefixes. Clients compare it, never recompute it." },
           "load": {
-            "enum": ["eager:critical", "eager", "lazy", "partial"],
-            "description": "\"partial\": rows load per parent; the load keys are the `fk` of every relation whose `child` is this model."
+            "enum": ["eager", "lazy"],
+            "description": "\"eager\": every row the session may read arrives with the bootstrap. \"lazy\": rows load when read, by one of `loadKeys`, or the whole model when a read names none of them."
+          },
+          "loadKeys": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Fields a lazy load can name: `id`, every unique field, then the `fk` of every relation whose `child` is this model."
           },
           "serverOnly": { "type": "boolean", "description": "Never synced: clients keep no rows and generate no API for it, nor for relations to or from it." },
           "archivable": { "type": "boolean" },
@@ -30,10 +35,10 @@
             "type": "array",
             "items": {
               "type": "object",
-              "required": ["name", "kind", "nullable", "default", "indexed", "hash"],
+              "required": ["name", "kind", "nullable", "default", "indexed", "unique", "generated", "hash"],
               "properties": {
                 "name": { "type": "string" },
-                "kind": { "enum": ["id", "string", "uuid", "number", "boolean", "timestamp", "enum", "json"] },
+                "kind": { "enum": ["id", "string", "uuid", "number", "boolean", "timestamp", "enum", "json", "decimal"], "description": "`decimal`: an exact decimal, a string such as \"49.00\" on the wire." },
                 "nullable": { "type": "boolean" },
                 "default": {
                   "oneOf": [
@@ -44,6 +49,9 @@
                 },
                 "values": { "type": "array", "items": { "type": "string" } },
                 "indexed": { "type": "boolean" },
+                "unique": { "type": "boolean", "description": "The field identifies one row: a load key of a lazy model." },
+                "generated": { "type": "boolean", "description": "Filled in by the database: clients never send it, and it is null until the insert is confirmed." },
+                "prefix": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9]*$", "description": "Generated uuids (the id, `uuid` defaults) are `<prefix>_<UUIDv7>`." },
                 "hash": { "type": "string" }
               },
               "additionalProperties": false
@@ -57,7 +65,7 @@
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["child", "fk", "parent", "as", "inverse", "nullable", "owned", "onDelete"],
+        "required": ["child", "fk", "parent", "as", "inverse", "nullable", "owned", "onDelete", "eager"],
         "properties": {
           "child": { "type": "string" },
           "fk": { "type": "string" },
@@ -66,7 +74,8 @@
           "inverse": { "type": "string" },
           "nullable": { "type": "boolean" },
           "owned": { "type": "boolean", "description": "Deletes cascade, archive state is inherited, and a child without a read rule is readable when its parent is." },
-          "onDelete": { "enum": ["restrict", "setNull", "cascade"] }
+          "onDelete": { "enum": ["restrict", "setNull", "cascade"] },
+          "eager": { "type": "boolean", "description": "Children come along whenever their parent row arrives on a device." }
         },
         "additionalProperties": false
       }

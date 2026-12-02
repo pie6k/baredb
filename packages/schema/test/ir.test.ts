@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { agencySchema, issuesSchema } from "@clientdb/fixtures";
-import { exportSchema, schemaFromIR } from "@clientdb/schema";
+import { createSchema, exportSchema, model, schemaFromIR, t } from "@clientdb/schema";
 
 describe("schema IR", () => {
   for (const [name, s] of [["issues", issuesSchema], ["agency", agencySchema]] as const) {
@@ -25,5 +25,33 @@ describe("schema IR", () => {
     expect(issue.fields.find((f) => f.name === "updatedAt")!.default).toEqual({ kind: "now" });
     expect(issue.fields.find((f) => f.name === "hidden")!.default).toEqual({ kind: "value", value: false });
     expect(issue.fields[0]).toMatchObject({ name: "id", kind: "id", default: null });
+  });
+
+  it("is version 2: load keys, unique, generated, prefixes, decimals and eager relations round-trip", () => {
+    const subscription = model({ id: t.uuid({ prefix: "sub" }).id(), code: t.string().unique() }, { load: "eager" });
+    const payment = model({
+      id: t.uuid({ prefix: "pay" }).id(),
+      subscription: t.belongsTo("subscription", { inverse: "payments", eager: true }),
+      invoiceNumber: t.number().generated(),
+      amount: t.decimal(),
+      receipt: t.uuid({ prefix: "rcpt" }).defaultUuid(),
+    });
+    const built = createSchema({ subscription, payment });
+    const ir = exportSchema(built);
+    expect(ir.version).toBe(2);
+    const exported = ir.models.find((m) => m.name === "payment")!;
+    expect(exported).toMatchObject({ load: "lazy", loadKeys: ["id", "subscriptionId"] });
+    expect(exported.fields.map((f) => [f.name, f.kind, f.unique, f.generated, f.prefix])).toEqual([
+      ["id", "id", false, false, "pay"],
+      ["subscriptionId", "uuid", false, false, undefined],
+      ["invoiceNumber", "number", false, true, undefined],
+      ["amount", "decimal", false, false, undefined],
+      ["receipt", "uuid", false, false, "rcpt"],
+    ]);
+    expect(ir.models.find((m) => m.name === "subscription")!.loadKeys).toEqual(["id", "code"]);
+    expect(ir.relations[0]).toMatchObject({ child: "payment", as: "subscription", eager: true });
+    const back = schemaFromIR(JSON.parse(JSON.stringify(ir)));
+    expect(back.hash).toBe(built.hash);
+    expect(exportSchema(back)).toEqual(ir);
   });
 });

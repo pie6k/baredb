@@ -166,7 +166,7 @@ function ndjson(iterator: AsyncIterator<unknown>): Response {
  * - `GET  …/bootstrap`: NDJSON full bootstrap.
  * - `POST …/pull`: NDJSON catch-up from `since` (optionally pushing `transactions` first).
  * - `POST …/push`: apply transactions (idempotent), JSON results.
- * - `GET  …/partial?model=&field=&key=`: JSON upsert actions for a partial model.
+ * - `GET  …/partial?model=&field=&key=`: JSON upsert actions for a lazy load (`field` one of the model's load keys).
  * - `POST …/partial` with `{ loads: [{ model, field, key }] }`: the same for many coverages at once.
  * - `GET  …/token` (with `tokens`): a short-lived sync token for the signed-in viewer.
  */

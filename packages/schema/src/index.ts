@@ -1,5 +1,5 @@
-export { Field, t, resolveDefault, type AnyField, type FieldConfig, type FieldKind, type FieldValue } from "./fields";
-export { model, type AnyModel, type Columns, type LoadStrategy, type Model, type ModelDef, type ModelOptions } from "./model";
+export { Field, t, newUuid, resolveDefault, type AnyField, type FieldConfig, type FieldKind, type FieldValue, type IdField } from "./fields";
+export { model, type AnyModel, type Columns, type LoadMode, type Model, type ModelDef, type ModelOptions } from "./model";
 export { BelongsTo, type AnyEdge, type BelongsToOptions, type Edge, type OnDelete } from "./relations";
 export {
   createSchema,

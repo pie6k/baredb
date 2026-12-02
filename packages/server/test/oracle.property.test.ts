@@ -56,14 +56,14 @@ describePg("oracle property: every client sees exactly what the rules allow, and
                 await engine.idle();
                 for (const model of MODELS) {
                   const meta = agencySchema.meta[model as keyof typeof agencySchema.meta];
-                  const partial = meta.load === "partial";
+                  const lazy = meta.load === "lazy";
                   const local = localRows(viewer.client.db, model);
                   const expected = new Map<string, RowObject>();
                   for (const row of data.all(model)) if (await oracle.canRead(model, row, { id: viewer.id })) expected.set(row.id as string, row);
                   for (const id of local.keys()) {
                     if (!expected.has(id)) throw new Error(`[${label}] viewer ${viewer.id} holds invisible ${model} ${id}`);
                   }
-                  if (partial && !full) continue;
+                  if (lazy && !full) continue;
                   for (const [id, row] of expected) {
                     const mine = local.get(id);
                     if (!mine) throw new Error(`[${label}] viewer ${viewer.id} is missing ${model} ${id}`);

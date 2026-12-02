@@ -1,6 +1,6 @@
 import type { AnySchema, ModelMeta } from "@clientdb/schema";
 import type { Operation, RowData, SyncAction, SyncPacket, TransactionRejection, WireRow, WireTransaction } from "./protocol";
-import { CoreError, toRowArray, toRowObject } from "./rows";
+import { CoreError, assertNotGenerated, toRowArray, toRowObject, withoutGenerated } from "./rows";
 
 /* ------------------------------------------------------------------------------------------------
  * State
@@ -401,6 +401,7 @@ export class Replica {
       const field = meta.fieldIndex[name];
       if (field === undefined) throw new CoreError("Validation", `Unknown field "${name}" on ${meta.name}`);
       if (field === 0) throw new CoreError("Validation", `Cannot change the id of ${meta.name}`);
+      assertNotGenerated(meta, name);
       draft.set(field, value);
     }
     this.drafts.add(row);
@@ -503,6 +504,7 @@ export class Replica {
           const field = meta.fieldIndex[name];
           if (field === undefined) throw new CoreError("Validation", `Unknown field "${name}" on ${meta.name}`);
           if (field === 0 || meta.idFrom?.includes(name)) throw new CoreError("Validation", `Cannot change key field "${name}" of ${meta.name}`);
+          assertNotGenerated(meta, name);
           fields.set(field, value);
           before[name] = current[field];
           after[name] = value;
@@ -561,7 +563,7 @@ export class Replica {
       seen.add(target);
       for (const child of target.table.meta.ownedChildren) {
         const childTable = this.table(child.source);
-        if (this.isPartialSource(childTable.meta, child.fk) && !this.covered.has(coverageKey(child.source, child.fk, target.id))) unloaded++;
+        if (!this.isCovered(childTable.name, child.fk, target.id)) unloaded++;
       }
       for (const childTable of Object.values(this.tables)) {
         for (const relation of Object.values(childTable.meta.forward)) {
@@ -577,7 +579,8 @@ export class Replica {
       }
     };
     visit(root);
-    const snapshots = deleted.map((row) => ({ model: row.model, data: toRowObject(row.table.meta, this.replay(row, false).data) }));
+    // A restore is a create: the database fills generated fields in again.
+    const snapshots = deleted.map((row) => ({ model: row.model, data: withoutGenerated(row.table.meta, toRowObject(row.table.meta, this.replay(row, false).data)) }));
     for (const row of deleted) {
       if (row.draft) {
         row.draft = undefined;
@@ -791,17 +794,21 @@ export class Replica {
   }
 
   /* --------------------------------------------------------------------------------------------
-   * Coverage (partially loaded models)
+   * Coverage (lazy models)
    * ------------------------------------------------------------------------------------------ */
 
-  isPartialSource(meta: ModelMeta, field: string | null): boolean {
-    const load = meta.load;
-    if (load === "partial") return field !== null && meta.loadKeys.includes(field);
-    return load === "lazy";
+  /**
+   * What a read of `(model, field = key)` loads: itself when `field` is a load key of a lazy model, else the whole
+   * model (`field` null). Null for eager models: their rows are all on the device.
+   */
+  coverageOf(meta: ModelMeta, field: string | null, key: unknown): Coverage | null {
+    if (meta.load !== "lazy") return null;
+    return field !== null && meta.loadKeys.includes(field) ? { model: meta.name, field, key } : { model: meta.name, field: null, key: null };
   }
 
   isCovered(model: string, field: string | null, key: unknown): boolean {
-    return !this.isPartialSource(this.table(model).meta, field) || this.covered.has(coverageKey(model, field, key));
+    const coverage = this.coverageOf(this.table(model).meta, field, key);
+    return coverage === null || this.covered.has(coverageKey(model, null, null)) || this.covered.has(coverageKey(coverage.model, coverage.field, coverage.key));
   }
 
   /** Records that every row of `(model, field = key)` the viewer may see is present locally. */
@@ -903,7 +910,7 @@ export class Replica {
       for (const g of action.remove) this.groups.delete(g);
       this.persistMeta = true;
       if (action.remove.length) this.evictUnreachable();
-      // New groups can add rows to partially loaded collections, so their coverage is no longer complete.
+      // New groups can add rows to lazily loaded collections, so their coverage is no longer complete.
       if (action.add.length || action.remove.length) this.dropCoverage();
       return;
     }
@@ -1016,8 +1023,7 @@ export class Replica {
 
   /** Restores persisted state: rows, groups, sync id, then the outbox (re-expanded against the loaded rows). */
   load(state: { readonly rows: Readonly<Record<string, readonly WireRow[]>>; readonly groups: readonly string[]; readonly syncId: string | null; readonly outbox: readonly WireTransaction[] }) {
-    const order = Object.values(this.tables).sort((a, b) => Number(b.meta.load === "eager:critical") - Number(a.meta.load === "eager:critical"));
-    for (const table of order) {
+    for (const table of Object.values(this.tables)) {
       const rows = state.rows[table.name];
       if (rows?.length) this.ingest(table.name, rows, { persist: false });
     }
@@ -1069,6 +1075,13 @@ export class Replica {
     }
     return out;
   }
+}
+
+/** A unit of loading: the rows of `model` with `field = key`, or all of them when `field` is null. */
+export interface Coverage {
+  readonly model: string;
+  readonly field: string | null;
+  readonly key: unknown;
 }
 
 export function coverageKey(model: string, field: string | null, key: unknown): string {

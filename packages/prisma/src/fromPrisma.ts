@@ -1,4 +1,4 @@
-import { createSchema, model, t, withStorage, type AnyField, type BelongsTo, type Edge, type Field, type LoadStrategy, type Model, type ModelDef, type OnDelete, type Schema } from "@clientdb/schema";
+import { createSchema, model, t, withStorage, type AnyField, type BelongsTo, type Edge, type Field, type LoadMode, type Model, type ModelDef, type OnDelete, type Schema } from "@clientdb/schema";
 import type { PrismaDatamodel, PrismaField, PrismaModel } from "./dmmf";
 import { idFromOf, isEngineModel, modelKey } from "./keys";
 import { prismaMapping } from "./mapping";
@@ -47,7 +47,7 @@ export interface FromPrismaOptions<D extends PrismaDatamodel> {
   readonly owned?: readonly OwnedKey<D>[];
   /** The model whose rows are the signed-in users (`db.$viewer`, `$.viewer`). Default: `User`, when there is one. */
   readonly viewer?: PrismaModelName<D>;
-  readonly load?: { readonly [N in PrismaModelName<D>]?: LoadStrategy };
+  readonly load?: { readonly [N in PrismaModelName<D>]?: LoadMode };
 }
 
 /** Auth-library models that never sync unless `include` names them. */
@@ -88,10 +88,15 @@ type ScalarType<D extends PrismaDatamodel, F extends PrismaField> = F["kind"] ex
           ? JsonValue
           : never;
 
+/** `@default(autoincrement())`, `sequence()` and `dbgenerated(…)`: filled in by the database. */
+type IsGenerated<F extends PrismaField> = F["default"] extends { readonly name: GeneratedDefault } ? true : false;
+type GeneratedDefault = "autoincrement" | "sequence" | "dbgenerated";
+
 type FieldFor<D extends PrismaDatamodel, F extends PrismaField> = Field<
   F["isList"] extends true ? ScalarType<D, F>[] : ScalarType<D, F>,
   F["isRequired"] extends true ? false : true,
-  F["hasDefaultValue"] extends true ? true : F["isUpdatedAt"] extends true ? true : false
+  IsGenerated<F> extends true ? false : F["hasDefaultValue"] extends true ? true : F["isUpdatedAt"] extends true ? true : false,
+  IsGenerated<F>
 >;
 
 type FieldsFor<D extends PrismaDatamodel, M extends PrismaModel, Omitted> = {
@@ -151,7 +156,9 @@ export type PrismaSchema<D extends PrismaDatamodel, O = {}> = Schema<ModelsFor<D
  * ---------------------------------------------------------------------------------------------- */
 
 
-type PrismaDefault = { readonly kind: "now" } | { readonly kind: "uuid" } | { readonly kind: "value"; readonly value: unknown };
+type PrismaDefault = { readonly kind: "now" } | { readonly kind: "uuid" } | { readonly kind: "generated" } | { readonly kind: "value"; readonly value: unknown };
+
+const GENERATED_DEFAULTS: readonly string[] = ["autoincrement", "sequence", "dbgenerated"] satisfies readonly GeneratedDefault[];
 
 function defaultValue(model: PrismaModel, f: PrismaField): PrismaDefault {
   const value = f.default;
@@ -159,6 +166,7 @@ function defaultValue(model: PrismaModel, f: PrismaField): PrismaDefault {
     const name = (value as { name: string }).name;
     if (name === "now") return { kind: "now" };
     if (name === "uuid" || name === "cuid" || name === "ulid" || name === "nanoid") return { kind: "uuid" };
+    if (GENERATED_DEFAULTS.includes(name)) return { kind: "generated" };
     throw new Error(
       `${model.name}.${f.name}: @default(${name}()) is computed by the database, so clients cannot create rows with it; omit the field or exclude the model`,
     );
@@ -193,7 +201,7 @@ function scalarField(dm: PrismaDatamodel, model: PrismaModel, f: PrismaField): A
         field = t.timestamp();
         break;
       case "Decimal":
-        field = t.string();
+        field = t.decimal();
         break;
       case "Json":
         field = t.json();
@@ -203,12 +211,14 @@ function scalarField(dm: PrismaDatamodel, model: PrismaModel, f: PrismaField): A
     }
   }
   if (!f.isRequired) field = field.nullable();
-  if (f.isUpdatedAt) field = (field as never as Field<number>).updatedAt();
-  else if (f.hasDefaultValue) {
-    const d = defaultValue(model, f);
-    field = d.kind === "now" ? (field as never as Field<number>).defaultNow() : d.kind === "uuid" ? (field as never as Field<string>).defaultUuid() : field.default(d.value as never);
-  }
-  return field;
+  if (f.isUnique) field = field.unique();
+  if (f.isUpdatedAt) return (field as never as Field<number>).updatedAt();
+  if (!f.hasDefaultValue) return field;
+  const d = defaultValue(model, f);
+  if (d.kind === "now") return (field as never as Field<number>).defaultNow();
+  if (d.kind === "uuid") return (field as never as Field<string>).defaultUuid();
+  if (d.kind === "generated") return (field as never as Field<unknown>).generated();
+  return field.default(d.value as never);
 }
 
 
@@ -254,7 +264,7 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
   const allowed = (options?.notSecret ?? {}) as Record<string, readonly string[] | undefined>;
   const owned = new Set<string>(options?.owned ?? []);
   const omit = (options?.omit ?? {}) as Record<string, readonly string[] | undefined>;
-  const load = (options?.load ?? {}) as Record<string, LoadStrategy | undefined>;
+  const load = (options?.load ?? {}) as Record<string, LoadMode | undefined>;
   const serverOnly = new Set<string>(options?.serverOnly ?? []);
   if (options?.viewer && (excluded.has(options.viewer) || !datamodel.models.some((m) => m.name === options.viewer))) {
     throw new Error(`viewer: "${options.viewer}" is not a synced model`);

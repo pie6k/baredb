@@ -1,4 +1,4 @@
-# Replica semantics (spec v1)
+# Replica semantics (spec v2)
 
 The replica is the client-side state machine every clientdb client implements (`@clientdb/core` in TypeScript is the reference; the Swift `ClientDBCore` mirrors it). It is pure: no IO, clocks, randomness or reactivity. Shells feed it local transactions and server packets, and apply the change sets it returns.
 
@@ -10,8 +10,8 @@ The replica is built from the schema IR (`clientdb.schema.json`, `spec/schema-ir
 
 - **Rows** are arrays in model field order; `id` is always field 0.
 - **Owned children** of a model are the relations with `owned: true` whose `parent` is that model.
-- **Indexes:** a model is indexed on every foreign key and on every declared index's first field. Buckets hold every *known* row (visible or not), keyed by its current `data` (§2).
-- **Partial sources:** `load: "partial"` makes each *load key* a partial source: the `fk` of every relation whose `child` is the model (deduplicated, in relation order). A schema with a partial model that has no such relation is invalid. Other fields of a partial model, and the whole model (field `null`), are not partial sources. `load: "lazy"` makes the whole model one (field `null`).
+- **Indexes:** a model is indexed on every foreign key, every unique field and every declared index's first field. Buckets hold every *known* row (visible or not), keyed by its current `data` (§2).
+- **Coverage:** an `eager` model is always covered. For a `lazy` model, a read of `(field = key)` needs the coverage `(model, field, key)` when `field` is one of the model's `loadKeys` (`id`, the unique fields, then the `fk` of every relation whose `child` is the model), and the whole-model coverage `(model, null)` otherwise. The whole-model coverage covers every read of the model.
 
 ## 2. Row state
 
@@ -58,7 +58,7 @@ A transaction is `{ id, clientId, operations }` (the creating client; transactio
 
 - **create(model, id, data):** `data` must hold every field (shells complete inserts first, §4.1), otherwise `Validation`. If a visible row with this id exists → `Conflict`. Effect: `create(row)`. Undo step: delete the row.
 - **restore(rows):** each row gets effect `create(row)`. Undo step per row: delete it.
-- **update(model, id, data):** the row must be visible, otherwise `NotFound`. Unknown fields, `id`, or fields listed in `idFrom` → `Validation`. Effect: `set(fields)`. Undo step: `update(before, after)`, where `before` is the replay without draft.
+- **update(model, id, data):** the row must be visible, otherwise `NotFound`. Unknown fields, `id`, fields listed in `idFrom`, or generated fields → `Validation`. Effect: `set(fields)`. Undo step: `update(before, after)`, where `before` is the replay without draft.
 - **archive / unarchive:** the row must be visible and the model archivable (`Validation` otherwise). Effect: set `archivedAt`/`archivedBy` (null for unarchive). Undo step:
   - if the row was archived before: `archive(previous archivedAt, archivedBy)`;
   - else, for archive: `unarchive`;
@@ -68,9 +68,9 @@ A transaction is `{ id, clientId, operations }` (the creating client; transactio
   - `setNull` → effect `set(fk = null)` on it;
   - `restrict` → error `Restrict`.
 
-  For each visited row, an owned child model that is a partial source on that foreign key and not covered for the row's id counts as one *unloaded descendant*. Effects: `delete` on every visited row (dropping its draft), then the `setNull` effects.
+  For each visited row, an owned child model that is not covered on that foreign key for the row's id counts as one *unloaded descendant*. Effects: `delete` on every visited row (dropping its draft), then the `setNull` effects.
 
-  Undo steps, only when there are no unloaded descendants: one silent `update(fk: parent id, expect fk: null)` per nulled row, then `restore(all visited rows as they were)`. Otherwise the transaction is marked not undoable.
+  Undo steps, only when there are no unloaded descendants: one silent `update(fk: parent id, expect fk: null)` per nulled row, then `restore(all visited rows as they were, with generated fields null)`: the database fills those in again. Otherwise the transaction is marked not undoable.
 - **call:** no local effect.
 
 `seal()` first turns the drafts of rows touched by the transaction into one `update` operation per row, holding only fields that differ from the replay without draft. If the transaction then has no operations, it disappears. Otherwise it joins the outbox in commit order and its undo entry is recorded (§6).
@@ -79,10 +79,13 @@ A transaction is `{ id, clientId, operations }` (the creating client; transactio
 
 `completeRow(model, input, environment)`:
 
-- unknown fields → `Validation`;
+- unknown fields, and a value for a generated field → `Validation`;
+- generated fields are null (the server's insert fills them in, and its upsert brings the values);
 - `@updatedAt` fields default to `environment.now()`;
-- other fields use their IR default: `now` → `environment.now()`, `uuid` → `environment.newId()`, `value` → the value; nullable fields default to null; otherwise `Validation`;
-- `id` = `idFrom` fields joined with `|`, else the given id, else `environment.newId()` (UUIDv7).
+- other fields use their IR default: `now` → `environment.now()`, `uuid` → a new uuid (below), `value` → the value; nullable fields default to null; otherwise `Validation`;
+- `id` = `idFrom` fields joined with `|`, else the given id, else a new uuid for the `id` field.
+
+A new uuid for a field is `environment.newId()` (UUIDv7), after `<prefix>_` when the field has a `prefix`.
 
 `completeUpdate(model, data, current, environment)`, applied to every update and draft before it reaches the core:
 
@@ -93,7 +96,7 @@ The server keeps the value a client sends and stamps `updatedAt` fields itself o
 
 ### 4.2 Drafts
 
-- `setDraft(model, id, data)` records unsaved values (`NotFound` if the row isn't visible; `Validation` for unknown fields or `id`).
+- `setDraft(model, id, data)` records unsaved values (`NotFound` if the row isn't visible; `Validation` for unknown fields, `id` or generated fields).
 - Inside an open transaction, the row is included in it and its draft is saved when the transaction seals.
 - `revertDraft` drops the draft.
 - `includeDraft` adds a row's draft to the open transaction.
@@ -146,9 +149,9 @@ The operations are then committed as transaction `transactionId` in mode `undo`,
 - **delete(model, id, revision):** tombstone = max(existing, `revision`). The row gets `base = null` and `revision = max(revision, row.revision)`, and the same applies recursively to its owned children (each also tombstoned).
 - **confirmed / rejected:** settle the transaction: remove it and its effects, and recompute the touched rows. On rejection, also drop its undo entries. Settlements are reported in order.
 
-**load(state)** ingests the persisted rows (critical models first, without reporting persistence), sets `groups` and `syncId`, then commits each outbox transaction again in mode `replay` with its original `clientId`, **re-expanding its operations against the loaded rows**. An operation that no longer applies locally is kept in the transaction without local effects; the server decides.
+**load(state)** ingests the persisted rows (in schema model order, without reporting persistence), sets `groups` and `syncId`, then commits each outbox transaction again in mode `replay` with its original `clientId`, **re-expanding its operations against the loaded rows**. An operation that no longer applies locally is kept in the transaction without local effects; the server decides.
 
-**Coverage:** `markCovered(model, field, key)` records that every visible row of `(model, field = key)` is present (`field` null means the whole model). A source that is not partial is always covered.
+**Coverage:** `markCovered(model, field, key)` records that every visible row of `(model, field = key)` is present (`field` null means the whole model). Which coverage a read needs is in §1.
 
 ## 8. Change sets and conformance
 

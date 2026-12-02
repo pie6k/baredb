@@ -5,7 +5,7 @@ import { onUntrackedRead, signals, type ReactiveComputed, type Reactivity, type 
 /** The parts of a database client the React bindings use. */
 interface DatabaseLike {
   readonly $reactivity: Reactivity;
-  $ready(level?: "critical" | "all"): Promise<void>;
+  $ready(): Promise<void>;
 }
 
 const DatabaseContext = createContext<DatabaseLike | null>(null);
@@ -13,8 +13,8 @@ const ReactivityContext = createContext<Reactivity>(signals);
 
 export interface DatabaseProviderProps<D extends DatabaseLike> {
   readonly db: D;
-  /** Render `fallback` until critical models (or everything) are usable. Without it, children render at once. */
-  readonly ready?: "critical" | "all";
+  /** Render `fallback` until the eager models are usable. Without it, children render at once. */
+  readonly ready?: boolean;
   readonly fallback?: ReactNode;
   readonly children?: ReactNode;
 }
@@ -24,7 +24,7 @@ export interface DatabaseProviderProps<D extends DatabaseLike> {
  * starts it, and optionally waits until it is ready.
  *
  * ```tsx
- * <DatabaseProvider db={db} ready="critical" fallback={<Spinner />}>{children}</DatabaseProvider>
+ * <DatabaseProvider db={db} ready fallback={<Spinner />}>{children}</DatabaseProvider>
  * ```
  */
 export function DatabaseProvider<D extends DatabaseLike>({ db, ready, fallback = null, children }: DatabaseProviderProps<D>) {
@@ -32,14 +32,14 @@ export function DatabaseProvider<D extends DatabaseLike>({ db, ready, fallback =
   const current = state.db === db ? state : { db, done: false, error: null };
   useEffect(() => {
     let active = true;
-    db.$ready(ready ?? "critical").then(
+    db.$ready().then(
       () => active && setState({ db, done: true, error: null }),
       (error: unknown) => active && setState({ db, done: false, error }),
     );
     return () => {
       active = false;
     };
-  }, [db, ready]);
+  }, [db]);
   if (ready && current.error) throw current.error;
   const content = ready && !current.done ? fallback : children;
   return createElement(DatabaseContext.Provider, { value: db }, createElement(ReactivityContext.Provider, { value: db.$reactivity }, createElement(Fragment, null, content)));

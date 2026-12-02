@@ -73,12 +73,12 @@ describePg("oracle property over HTTP pull (serverless, Next.js handlers)", () =
                 for (const viewer of viewers) {
                   if (!synced.has(viewer.id)) continue;
                   for (const model of MODELS) {
-                    const partial = agencySchema.meta[model as keyof typeof agencySchema.meta].load === "partial";
+                    const lazy = agencySchema.meta[model as keyof typeof agencySchema.meta].load === "lazy";
                     const local = localRows(viewer.client as never, model);
                     const expected = new Map<string, RowObject>();
                     for (const row of data.all(model)) if (await oracle.canRead(model, row, { id: viewer.id })) expected.set(row.id as string, row);
                     for (const id of local.keys()) if (!expected.has(id)) throw new Error(`[${label}] ${viewer.id} holds invisible ${model} ${id}`);
-                    if (partial && !full) continue;
+                    if (lazy && !full) continue;
                     for (const [id, row] of expected) expect(local.get(id), `[${label}] ${model} ${id} for ${viewer.id}`).toEqual(row);
                   }
                 }

@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { storageOf, type Insert, type Row } from "@clientdb/schema";
 import { clientdbPrismaModels, fromPrisma, prismaMapping, prismaTriggersSql } from "@clientdb/prisma";
 import { prismaModels as datamodel } from "./sharekit/generated/clientdb";
+import { invoices } from "./invoices";
 import { sharekitSchema, type SharekitSchema } from "./sharekit/sharekit";
 
 /** ShareKit's columns that look secret but are storage keys. */
@@ -154,6 +155,21 @@ describe("fromPrisma (ShareKit schema)", () => {
       enums: [],
     } as const;
     expect(() => fromPrisma(autoincrement)).toThrow(/only String ids/);
+  });
+
+  it("maps Decimal to t.decimal(), @unique to .unique(), and autoincrement() / dbgenerated() to .generated()", () => {
+    const schema = fromPrisma(invoices);
+    const meta = schema.meta.invoice;
+    expect(meta.fields.number).toMatchObject({ kind: "number", generated: true, hasDefault: false });
+    expect(meta.fields.reference).toMatchObject({ kind: "string", generated: true });
+    expect(meta.fields.total).toMatchObject({ kind: "decimal" });
+    expect(meta.fields.code).toMatchObject({ unique: true });
+    expect(meta.loadKeys).toEqual(["id", "code"]);
+    expect(meta.load).toBe("lazy");
+    type Invoice = Row<typeof schema, "invoice">;
+    expectTypeOf<Invoice["number"]>().toEqualTypeOf<number | null>();
+    expectTypeOf<Invoice["total"]>().toEqualTypeOf<string>();
+    expectTypeOf<Insert<typeof schema, "invoice">>().toEqualTypeOf<{ total: string; code: string; id?: string }>();
   });
 
   it("ships the engine tables as Prisma models (the fixture embeds the current snippet)", async () => {

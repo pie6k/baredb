@@ -31,7 +31,7 @@ function TeamList() {
 
 export function Teams() {
   return (
-    <DatabaseProvider db={db} ready="critical" fallback={<p>Loading…</p>}>
+    <DatabaseProvider db={db} ready fallback={<p>Loading…</p>}>
       <TeamList />
     </DatabaseProvider>
   );

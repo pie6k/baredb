@@ -121,12 +121,12 @@ const scenarios: { name: string; description: string; schema?: string; steps: St
   },
   {
     name: "delete-unloaded",
-    description: "Deleting a row with partially loaded owned children is not undoable.",
+    description: "Deleting a row whose lazy owned children are not on the device is not undoable.",
     steps: [...seed, { do: "commit", transactionId: "tx1", operations: [del("issue", "i2")] }, { do: "markCovered", model: "comment", field: "issueId", key: "i1" }, { do: "commit", transactionId: "tx2", operations: [del("issue", "i1")] }],
   },
   {
     name: "delete-unloaded-load-keys",
-    description: "Every foreign key of a partial model is a load key with its own coverage: a task's comments loaded by author are not loaded by task.",
+    description: "Every foreign key of a lazy model is a load key with its own coverage: a task's comments loaded by author are not loaded by task.",
     schema: "agency.json",
     steps: [
       { do: "ingest", model: "member", rows: [agencyRow("member", { id: "m1", name: "Ann", role: "staff", status: "active", orgId: null })] },

@@ -11,29 +11,35 @@ export const member = model(
     status: t.enum(["active", "suspended"]).default("active"),
     org: t.belongsTo("clientOrg", { inverse: "guests" }).nullable(),
   },
-  { load: "eager:critical" },
+  { load: "eager" },
 );
 
-export const memberPrivate = model({
-  member: t.belongsTo("member", { inverse: "private", owned: true }),
-  email: t.string(),
-});
+export const memberPrivate = model(
+  {
+    member: t.belongsTo("member", { inverse: "private", owned: true }),
+    email: t.string(),
+  },
+  { load: "eager" },
+);
 
-export const clientOrg = model({ name: t.string() }, { load: "eager:critical" });
+export const clientOrg = model({ name: t.string() }, { load: "eager" });
 
 export const team = model(
   {
     name: t.string(),
     visibility: t.enum(["open", "private"]).default("open"),
   },
-  { load: "eager:critical" },
+  { load: "eager" },
 );
 
-export const teamMembership = model({
-  team: t.belongsTo("team", { inverse: "memberships", owned: true }),
-  member: t.belongsTo("member", { inverse: "teamMemberships", onDelete: "cascade" }),
-  role: t.enum(["lead", "member"]).default("member"),
-});
+export const teamMembership = model(
+  {
+    team: t.belongsTo("team", { inverse: "memberships", owned: true }),
+    member: t.belongsTo("member", { inverse: "teamMemberships", onDelete: "cascade" }),
+    role: t.enum(["lead", "member"]).default("member"),
+  },
+  { load: "eager" },
+);
 
 export const project = model(
   {
@@ -41,13 +47,16 @@ export const project = model(
     name: t.string(),
     publicLink: t.boolean().default(false),
   },
-  { archivable: true },
+  { load: "eager", archivable: true },
 );
 
-export const projectShare = model({
-  project: t.belongsTo("project", { inverse: "shares", owned: true }),
-  org: t.belongsTo("clientOrg", { inverse: "shares", onDelete: "cascade" }),
-});
+export const projectShare = model(
+  {
+    project: t.belongsTo("project", { inverse: "shares", owned: true }),
+    org: t.belongsTo("clientOrg", { inverse: "shares", onDelete: "cascade" }),
+  },
+  { load: "eager" },
+);
 
 export const task = model(
   {
@@ -58,42 +67,45 @@ export const task = model(
     assignee: t.belongsTo("member", { inverse: "assignedTasks" }).nullable(),
     updatedAt: t.timestamp().updatedAt(),
   },
-  { archivable: true, indexes: [["projectId", "updatedAt"]] },
+  { load: "eager", archivable: true, indexes: [["projectId", "updatedAt"]] },
 );
 
-export const taskWatcher = model({
-  task: t.belongsTo("task", { inverse: "watchers", owned: true }),
-  member: t.belongsTo("member", { inverse: "watching", onDelete: "cascade" }),
-});
-
-export const comment = model(
+export const taskWatcher = model(
   {
-    task: t.belongsTo("task", { inverse: "comments", owned: true }),
-    author: t.belongsTo("member", { inverse: "comments" }),
-    body: t.string(),
-    internal: t.boolean().default(false),
+    task: t.belongsTo("task", { inverse: "watchers", owned: true }),
+    member: t.belongsTo("member", { inverse: "watching", onDelete: "cascade" }),
   },
-  { load: "partial" },
+  { load: "eager" },
 );
 
-export const attachment = model(
+export const comment = model({
+  task: t.belongsTo("task", { inverse: "comments", owned: true }),
+  author: t.belongsTo("member", { inverse: "comments" }),
+  body: t.string(),
+  internal: t.boolean().default(false),
+});
+
+export const attachment = model({
+  comment: t.belongsTo("comment", { inverse: "attachments", owned: true }),
+  url: t.string(),
+});
+
+export const timeEntry = model(
   {
-    comment: t.belongsTo("comment", { inverse: "attachments", owned: true }),
-    url: t.string(),
+    task: t.belongsTo("task", { inverse: "timeEntries", owned: true }),
+    member: t.belongsTo("member", { inverse: "timeEntries" }),
+    minutes: t.number(),
   },
-  { load: "partial" },
+  { load: "eager" },
 );
 
-export const timeEntry = model({
-  task: t.belongsTo("task", { inverse: "timeEntries", owned: true }),
-  member: t.belongsTo("member", { inverse: "timeEntries" }),
-  minutes: t.number(),
-});
-
-export const timeRate = model({
-  timeEntry: t.belongsTo("timeEntry", { inverse: "rate", owned: true }),
-  rate: t.number(),
-});
+export const timeRate = model(
+  {
+    timeEntry: t.belongsTo("timeEntry", { inverse: "rate", owned: true }),
+    rate: t.number(),
+  },
+  { load: "eager" },
+);
 
 export const agencySchema = createSchema(
   { member, memberPrivate, clientOrg, team, teamMembership, project, projectShare, task, taskWatcher, comment, attachment, timeEntry, timeRate },

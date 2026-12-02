@@ -1,5 +1,5 @@
 import { t, type AnyField, type FieldConfig, type FieldKind } from "./fields";
-import { model, type AnyModelInput, type LoadStrategy } from "./model";
+import { model, type AnyModelInput, type LoadMode } from "./model";
 import type { AnyBelongsTo, OnDelete } from "./relations";
 import { createSchema, type AnySchema } from "./schema";
 
@@ -9,7 +9,7 @@ import { createSchema, type AnySchema } from "./schema";
  */
 export interface SchemaIR {
   readonly format: "clientdb.schema";
-  readonly version: 1;
+  readonly version: 2;
   readonly hash: string;
   readonly models: readonly ModelIR[];
   readonly relations: readonly RelationIR[];
@@ -18,7 +18,9 @@ export interface SchemaIR {
 export interface ModelIR {
   readonly name: string;
   readonly hash: string;
-  readonly load: LoadStrategy;
+  readonly load: LoadMode;
+  /** The fields a lazy load can name (`id`, unique fields, foreign keys); a read by any other field loads the whole model. */
+  readonly loadKeys: readonly string[];
   readonly serverOnly: boolean;
   readonly archivable: boolean;
   readonly idFrom: readonly string[] | null;
@@ -33,10 +35,15 @@ export interface FieldIR {
   readonly name: string;
   readonly kind: FieldKind;
   readonly nullable: boolean;
-  /** `id` fields always default to a new UUIDv7 (or the joined `idFrom` fields). */
+  /** `id` fields always default to a new UUIDv7, after the prefix if any (or the joined `idFrom` fields). */
   readonly default: DefaultIR | null;
   readonly values?: readonly string[];
   readonly indexed: boolean;
+  readonly unique: boolean;
+  /** Filled in by the database: clients never send it, and it is null until the insert is confirmed. */
+  readonly generated: boolean;
+  /** Generated uuids (the id, `uuid` defaults) are `<prefix>_<UUIDv7>`. */
+  readonly prefix?: string;
   readonly hash: string;
 }
 
@@ -49,6 +56,8 @@ export interface RelationIR {
   readonly nullable: boolean;
   readonly owned: boolean;
   readonly onDelete: OnDelete;
+  /** Children come along whenever their parent row arrives on a device. */
+  readonly eager: boolean;
 }
 
 function defaultIR(config: FieldConfig): DefaultIR | null {
@@ -63,6 +72,7 @@ export function exportSchema(s: AnySchema): SchemaIR {
     name: meta.name,
     hash: meta.hash,
     load: meta.load,
+    loadKeys: meta.loadKeys,
     serverOnly: meta.serverOnly,
     archivable: meta.archivable,
     idFrom: meta.idFrom,
@@ -77,6 +87,9 @@ export function exportSchema(s: AnySchema): SchemaIR {
         default: defaultIR(config),
         ...(config.values ? { values: config.values } : {}),
         indexed: config.indexed,
+        unique: config.unique === true,
+        generated: config.generated === true,
+        ...(config.prefix !== undefined ? { prefix: config.prefix } : {}),
         hash: meta.fieldHashes[name]!,
       };
     }),
@@ -90,20 +103,21 @@ export function exportSchema(s: AnySchema): SchemaIR {
     nullable: e.nullable,
     owned: e.owned,
     onDelete: e.onDelete,
+    eager: e.eager,
   }));
-  return { format: "clientdb.schema", version: 1, hash: s.hash, models, relations };
+  return { format: "clientdb.schema", version: 2, hash: s.hash, models, relations };
 }
 
 function fieldFromIR(f: FieldIR, updatedAt: boolean): AnyField {
   let field: AnyField;
   switch (f.kind) {
     case "id":
-      return t.id();
+      return t.uuid(f.prefix === undefined ? {} : { prefix: f.prefix }).id();
     case "string":
       field = t.string();
       break;
     case "uuid":
-      field = t.uuid();
+      field = t.uuid(f.prefix === undefined ? {} : { prefix: f.prefix });
       break;
     case "number":
       field = t.number();
@@ -120,6 +134,9 @@ function fieldFromIR(f: FieldIR, updatedAt: boolean): AnyField {
     case "json":
       field = t.json();
       break;
+    case "decimal":
+      field = t.decimal();
+      break;
   }
   if (f.nullable) field = field.nullable();
   if (f.default?.kind === "now") field = (field as never as ReturnType<typeof t.timestamp>).defaultNow();
@@ -128,6 +145,8 @@ function fieldFromIR(f: FieldIR, updatedAt: boolean): AnyField {
   else if (f.default?.kind === "computed") field = field.default(undefined as never);
   if (updatedAt) field = (field as never as ReturnType<typeof t.timestamp>).updatedAt();
   if (f.indexed) field = field.indexed();
+  if (f.unique) field = field.unique();
+  if (f.generated) field = (field as never as ReturnType<typeof t.number>).generated();
   return field;
 }
 
@@ -138,7 +157,7 @@ export function schemaFromIR(ir: SchemaIR): AnySchema {
     const relations = new Map(ir.relations.filter((relation) => relation.child === m.name).map((relation) => [relation.fk, relation]));
     const declared: Record<string, AnyField | AnyBelongsTo> = {};
     for (const f of m.fields) {
-      if (f.kind === "id" || (m.archivable && (f.name === "archivedAt" || f.name === "archivedBy"))) continue;
+      if ((f.kind === "id" && f.prefix === undefined) || (m.archivable && (f.name === "archivedAt" || f.name === "archivedBy"))) continue;
       const relation = relations.get(f.name);
       if (!relation) {
         declared[f.name] = fieldFromIR(f, m.updatedAt.includes(f.name));
@@ -148,6 +167,7 @@ export function schemaFromIR(ir: SchemaIR): AnySchema {
         inverse: relation.inverse,
         foreignKey: relation.fk,
         ...(relation.owned ? { owned: true } : { onDelete: relation.onDelete }),
+        ...(relation.eager ? { eager: true } : {}),
       } as never);
       declared[relation.as] = relation.nullable ? belongsTo.nullable() : belongsTo;
     }

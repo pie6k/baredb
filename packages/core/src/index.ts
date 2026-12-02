@@ -5,6 +5,7 @@ export {
   RowState,
   Table,
   coverageKey,
+  type Coverage,
   type ChangeSet,
   type PersistDelta,
   type PersistRow,

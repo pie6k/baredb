@@ -1,5 +1,6 @@
 import {
   completeRow,
+  coverageKey,
   completeUpdate,
   Replica,
   toRowObject,
@@ -40,7 +41,7 @@ export interface ClientOptions<S extends AnySchema, M extends ModelsOption<S>> {
   readonly undoLimit?: number;
   readonly onTransactionError?: (rejection: TransactionRejection) => void;
   /**
-   * Fetches rows of partially loaded models and receives them (`$receive`): one call per batch of
+   * Fetches rows of lazy models and receives them (`$receive`): one call per batch of
    * coverages read in the same tick. Wired to `POST …/partial` by the database client.
    */
   readonly loader?: (loads: readonly CoverageLoad[]) => Promise<void>;
@@ -322,6 +323,7 @@ export class ClientView implements EntityHost, QueryHost {
     const row = table.rows.get(id);
     if (!row?.visible) {
       this.reportMembership(model);
+      if (!row) this.requestCoverage(model, "id", id);
       return undefined;
     }
     return this.entityFor(row);
@@ -416,10 +418,14 @@ export class ClientView implements EntityHost, QueryHost {
   }
 
   coverageStatus(model: string, field: string | null, key: unknown): CollectionStatus {
-    const meta = this.schema.meta[model]!;
-    if (!this.replica.isPartialSource(meta, field)) return "complete";
-    const k = coverageKeyOf(model, field, key);
-    if (this.reactivity.isTracking()) this.coverageAtom(k).report();
+    const coverage = this.replica.coverageOf(this.schema.meta[model]!, field, key);
+    if (!coverage) return "complete";
+    const k = coverageKey(coverage.model, coverage.field, coverage.key);
+    const whole = coverageKey(model, null, null);
+    if (this.reactivity.isTracking()) {
+      this.coverageAtom(k).report();
+      if (k !== whole) this.coverageAtom(whole).report();
+    }
     if (this.replica.isCovered(model, field, key)) return "complete";
     return this.loading.has(k) || this.pendingCoverage.has(k) ? "loading" : "partial";
   }
@@ -435,21 +441,22 @@ export class ClientView implements EntityHost, QueryHost {
    * out as one batch, and each coverage is fetched once (a failed one only again through `preload()`).
    */
   requestCoverage(model: string, field: string | null, key: unknown): void {
-    if (!this.options.loader) return;
-    if (!this.replica.isPartialSource(this.schema.meta[model]!, field) || this.replica.isCovered(model, field, key)) return;
-    const k = coverageKeyOf(model, field, key);
+    if (!this.options.loader || this.replica.isCovered(model, field, key)) return;
+    const coverage = this.replica.coverageOf(this.schema.meta[model]!, field, key)!;
+    const k = coverageKey(coverage.model, coverage.field, coverage.key);
     if (this.loading.has(k) || this.pendingCoverage.has(k) || this.failedCoverage.has(k)) return;
-    this.queueCoverage(k, { model, field, key });
+    this.queueCoverage(k, coverage);
   }
 
   /** `preload()`: fetches the coverage now (batched with this tick's other requests) and resolves when it's on the device. */
   loadCoverage(model: string, field: string | null, key: unknown): Promise<void> {
-    if (!this.options.loader || !this.replica.isPartialSource(this.schema.meta[model]!, field) || this.replica.isCovered(model, field, key)) return Promise.resolve();
-    const k = coverageKeyOf(model, field, key);
+    if (!this.options.loader || this.replica.isCovered(model, field, key)) return Promise.resolve();
+    const coverage = this.replica.coverageOf(this.schema.meta[model]!, field, key)!;
+    const k = coverageKey(coverage.model, coverage.field, coverage.key);
     const existing = this.loading.get(k) ?? this.pendingCoverage.get(k)?.done.promise;
     if (existing) return existing;
     this.failedCoverage.delete(k);
-    return this.queueCoverage(k, { model, field, key });
+    return this.queueCoverage(k, coverage);
   }
 
   private queueCoverage(k: string, load: CoverageLoad): Promise<void> {
@@ -770,10 +777,6 @@ export class ClientView implements EntityHost, QueryHost {
   snapshot(): PersistRow[] {
     return this.replica.snapshot();
   }
-}
-
-function coverageKeyOf(model: string, field: string | null, key: unknown) {
-  return field === null ? `${model}:*` : `${model}.${field}=${String(key)}`;
 }
 
 function sameViewer(a: SessionViewer | undefined, b: SessionViewer | undefined): boolean {

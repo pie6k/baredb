@@ -49,7 +49,7 @@ describePg("wire protocol v2 (spec/protocol.schema.json)", () => {
     const partial = await engine.partial(tenant, ids.bob, "comment", "issueId", ids.i1);
     for (const action of partial) check("SyncAction", action);
     expect(partial[0]).toMatchObject({ type: "upsert", row: ["c1", ids.i1, "hi"] });
-    // A partial model loads only by its load keys (and wholly, for reloads after `invalidate`).
+    // A lazy model loads only by its load keys (and wholly without a field).
     expect(await engine.partial(tenant, ids.bob, "comment", "body", "hi")).toEqual([]);
     expect(await engine.partial(tenant, ids.bob, "comment", null, undefined)).toHaveLength(1);
 

@@ -1,11 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { createDatabaseClient, type CoverageLoad } from "@clientdb/client";
 import { agencySchema, issuesSchema } from "@clientdb/fixtures";
+import { createSchema, model, t } from "@clientdb/schema";
 import { testReactivity } from "./helpers";
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-/** Issues on the device; their comments (a partially loaded model) come from a fake loader. */
+/** Issues on the device; their comments (a lazy model) come from a fake loader. */
 function setup(options: { fail?: boolean } = {}) {
   const calls: CoverageLoad[][] = [];
   let fail = options.fail ?? false;
@@ -38,7 +39,7 @@ function setup(options: { fail?: boolean } = {}) {
   };
 }
 
-describe("partially loaded collections load themselves when read", () => {
+describe("collections of lazy models load themselves when read", () => {
   it("batches the reads of one tick into one request, fetches each coverage once, and fills in reactively", async () => {
     const { db, calls } = setup();
     const issues = db.issue.orderBy("updatedAt").all;
@@ -139,6 +140,74 @@ describe("partially loaded collections load themselves when read", () => {
     expect(calls.map((batch) => batch.map((load) => `${load.field}=${String(load.key)}`))).toEqual([["taskId=k1"], ["authorId=m1"]]);
     expect(authored.status).toBe("complete");
     expect(authored.all.map((c) => c.body).sort()).toEqual(["on k1", "on k2"]);
+  });
+});
+
+describe("lazy models", () => {
+  const account = model({ email: t.string().unique(), name: t.string() });
+  const post = model({ author: t.belongsTo("account", { inverse: "posts" }), title: t.string() });
+  const lazySchema = createSchema({ account, post });
+  const accounts = [
+    ["a1", "ann@example.com", "Ann"],
+    ["a2", "bob@example.com", "Bob"],
+  ];
+  const posts = [["p1", "a1", "Hello"]];
+
+  function lazySetup() {
+    const calls: CoverageLoad[][] = [];
+    const db = createDatabaseClient({
+      schema: lazySchema,
+      network: false,
+      reactivity: testReactivity,
+      loader: async (loads) => {
+        calls.push([...loads]);
+        await tick();
+        const actions = loads.flatMap((load) => {
+          const meta = lazySchema.meta[load.model as "account" | "post"];
+          const rows = load.model === "account" ? accounts : posts;
+          return rows.filter((row) => load.field === null || row[meta.fieldIndex[load.field]!] === load.key).map((row) => ({ type: "upsert" as const, model: load.model, id: row[0]!, revision: 1, row: [...row] }));
+        });
+        db.$receive({ syncId: null, actions });
+      },
+    });
+    return { db, calls };
+  }
+
+  it("load a row by id when it is read by id, or through a relation", async () => {
+    const { db, calls } = lazySetup();
+    expect(db.account.get("a1")).toBeUndefined();
+    await issue_settle();
+    expect(calls.map((batch) => batch.map((load) => [load.model, load.field, load.key]))).toEqual([[["account", "id", "a1"]]]);
+    expect(db.account.get("a1")?.name).toBe("Ann");
+    void db.account.get("a1");
+    await issue_settle();
+    expect(calls).toHaveLength(1);
+  });
+
+  it("load by a unique field, by a foreign key, and as a whole for any other read", async () => {
+    const { db, calls } = lazySetup();
+    const byEmail = db.account.where({ email: "bob@example.com" });
+    expect(byEmail.status).toBe("partial");
+    void byEmail.first;
+    void db.post.where({ authorId: "a1" }).count;
+    await issue_settle();
+    expect(calls.at(-1)!.map((load) => [load.model, load.field, load.key])).toEqual([
+      ["account", "email", "bob@example.com"],
+      ["post", "authorId", "a1"],
+    ]);
+    expect(byEmail.status).toBe("complete");
+    expect(byEmail.first?.name).toBe("Bob");
+
+    const named = db.account.where({ name: "Ann" });
+    expect(named.status).toBe("partial");
+    void named.count;
+    void db.account.all;
+    await issue_settle();
+    expect(calls.at(-1)!.map((load) => [load.model, load.field, load.key])).toEqual([["account", null, null]]);
+    expect(named.status).toBe("complete");
+    expect(db.account.all.map((entry) => entry.name).sort()).toEqual(["Ann", "Bob"]);
+    // Once the whole model is on the device, every read of it is complete.
+    expect(db.account.where({ email: "nobody@example.com" }).status).toBe("complete");
   });
 });
 

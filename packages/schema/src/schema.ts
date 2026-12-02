@@ -1,6 +1,6 @@
-import type { AnyField, FieldConfig, FieldIsOptionalOnInsert, FieldValue } from "./fields";
+import type { AnyField, FieldConfig, FieldIsGenerated, FieldIsOptionalOnInsert, FieldValue } from "./fields";
 import { hashString, stableStringify } from "./hash";
-import type { AnyModel, AnyModelInput, Columns, LoadStrategy, ModelDef, ModelFields, ModelServerOnly } from "./model";
+import type { AnyModel, AnyModelInput, Columns, LoadMode, ModelDef, ModelFields, ModelServerOnly } from "./model";
 import type { AnyEdge, BelongsTo, Edge, KeyColumn, OnDelete } from "./relations";
 
 export interface ForwardRelationMeta {
@@ -32,18 +32,23 @@ export interface ModelMeta {
   /** The owning relation, if this model is owned by a parent. */
   readonly owner: ForwardRelationMeta | null;
   readonly ownedChildren: readonly InverseRelationMeta[];
-  /** Index key lists; every FK is indexed automatically. */
+  /** Index key lists; every FK and every unique field is indexed automatically. */
   readonly indexes: readonly (readonly string[])[];
-  readonly load: LoadStrategy;
-  /** `load: "partial"`: the foreign keys rows load by (one per relation to a parent); otherwise empty. */
+  readonly load: LoadMode;
+  /**
+   * The fields a lazy load can name: `id`, every unique field, every foreign key. A read by any other field
+   * loads the whole model.
+   */
   readonly loadKeys: readonly string[];
+  /** Fields the database fills in (`.generated()`): never written by clients. */
+  readonly generatedFields: readonly string[];
   readonly archivable: boolean;
   /** Never synced to clients (`serverOnly: true`). */
   readonly serverOnly: boolean;
   /** Fields the `id` is derived from (joined with `|`), or null when `id` is stored as such. */
   readonly idFrom: readonly string[] | null;
   readonly updatedAtFields: readonly string[];
-  /** Everything a client must agree on: fields, relations (with `onDelete`) and `load`. */
+  /** Everything a client must agree on: fields, relations (with `onDelete` and `eager`), `load` and id prefixes. */
   readonly hash: string;
   /** Fields and relations without `onDelete` and `load`: what the stored data depends on (migrations). */
   readonly shapeHash: string;
@@ -165,8 +170,9 @@ export function createSchema<const M extends Record<string, AnyModelInput>, cons
   return { models: named, edges, meta, hash, viewer } as never;
 }
 
+/** What stored data depends on (an id prefix only changes new ids, so it is in the model hash instead). */
 function fieldSignature(config: FieldConfig) {
-  return { kind: config.kind, nullable: config.nullable, values: config.values };
+  return { kind: config.kind, nullable: config.nullable, values: config.values, unique: config.unique || undefined, generated: config.generated || undefined };
 }
 
 function buildMeta(models: Record<string, AnyModel>, edges: readonly AnyEdge[]): Record<string, ModelMeta> {
@@ -209,12 +215,14 @@ function buildMeta(models: Record<string, AnyModel>, edges: readonly AnyEdge[]):
     if (owners.length > 1) throw new Error(`Model "${name}" has more than one owner relation`);
     const fkIndexes = Object.values(modelForward).map((r) => [r.fk]);
     const declared = (def.options.indexes ?? []).map((i) => [...i]);
-    const indexed = fieldNames.filter((f) => fields[f]!.indexed && f !== "id").map((f) => [f]);
+    const indexed = fieldNames.filter((f) => (fields[f]!.indexed || fields[f]!.unique) && f !== "id").map((f) => [f]);
     const indexes = dedupeIndexes([...fkIndexes, ...declared, ...indexed]);
     const fieldHashes = Object.fromEntries(fieldNames.map((f) => [f, hashString(stableStringify(fieldSignature(fields[f]!)))]));
     const relationsSignature = Object.values(modelForward).map((r) => [r.name, r.fk, r.target, r.owned]);
     const shapeHash = hashString(stableStringify({ fieldNames, fieldHashes, relationsSignature }));
-    const load = def.options.load ?? "eager";
+    const load = def.options.load ?? "lazy";
+    const generatedFields = fieldNames.filter((f) => fields[f]!.generated === true);
+    const prefixes = fieldNames.filter((f) => fields[f]!.prefix !== undefined).map((f) => [f, fields[f]!.prefix]);
     const hash = hashString(
       stableStringify({
         shape: shapeHash,
@@ -222,12 +230,11 @@ function buildMeta(models: Record<string, AnyModel>, edges: readonly AnyEdge[]):
         onDelete: Object.values(modelForward).map((r) => [r.name, r.onDelete]),
         eager: Object.values(modelForward).filter((r) => r.eager).map((r) => r.name),
         serverOnly: def.serverOnly === true || undefined,
+        prefixes: prefixes.length ? prefixes : undefined,
       }),
     );
-    const loadKeys = load === "partial" ? [...new Set(Object.values(modelForward).map((r) => r.fk))] : [];
-    if (load === "partial" && loadKeys.length === 0) {
-      throw new Error(`Model "${name}" is load: "partial" but has no relation to a parent to load by; use load: "lazy"`);
-    }
+    const uniqueFields = fieldNames.filter((f) => fields[f]!.unique === true);
+    const loadKeys = [...new Set(["id", ...uniqueFields, ...Object.values(modelForward).map((r) => r.fk)])];
     result[name] = {
       name,
       fieldNames,
@@ -240,6 +247,7 @@ function buildMeta(models: Record<string, AnyModel>, edges: readonly AnyEdge[]):
       indexes,
       load,
       loadKeys,
+      generatedFields,
       archivable: def.options.archivable === true,
       serverOnly: def.serverOnly === true,
       idFrom: def.options.idFrom ? [...def.options.idFrom] : null,
@@ -275,14 +283,18 @@ export type Row<S extends AnySchema, N extends ModelNames<S>> = {
   -readonly [K in keyof FieldsOf<S, N>]: FieldValue<FieldsOf<S, N>[K]>;
 };
 
+/** Generated fields are left out: the database fills them in. */
 type InsertOfFields<F extends Record<string, AnyField>> = {
-  [K in keyof F as FieldIsOptionalOnInsert<F[K]> extends true ? never : K]: FieldValue<F[K]>;
+  [K in keyof F as FieldIsGenerated<F[K]> extends true ? never : FieldIsOptionalOnInsert<F[K]> extends true ? never : K]: FieldValue<F[K]>;
 } & {
-  [K in keyof F as FieldIsOptionalOnInsert<F[K]> extends true ? K : never]?: FieldValue<F[K]>;
+  [K in keyof F as FieldIsGenerated<F[K]> extends true ? never : FieldIsOptionalOnInsert<F[K]> extends true ? K : never]?: FieldValue<F[K]>;
 };
 
+type WritableFields<F extends Record<string, AnyField>> = { [K in keyof F]: K extends "id" ? never : FieldIsGenerated<F[K]> extends true ? never : K }[keyof F];
+
 export type Insert<S extends AnySchema, N extends ModelNames<S>> = Simplify<InsertOfFields<FieldsOf<S, N>>>;
-export type Update<S extends AnySchema, N extends ModelNames<S>> = Partial<Omit<Row<S, N>, "id">>;
+/** Every field except `id` and generated ones. */
+export type Update<S extends AnySchema, N extends ModelNames<S>> = Partial<Pick<Row<S, N>, WritableFields<FieldsOf<S, N>> & keyof Row<S, N>>>;
 
 type Simplify<T> = { [K in keyof T]: T[K] } & {};
 

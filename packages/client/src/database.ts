@@ -115,10 +115,10 @@ export interface DatabaseApi<S extends AnySchema> {
   /** Calls a server-side mutator. */
   $call(name: string, args: unknown): TransactionHandle;
   /**
-   * Resolves when critical models (or everything) are usable, from local storage or the network. Starts the
-   * client if it hasn't started yet; safe to call any number of times.
+   * Resolves when the eager models are usable, from local storage or the network. Starts the client if it
+   * hasn't started yet; safe to call any number of times.
    */
-  $ready(level?: "critical" | "all"): Promise<void>;
+  $ready(): Promise<void>;
   /**
    * Pushes pending writes and pulls everything since the last sync (one round trip). Concurrent calls
    * coalesce. Follower tabs ask the leader.
@@ -298,7 +298,7 @@ class HttpTransport {
     return this.stream("/pull", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ protocol: PROTOCOL_VERSION, ...body }) });
   }
 
-  /** Rows of partially loaded models for every coverage in `loads`, in one request. */
+  /** Rows of lazy models for every coverage in `loads`, in one request. */
   async partial(loads: readonly CoverageLoad[]): Promise<SyncAction[]> {
     const { url, headers } = await this.request("/partial");
     const body = { loads: loads.map((load) => ({ model: load.model, field: load.field, key: load.key === undefined ? null : String(load.key) })) };
@@ -315,7 +315,7 @@ class HttpTransport {
 interface Driver {
   start(): void;
   readonly started: boolean;
-  ready(level: "critical" | "all"): Promise<void>;
+  ready(): Promise<void>;
   readonly status: SyncStatus;
   readonly role: "leader" | "follower";
   sync(): Promise<void>;
@@ -340,8 +340,7 @@ function createDriver(host: DriverHost): Driver {
   const realtime = !!options.live;
   const multiTab = storage && options.multiTab !== false ? { ...(typeof options.multiTab === "object" ? options.multiTab : {}) } : null;
   const tabName = multiTab ? (multiTab.name ?? `clientdb-tabs:${(storage as { name?: string }).name ?? "default"}`) : "";
-  const critical = new Deferred();
-  const all = new Deferred();
+  const ready = new Deferred();
   const closedSignal = new Deferred();
   const cleanups: (() => void)[] = [];
   const followerSyncs = new Map<string, () => void>();
@@ -450,7 +449,6 @@ function createDriver(host: DriverHost): Driver {
 
   async function bootstrap(models?: readonly string[]) {
     setStatus("bootstrapping");
-    const criticalModels = new Set(Object.values(options.schema.meta).filter((m) => m.load === "eager:critical").map((m) => m.name));
     let syncId: string | null = null;
     for await (const message of await http.bootstrap(models)) {
       if (message.t === "meta") {
@@ -459,13 +457,7 @@ function createDriver(host: DriverHost): Driver {
         syncId = message.syncId;
         view.receive({ syncId: null, actions: [{ type: "groups", add: message.groups, remove: [] }] });
       } else if (message.t === "rows") view.ingest(message.model, message.rows);
-      else if (message.t === "done") {
-        criticalModels.delete(message.model);
-        if (criticalModels.size === 0) critical.resolve();
-      } else if (message.t === "end") {
-        critical.resolve();
-        if (!models) view.receive({ syncId, actions: [] });
-      }
+      else if (message.t === "end" && !models) view.receive({ syncId, actions: [] });
     }
   }
 
@@ -522,7 +514,7 @@ function createDriver(host: DriverHost): Driver {
       try {
         await pullOnce();
         if (!realtime || status !== "online") setStatus("online");
-        all.resolve();
+        ready.resolve();
       } catch (error) {
         if (!(error instanceof SchemaOutdatedError) && !realtime) setStatus("offline");
         throw error;
@@ -580,7 +572,7 @@ function createDriver(host: DriverHost): Driver {
           ws.send(JSON.stringify({ t: "transactions", transactions }));
         }
         setStatus("online");
-        all.resolve();
+        ready.resolve();
       }, report);
     };
     ws.onmessage = (event) => {
@@ -620,9 +612,8 @@ function createDriver(host: DriverHost): Driver {
       if (state.viewer !== undefined) view.setViewer(state.viewer);
       view.restore({ rows: state.rows, groups: state.groups, syncId: state.syncId, outbox: state.outbox });
       for (const tx of state.outbox) journaled.add(tx.clientTransactionId);
-      critical.resolve();
       if (state.staleModels.length) await bootstrap(state.staleModels).catch(report);
-      all.resolve();
+      ready.resolve();
     } else {
       await bootstrap();
     }
@@ -635,7 +626,7 @@ function createDriver(host: DriverHost): Driver {
       if (view.replica.syncId === null) await bootstrap();
       await open();
     } else if (options.syncOnLoad !== false) await sync().catch(report);
-    else all.resolve();
+    else ready.resolve();
   }
 
   async function becomeLeader() {
@@ -684,7 +675,7 @@ function createDriver(host: DriverHost): Driver {
       } else if (message.t === "status" && role === "follower") {
         status = message.status;
         host.setStatus(message.status);
-        if (message.status === "online") all.resolve();
+        if (message.status === "online") ready.resolve();
       }
     };
     await loadData();
@@ -707,8 +698,7 @@ function createDriver(host: DriverHost): Driver {
     started = true;
     (multiTab ? startMultiTab() : startSingle()).catch((error: Error) => {
       report(error);
-      critical.reject(error);
-      all.reject(error);
+      ready.reject(error);
     });
     // Transactions made before the start are sent once the client is running.
     if (view.unconfirmed().length) onLocalTxs();
@@ -719,9 +709,9 @@ function createDriver(host: DriverHost): Driver {
     get started() {
       return started;
     },
-    ready(level) {
+    ready() {
       start();
-      return level === "critical" ? critical.promise : all.promise;
+      return ready.promise;
     },
     get status() {
       return status;
@@ -842,7 +832,7 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
     $ingest: (model: string, rows: readonly WireRow[]) => view.ingest(model, rows),
     $markCovered: (model: string, field: string | null, key: unknown) => view.markCovered(model, field, key),
     $flush: () => view.flush(),
-    $ready: (level: "critical" | "all" = "all") => current()?.ready(level) ?? Promise.resolve(),
+    $ready: () => current()?.ready() ?? Promise.resolve(),
     $sync: () => current()?.sync() ?? Promise.resolve(),
     $action: async <T>(fn: () => T | Promise<T>): Promise<T> => {
       const result = await fn();

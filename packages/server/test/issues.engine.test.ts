@@ -109,7 +109,7 @@ describePg("engine: users / teams / hidden issues (design doc §3.5)", () => {
     expect(bob.db.issue.get(newIssue.id)).toBeDefined();
   });
 
-  it("loads partial models on demand and keeps them live", async () => {
+  it("loads lazy models on demand and keeps them live", async () => {
     const { engine, alice, bob } = await boot();
     alice.db.comment.create({ issueId: ids.i1, body: "first" });
     await engine.idle();

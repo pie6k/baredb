@@ -4,6 +4,7 @@ import {
   diffSnapshots,
   generateId,
   model,
+  newUuid,
   schemaSnapshot,
   t,
   type ForwardRelations,
@@ -37,15 +38,21 @@ describe("schema runtime metadata", () => {
     expect(issuesSchema.meta.issue.ownedChildren.map((c) => c.source)).toEqual(["comment"]);
   });
 
-  it("makes every relation's foreign key a load key of a partial model", () => {
-    expect(agencySchema.meta.comment.load).toBe("partial");
-    expect(agencySchema.meta.comment.loadKeys).toEqual(["taskId", "authorId"]);
-    expect(issuesSchema.meta.comment.loadKeys).toEqual(["issueId"]);
-    expect(agencySchema.meta.task.loadKeys).toEqual([]);
+  it("loads lazily by default, by id, unique fields and foreign keys", () => {
+    expect(agencySchema.meta.comment.load).toBe("lazy");
+    expect(agencySchema.meta.task.load).toBe("eager");
+    expect(createSchema({ a: model({}) }).meta.a.load).toBe("lazy");
+    expect(agencySchema.meta.comment.loadKeys).toEqual(["id", "taskId", "authorId"]);
+    expect(issuesSchema.meta.comment.loadKeys).toEqual(["id", "issueId"]);
+    const user = model({ email: t.string().unique(), name: t.string() });
+    const post = model({ author: t.belongsTo("user", { inverse: "posts" }), slug: t.string().unique() });
+    const built = createSchema({ user, post });
+    expect(built.meta.user.loadKeys).toEqual(["id", "email"]);
+    expect(built.meta.post.loadKeys).toEqual(["id", "slug", "authorId"]);
   });
 
-  it("rejects partial models without a relation to load by", () => {
-    expect(() => createSchema({ a: model({}, { load: "partial" }) })).toThrow(/no relation to a parent/);
+  it("refuses load modes other than eager and lazy", () => {
+    expect(() => model({}, { load: "partial" as never })).toThrow(/load takes "eager" or "lazy"/);
   });
 
   it("produces stable hashes and diffs snapshots", () => {
@@ -62,14 +69,14 @@ describe("schema runtime metadata", () => {
   });
 
   it("hashes load, onDelete and eager for clients, but not into the stored shape migrations compare", () => {
-    const build = (load: "eager" | "partial", onDelete: "restrict" | "cascade", eager = false) => {
+    const build = (load: "eager" | "lazy", onDelete: "restrict" | "cascade", eager = false) => {
       const parent = model({});
       const child = model({ parent: t.belongsTo("parent", { inverse: "children", onDelete, eager }) }, { load });
       return createSchema({ parent, child });
     };
     const base = build("eager", "restrict");
     expect(build("eager", "restrict", true).meta.child.forward.parent!.eager).toBe(true);
-    for (const changed of [build("partial", "restrict"), build("eager", "cascade"), build("eager", "restrict", true)]) {
+    for (const changed of [build("lazy", "restrict"), build("eager", "cascade"), build("eager", "restrict", true)]) {
       expect(changed.hash).not.toBe(base.hash);
       expect(changed.meta.child.hash).not.toBe(base.meta.child.hash);
       expect(changed.meta.child.shapeHash).toBe(base.meta.child.shapeHash);
@@ -206,12 +213,64 @@ describe("schema types", () => {
 });
 
 describe("ids", () => {
-  it("are implicit: every model gets id: t.id() unless it declares one", () => {
+  it("are implicit: every model gets a UUIDv7 id unless it declares one", () => {
     const s = createSchema({ note: model({ title: t.string() }) });
     expect(s.meta.note.fieldNames).toEqual(["id", "title"]);
     expect(s.meta.note.fields.id).toMatchObject({ kind: "id" });
     expectTypeOf<Row<typeof s, "note">>().toEqualTypeOf<{ id: string; title: string }>();
     expectTypeOf<Insert<typeof s, "note">>().toEqualTypeOf<{ title: string; id?: string }>();
-    expect(() => model({ id: t.string() } as never)).toThrow(/"id" must be t.id\(\)/);
+  });
+
+  it("are declared with .id(), only on the field named id", () => {
+    const named = createSchema({ note: model({ id: t.uuid().id(), title: t.string() }) });
+    const implicit = createSchema({ note: model({ title: t.string() }) });
+    expect(named.hash).toBe(implicit.hash);
+    // @ts-expect-error: the id field must be declared with .id()
+    expect(() => model({ id: t.string() })).toThrow(/declare the id with \.id\(\)/);
+    // @ts-expect-error: .id() only goes on the field named id
+    expect(() => model({ code: t.string().id() })).toThrow(/"code": \.id\(\) only goes on the field named id/);
+  });
+
+  it("take a prefix: t.uuid({ prefix }).id() makes ids such as pay_<UUIDv7>", () => {
+    const payment = model({ id: t.uuid({ prefix: "pay" }).id(), amount: t.decimal() });
+    const s = createSchema({ payment });
+    expect(s.meta.payment.fields.id).toMatchObject({ kind: "id", prefix: "pay" });
+    expect(newUuid(s.meta.payment.fields.id!, { newId: () => "0193" })).toBe("pay_0193");
+    expect(s.hash).not.toBe(createSchema({ payment: model({ amount: t.decimal() }) }).hash);
+    expect(s.meta.payment.shapeHash).toBe(createSchema({ payment: model({ amount: t.decimal() }) }).meta.payment.shapeHash);
+    expect(() => t.uuid({ prefix: "pay_" })).toThrow(/letters and digits/);
+  });
+});
+
+describe("field options", () => {
+  const payment = model({
+    invoiceNumber: t.number().generated(),
+    amount: t.decimal(),
+    reference: t.string().unique(),
+    note: t.string().nullable(),
+  });
+  const s = createSchema({ payment });
+
+  it("t.decimal() is a string", () => {
+    expect(s.meta.payment.fields.amount).toMatchObject({ kind: "decimal" });
+    expectTypeOf<Row<typeof s, "payment">["amount"]>().toEqualTypeOf<string>();
+  });
+
+  it(".unique() indexes the field and makes it a load key", () => {
+    expect(s.meta.payment.fields.reference).toMatchObject({ unique: true });
+    expect(s.meta.payment.indexes).toContainEqual(["reference"]);
+    expect(s.meta.payment.loadKeys).toEqual(["id", "reference"]);
+    expect(s.meta.payment.shapeHash).not.toBe(createSchema({ payment: model({ invoiceNumber: t.number().generated(), amount: t.decimal(), reference: t.string(), note: t.string().nullable() }) }).meta.payment.shapeHash);
+  });
+
+  it(".generated() is null until the database fills it in, and never written by clients", () => {
+    expect(s.meta.payment.generatedFields).toEqual(["invoiceNumber"]);
+    expectTypeOf<Row<typeof s, "payment">["invoiceNumber"]>().toEqualTypeOf<number | null>();
+    expectTypeOf<Insert<typeof s, "payment">>().toEqualTypeOf<{ amount: string; reference: string; note?: string | null; id?: string }>();
+    expectTypeOf<keyof Update<typeof s, "payment">>().toEqualTypeOf<"amount" | "reference" | "note">();
+    // @ts-expect-error: a generated field has no default
+    t.number().generated().default(1);
+    // @ts-expect-error: a field with a default can't be generated
+    expect(() => model({ count: t.number().default(0).generated() } as never)).toThrow(/generated by the database, so it can't have a default/);
   });
 });

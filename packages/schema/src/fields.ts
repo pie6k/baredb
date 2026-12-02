@@ -1,6 +1,6 @@
 import { generateId } from "./id";
 import { belongsTo } from "./relations";
-export type FieldKind = "id" | "string" | "uuid" | "number" | "boolean" | "timestamp" | "enum" | "json";
+export type FieldKind = "id" | "string" | "uuid" | "number" | "boolean" | "timestamp" | "enum" | "json" | "decimal";
 
 export interface FieldConfig {
   readonly kind: FieldKind;
@@ -13,24 +13,31 @@ export interface FieldConfig {
   readonly indexed: boolean;
   /** Set to the current time on every create and update (`.updatedAt()`, Prisma `@updatedAt`). */
   readonly updatedAt?: boolean;
+  /** Identifies one row (`.unique()`): a unique index, and a load key of a lazy model. */
+  readonly unique?: boolean;
+  /** Filled in by the database (`.generated()`): clients never send it. */
+  readonly generated?: boolean;
+  /** Generated uuids are `<prefix>_<UUIDv7>` (`t.uuid({ prefix })`). */
+  readonly prefix?: string;
 }
 
 /**
  * Field definitions carry their value type and flags in phantom type parameters so models, rows,
  * inserts and permission proxies can all be inferred from a single schema value.
  */
-export class Field<T, Nullable extends boolean = false, HasDefault extends boolean = false> {
+export class Field<T, Nullable extends boolean = false, HasDefault extends boolean = false, Generated extends boolean = false> {
   declare readonly __type: T;
   declare readonly __nullable: Nullable;
   declare readonly __hasDefault: HasDefault;
+  declare readonly __generated: Generated;
 
   constructor(readonly config: FieldConfig) {}
 
-  nullable(): Field<T, true, HasDefault> {
+  nullable(): Field<T, true, HasDefault, Generated> {
     return new Field({ ...this.config, nullable: true });
   }
 
-  default(value: T | (() => T)): Field<T, Nullable, true> {
+  default(value: Generated extends true ? never : T | (() => T)): Field<T, Nullable, true> {
     return new Field({ ...this.config, hasDefault: true, defaultValue: value });
   }
 
@@ -47,19 +54,44 @@ export class Field<T, Nullable extends boolean = false, HasDefault extends boole
     return new Field({ ...this.config, hasDefault: true, defaultValue: undefined, defaultKind: "now", updatedAt: true });
   }
 
-  /** Defaults to a new UUIDv7 on insert. */
+  /** Defaults to a new UUIDv7 on insert (with the field's prefix, if any). */
   defaultUuid(this: Field<string, Nullable, HasDefault>): Field<string, Nullable, true> {
     return new Field({ ...this.config, hasDefault: true, defaultValue: undefined, defaultKind: "uuid" });
   }
 
-  indexed(): Field<T, Nullable, HasDefault> {
+  indexed(): Field<T, Nullable, HasDefault, Generated> {
     return new Field({ ...this.config, indexed: true });
+  }
+
+  /** The field identifies one row: a unique index on engine tables, and a lazy read by it (`where({ email })`) loads that row. */
+  unique(): Field<T, Nullable, HasDefault, Generated> {
+    return new Field({ ...this.config, unique: true });
+  }
+
+  /**
+   * The database fills it in (an identity column, a default, a trigger): clients read it but never send it, and it
+   * is null on a device until the server confirms the insert. On engine-owned tables only numbers can be generated.
+   */
+  generated(this: Field<T, Nullable, false, false>): Field<T, Nullable, false, true> {
+    return new Field({ ...this.config, generated: true });
+  }
+
+  /**
+   * This field is the model's id, generated on the device that creates the row: `id: t.uuid().id()`, or
+   * `id: t.uuid({ prefix: "pay" }).id()` for ids such as `pay_01932c…`. Only on the field named `id`.
+   */
+  id(this: Field<string, false, false, false>): IdField {
+    return new Field<string, false, true>({ ...this.config, kind: "id", hasDefault: true }) as IdField;
   }
 }
 
-export type AnyField = Field<any, boolean, boolean>;
+/** A field declared with `.id()`. */
+export type IdField = Field<string, false, true> & { readonly __id: true };
 
-export type FieldValue<F> = F extends Field<infer T, infer N, any> ? (N extends true ? T | null : T) : never;
+export type AnyField = Field<any, boolean, boolean, boolean>;
+
+/** A field's value on rows; generated values are null until the database has filled them in. */
+export type FieldValue<F> = F extends Field<infer T, infer N, any, infer G> ? (N extends true ? T | null : G extends true ? T | null : T) : never;
 
 export type FieldIsOptionalOnInsert<F> = F extends Field<any, infer N, infer D>
   ? N extends true
@@ -69,24 +101,37 @@ export type FieldIsOptionalOnInsert<F> = F extends Field<any, infer N, infer D>
       : false
   : false;
 
+export type FieldIsGenerated<F> = F extends Field<any, any, any, infer G> ? G : false;
+
 const defaultEnvironment = { now: () => Date.now(), newId: () => generateId() };
 
 function field<T>(kind: FieldKind, extra: Partial<FieldConfig> = {}): Field<T> {
   return new Field<T>({ kind, nullable: false, hasDefault: false, indexed: false, ...extra });
 }
 
+/** The implicit id of a model that declares none: a UUIDv7 generated on the device that creates the row. */
+export function implicitId(): IdField {
+  return new Field<string, false, true>({ kind: "id", nullable: false, hasDefault: true, indexed: false }) as IdField;
+}
+
+const PREFIX = /^[A-Za-z][A-Za-z0-9]*$/;
+
 export const t = {
-  /** Primary key. Generated client-side (UUIDv7) when omitted on insert. */
-  id: () => field<string>("id", { hasDefault: true }) as unknown as Field<string, false, true>,
   string: () => field<string>("string"),
-  /** Foreign keys and other uuid-valued columns. */
-  uuid: () => field<string>("uuid"),
+  /** Foreign keys and other uuid-valued columns. With `prefix`, generated values are `<prefix>_<UUIDv7>`. */
+  uuid: (options?: { readonly prefix?: string }) => {
+    const prefix = options?.prefix;
+    if (prefix !== undefined && !PREFIX.test(prefix)) throw new Error(`t.uuid(): prefix "${prefix}" must be letters and digits, starting with a letter`);
+    return field<string>("uuid", prefix === undefined ? {} : { prefix });
+  },
   number: () => field<number>("number"),
   boolean: () => field<boolean>("boolean"),
   /** Milliseconds since epoch. Stored as numbers to keep rows compact and cheap to clone. */
   timestamp: () => field<number>("timestamp"),
   enum: <const V extends readonly [string, ...string[]]>(values: V) => field<V[number]>("enum", { values }),
   json: <T>() => field<T>("json"),
+  /** An exact decimal (Prisma `Decimal`, Postgres `numeric`), sent and typed as a string such as `"49.00"`. */
+  decimal: () => field<string>("decimal"),
   /**
    * A to-one relation, declared on the model that holds the key, under the relation's name. The target is
    * named by its key in `createSchema`: `author: t.belongsTo("user", { inverse: "todos" })` adds the key column
@@ -97,7 +142,13 @@ export const t = {
 
 export function resolveDefault(config: FieldConfig, environment: { now(): number; newId(): string } = defaultEnvironment): unknown {
   if (config.defaultKind === "now") return environment.now();
-  if (config.defaultKind === "uuid") return environment.newId();
+  if (config.defaultKind === "uuid") return newUuid(config, environment);
   const value = config.defaultValue;
   return typeof value === "function" ? (value as () => unknown)() : value;
+}
+
+/** A generated uuid for the field: a UUIDv7, after `<prefix>_` when the field has a prefix. */
+export function newUuid(config: FieldConfig, environment: { newId(): string } = defaultEnvironment): string {
+  const id = environment.newId();
+  return config.prefix === undefined ? id : `${config.prefix}_${id}`;
 }

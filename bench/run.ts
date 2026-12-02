@@ -6,8 +6,8 @@ import { mobxReactivity } from "@clientdb/mobx";
 import { createSchema, generateId, model, t } from "@clientdb/schema";
 
 /** Same shape as the legacy baseline: owner (100 rows) ← dog (N rows, 4 fields). */
-const owner = model({ name: t.string(), updatedAt: t.timestamp().default(() => Date.now()) });
-const dog = model({ name: t.string(), owner: t.belongsTo("owner", { inverse: "dogs" }), updatedAt: t.timestamp().default(() => Date.now()) });
+const owner = model({ name: t.string(), updatedAt: t.timestamp().default(() => Date.now()) }, { load: "eager" });
+const dog = model({ name: t.string(), owner: t.belongsTo("owner", { inverse: "dogs" }), updatedAt: t.timestamp().default(() => Date.now()) }, { load: "eager" });
 const benchSchema = createSchema({ owner, dog });
 
 const gc = (globalThis as { gc?: () => void }).gc;

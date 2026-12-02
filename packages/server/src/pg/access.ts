@@ -48,9 +48,11 @@ export class PgAccess implements DataAccess {
     return this.tables.get(this.client, this.tenantId, model, id, forUpdate ? "update" : null);
   }
 
-  async insert(model: string, row: RowObject, revision: number, groups: string[]) {
-    await this.tables.insert(this.client, this.tenantId, model, row, revision, groups);
-    this.cache.set(`${model}:${row.id}`, { ...row });
+  /** Returns the row as stored, with the values the database generated. */
+  async insert(model: string, row: RowObject, revision: number, groups: string[]): Promise<RowObject> {
+    const stored = await this.tables.insert(this.client, this.tenantId, model, row, revision, groups);
+    this.cache.set(`${model}:${stored.id}`, { ...stored });
+    return stored;
   }
 
   async update(model: string, id: string, data: RowObject, revision: number, after: RowObject) {

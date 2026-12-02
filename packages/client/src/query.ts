@@ -291,8 +291,11 @@ export class Query<E> implements Collection<E> {
       if (Array.isArray(value)) ins.push([field, value]);
       else if (value !== null && typeof value === "object") {
         for (const op of ["gt", "gte", "lt", "lte"] as const) if (op in value) range.push([field, op, (value as Record<string, unknown>)[op]]);
-      } else if (!bucket && this.table.indexes.has(field)) bucket = { field, key: value };
-      else eq.push([field, value]);
+      } else if (this.table.indexes.has(field) && (!bucket || (meta.loadKeys.includes(name) && !meta.loadKeys.includes(meta.fieldNames[bucket.field]!)))) {
+        // A load key makes the better source: on a lazy model, the read then loads by it instead of loading the whole model.
+        if (bucket) eq.push([bucket.field, bucket.key]);
+        bucket = { field, key: value };
+      } else eq.push([field, value]);
     }
     return this.host.query({ ...this.spec, bucket, eq, in: ins, range }) as unknown as Collection<E>;
   }

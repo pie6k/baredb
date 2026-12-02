@@ -68,7 +68,7 @@ describePg("HTTP + WebSocket transport", () => {
     const { client, engine } = await boot();
     const alice = client(ids.alice);
     const bob = client(ids.bob);
-    await alice.$ready("critical");
+    await alice.$ready();
     await Promise.all([alice.$ready(), bob.$ready()]);
     expect(alice.issue.count).toBe(2);
     expect(alice.$viewerId).toBe(ids.alice);
@@ -84,7 +84,7 @@ describePg("HTTP + WebSocket transport", () => {
     await engine.idle();
   });
 
-  it("returns rejections over the socket and loads partial models over HTTP", async () => {
+  it("returns rejections over the socket and loads lazy models over HTTP", async () => {
     const { client } = await boot();
     const alice = client(ids.alice);
     const bob = client(ids.bob);

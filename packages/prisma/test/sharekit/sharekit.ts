@@ -9,7 +9,19 @@ export const sharekitSchema = fromPrisma(prismaModels, {
   omit: { TeamInvite: ["tokenHash"], Upload: ["uploadTokenHash", "ipHash"], UploadFile: ["multipartUploadId"] },
   notSecret: { Team: ["logoObjectKey"], UploadFile: ["objectKey"] }, // storage keys, not secrets
   owned: ["UploadFile.upload"],
-  load: { User: "eager:critical", Team: "eager:critical", TeamMember: "eager:critical" },
+  // Notifications stay lazy: they load per user or team when read.
+  load: {
+    User: "eager",
+    Team: "eager",
+    TeamMember: "eager",
+    TeamSlugRedirect: "eager",
+    TeamInvite: "eager",
+    UploadLink: "eager",
+    UploadLinkSubscriber: "eager",
+    Upload: "eager",
+    UploadFile: "eager",
+    NotificationSettings: "eager",
+  },
 });
 
 export type SharekitSchema = typeof sharekitSchema;

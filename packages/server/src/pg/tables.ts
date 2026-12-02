@@ -37,7 +37,8 @@ export interface Tables {
   nextRevisions(q: Queryable, count: number): Promise<number[]>;
   get(q: Queryable, tenantId: string, model: string, id: string, lock: "share" | "update" | null): Promise<StoredRecord | null>;
   find(q: Queryable, tenantId: string, model: string, field: string, value: unknown): Promise<RowObject[]>;
-  insert(q: Queryable, tenantId: string, model: string, row: RowObject, revision: number, groups: string[]): Promise<void>;
+  /** Inserts the row, leaving generated fields without a value to the database; returns the row as stored. */
+  insert(q: Queryable, tenantId: string, model: string, row: RowObject, revision: number, groups: string[]): Promise<RowObject>;
   update(q: Queryable, tenantId: string, model: string, id: string, patch: RowObject, revision: number, after: RowObject): Promise<void>;
   /** Stores routing metadata (and, for external tables, the last synced row snapshot). */
   setMeta(q: Queryable, tenantId: string, model: string, id: string, row: RowObject, revision: number, groups: string[]): Promise<void>;
@@ -70,8 +71,17 @@ export interface Tables {
 
 function nativeRow(meta: ModelMeta, record: Record<string, unknown>): RowObject {
   const row: RowObject = {};
-  for (const field of meta.fieldNames) row[field] = record[field] ?? null;
+  for (const field of meta.fieldNames) {
+    const value = record[field] ?? null;
+    // Generated numbers are bigint identity columns, which pg reads as strings.
+    row[field] = typeof value === "string" && meta.fields[field]!.kind === "number" ? Number(value) : value;
+  }
   return row;
+}
+
+/** The fields an insert sets: all but generated ones left to the database. */
+function insertedFields(meta: ModelMeta, row: RowObject): string[] {
+  return meta.fieldNames.filter((field) => !(meta.fields[field]!.generated && (row[field] === null || row[field] === undefined)));
 }
 
 export class NativeTables implements Tables {
@@ -116,9 +126,11 @@ export class NativeTables implements Tables {
 
   async insert(q: Queryable, tenantId: string, model: string, row: RowObject, revision: number, groups: string[]) {
     const meta = this.meta(model);
-    const columns = ["tenant_id", ...meta.fieldNames, "_revision", "_groups"];
-    const values = [tenantId, ...meta.fieldNames.map((f) => row[f] ?? null), revision, groups];
-    await q.query(`INSERT INTO ${tableName(model)} (${columns.map(quote).join(", ")}) VALUES (${columns.map((_, i) => `$${i + 1}`).join(", ")})`, values);
+    const fields = insertedFields(meta, row);
+    const columns = ["tenant_id", ...fields, "_revision", "_groups"];
+    const values = [tenantId, ...fields.map((f) => row[f] ?? null), revision, groups];
+    const result = await q.query(`INSERT INTO ${tableName(model)} (${columns.map(quote).join(", ")}) VALUES (${columns.map((_, i) => `$${i + 1}`).join(", ")}) RETURNING *`, values);
+    return nativeRow(meta, result.rows[0]);
   }
 
   async update(q: Queryable, tenantId: string, model: string, id: string, patch: RowObject, revision: number) {
@@ -367,11 +379,16 @@ export class ExternalTables implements Tables {
   async insert(q: Queryable, tenantId: string, model: string, row: RowObject, revision: number, groups: string[]) {
     const m = this.model(model);
     const now = Date.now();
-    const fields = Object.keys(m.columns);
+    const fields = insertedFields(this.schema.meta[model]!, row).filter((f) => f in m.columns);
     const params: unknown[] = [];
     const values = fields.map((f) => `$${params.push(this.param(model, f, m.updatedAt.includes(f) ? (row[f] ?? now) : row[f]))}${this.cast(model, f)}`);
-    await q.query(`INSERT INTO ${quote(m.table)} (${fields.map((f) => quote(m.columns[f]!.column)).join(", ")}) VALUES (${values.join(", ")})`, params);
-    await this.putMeta(q, tenantId, model, String(row.id), row, revision, groups);
+    const result = await q.query(
+      `INSERT INTO ${quote(m.table)} AS t (${fields.map((f) => quote(m.columns[f]!.column)).join(", ")}) VALUES (${values.join(", ")}) RETURNING ${this.selectList(model)}`,
+      params,
+    );
+    const stored = this.toRow(model, result.rows[0]);
+    await this.putMeta(q, tenantId, model, String(stored.id), stored, revision, groups);
+    return stored;
   }
 
   async update(q: Queryable, tenantId: string, model: string, id: string, patch: RowObject, revision: number, after: RowObject) {

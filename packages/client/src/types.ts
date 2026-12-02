@@ -81,7 +81,7 @@ export interface EntityMethods<S extends AnySchema, N extends ModelNames<S>> {
   unarchive(): TransactionHandle;
   /**
    * Hard delete, applied at once and sent in the background; owned children go with it. `undoable` is false
-   * when owned descendants of partially loaded models weren't on the device, so undo can't restore them.
+   * when owned descendants of lazy models weren't on the device, so undo can't restore them.
    */
   delete(): DeleteResult;
   /**
@@ -90,7 +90,7 @@ export interface EntityMethods<S extends AnySchema, N extends ModelNames<S>> {
    */
   delete(options: { readonly ensureUndoable: true }): Promise<DeleteResult>;
   delete(options?: { readonly ensureUndoable?: false }): DeleteResult;
-  /** Loads all partially loaded owned descendants (makes a following `delete()` undoable). */
+  /** Loads all owned descendants of lazy models (makes a following `delete()` undoable). */
   loadSubtree(): Promise<void>;
   toJSON(): Row<S, N>;
 }
@@ -115,7 +115,7 @@ export interface Collection<E> {
   readonly count: number;
   readonly isEmpty: boolean;
   /**
-   * `"partial"` when not every row is on the device yet (partially loaded models), `"loading"` while it is
+   * `"partial"` when not every row is on the device yet (lazy models), `"loading"` while it is
    * being fetched (reading the collection starts that), `"complete"` otherwise.
    */
   readonly status: CollectionStatus;

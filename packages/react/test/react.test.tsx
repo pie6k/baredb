@@ -207,7 +207,7 @@ describe("DatabaseProvider", () => {
       return <p>{useLive(() => database.team.get(teamId)?.name)}</p>;
     }
     const view = render(
-      <DatabaseProvider db={gated} ready="critical" fallback={<p>Loading…</p>}>
+      <DatabaseProvider db={gated} ready fallback={<p>Loading…</p>}>
         <TeamName />
       </DatabaseProvider>,
     );
@@ -231,7 +231,7 @@ describe("DatabaseProvider", () => {
   });
 });
 
-describe("partially loaded relations in a list", () => {
+describe("relations to lazy models in a list", () => {
   it("one fetch for a list whose rows each read a relation, then the rows fill in", async () => {
     const calls: number[] = [];
     const db = createDatabaseClient({

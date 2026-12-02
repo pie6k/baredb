@@ -9,6 +9,7 @@ export interface PrismaField {
   readonly isList: boolean;
   readonly isRequired: boolean;
   readonly isId: boolean;
+  readonly isUnique: boolean;
   readonly isUpdatedAt: boolean;
   readonly hasDefaultValue: boolean;
   readonly default: unknown;
@@ -64,6 +65,7 @@ export function datamodelSubset(dmmf: DmmfDatamodelLike): PrismaDatamodel {
         isList: !!f.isList,
         isRequired: !!f.isRequired,
         isId: !!f.isId,
+        isUnique: !!f.isUnique,
         isUpdatedAt: !!f.isUpdatedAt,
         hasDefaultValue: !!f.hasDefaultValue,
         default: f.default ?? null,
