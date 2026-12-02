@@ -263,3 +263,25 @@ describe("partially loaded relations in a list", () => {
     expect(view.container.querySelectorAll("li")[3]!.textContent).toBe("Issue 3: 1");
   });
 });
+
+describe("useLive without dependencies", () => {
+  it("re-runs with the current props on every render and still re-renders only when the result changes", () => {
+    const { db, teamId } = makeDb();
+    const other = generateId();
+    db.$ingest("team", [[other, "Other"]]);
+    let renders = 0;
+    function TeamName({ id }: { id: string }) {
+      renders++;
+      return <p>{useLive(() => db.team.get(id)?.name)}</p>;
+    }
+    const view = render(<TeamName id={teamId} />);
+    expect(view.container.textContent).toBe("Team");
+    view.rerender(<TeamName id={other} />);
+    expect(view.container.textContent).toBe("Other");
+    const before = renders;
+    act(() => void (db.team.get(teamId)!.name = "Not shown"));
+    expect(renders).toBe(before);
+    act(() => void (db.team.get(other)!.name = "Renamed"));
+    expect(view.container.textContent).toBe("Renamed");
+  });
+});

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "fake-indexeddb/auto";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { createDatabaseClient, indexedDb } from "@baredb/client";
 import { PROTOCOL_VERSION, type StreamMessage } from "@baredb/core";
 import { issuesSchema } from "@baredb/fixtures";
@@ -121,4 +121,40 @@ it("$clear() deletes local data and starts again, empty, on next use", async () 
   await db.$ready();
   expect(server.urls[0]).toContain("/bootstrap");
   expect(db.user.count).toBe(1);
+});
+
+it("$action runs the function, then syncs, and resolves to its result", async () => {
+  const server = fakeServer();
+  const db = start({ fetch: server.fetch });
+  await db.$ready();
+  const before = server.urls.length;
+  const order: string[] = [];
+  const result = await db.$action(async () => {
+    order.push("action");
+    return { id: "p1" };
+  });
+  expect(result).toEqual({ id: "p1" });
+  expect(order).toEqual(["action"]);
+  expect(server.urls.slice(before).some((url) => url.endsWith("/pull"))).toBe(true);
+});
+
+it("syncs every 30 s by default, only while the tab is visible", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval"] });
+  try {
+    const server = fakeServer();
+    const db = start({ fetch: server.fetch });
+    await db.$ready();
+    const pulls = () => server.urls.filter((url) => url.endsWith("/pull")).length;
+    const before = pulls();
+    vi.advanceTimersByTime(30_000);
+    await tick();
+    expect(pulls()).toBe(before + 1);
+    Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
+    vi.advanceTimersByTime(60_000);
+    await tick();
+    expect(pulls()).toBe(before + 1);
+    Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
+  } finally {
+    vi.useRealTimers();
+  }
 });

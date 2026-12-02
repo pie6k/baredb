@@ -53,8 +53,8 @@ export interface DatabaseClientOptions<S extends AnySchema, M extends ModelsOpti
   readonly syncOnLoad?: boolean;
   /** Pull when the window regains focus, becomes visible or comes back online (default: `!live`). */
   readonly syncOnFocus?: boolean;
-  /** Pull every N ms (default off). */
-  readonly syncIntervalMs?: number;
+  /** Pull every N ms while the tab is visible (default 30 s without `live`; `false` turns it off). */
+  readonly syncIntervalMs?: number | false;
   /** Without `live`, sync right after local writes (default true). */
   readonly pushOnWrite?: boolean;
   /** Where focus/visibility/online events come from (default `window`); tests pass an EventTarget. */
@@ -92,6 +92,15 @@ export interface DatabaseApi<S extends AnySchema> {
    * an unsubscribe function. Without any listener or `onTransactionError`, rejections are logged.
    */
   $onTransactionError(listener: (rejection: TransactionRejection) => void): () => void;
+  /**
+   * Runs `fn` (a server action, a tRPC mutation, a `fetch`) straight away, then syncs, so the changes it made
+   * on the server are on this device when the promise resolves. Resolves to `fn`'s result.
+   *
+   * ```ts
+   * const project = await db.$action(() => createProject("Launch"));
+   * ```
+   */
+  $action<T>(fn: () => T | Promise<T>): Promise<T>;
   /** Calls a server-side mutator. */
   $call(name: string, args: unknown): TransactionHandle;
   /**
@@ -531,8 +540,13 @@ function createDriver(host: DriverHost): Driver {
         target.removeEventListener("visibilitychange", onVisible);
       });
     }
-    if (options.syncIntervalMs) {
-      const timer = setInterval(() => void sync().catch(report), options.syncIntervalMs);
+    const interval = options.syncIntervalMs ?? (realtime ? false : 30_000);
+    if (interval) {
+      // Only while the tab is visible: hidden tabs catch up on focus.
+      const timer = setInterval(() => {
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+        void sync().catch(report);
+      }, interval);
       cleanups.push(() => clearInterval(timer));
     }
   }
@@ -817,6 +831,11 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
     $flush: () => view.flush(),
     $ready: (level: "critical" | "all" = "all") => current()?.ready(level) ?? Promise.resolve(),
     $sync: () => current()?.sync() ?? Promise.resolve(),
+    $action: async <T>(fn: () => T | Promise<T>): Promise<T> => {
+      const result = await fn();
+      await (current()?.sync() ?? Promise.resolve());
+      return result;
+    },
     $reconnectNow: () => current()?.reconnectNow(),
     $goOffline: () => current()?.goOffline(),
     $close: async () => {

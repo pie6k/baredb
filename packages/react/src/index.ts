@@ -1,5 +1,5 @@
 import * as React from "react";
-import { createContext, createElement, Fragment, memo, useCallback, useContext, useEffect, useReducer, useRef, useState, useSyncExternalStore, type FunctionComponent, type NamedExoticComponent, type ReactNode } from "react";
+import { createContext, createElement, Fragment, memo, useContext, useEffect, useReducer, useRef, useState, type FunctionComponent, type NamedExoticComponent, type ReactNode } from "react";
 import { onUntrackedRead, signals, type ReactiveComputed, type Reactivity, type TransactionRejection } from "@baredb/client";
 
 /** The parts of a database client the React bindings use. */
@@ -74,35 +74,58 @@ function depsChanged(a: readonly unknown[] | undefined, b: readonly unknown[]) {
 }
 
 /**
- * Subscribes a component to whatever `fn` reads (entities, relations, collections) and re-renders
- * only when the result changes. Entities in the result are live objects: reading their fields or
- * relations later in render is not tracked, so read what you render inside `fn`, or render the
- * entity in a `live()` component. With the MobX adapter use `observer()` instead.
+ * Subscribes a component to whatever `fn` reads (entities, relations, collections) and re-renders only when
+ * the result changes. `fn` runs on every render, so it always sees the current props: no dependency array.
+ * Entities in the result are live objects, but reading their fields later in render is not tracked: read
+ * what you render inside `fn`, or render the entity in a `live()` component. With MobX use `observer()`.
+ *
+ * ```tsx
+ * const todos = useLive(() => db.todo.where({ projectId }).all);
+ * ```
+ *
+ * The second argument is ignored (dependencies are no longer needed) and will be removed.
  */
-export function useLive<T>(fn: () => T, deps: readonly unknown[] = []): T {
+export function useLive<T>(fn: () => T, _deps?: readonly unknown[]): T {
   const reactivity = useContext(ReactivityContext);
   if (reactivity.name === "mobx") {
     throw new Error("useLive is not used with MobX reactivity: wrap the component in observer() and read data directly");
   }
-  const state = useRef<{ computed: ReactiveComputed<T>; deps: readonly unknown[] } | null>(null);
-  if (!state.current || depsChanged(state.current.deps, deps)) {
-    state.current?.computed.dispose();
-    state.current = { computed: reactivity.computed(fn), deps };
-  }
-  const computed = state.current.computed;
-  const subscribe = useCallback(
-    (notify: () => void) => {
-      let first = true;
-      return reactivity.effect(() => {
-        computed.get();
-        if (first) first = false;
-        else notify();
-      });
-    },
-    [computed, reactivity],
-  );
-  const getSnapshot = useCallback(() => computed.get(), [computed]);
-  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  const [, rerender] = useReducer((n: number) => n + 1, 0);
+  const subscription = useRef<{ dispose: (() => void) | null; unmounted: boolean }>({ dispose: null, unmounted: false });
+  // This render's `fn` (with this render's props) replaces the previous subscription.
+  subscription.current.dispose?.();
+  const computed: ReactiveComputed<T> = reactivity.computed(fn);
+  let first = true;
+  let value!: T;
+  let failure: { error: unknown } | null = null;
+  const stop = reactivity.effect(() => {
+    if (!first) return rerender();
+    first = false;
+    try {
+      value = computed.get();
+    } catch (error) {
+      failure = { error };
+    }
+  });
+  subscription.current.dispose = () => {
+    stop();
+    computed.dispose();
+  };
+  useEffect(() => {
+    const current = subscription.current;
+    // StrictMode re-mounts after an unmount that disposed the subscription: render again to re-subscribe.
+    if (current.unmounted) {
+      current.unmounted = false;
+      rerender();
+    }
+    return () => {
+      current.dispose?.();
+      current.dispose = null;
+      current.unmounted = true;
+    };
+  }, []);
+  if (failure) throw (failure as { error: unknown }).error;
+  return value;
 }
 
 /**
