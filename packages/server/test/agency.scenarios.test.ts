@@ -162,7 +162,7 @@ describePg("agency scenarios (design doc §3.13)", () => {
   });
 
   it("5. raising a task to confidential evicts it (and its comments) for guests and members; their edits fail", async () => {
-    await c.gina.db.task.get(w.tN)!.comments.load();
+    await c.gina.db.task.get(w.tN)!.comments.preload();
     expect(c.gina.db.comment.count).toBe(1);
     const raise = c.adam.db.task.get(w.tN)!.update({ sensitivity: "confidential" });
     const edit = c.tina.db.task.get(w.tN)!.update({ title: "Tina's edit" });
@@ -185,9 +185,9 @@ describePg("agency scenarios (design doc §3.13)", () => {
   });
 
   it("7. toggling a comment to internal removes it for guests only", async () => {
-    await c.gina.db.task.get(w.tN)!.comments.load();
-    await c.tina.db.task.get(w.tN)!.comments.load();
-    await c.sam.db.task.get(w.tN)!.comments.load();
+    await c.gina.db.task.get(w.tN)!.comments.preload();
+    await c.tina.db.task.get(w.tN)!.comments.preload();
+    await c.sam.db.task.get(w.tN)!.comments.preload();
     await c.sam.db.comment.get(w.cPub)!.update({ internal: true }).confirmed;
     await idle();
     expect(has("gina", "comment", w.cPub)).toBe(false);
@@ -225,7 +225,7 @@ describePg("agency scenarios (design doc §3.13)", () => {
     await c.olivia.db.project.get(w.apollo)!.update({ publicLink: true }).confirmed;
     await idle();
     expect(tasks("anon")).toEqual(["Normal visible"]);
-    await c.anon.db.task.get(w.tN)!.comments.load();
+    await c.anon.db.task.get(w.tN)!.comments.preload();
     expect(c.anon.db.comment.all.map((x) => x.body)).toEqual(["public"]);
     expect(() => c.anon.db.comment.create({ taskId: w.tN, authorId: w.m.gina, body: "x" })).toThrow(/read-only/);
     await c.olivia.db.project.get(w.apollo)!.update({ publicLink: false }).confirmed;
@@ -266,7 +266,7 @@ describePg("agency scenarios (design doc §3.13)", () => {
   });
 
   it("16. a hard delete with comments is undone with original ids, visible again to the guest", async () => {
-    await c.gina.db.task.get(w.tN)!.comments.load();
+    await c.gina.db.task.get(w.tN)!.comments.preload();
     await c.adam.db.task.get(w.tN)!.loadSubtree();
     const result = c.adam.db.task.get(w.tN)!.delete();
     expect(result.undoable).toBe(true);
@@ -277,13 +277,13 @@ describePg("agency scenarios (design doc §3.13)", () => {
     await c.adam.db.$undo()!.handle.confirmed;
     await idle();
     expect(c.gina.db.task.get(w.tN)?.title).toBe("Normal visible");
-    await c.gina.db.task.get(w.tN)!.comments.load();
+    await c.gina.db.task.get(w.tN)!.comments.preload();
     expect(c.gina.db.comment.all.map((x) => x.id)).toEqual([w.cPub]);
     expect(c.adam.db.comment.all.map((x) => x.id).sort()).toEqual([w.cPub, w.cInt].sort());
   });
 
   it("17. archiving keeps access unchanged; the project moves to the archive partition everywhere and comments still sync", async () => {
-    await c.gina.db.task.get(w.tN)!.comments.load();
+    await c.gina.db.task.get(w.tN)!.comments.preload();
     await c.sam.db.project.get(w.apollo)!.archive().confirmed;
     c.tina.db.comment.create({ taskId: w.tN, authorId: w.m.tina, body: "after archive" });
     await idle();

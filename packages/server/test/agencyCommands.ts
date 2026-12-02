@@ -163,7 +163,7 @@ export function localRows(db: BareDb<AgencySchema>, model: string): Map<string, 
 }
 
 export async function loadPartials(db: BareDb<AgencySchema>) {
-  for (const task of db.task.includeArchived().all) await task.comments.load();
-  for (const comment of db.comment.includeArchived().all) await comment.attachments.load();
+  for (const task of db.task.includeArchived().all) await task.comments.preload();
+  for (const comment of db.comment.includeArchived().all) await comment.attachments.preload();
 }
 

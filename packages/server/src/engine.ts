@@ -1029,22 +1029,41 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
 
   /** Rows of a partial model visible to the viewer (`field = key`, or all rows when `field` is null). */
   async partial(tenantId: string, viewerId: string | null, model: string, field: string | null, key: unknown): Promise<SyncAction[]> {
-    const meta = this.schema.meta[model];
-    if (!meta || !this.plan.routes[model]) return [];
-    const { groups, records } = await this.withTenant(
+    return this.partialMany(tenantId, viewerId, [{ model, field, key }]);
+  }
+
+  /** `partial` for several coverages at once (a client's reads in one tick): one transaction, rows deduplicated. */
+  async partialMany(tenantId: string, viewerId: string | null, loads: readonly { model: string; field: string | null; key: unknown }[]): Promise<SyncAction[]> {
+    const wanted = loads.filter((load) => {
+      const meta = this.schema.meta[load.model];
+      return meta && this.plan.routes[load.model] && (load.field === null || load.field in meta.fields);
+    });
+    if (wanted.length === 0) return [];
+    const { groups, found } = await this.withTenant(
       tenantId,
       async (client) => {
         const groups = await this.viewerGroups(tenantId, viewerId, client);
-        const records = await this.tables.selectByGroups(client, tenantId, model, groups, field === null ? undefined : { field, value: key });
-        return { groups, records };
+        const found: { model: string; record: StoredRecord }[] = [];
+        for (const load of wanted) {
+          const records = await this.tables.selectByGroups(client, tenantId, load.model, groups, load.field === null ? undefined : { field: load.field, value: load.key });
+          for (const record of records) found.push({ model: load.model, record });
+        }
+        return { groups, found };
       },
       "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
     );
     const visible = new Set(groups);
-    return records
-      .filter((record) => isVisible(record.groups, visible))
-      .map((record) => ({ type: "upsert", model, id: String(record.row.id), rev: record.rev, row: rowArray(this.schema, model, record.row), groups: visibleGroups(record.groups, visible) }));
+    const seen = new Set<string>();
+    const out: SyncAction[] = [];
+    for (const { model, record } of found) {
+      const id = String(record.row.id);
+      if (!isVisible(record.groups, visible) || seen.has(`${model}:${id}`)) continue;
+      seen.add(`${model}:${id}`);
+      out.push({ type: "upsert", model, id, rev: record.rev, row: rowArray(this.schema, model, record.row), groups: visibleGroups(record.groups, visible) });
+    }
+    return out;
   }
+
 
   async mutate(ctx: { tenantId: string; viewerId: string | null; clientId: string | null }, tx: WireTx, system = false): Promise<{ ok: true; duplicate?: boolean } | { ok: false; rejection: TxRejection }> {
     for (let attempt = 0; ; attempt++) {

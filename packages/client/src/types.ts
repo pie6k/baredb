@@ -82,13 +82,20 @@ export interface Collection<E> {
   readonly last: E | null;
   readonly count: number;
   readonly isEmpty: boolean;
+  /**
+   * `"partial"` when not every row is on the device yet (partially loaded models), `"loading"` while it is
+   * being fetched (reading the collection starts that), `"complete"` otherwise.
+   */
   readonly status: CollectionStatus;
+  /** `status === "loading"`. */
+  readonly isLoading: boolean;
   findById(id: string): E | null;
   where(filter: Filter<E>): Collection<E>;
   orderBy(key: SortKey<E> | ((entity: E) => string | number | null), direction?: "asc" | "desc"): Collection<E>;
   limit(count: number): Collection<E>;
   includeArchived(): Collection<E>;
-  load(): Promise<void>;
+  /** Fetches the rows not on the device yet, without reading the collection; resolves when they arrived. */
+  preload(): Promise<void>;
   [Symbol.iterator](): Iterator<E>;
 }
 

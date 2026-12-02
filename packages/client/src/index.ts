@@ -1,4 +1,4 @@
-export { ClientView, TxError, EntityBase, Model, type ClientOptions } from "./client";
+export { ClientView, TxError, EntityBase, Model, type ClientOptions, type CoverageLoad } from "./client";
 export {
   createDatabaseClient,
   createMemoryLocks,

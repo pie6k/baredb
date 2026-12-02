@@ -1,6 +1,6 @@
 import { PROTOCOL_VERSION, type ServerMessage, type SessionViewer, type StreamMessage, type SyncAction, type SyncPacket, type WireRow, type WireTx } from "@baredb/core";
 import type { AnySchema, ModelNames } from "@baredb/schema";
-import { ClientView, sameViewer, type ClientOptions } from "./client";
+import { ClientView, sameViewer, type ClientOptions, type CoverageLoad } from "./client";
 import type { ReactiveAtom, Reactivity } from "./reactivity";
 import type { ClientStorage, StorageFactory } from "./storage";
 import type { EntityOf, ModelAccessors, ModelsOption, TxHandle, UndoResult } from "./types";
@@ -273,9 +273,11 @@ class HttpTransport {
     return this.stream("/pull", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ protocol: PROTOCOL_VERSION, ...body }) });
   }
 
-  async partial(model: string, field: string | null, key: unknown): Promise<SyncAction[]> {
-    const { url, headers } = await this.request("/partial", { model, ...(field ? { field } : {}), key: String(key ?? "") });
-    const res = await this.doFetch(url, { headers });
+  /** Rows of partially loaded models for every coverage in `loads`, in one request. */
+  async partial(loads: readonly CoverageLoad[]): Promise<SyncAction[]> {
+    const { url, headers } = await this.request("/partial");
+    const body = { loads: loads.map((load) => ({ model: load.model, field: load.field, key: load.key === undefined ? null : String(load.key) })) };
+    const res = await this.doFetch(url, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body) });
     if (!res.ok) throw new Error(`partial load failed: ${res.status}`);
     return (await res.json()) as SyncAction[];
   }
@@ -758,8 +760,8 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
     loader:
       options.loader ??
       (http
-        ? async (model, field, key) => {
-            const actions = await http.partial(model, field, key);
+        ? async (loads) => {
+            const actions = await http.partial(loads);
             view.receive({ syncId: null, actions });
           }
         : undefined),
@@ -853,10 +855,10 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
       create: (data: Record<string, unknown>) => view.create(name, data),
     } as Record<string, unknown>;
     // Collection members resolve to the (interned) live query of the whole model.
-    for (const key of ["all", "first", "last", "count", "isEmpty", "status"]) {
+    for (const key of ["all", "first", "last", "count", "isEmpty", "status", "isLoading"]) {
       Object.defineProperty(accessor, key, { get: () => (use(), (view.allQuery(name) as unknown as Record<string, unknown>)[key]) });
     }
-    for (const key of ["findById", "where", "orderBy", "limit", "includeArchived", "load"]) {
+    for (const key of ["findById", "where", "orderBy", "limit", "includeArchived", "preload"]) {
       accessor[key] = (...args: unknown[]) => (use(), (view.allQuery(name) as unknown as Record<string, (...a: unknown[]) => unknown>)[key]!(...args));
     }
     accessor[Symbol.iterator as unknown as string] = () => (use(), view.allQuery(name)[Symbol.iterator]());

@@ -114,7 +114,7 @@ describePg("engine: users / teams / hidden issues (design doc §3.5)", () => {
     alice.db.comment.create({ issueId: ids.i1, body: "first" });
     await engine.idle();
     const issue = bob.db.issue.get(ids.i1)!;
-    await issue.comments.load();
+    await issue.comments.preload();
     expect(issue.comments.status).toBe("complete");
     expect(issue.comments.all.map((c) => c.body)).toEqual(["first"]);
     alice.db.comment.create({ issueId: ids.i1, body: "second" });
@@ -125,10 +125,10 @@ describePg("engine: users / teams / hidden issues (design doc §3.5)", () => {
   it("hard delete cascades on every client and undo restores the subtree with original ids", async () => {
     const { engine, alice, bob } = await boot();
     const issue = alice.db.issue.get(ids.i1)!;
-    await issue.comments.load();
+    await issue.comments.preload();
     const comment = alice.db.comment.create({ issueId: ids.i1, body: "keep me" });
     await engine.idle();
-    await bob.db.issue.get(ids.i1)!.comments.load();
+    await bob.db.issue.get(ids.i1)!.comments.preload();
     const result = issue.delete();
     expect(result.undoable).toBe(true);
     await result.handle.confirmed;
