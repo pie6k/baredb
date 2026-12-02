@@ -93,8 +93,8 @@ export abstract class EntityBase {
   unarchive(): TransactionHandle {
     return this.$host.unarchive(this.$row);
   }
-  delete(options?: { readonly fullUndo?: boolean }): DeleteResult | Promise<DeleteResult> {
-    if (!options?.fullUndo) return this.$host.delete(this.$row);
+  delete(options?: { readonly ensureUndoable?: boolean }): DeleteResult | Promise<DeleteResult> {
+    if (!options?.ensureUndoable) return this.$host.delete(this.$row);
     const row = this.$row;
     // Fetch the owned descendants not on the device first, so undo can restore the whole subtree.
     return this.$host.loadSubtree(row).then(() => this.$host.delete(row));

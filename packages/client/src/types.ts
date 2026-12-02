@@ -62,11 +62,11 @@ export interface EntityMethods<S extends AnySchema, N extends ModelNames<S>> {
    */
   delete(): DeleteResult;
   /**
-   * `fullUndo: true` first fetches the owned descendants that aren't on the device (one request), then
+   * `ensureUndoable: true` first fetches the owned descendants that aren't on the device (one request), then
    * deletes, so undo restores the whole subtree. The row disappears once they arrived.
    */
-  delete(options: { readonly fullUndo: true }): Promise<DeleteResult>;
-  delete(options?: { readonly fullUndo?: false }): DeleteResult;
+  delete(options: { readonly ensureUndoable: true }): Promise<DeleteResult>;
+  delete(options?: { readonly ensureUndoable?: false }): DeleteResult;
   /** Loads all partially loaded owned descendants (makes a following `delete()` undoable). */
   loadSubtree(): Promise<void>;
   toJSON(): Row<S, N>;

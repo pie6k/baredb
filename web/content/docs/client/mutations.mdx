@@ -55,10 +55,10 @@ A hard delete removes the row, cascades to owned children and applies `onDelete`
 const { handle, undoable, unloadedDescendants } = issue.delete(); // at once
 issue.isDeleted;
 
-await issue.delete({ fullUndo: true }); // fetches owned children not on the device first, then deletes
+await issue.delete({ ensureUndoable: true }); // fetches owned children not on the device first, then deletes
 ```
 
-Deletes can be undone, restoring the subtree with the original ids. Undo is only complete if the subtree was on the device, which `undoable` reports; `fullUndo: true` fetches what's missing before deleting, so the row disappears after that round trip instead of at once. See [Archive vs delete](/docs/server/archive-delete).
+Deletes can be undone, restoring the subtree with the original ids. Undo is only complete if the subtree was on the device, which `undoable` reports; `ensureUndoable: true` fetches what's missing before deleting, so the row disappears after that round trip instead of at once. See [Archive vs delete](/docs/server/archive-delete).
 
 ## The transaction handle
 

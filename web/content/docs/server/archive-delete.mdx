@@ -53,10 +53,10 @@ On every client that held the row, a server delete removes it and its owned chil
 
 ### Undoing a delete
 
-Undo restores the subtree with the original ids and re-points the references that were nulled. It is only complete if the whole subtree was on this client when you deleted it: partial children that were never fetched can't be restored. `delete()` reports this as `undoable` and `unloadedDescendants`. To make undo complete, pass `fullUndo`: it first fetches the owned descendants that aren't on the device (in one request), then deletes, so the row disappears once they arrived:
+Undo restores the subtree with the original ids and re-points the references that were nulled. It is only complete if the whole subtree was on this client when you deleted it: partial children that were never fetched can't be restored. `delete()` reports this as `undoable` and `unloadedDescendants`. To make undo complete, pass `ensureUndoable`: it first fetches the owned descendants that aren't on the device (in one request), then deletes, so the row disappears once they arrived:
 
 ```ts
-const { undoable } = await issue.delete({ fullUndo: true }); // undoable: true
+const { undoable } = await issue.delete({ ensureUndoable: true }); // undoable: true
 ```
 
 ## With Prisma
