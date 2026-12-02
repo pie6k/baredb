@@ -1,4 +1,4 @@
-import type { AnySchema } from "@clientdb/schema";
+import type { AnySchema } from "@baredb/schema";
 import type { Op, RowData, SyncAction, SyncPacket, Transport, TxRejection, WireTx } from "../protocol";
 
 interface Connection {

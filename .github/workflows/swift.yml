@@ -27,7 +27,7 @@ jobs:
         run: swift test
       - name: Build for iOS
         working-directory: swift
-        run: xcodebuild build -scheme ClientDB-Package -destination 'generic/platform=iOS Simulator' -skipPackagePluginValidation -quiet
+        run: xcodebuild build -scheme BareDB-Package -destination 'generic/platform=iOS Simulator' -skipPackagePluginValidation -quiet
       - name: Postgres
         run: |
           brew install postgresql@17
@@ -46,7 +46,7 @@ jobs:
       - name: End-to-end against the real server (native URLSession streaming and WebSocket)
         run: swift/E2E/run.sh
         env:
-          CLIENTDB_TEST_PG: postgres://runner@localhost:5432/postgres
+          BAREDB_TEST_PG: postgres://runner@localhost:5432/postgres
 
   e2e:
     runs-on: ubuntu-latest
@@ -59,7 +59,7 @@ jobs:
         options: >-
           --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
     env:
-      CLIENTDB_TEST_PG: postgres://postgres:postgres@postgres:5432/postgres
+      BAREDB_TEST_PG: postgres://postgres:postgres@postgres:5432/postgres
     steps:
       - uses: actions/checkout@v4
       - run: apt-get update && apt-get install -y libsqlite3-dev libssl-dev libnghttp2-dev zlib1g-dev build-essential curl

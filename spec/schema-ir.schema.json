@@ -1,12 +1,12 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://clientdb.dev/spec/schema-ir.schema.json",
-  "title": "clientdb.schema.json (schema IR v1)",
+  "$id": "https://baredb.dev/spec/schema-ir.schema.json",
+  "title": "baredb.schema.json (schema IR v1)",
   "description": "Language-neutral schema. Field order is the wire order of row arrays; hashes must match the server's.",
   "type": "object",
   "required": ["format", "version", "hash", "models", "relations"],
   "properties": {
-    "format": { "const": "clientdb.schema" },
+    "format": { "const": "baredb.schema" },
     "version": { "const": 1 },
     "hash": { "type": "string" },
     "models": {

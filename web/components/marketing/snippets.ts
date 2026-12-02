@@ -1,4 +1,4 @@
-/** Code shown on the landing page. The clientdb snippets use the real API (see the docs pages they link to). */
+/** Code shown on the landing page. The baredb snippets use the real API (see the docs pages they link to). */
 export const SNIPPETS = {
   beforeServer: {
     title: "app/api/issues/route.ts  (+ [id]/route.ts, comments, members…)",
@@ -53,7 +53,7 @@ export const permissions = definePermissions(schema, { viewer: "user" }, ({ view
     title: "app/api/sync/[...path]/route.ts",
     lang: "ts",
     code: `
-export const { GET, POST } = clientdbHandler(engine, {
+export const { GET, POST } = baredbHandler(engine, {
   auth: async (request) => {
     const session = await getSession(request);
     return session ? { tenantId: "default", viewerId: session.userId } : null;
@@ -106,9 +106,9 @@ const IssueRow = live(({ issue }: { issue: Issue }) => (
     title: "prisma/schema.prisma",
     lang: "prisma",
     code: `
-generator clientdb {
-  provider = "clientdb-prisma"
-  output   = "../src/generated/clientdb"
+generator baredb {
+  provider = "baredb-prisma"
+  output   = "../src/generated/baredb"
 }`,
   },
   setupSchema: {
@@ -136,7 +136,7 @@ export const permissions = definePermissions(schema, { viewer: "user" }, ({ view
     code: `
 const engine = createEngine({ schema, permissions, pool, tables: prismaTables(datamodel, schema) });
 
-export const { GET, POST } = clientdbHandler(engine, { auth });`,
+export const { GET, POST } = baredbHandler(engine, { auth });`,
   },
   setupClient: {
     title: "app/projects.tsx",

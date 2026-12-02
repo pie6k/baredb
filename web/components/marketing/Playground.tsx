@@ -119,7 +119,7 @@ export function Playground() {
           id="permissions-title"
           eyebrow="Permissions"
           title="Everyone sees exactly what they're allowed to."
-          lead="Data lives on people's devices, so who-sees-what has to be right every time, including when it changes. You write the rule once; clientdb sends each device what it may see, and removes what it no longer may."
+          lead="Data lives on people's devices, so who-sees-what has to be right every time, including when it changes. You write the rule once; baredb sends each device what it may see, and removes what it no longer may."
         />
         <RuleCard>
           <LockIcon aria-hidden />

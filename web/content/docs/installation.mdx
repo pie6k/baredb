@@ -1,6 +1,6 @@
 ---
 title: "Installation"
-description: "Consume clientdb from source in your monorepo, and let your bundler compile it."
+description: "Consume baredb from source in your monorepo, and let your bundler compile it."
 ---
 
 The packages are not published to npm yet. Their `exports` point at `src/*.ts`, so your bundler compiles them like app code.
@@ -14,22 +14,22 @@ The packages are not published to npm yet. Their `exports` point at `src/*.ts`, 
 
 ## Add the packages
 
-1. Add the clientdb repository to your monorepo, for example as a git submodule at `vendor/clientdb`.
-2. Add `vendor/clientdb/packages/*` to your workspace globs, so the packages resolve by name.
-3. Depend on the packages with `workspace:*`: `@clientdb/schema`, `@clientdb/client`, `@clientdb/server`, `@clientdb/prisma`, and optionally `@clientdb/react` or `@clientdb/mobx`.
+1. Add the baredb repository to your monorepo, for example as a git submodule at `vendor/baredb`.
+2. Add `vendor/baredb/packages/*` to your workspace globs, so the packages resolve by name.
+3. Depend on the packages with `workspace:*`: `@baredb/schema`, `@baredb/client`, `@baredb/server`, `@baredb/prisma`, and optionally `@baredb/react` or `@baredb/mobx`.
 
 ```bash
-git submodule add https://github.com/pie6k/clientdb vendor/clientdb
+git submodule add https://github.com/pie6k/clientdb vendor/baredb
 ```
 
 ```json title="package.json"
 {
   "dependencies": {
-    "@clientdb/client": "workspace:*",
-    "@clientdb/prisma": "workspace:*",
-    "@clientdb/react": "workspace:*",
-    "@clientdb/schema": "workspace:*",
-    "@clientdb/server": "workspace:*"
+    "@baredb/client": "workspace:*",
+    "@baredb/prisma": "workspace:*",
+    "@baredb/react": "workspace:*",
+    "@baredb/schema": "workspace:*",
+    "@baredb/server": "workspace:*"
   }
 }
 ```
@@ -41,12 +41,12 @@ import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
   transpilePackages: [
-    "@clientdb/schema",
-    "@clientdb/core",
-    "@clientdb/client",
-    "@clientdb/server",
-    "@clientdb/prisma",
-    "@clientdb/react",
+    "@baredb/schema",
+    "@baredb/core",
+    "@baredb/client",
+    "@baredb/server",
+    "@baredb/prisma",
+    "@baredb/react",
   ],
 };
 
@@ -55,14 +55,14 @@ export default nextConfig;
 
 The server package uses `pg` over TCP. Next.js route handlers run on Node.js by default, so no route segment config is needed; don't add `runtime` or `dynamic` exports (Next 16 rejects them with `cacheComponents`).
 
-## Working on clientdb itself
+## Working on baredb itself
 
 ```bash
 corepack enable                            # once; uses the Yarn version pinned in package.json
 yarn install
-yarn workspace @clientdb/prisma generate   # Prisma fixture client (needed by typecheck and Prisma tests)
+yarn workspace @baredb/prisma generate   # Prisma fixture client (needed by typecheck and Prisma tests)
 yarn typecheck
-yarn test                                  # server and Prisma tests need CLIENTDB_TEST_PG=postgres://…
+yarn test                                  # server and Prisma tests need BAREDB_TEST_PG=postgres://…
 yarn spec:generate                         # regenerate spec vectors (CI checks they are current)
 yarn web dev                               # this website
 ```

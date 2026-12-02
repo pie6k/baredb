@@ -7,7 +7,7 @@ The engine is the server: it compiles your permissions, checks and applies write
 
 ```ts title="sync/engine.ts"
 import pg from "pg";
-import { createEngine } from "@clientdb/server";
+import { createEngine } from "@baredb/server";
 import { permissions } from "./permissions";
 import { schema } from "./schema";
 
@@ -21,7 +21,7 @@ Permissions are compiled when the engine is created; a rule the engine can't rou
 ## Where rows live
 
 - **Engine-owned tables** (default): one `m_<model>` table per model with inline routing columns. Create them with `await engine.install()`, then manage changes with [migrations](/docs/server/migrations).
-- **Prisma-managed tables**: `tables: prismaTables(datamodel, schema)`. Routing metadata lives in the `clientdb_row` side table and your tables are never altered. See [Prisma](/docs/schema/prisma).
+- **Prisma-managed tables**: `tables: prismaTables(datamodel, schema)`. Routing metadata lives in the `baredb_row` side table and your tables are never altered. See [Prisma](/docs/schema/prisma).
 
 ## Options
 
@@ -41,7 +41,7 @@ Permissions are compiled when the engine is created; a rule the engine can't rou
 | Call | What it does |
 |---|---|
 | `engine.install()` | creates engine-owned tables (not needed with Prisma) |
-| `engine.migrate()` | applies migrations, adopts rows written outside clientdb (every run), re-routes changed models |
+| `engine.migrate()` | applies migrations, adopts rows written outside baredb (every run), re-routes changed models |
 | `engine.start()` / `engine.stop()` | runs the background sequencer (for WebSocket servers) |
 | `engine.idle()` | waits until the outbox is drained (useful in tests) |
 
@@ -60,7 +60,7 @@ await engine.systemWrite(tenantId, [
 await engine.resync("issue");
 await engine.resync();
 
-// Prisma tables: rows written outside clientdb that clients never receive, per model.
+// Prisma tables: rows written outside baredb that clients never receive, per model.
 const untracked = await engine.untracked(); // [{ model: "uploadLink", rows: 3 }]
 
 // Prisma apps: sync rows you wrote with Prisma Client, in the same transaction.
@@ -96,7 +96,7 @@ The mutator API has `get(model, id)`, `find(model, field, value)`, `apply(op)` (
 ## Inspecting the compiled plan
 
 ```ts
-import { compileAccess } from "@clientdb/server";
+import { compileAccess } from "@baredb/server";
 
 console.log(compileAccess(permissions).explain());
 ```
@@ -105,5 +105,5 @@ This prints every group kind, how each model is routed, and which rows decide me
 
 ## Serving it
 
-- [HTTP and Next.js](/docs/transports/http): `clientdbHandler` or `createFetchHandler`.
+- [HTTP and Next.js](/docs/transports/http): `baredbHandler` or `createFetchHandler`.
 - [WebSocket](/docs/transports/websocket): `createSyncServer` on Node.

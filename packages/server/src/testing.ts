@@ -1,9 +1,9 @@
-import { createClient, type ClientDb, type ModelsOption, type Reactivity, type SyncPacket } from "@clientdb/client";
-import type { AnySchema } from "@clientdb/schema";
+import { createClient, type BareDb, type ModelsOption, type Reactivity, type SyncPacket } from "@baredb/client";
+import type { AnySchema } from "@baredb/schema";
 import type { Connection, SyncEngine } from "./engine";
 
 export interface ConnectedClient<S extends AnySchema> {
-  readonly db: ClientDb<S>;
+  readonly db: BareDb<S>;
   readonly connection: Connection;
   /** Drops the connection (the client keeps its local state, like going offline). */
   disconnect(): void;
@@ -12,7 +12,7 @@ export interface ConnectedClient<S extends AnySchema> {
 }
 
 /**
- * Connects a real `@clientdb/client` to an in-process engine: the transport calls `engine.mutate`, the
+ * Connects a real `@baredb/client` to an in-process engine: the transport calls `engine.mutate`, the
  * loader calls `engine.partial`, and packets from the fanout go to `db.receive`.
  */
 export async function connectClient<S extends AnySchema>(
@@ -38,7 +38,7 @@ export async function connectClient<S extends AnySchema>(
       const actions = await current.partial(options.tenantId, options.viewerId, model, field, key);
       db.receive({ syncId: null, actions });
     },
-  }) as ClientDb<S>;
+  }) as BareDb<S>;
   const receive = (packet: SyncPacket) => {
     if (online) db.receive(packet);
   };

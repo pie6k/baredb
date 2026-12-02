@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { issuesSchema } from "@clientdb/fixtures";
-import { completeRow, CoreError, Replica, toRowArray } from "@clientdb/core";
+import { issuesSchema } from "@baredb/fixtures";
+import { completeRow, CoreError, Replica, toRowArray } from "@baredb/core";
 
 const env = { now: () => 1234, newId: () => "generated" };
 const issue = (id: string, extra: Record<string, unknown> = {}) => ({ id, teamId: "t1", title: id, hidden: false, assigneeId: null, updatedAt: 1, archivedAt: null, archivedBy: null, ...extra });

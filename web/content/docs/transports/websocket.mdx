@@ -10,7 +10,7 @@ Realtime is the client's default (`realtime: true`). Changes are pushed the mome
 
 ```ts title="server.ts"
 import { createServer } from "node:http";
-import { createEngine, createSyncServer, requestToken } from "@clientdb/server";
+import { createEngine, createSyncServer, requestToken } from "@baredb/server";
 
 const engine = createEngine({ schema, permissions, pool });
 await engine.start(); // background sequencer
@@ -38,8 +38,8 @@ const sync = createSyncClient({
   url: "https://api.example.com/sync",
   viewerId: userId,
   auth: () => session.token(), // Authorization header over HTTP, ?token= on the socket
-  storage: indexedDbStorage({ name: `clientdb:${userId}`, schema }),
-  multiTab: { name: `clientdb:${userId}` },
+  storage: indexedDbStorage({ name: `baredb:${userId}`, schema }),
+  multiTab: { name: `baredb:${userId}` },
 });
 ```
 

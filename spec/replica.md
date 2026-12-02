@@ -1,12 +1,12 @@
 # Replica semantics (spec v1)
 
-The replica is the client-side state machine every clientdb client implements (`@clientdb/core` in TypeScript is the reference; the Swift `ClientDBCore` mirrors it). It is pure: no IO, clocks, randomness or reactivity. Shells feed it local transactions and server packets, and apply the change sets it returns.
+The replica is the client-side state machine every baredb client implements (`@baredb/core` in TypeScript is the reference; the Swift `BareDBCore` mirrors it). It is pure: no IO, clocks, randomness or reactivity. Shells feed it local transactions and server packets, and apply the change sets it returns.
 
 Conformance means passing every vector in `spec/vectors/` (§8).
 
 ## 1. Schema
 
-The replica is built from the schema IR (`clientdb.schema.json`, `spec/schema-ir.schema.json`):
+The replica is built from the schema IR (`baredb.schema.json`, `spec/schema-ir.schema.json`):
 
 - **Rows** are arrays in model field order; `id` is always field 0.
 - **Owned children** of a model are the relations with `owned: true` whose `parent` is that model.

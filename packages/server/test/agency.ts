@@ -1,5 +1,5 @@
-import { agencySchema, type AgencySchema } from "@clientdb/fixtures";
-import { definePermissions, type RowRef } from "@clientdb/server";
+import { agencySchema, type AgencySchema } from "@baredb/fixtures";
+import { definePermissions, type RowRef } from "@baredb/server";
 
 /**
  * Agency read and write rules (design doc §3.13). `restrictedVisibleToTeam` is the "v2" rule used to

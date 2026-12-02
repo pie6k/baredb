@@ -10,7 +10,7 @@ import type { HighlightedSnippets, SnippetName } from "./snippets";
 const STEPS: { title: string; text: string; snippets: SnippetName[] }[] = [
   {
     title: "Point it at your Prisma schema",
-    text: "Add a generator. clientdb reads your models, fields and relations from schema.prisma. Your tables stay exactly as they are.",
+    text: "Add a generator. baredb reads your models, fields and relations from schema.prisma. Your tables stay exactly as they are.",
     snippets: ["setupPrisma", "setupSchema"],
   },
   {
@@ -33,7 +33,7 @@ export function Setup({ snippets }: { snippets: HighlightedSnippets }) {
           id="setup-title"
           eyebrow="Works with what you have"
           title="Add it to your Next.js + Prisma app in three steps."
-          lead="No new database and no extra service to run. clientdb lives inside your app and talks to the Postgres you already use, Neon included."
+          lead="No new database and no extra service to run. baredb lives inside your app and talks to the Postgres you already use, Neon included."
         />
         <Steps>
           {STEPS.map((step, index) => (

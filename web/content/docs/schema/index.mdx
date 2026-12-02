@@ -7,7 +7,7 @@ description: "Define models, fields and relations once; the schema types every q
 The schema is shared by the server and every client. Without Prisma, you write it in TypeScript. With Prisma, [`fromPrisma`](/docs/schema/prisma) builds the same structure for you.
 
 ```ts title="schema.ts"
-import { model, schema, t } from "@clientdb/schema";
+import { model, schema, t } from "@baredb/schema";
 
 const user = model("user", { id: t.id(), name: t.string() }, { load: "eager:critical" });
 const team = model("team", { id: t.id(), name: t.string() });
@@ -95,7 +95,7 @@ Owned children whose read rule is exactly `parent.canRead()` are re-tagged in bu
 ## Types you get
 
 ```ts
-import type { Insert, Row, Update } from "@clientdb/schema";
+import type { Insert, Row, Update } from "@baredb/schema";
 
 type IssueRow = Row<typeof issuesSchema, "issue">;        // every field
 type NewIssue = Insert<typeof issuesSchema, "issue">;     // defaults optional
@@ -104,11 +104,11 @@ type IssuePatch = Update<typeof issuesSchema, "issue">;   // any subset
 
 ## Exporting the schema for other clients
 
-The Swift client and other implementations read the schema IR, `clientdb.schema.json`:
+The Swift client and other implementations read the schema IR, `baredb.schema.json`:
 
 ```ts
 import { writeFileSync } from "node:fs";
-import { exportSchema } from "@clientdb/schema";
+import { exportSchema } from "@baredb/schema";
 
-writeFileSync("clientdb.schema.json", JSON.stringify(exportSchema(issuesSchema)));
+writeFileSync("baredb.schema.json", JSON.stringify(exportSchema(issuesSchema)));
 ```

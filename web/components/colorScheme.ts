@@ -1,7 +1,7 @@
 import { SCHEME_ATTRIBUTE, type ColorScheme } from "../ui/theme/values/colors";
 
 /** Where an explicit choice from the theme toggle is kept; without one, the system scheme counts. */
-export const SCHEME_STORAGE_KEY = "clientdb:scheme";
+export const SCHEME_STORAGE_KEY = "baredb:scheme";
 
 /**
  * Runs in `<head>` before anything paints, so a dark-mode visitor never sees a flash of light. A stored choice wins;

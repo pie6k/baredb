@@ -1,8 +1,8 @@
 "use client";
 import { useEffect, useState } from "react";
-import { createSyncClient, type SyncClient } from "@clientdb/client";
-import { issuesSchema, type IssuesSchema } from "@clientdb/fixtures";
-import { live, useLive } from "@clientdb/react";
+import { createSyncClient, type SyncClient } from "@baredb/client";
+import { issuesSchema, type IssuesSchema } from "@baredb/fixtures";
+import { live, useLive } from "@baredb/react";
 
 type Sync = SyncClient<IssuesSchema, {}>;
 type Team = NonNullable<ReturnType<Sync["db"]["team"]["get"]>>;

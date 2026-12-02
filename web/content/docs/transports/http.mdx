@@ -9,10 +9,10 @@ In socket-free mode there is no long-running process and no WebSocket. Clients p
 ## Next.js App Router
 
 ```ts title="app/api/sync/[...path]/route.ts"
-import { clientdbHandler } from "@clientdb/server/next";
+import { baredbHandler } from "@baredb/server/next";
 import { engine } from "@/sync/engine";
 
-export const { GET, POST } = clientdbHandler(engine, {
+export const { GET, POST } = baredbHandler(engine, {
   auth: async (request) => {
     const session = await getSession(request);
     return session ? { tenantId: "default", viewerId: session.userId } : null;
@@ -26,14 +26,14 @@ Options:
 
 - `auth(request)` verifies the request (session cookie, bearer token) and returns `{ tenantId, viewerId }`, or `null` to refuse. `viewerId: null` gives an anonymous read-only session that sees only `public` rows.
 - `inlineSequencing` (default `true`): sequence after pushes and before pulls. Set `false` only if a background `engine.start()` runs elsewhere.
-- `warnUntracked` (default on unless `NODE_ENV` is `production`): on the first request, warn about rows written outside clientdb that clients never receive. See [Untracked rows](/docs/guides/untracked-rows).
+- `warnUntracked` (default on unless `NODE_ENV` is `production`): on the first request, warn about rows written outside baredb that clients never receive. See [Untracked rows](/docs/guides/untracked-rows).
 
 `createFetchHandler` takes the same options, with `authenticate` instead of `auth`.
 
 ## Any fetch-standard runtime
 
 ```ts
-import { createFetchHandler, requestToken } from "@clientdb/server";
+import { createFetchHandler, requestToken } from "@baredb/server";
 
 const handler = createFetchHandler(engine, {
   authenticate: async (request) => {

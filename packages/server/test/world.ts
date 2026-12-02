@@ -1,6 +1,6 @@
 import fc from "fast-check";
-import { generateId } from "@clientdb/schema";
-import type { RowObject } from "@clientdb/server";
+import { generateId } from "@baredb/schema";
+import type { RowObject } from "@baredb/server";
 
 /** Deterministic agency worlds for property tests (ids are stable per seed). */
 export interface World {

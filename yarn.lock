@@ -30,55 +30,55 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@clientdb/client@workspace:*, @clientdb/client@workspace:packages/client":
+"@baredb/client@workspace:*, @baredb/client@workspace:packages/client":
   version: 0.0.0-use.local
-  resolution: "@clientdb/client@workspace:packages/client"
+  resolution: "@baredb/client@workspace:packages/client"
   dependencies:
-    "@clientdb/core": "workspace:*"
-    "@clientdb/fixtures": "workspace:*"
-    "@clientdb/mobx": "workspace:*"
-    "@clientdb/schema": "workspace:*"
+    "@baredb/core": "workspace:*"
+    "@baredb/fixtures": "workspace:*"
+    "@baredb/mobx": "workspace:*"
+    "@baredb/schema": "workspace:*"
     fake-indexeddb: "npm:^6.2.8"
     mobx: "npm:^7.1.8"
   languageName: unknown
   linkType: soft
 
-"@clientdb/core@workspace:*, @clientdb/core@workspace:packages/core":
+"@baredb/core@workspace:*, @baredb/core@workspace:packages/core":
   version: 0.0.0-use.local
-  resolution: "@clientdb/core@workspace:packages/core"
+  resolution: "@baredb/core@workspace:packages/core"
   dependencies:
-    "@clientdb/schema": "workspace:*"
+    "@baredb/schema": "workspace:*"
   languageName: unknown
   linkType: soft
 
-"@clientdb/fixtures@workspace:*, @clientdb/fixtures@workspace:packages/fixtures":
+"@baredb/fixtures@workspace:*, @baredb/fixtures@workspace:packages/fixtures":
   version: 0.0.0-use.local
-  resolution: "@clientdb/fixtures@workspace:packages/fixtures"
+  resolution: "@baredb/fixtures@workspace:packages/fixtures"
   dependencies:
-    "@clientdb/schema": "workspace:*"
+    "@baredb/schema": "workspace:*"
   languageName: unknown
   linkType: soft
 
-"@clientdb/mobx@workspace:*, @clientdb/mobx@workspace:packages/mobx":
+"@baredb/mobx@workspace:*, @baredb/mobx@workspace:packages/mobx":
   version: 0.0.0-use.local
-  resolution: "@clientdb/mobx@workspace:packages/mobx"
+  resolution: "@baredb/mobx@workspace:packages/mobx"
   dependencies:
-    "@clientdb/client": "workspace:*"
-    "@clientdb/fixtures": "workspace:*"
-    "@clientdb/schema": "workspace:*"
+    "@baredb/client": "workspace:*"
+    "@baredb/fixtures": "workspace:*"
+    "@baredb/schema": "workspace:*"
     mobx: "npm:^7.1.8"
   peerDependencies:
     mobx: ">=6.10"
   languageName: unknown
   linkType: soft
 
-"@clientdb/prisma@workspace:*, @clientdb/prisma@workspace:packages/prisma":
+"@baredb/prisma@workspace:*, @baredb/prisma@workspace:packages/prisma":
   version: 0.0.0-use.local
-  resolution: "@clientdb/prisma@workspace:packages/prisma"
+  resolution: "@baredb/prisma@workspace:packages/prisma"
   dependencies:
-    "@clientdb/client": "workspace:*"
-    "@clientdb/schema": "workspace:*"
-    "@clientdb/server": "workspace:*"
+    "@baredb/client": "workspace:*"
+    "@baredb/schema": "workspace:*"
+    "@baredb/server": "workspace:*"
     "@prisma/adapter-pg": "npm:^7.10.1"
     "@prisma/client": "npm:^7.10.1"
     "@prisma/generator-helper": "npm:^7.10.1"
@@ -86,18 +86,18 @@ __metadata:
     prisma: "npm:^7.10.1"
     tsx: "npm:^4.23.15"
   bin:
-    clientdb-prisma: ./bin/clientdb-prisma.mjs
+    baredb-prisma: ./bin/baredb-prisma.mjs
   languageName: unknown
   linkType: soft
 
-"@clientdb/react@workspace:*, @clientdb/react@workspace:packages/react":
+"@baredb/react@workspace:*, @baredb/react@workspace:packages/react":
   version: 0.0.0-use.local
-  resolution: "@clientdb/react@workspace:packages/react"
+  resolution: "@baredb/react@workspace:packages/react"
   dependencies:
-    "@clientdb/client": "workspace:*"
-    "@clientdb/fixtures": "workspace:*"
-    "@clientdb/mobx": "workspace:*"
-    "@clientdb/schema": "workspace:*"
+    "@baredb/client": "workspace:*"
+    "@baredb/fixtures": "workspace:*"
+    "@baredb/mobx": "workspace:*"
+    "@baredb/schema": "workspace:*"
     "@testing-library/dom": "npm:^10.4.2"
     "@testing-library/react": "npm:^16.3.3"
     "@types/react": "npm:^19"
@@ -111,17 +111,17 @@ __metadata:
   languageName: unknown
   linkType: soft
 
-"@clientdb/root@workspace:.":
+"@baredb/root@workspace:.":
   version: 0.0.0-use.local
-  resolution: "@clientdb/root@workspace:."
+  resolution: "@baredb/root@workspace:."
   dependencies:
-    "@clientdb/client": "workspace:*"
-    "@clientdb/core": "workspace:*"
-    "@clientdb/fixtures": "workspace:*"
-    "@clientdb/mobx": "workspace:*"
-    "@clientdb/prisma": "workspace:*"
-    "@clientdb/schema": "workspace:*"
-    "@clientdb/server": "workspace:*"
+    "@baredb/client": "workspace:*"
+    "@baredb/core": "workspace:*"
+    "@baredb/fixtures": "workspace:*"
+    "@baredb/mobx": "workspace:*"
+    "@baredb/prisma": "workspace:*"
+    "@baredb/schema": "workspace:*"
+    "@baredb/server": "workspace:*"
     "@prisma/adapter-pg": "npm:^7.10.1"
     "@types/node": "npm:^26.6.11"
     "@types/pg": "npm:^8.23.1"
@@ -145,23 +145,23 @@ __metadata:
   languageName: unknown
   linkType: soft
 
-"@clientdb/schema@workspace:*, @clientdb/schema@workspace:packages/schema":
+"@baredb/schema@workspace:*, @baredb/schema@workspace:packages/schema":
   version: 0.0.0-use.local
-  resolution: "@clientdb/schema@workspace:packages/schema"
+  resolution: "@baredb/schema@workspace:packages/schema"
   dependencies:
-    "@clientdb/fixtures": "workspace:*"
+    "@baredb/fixtures": "workspace:*"
   languageName: unknown
   linkType: soft
 
-"@clientdb/server@workspace:*, @clientdb/server@workspace:packages/server":
+"@baredb/server@workspace:*, @baredb/server@workspace:packages/server":
   version: 0.0.0-use.local
-  resolution: "@clientdb/server@workspace:packages/server"
+  resolution: "@baredb/server@workspace:packages/server"
   dependencies:
-    "@clientdb/client": "workspace:*"
-    "@clientdb/core": "workspace:*"
-    "@clientdb/fixtures": "workspace:*"
-    "@clientdb/react": "workspace:*"
-    "@clientdb/schema": "workspace:*"
+    "@baredb/client": "workspace:*"
+    "@baredb/core": "workspace:*"
+    "@baredb/fixtures": "workspace:*"
+    "@baredb/react": "workspace:*"
+    "@baredb/schema": "workspace:*"
     "@types/pg": "npm:^8.23.1"
     "@types/react": "npm:^19"
     "@types/ws": "npm:^8.18.2"
@@ -174,14 +174,14 @@ __metadata:
   languageName: unknown
   linkType: soft
 
-"@clientdb/web@workspace:web":
+"@baredb/web@workspace:web":
   version: 0.0.0-use.local
-  resolution: "@clientdb/web@workspace:web"
+  resolution: "@baredb/web@workspace:web"
   dependencies:
-    "@clientdb/client": "workspace:*"
-    "@clientdb/core": "workspace:*"
-    "@clientdb/react": "workspace:*"
-    "@clientdb/schema": "workspace:*"
+    "@baredb/client": "workspace:*"
+    "@baredb/core": "workspace:*"
+    "@baredb/react": "workspace:*"
+    "@baredb/schema": "workspace:*"
     "@mdx-js/mdx": "npm:^3.1.1"
     "@shikijs/rehype": "npm:^4.6.0"
     "@types/node": "npm:^26.6.11"

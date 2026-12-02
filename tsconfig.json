@@ -15,15 +15,15 @@
     "jsx": "react-jsx",
     "types": ["node"],
     "paths": {
-      "@clientdb/schema": ["./packages/schema/src/index.ts"],
-      "@clientdb/core": ["./packages/core/src/index.ts"],
-      "@clientdb/client": ["./packages/client/src/index.ts"],
-      "@clientdb/client/testing": ["./packages/client/src/testing/index.ts"],
-      "@clientdb/mobx": ["./packages/mobx/src/index.ts"],
-      "@clientdb/react": ["./packages/react/src/index.ts"],
-      "@clientdb/server": ["./packages/server/src/index.ts"],
-      "@clientdb/fixtures": ["./packages/fixtures/src/index.ts"],
-      "@clientdb/prisma": ["./packages/prisma/src/index.ts"]
+      "@baredb/schema": ["./packages/schema/src/index.ts"],
+      "@baredb/core": ["./packages/core/src/index.ts"],
+      "@baredb/client": ["./packages/client/src/index.ts"],
+      "@baredb/client/testing": ["./packages/client/src/testing/index.ts"],
+      "@baredb/mobx": ["./packages/mobx/src/index.ts"],
+      "@baredb/react": ["./packages/react/src/index.ts"],
+      "@baredb/server": ["./packages/server/src/index.ts"],
+      "@baredb/fixtures": ["./packages/fixtures/src/index.ts"],
+      "@baredb/prisma": ["./packages/prisma/src/index.ts"]
     }
   },
   "include": ["packages/*/src", "packages/*/test", "bench/*.ts", "bench/suites", "spec/tools"]

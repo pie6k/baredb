@@ -2,6 +2,7 @@ import { readFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import GithubSlugger from "github-slugger";
 import matter from "gray-matter";
+import { SITE_URL } from "../components/site";
 
 /** The docs, in reading order. A slug is the path under `/docs`; `""` is the introduction. */
 const NAV: readonly { title: string; slugs: readonly string[] }[] = [
@@ -202,15 +203,15 @@ export function getSearchIndex(): SearchEntry[] {
   return entries;
 }
 
-/** Absolute links in llms.txt once the site has a domain (`SITE_URL`); relative until then. */
-const SITE_ORIGIN = process.env.SITE_URL ?? "";
+/** Absolute links in llms.txt; `SITE_URL` overrides the origin, e.g. for preview deploys. */
+const SITE_ORIGIN = process.env.SITE_URL ?? SITE_URL;
 
 /** A page as standalone Markdown: title, description, then its MDX source. */
 export function pageMarkdown(doc: Doc) {
   return `# ${doc.title}\n\n${doc.description ? `> ${doc.description}\n\n` : ""}${doc.source.trim()}\n`;
 }
 
-/** `llms.txt`: what clientdb is, then every docs page with its one-line description. */
+/** `llms.txt`: what baredb is, then every docs page with its one-line description. */
 export function getLlmsIndex() {
   const sections = getNav().map((section) => {
     const lines = section.pages.map((page) => {
@@ -219,7 +220,7 @@ export function getLlmsIndex() {
     });
     return `## ${section.title}\n\n${lines.join("\n")}`;
   });
-  return `# clientdb\n\n> A type-safe, local-first sync engine for Postgres apps. Clients hold a live, offline-capable replica of exactly the rows they may read, derived from one typed permissions definition. Prisma integration, a Next.js route handler with no sockets, React/MobX and Swift clients.\n\nThe full docs as one file: ${SITE_ORIGIN}/llms-full.txt\n\n${sections.join("\n\n")}\n`;
+  return `# baredb\n\n> baredb: your Postgres, right in the client. Instant, and safe by one permissions file. A type-safe, local-first sync engine for Postgres apps. Clients hold a live, offline-capable replica of exactly the rows they may read, derived from one typed permissions definition. Prisma integration, a Next.js route handler with no sockets, React/MobX and Swift clients.\n\nThe full docs as one file: ${SITE_ORIGIN}/llms-full.txt\n\n${sections.join("\n\n")}\n`;
 }
 
 /** `llms-full.txt`: every docs page in reading order, as Markdown. */

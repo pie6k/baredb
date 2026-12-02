@@ -5,11 +5,11 @@ description: "Test client code against an in-memory loopback server, and permiss
 
 ## Client code: `LoopbackServer`
 
-`@clientdb/client/testing` ships an in-memory authoritative server with no permissions: it applies transactions in arrival order, assigns revisions, cascades owned deletes and broadcasts full rows to every connection. It is what clientdb's own client tests use.
+`@baredb/client/testing` ships an in-memory authoritative server with no permissions: it applies transactions in arrival order, assigns revisions, cascades owned deletes and broadcasts full rows to every connection. It is what baredb's own client tests use.
 
 ```ts
-import { createClient, type SyncPacket } from "@clientdb/client";
-import { LoopbackServer } from "@clientdb/client/testing";
+import { createClient, type SyncPacket } from "@baredb/client";
+import { LoopbackServer } from "@baredb/client/testing";
 
 const server = new LoopbackServer(schema);
 server.seed("team", [{ id: "t1", name: "Core" }]);
@@ -27,11 +27,11 @@ Options: `mode: "manual"` holds packets until `server.deliver()` (to test optimi
 
 ## Permissions and sync: `connectClient`
 
-`connectClient` from `@clientdb/server` connects a real client to an in-process engine, with no HTTP in between. Use it with a real Postgres database to test what each viewer receives.
+`connectClient` from `@baredb/server` connects a real client to an in-process engine, with no HTTP in between. Use it with a real Postgres database to test what each viewer receives.
 
 ```ts
 import pg from "pg";
-import { connectClient, createEngine } from "@clientdb/server";
+import { connectClient, createEngine } from "@baredb/server";
 
 const pool = new pg.Pool({ connectionString: process.env.TEST_DATABASE_URL });
 const engine = createEngine({ schema, permissions, pool });
@@ -62,7 +62,7 @@ await bob.reconnect(); // catch up from the last sync id
 `compileAccess(permissions).explain()` prints the compiled plan; a rule that can't be routed throws `AccessCompileError` when the engine or plan is created, so a unit test that just builds the plan catches it in CI.
 
 ```ts
-import { compileAccess } from "@clientdb/server";
+import { compileAccess } from "@baredb/server";
 
 test("permissions compile", () => {
   expect(() => compileAccess(permissions)).not.toThrow();

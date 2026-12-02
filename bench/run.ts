@@ -1,9 +1,9 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import * as mobx from "mobx";
-import { createClient, signals, type Reactivity } from "@clientdb/client";
-import { mobxReactivity } from "@clientdb/mobx";
-import { generateId, model, schema, t } from "@clientdb/schema";
+import { createClient, signals, type Reactivity } from "@baredb/client";
+import { mobxReactivity } from "@baredb/mobx";
+import { generateId, model, schema, t } from "@baredb/schema";
 
 /** Same shape as the legacy baseline: owner (100 rows) ← dog (N rows, 4 fields). */
 const owner = model("owner", { id: t.id(), name: t.string(), updatedAt: t.timestamp().default(() => Date.now()) });

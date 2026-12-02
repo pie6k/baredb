@@ -4,16 +4,16 @@ description: "The language-neutral contract between the server and every client:
 ---
 
 <Callout type="note" title="Under the hood">
-You don't need this page to use clientdb. It's the contract for anyone writing another client, or debugging what goes over the wire.
+You don't need this page to use baredb. It's the contract for anyone writing another client, or debugging what goes over the wire.
 </Callout>
 
-Everything a client implementation needs lives in the repo's `spec/` folder. The TypeScript client (`@clientdb/core`), the Swift client and the server's write rules are all checked against it.
+Everything a client implementation needs lives in the repo's `spec/` folder. The TypeScript client (`@baredb/core`), the Swift client and the server's write rules are all checked against it.
 
 | File | What |
 |---|---|
 | `spec/replica.md` | Replica semantics: rows, overlay replay, `expand` (cascades, setNull, restrict), drafts, undo, server input, change sets |
 | `spec/protocol.md`, `spec/protocol.schema.json` | Wire protocol v2: endpoints, NDJSON messages, encodings |
-| `spec/schema-ir.schema.json`, `spec/schemas/*.json` | The schema IR (`clientdb.schema.json`) |
+| `spec/schema-ir.schema.json`, `spec/schemas/*.json` | The schema IR (`baredb.schema.json`) |
 | `spec/vector.schema.json`, `spec/vectors/*.json` | Conformance vectors: steps plus the exact observation after each |
 
 ## Wire protocol v2
@@ -109,7 +109,7 @@ Key rules from `spec/replica.md`:
 
 ## Conformance
 
-- An implementation conforms when it reproduces every vector's observations. The TypeScript runner is `checkVector` in `@clientdb/core`; Swift runs the same files.
+- An implementation conforms when it reproduces every vector's observations. The TypeScript runner is `checkVector` in `@baredb/core`; Swift runs the same files.
 - The server is held to the same `expand` rules: its test suite replays the vectors' local commits as system transactions against Postgres and compares the resulting rows.
 - CI regenerates the vectors (`yarn spec:generate`) and fails if they differ from the committed files, so a semantic change shows up as a vector diff in review.
 

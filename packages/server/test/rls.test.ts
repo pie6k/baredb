@@ -1,8 +1,8 @@
 import pg from "pg";
 import { afterEach, expect, it } from "vitest";
-import { issuesSchema } from "@clientdb/fixtures";
-import { generateId } from "@clientdb/schema";
-import { connectClient, createEngine } from "@clientdb/server";
+import { issuesSchema } from "@baredb/fixtures";
+import { generateId } from "@baredb/schema";
+import { connectClient, createEngine } from "@baredb/server";
 import { issuesPermissions } from "./issuesPermissions";
 import { describePg, freshEngine } from "./pg";
 
@@ -34,11 +34,11 @@ describePg("row-level security tenant guard", () => {
     await env.engine.stop();
     await env.engine.install();
     const db = (await env.pool.query(`SELECT current_database() AS d`)).rows[0].d as string;
-    await env.pool.query(`DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'clientdb_app') THEN CREATE ROLE clientdb_app LOGIN PASSWORD 'app' NOBYPASSRLS; END IF; END $$`);
-    await env.pool.query(`GRANT ALL ON ALL TABLES IN SCHEMA public TO clientdb_app`);
-    await env.pool.query(`GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO clientdb_app`);
-    const url = new URL(process.env.CLIENTDB_TEST_PG!);
-    url.username = "clientdb_app";
+    await env.pool.query(`DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'baredb_app') THEN CREATE ROLE baredb_app LOGIN PASSWORD 'app' NOBYPASSRLS; END IF; END $$`);
+    await env.pool.query(`GRANT ALL ON ALL TABLES IN SCHEMA public TO baredb_app`);
+    await env.pool.query(`GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO baredb_app`);
+    const url = new URL(process.env.BAREDB_TEST_PG!);
+    url.username = "baredb_app";
     url.password = "app";
     url.pathname = `/${db}`;
     const appPool = new pg.Pool({ connectionString: url.toString(), max: 6 });
@@ -55,7 +55,7 @@ describePg("row-level security tenant guard", () => {
     const client = await appPool.connect();
     try {
       await client.query("BEGIN");
-      await client.query(`SELECT set_config('clientdb.tenant', 'tenant-a', true)`);
+      await client.query(`SELECT set_config('baredb.tenant', 'tenant-a', true)`);
       expect((await client.query(`SELECT title FROM m_issue ORDER BY title`)).rows.map((r) => r.title)).toEqual(["tenant-a issue 1", "tenant-a issue 2"]);
       await expect(
         client.query(`INSERT INTO m_team (tenant_id, id, name, _rev, _groups) VALUES ('tenant-b', $1, 'smuggled', 0, '{}')`, [generateId()]),

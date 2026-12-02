@@ -2,34 +2,34 @@
 import PackageDescription
 
 let package = Package(
-  name: "ClientDB",
+  name: "BareDB",
   platforms: [.iOS(.v17), .macOS(.v14)],
   products: [
-    .library(name: "ClientDBCore", targets: ["ClientDBCore"]),
-    .library(name: "ClientDB", targets: ["ClientDB"]),
-    .library(name: "ClientDBSQLite", targets: ["ClientDBSQLite"]),
-    .executable(name: "clientdb-codegen", targets: ["clientdb-codegen"]),
-    .plugin(name: "ClientDBPlugin", targets: ["ClientDBPlugin"]),
+    .library(name: "BareDBCore", targets: ["BareDBCore"]),
+    .library(name: "BareDB", targets: ["BareDB"]),
+    .library(name: "BareDBSQLite", targets: ["BareDBSQLite"]),
+    .executable(name: "baredb-codegen", targets: ["baredb-codegen"]),
+    .plugin(name: "BareDBPlugin", targets: ["BareDBPlugin"]),
   ],
   dependencies: [
     .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.0.0"),
   ],
   targets: [
     // Pure replica (spec/replica.md): no IO, no Observation. Passes spec/vectors on every platform.
-    .target(name: "ClientDBCore"),
+    .target(name: "BareDBCore"),
     // Entities, live queries, mutations, undo, sync (Observation, URLSession).
-    .target(name: "ClientDB", dependencies: ["ClientDBCore"]),
+    .target(name: "BareDB", dependencies: ["BareDBCore"]),
     // SQLite storage on GRDB.
-    .target(name: "ClientDBSQLite", dependencies: ["ClientDB", .product(name: "GRDB", package: "GRDB.swift")]),
-    .target(name: "ClientDBCodegen", dependencies: ["ClientDBCore"]),
-    .executableTarget(name: "clientdb-codegen", dependencies: ["ClientDBCodegen"]),
-    .plugin(name: "ClientDBPlugin", capability: .buildTool(), dependencies: ["clientdb-codegen"]),
+    .target(name: "BareDBSQLite", dependencies: ["BareDB", .product(name: "GRDB", package: "GRDB.swift")]),
+    .target(name: "BareDBCodegen", dependencies: ["BareDBCore"]),
+    .executableTarget(name: "baredb-codegen", dependencies: ["BareDBCodegen"]),
+    .plugin(name: "BareDBPlugin", capability: .buildTool(), dependencies: ["baredb-codegen"]),
 
-    .testTarget(name: "ClientDBCoreTests", dependencies: ["ClientDBCore"]),
-    .testTarget(name: "ClientDBCodegenTests", dependencies: ["ClientDBCodegen"], exclude: ["Golden"]),
-    // Uses the plugin on spec/schemas/issues.json (copied as clientdb.schema.json).
-    .testTarget(name: "ClientDBTests", dependencies: ["ClientDB", "ClientDBSQLite"], plugins: ["ClientDBPlugin"]),
+    .testTarget(name: "BareDBCoreTests", dependencies: ["BareDBCore"]),
+    .testTarget(name: "BareDBCodegenTests", dependencies: ["BareDBCodegen"], exclude: ["Golden"]),
+    // Uses the plugin on spec/schemas/issues.json (copied as baredb.schema.json).
+    .testTarget(name: "BareDBTests", dependencies: ["BareDB", "BareDBSQLite"], plugins: ["BareDBPlugin"]),
     // Compiles the models generated for spec/schemas/agency.json.
-    .testTarget(name: "AgencyModelsTests", dependencies: ["ClientDB"], plugins: ["ClientDBPlugin"]),
+    .testTarget(name: "AgencyModelsTests", dependencies: ["BareDB"], plugins: ["BareDBPlugin"]),
   ]
 )

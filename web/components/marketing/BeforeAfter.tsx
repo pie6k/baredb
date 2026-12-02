@@ -30,7 +30,7 @@ export function BeforeAfter({ snippets }: { snippets: HighlightedSnippets }) {
           id="before-after-title"
           eyebrow="The same feature, two ways"
           title="Delete your API layer."
-          lead="Here is a team issue list where people can rename issues, and only admins see hidden ones. First the way most apps build it today, then with clientdb."
+          lead="Here is a team issue list where people can rename issues, and only admins see hidden ones. First the way most apps build it today, then with baredb."
         />
         <Compare>
           <Side>
@@ -45,7 +45,7 @@ export function BeforeAfter({ snippets }: { snippets: HighlightedSnippets }) {
             </Points>
           </Side>
           <Side>
-            <SideTitle data-kind="with">With clientdb</SideTitle>
+            <SideTitle data-kind="with">With baredb</SideTitle>
             <Points>
               {WITH.map((point) => (
                 <li key={point}>
@@ -70,7 +70,7 @@ export function BeforeAfter({ snippets }: { snippets: HighlightedSnippets }) {
                 <CodeFrame wrap html={snippets.beforeServer.html} title={snippets.beforeServer.title} />
               </Column>
               <Column>
-                <Caption>With clientdb: who may see and change what, once</Caption>
+                <Caption>With baredb: who may see and change what, once</Caption>
                 <CodeFrame wrap html={snippets.afterServer.html} title={snippets.afterServer.title} />
                 <CodeFrame wrap html={snippets.afterRoute.html} title={snippets.afterRoute.title} />
               </Column>
@@ -83,7 +83,7 @@ export function BeforeAfter({ snippets }: { snippets: HighlightedSnippets }) {
                 <CodeFrame wrap html={snippets.beforeClient.html} title={snippets.beforeClient.title} />
               </Column>
               <Column>
-                <Caption>With clientdb: read and write like local data</Caption>
+                <Caption>With baredb: read and write like local data</Caption>
                 <CodeFrame wrap html={snippets.afterClient.html} title={snippets.afterClient.title} />
                 <Note>
                   The rename shows on screen immediately and is saved in the background. If the server refuses it, the

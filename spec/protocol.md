@@ -4,7 +4,7 @@ JSON everywhere; streams are NDJSON (one JSON value per line). Message shapes ar
 
 ## Encoding
 
-- **Rows down** (server → client) are arrays in schema field order (`clientdb.schema.json`, `id` first): `upsert.row`. Bootstrap rows are wire rows `[...fields, rev, groups]`.
+- **Rows down** (server → client) are arrays in schema field order (`baredb.schema.json`, `id` first): `upsert.row`. Bootstrap rows are wire rows `[...fields, rev, groups]`.
 - **Ops up** (client → server) are keyed by field name. The server validates every name, and a client built against another schema version can't silently write the wrong column.
 - Timestamps are epoch milliseconds; JSON fields carry any JSON value.
 

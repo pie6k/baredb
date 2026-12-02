@@ -1,5 +1,5 @@
 {
-  "name": "@clientdb/client",
+  "name": "@baredb/client",
   "version": "0.0.0-dev",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",
@@ -9,12 +9,12 @@
     "./testing": "./src/testing/index.ts"
   },
   "dependencies": {
-    "@clientdb/core": "workspace:*",
-    "@clientdb/schema": "workspace:*"
+    "@baredb/core": "workspace:*",
+    "@baredb/schema": "workspace:*"
   },
   "devDependencies": {
-    "@clientdb/fixtures": "workspace:*",
-    "@clientdb/mobx": "workspace:*",
+    "@baredb/fixtures": "workspace:*",
+    "@baredb/mobx": "workspace:*",
     "fake-indexeddb": "^6.2.8",
     "mobx": "^7.1.8"
   }

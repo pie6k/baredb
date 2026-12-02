@@ -17,7 +17,7 @@ export function Hero() {
             Make your app feel <Accent>instant</Accent>.
           </Title>
           <HeroLead>
-            clientdb keeps each user&rsquo;s data in their browser and in sync with your Postgres. Your UI reads and writes
+            baredb keeps each user&rsquo;s data in their browser and in sync with your Postgres. Your UI reads and writes
             it like local variables, with no loading spinners, and your backend shrinks to a single permissions file.
           </HeroLead>
           <Actions>
@@ -34,7 +34,7 @@ export function Hero() {
         </Copy>
         <DemoArea>
           <DemoLabel>
-            <LiveDot aria-hidden /> Try it: this is the real clientdb client running in your browser. Check a task on one
+            <LiveDot aria-hidden /> Try it: this is the real baredb client running in your browser. Check a task on one
             device and watch the other.
           </DemoLabel>
           <TwoDevicesDemo />

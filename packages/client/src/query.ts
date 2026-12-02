@@ -1,4 +1,4 @@
-import type { RowState, Table } from "@clientdb/core";
+import type { RowState, Table } from "@baredb/core";
 import type { ReactiveAtom, ReactiveComputed, Reactivity } from "./reactivity";
 import type { Collection, CollectionStatus, Filter, SortKey } from "./types";
 

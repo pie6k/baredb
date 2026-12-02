@@ -1,5 +1,5 @@
-import type { RowState } from "@clientdb/core";
-import type { AnySchema, ModelNames, Row, Update } from "@clientdb/schema";
+import type { RowState } from "@baredb/core";
+import type { AnySchema, ModelNames, Row, Update } from "@baredb/schema";
 import type { BaseEntity, Collection, DeleteResult, TxHandle } from "./types";
 
 /** The client operations entity accessors and methods call into. */

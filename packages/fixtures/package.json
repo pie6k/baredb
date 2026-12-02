@@ -1,5 +1,5 @@
 {
-  "name": "@clientdb/fixtures",
+  "name": "@baredb/fixtures",
   "version": "0.0.0-dev",
   "private": true,
   "type": "module",
@@ -7,6 +7,6 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
-    "@clientdb/schema": "workspace:*"
+    "@baredb/schema": "workspace:*"
   }
 }

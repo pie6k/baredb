@@ -1,7 +1,7 @@
 ---
 title: "Quick start: Next.js + Prisma"
 navTitle: "Quick start"
-description: "Add clientdb to the Next.js + Prisma app you already have. Everything runs inside your app; nothing else to host."
+description: "Add baredb to the Next.js + Prisma app you already have. Everything runs inside your app; nothing else to host."
 ---
 
 By the end of this page, your existing app's data will be available in the browser, instantly readable and writable, and kept in sync with Postgres. Nothing new to host: it all runs in a Next.js route handler, so it works on Vercel and Neon as is.
@@ -12,11 +12,11 @@ Here's what you'll add, and why:
 
 | Step | What | Why |
 |---|---|---|
-| 1 | A Prisma generator and a few bookkeeping tables | clientdb reads your models from `schema.prisma` and needs a place to track what it has synced |
+| 1 | A Prisma generator and a few bookkeeping tables | baredb reads your models from `schema.prisma` and needs a place to track what it has synced |
 | 2 | `schema.ts` | picks which models and columns go to browsers |
 | 3 | `permissions.ts` | says who may read and write what (this replaces your API checks) |
 | 4 | a route handler | the one endpoint browsers talk to |
-| 5 | a deploy step | lets clientdb pick up rows that existed before it |
+| 5 | a deploy step | lets baredb pick up rows that existed before it |
 | 6 | the client | reads and writes from React |
 | 7 | one call in your server code | so changes your server makes reach browsers too |
 
@@ -26,23 +26,23 @@ New to the idea? Read [How it works, in 5 pictures](/docs/how-it-works) first; i
 Install the packages first; see [Installation](/docs/installation).
 </Callout>
 
-## 1. Add the generator and clientdb's tables
+## 1. Add the generator and baredb's tables
 
 Add the generator to `prisma/schema.prisma`:
 
 ```prisma title="prisma/schema.prisma"
-generator clientdb {
-  provider = "clientdb-prisma"
-  output   = "../src/generated/clientdb"
+generator baredb {
+  provider = "baredb-prisma"
+  output   = "../src/generated/baredb"
 }
 ```
 
-Append the engine's own tables as Prisma models. Prisma then owns every table, and clientdb never runs DDL:
+Append the engine's own tables as Prisma models. Prisma then owns every table, and baredb never runs DDL:
 
 ```bash
-npx clientdb-prisma models >> prisma/schema.prisma   # or a separate file in a multi-file schema
-npx prisma migrate dev --name clientdb
-npx prisma generate                                    # writes src/generated/clientdb/index.ts
+npx baredb-prisma models >> prisma/schema.prisma   # or a separate file in a multi-file schema
+npx prisma migrate dev --name baredb
+npx prisma generate                                    # writes src/generated/baredb/index.ts
 ```
 
 The generator fails with a clear message when the engine models are missing.
@@ -50,8 +50,8 @@ The generator fails with a clear message when the engine models are missing.
 ## 2. The schema, shared by server and browser
 
 ```ts title="src/sync/schema.ts"
-import { fromPrisma } from "@clientdb/prisma";
-import { datamodel } from "../generated/clientdb";
+import { fromPrisma } from "@baredb/prisma";
+import { datamodel } from "../generated/baredb";
 
 export const schema = fromPrisma(datamodel, {
   exclude: ["Session", "Account", "Verification", "OutboundEmail"], // never synced
@@ -67,7 +67,7 @@ Everything is typed against your datamodel: a misspelled model or field is a com
 ## 3. Permissions, server only
 
 ```ts title="src/sync/permissions.ts"
-import { definePermissions, type RowRef } from "@clientdb/server";
+import { definePermissions, type RowRef } from "@baredb/server";
 import { schema, type Schema } from "./schema";
 
 export const permissions = definePermissions(schema, { viewer: "user" }, ({ viewer, and, or, named }) => {
@@ -101,9 +101,9 @@ Models without a `read` rule never sync, and a missing write rule refuses that o
 
 ```ts title="src/sync/engine.ts"
 import pg from "pg";
-import { createEngine } from "@clientdb/server";
-import { prismaTables } from "@clientdb/prisma";
-import { datamodel } from "../generated/clientdb";
+import { createEngine } from "@baredb/server";
+import { prismaTables } from "@baredb/prisma";
+import { datamodel } from "../generated/baredb";
 import { permissions } from "./permissions";
 import { schema } from "./schema";
 
@@ -112,11 +112,11 @@ export const engine = createEngine({ schema, permissions, pool, tables: prismaTa
 ```
 
 ```ts title="src/app/api/sync/[...path]/route.ts"
-import { clientdbHandler } from "@clientdb/server/next";
+import { baredbHandler } from "@baredb/server/next";
 import { engine } from "@/sync/engine";
 import { auth } from "@/lib/auth"; // e.g. Better Auth
 
-export const { GET, POST } = clientdbHandler(engine, {
+export const { GET, POST } = baredbHandler(engine, {
   auth: async (request) => {
     const session = await auth.api.getSession({ headers: request.headers });
     // Prisma-managed tables use the single engine tenant "default".
@@ -131,25 +131,25 @@ No route segment config is needed: route handlers run on Node.js by default (Pos
 
 ## 5. Adopt existing rows, once per deploy
 
-```ts title="scripts/clientdb-migrate.ts"
+```ts title="scripts/baredb-migrate.ts"
 // Run after `prisma migrate deploy`, e.g. in your release step.
 import { engine } from "../src/sync/engine";
 
-await engine.migrate(); // adopts rows written outside clientdb; re-routes models whose shape or rules changed
+await engine.migrate(); // adopts rows written outside baredb; re-routes models whose shape or rules changed
 process.exit(0);
 ```
 
 <Callout type="warning">
 Run `engine.migrate()` against a direct (non-pooled) connection: it takes a session-level advisory lock.
 
-Every run adopts rows clientdb hasn't seen yet (inserted by seed scripts, admin tools or anything else that skipped `engine.track`), so run it again after seeding. In development, the handler warns on its first request when such rows exist. See [Untracked rows](/docs/guides/untracked-rows).
+Every run adopts rows baredb hasn't seen yet (inserted by seed scripts, admin tools or anything else that skipped `engine.track`), so run it again after seeding. In development, the handler warns on its first request when such rows exist. See [Untracked rows](/docs/guides/untracked-rows).
 </Callout>
 
 ## 6. The client
 
 ```ts title="src/sync/client.ts"
 "use client";
-import { createSyncClient, indexedDbStorage } from "@clientdb/client";
+import { createSyncClient, indexedDbStorage } from "@baredb/client";
 import { schema } from "./schema";
 
 export function startSync(userId: string) {
@@ -158,8 +158,8 @@ export function startSync(userId: string) {
     url: "/api/sync", // the default; relative URLs resolve against the page
     viewerId: userId,
     realtime: false, // socket-free: syncs on load, on focus/online, and after writes
-    storage: indexedDbStorage({ name: `clientdb:${userId}`, schema }),
-    multiTab: { name: `clientdb:${userId}` },
+    storage: indexedDbStorage({ name: `baredb:${userId}`, schema }),
+    multiTab: { name: `baredb:${userId}` },
   });
 }
 ```
@@ -170,8 +170,8 @@ const sync = startSync(session.user.id);
 await sync.ready("critical"); // critical models usable (from IndexedDB or the network)
 
 // any component
-import { live, useLive } from "@clientdb/react";
-import type { EntityOf } from "@clientdb/client";
+import { live, useLive } from "@baredb/react";
+import type { EntityOf } from "@baredb/client";
 import type { Schema } from "@/sync/schema";
 
 type Upload = EntityOf<Schema, "upload">;
@@ -199,7 +199,7 @@ await sync.db.uploadLink.get(linkId)!.update({ title: "Inbox" }).confirmed;
 Wherever the app writes with Prisma (tRPC routers, server actions, webhooks), pass the changed rows to `engine.track` inside the same transaction:
 
 ```ts
-import { prismaExecutor } from "@clientdb/prisma";
+import { prismaExecutor } from "@baredb/prisma";
 
 await prisma.$transaction(async (tx) => {
   const upload = await tx.upload.create({

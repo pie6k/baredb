@@ -1,6 +1,6 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
-import { diffSnapshots, generateId, model, schema, schemaSnapshot, t, type Insert, type InverseRelations, type ForwardRelations, type Row, type Update } from "@clientdb/schema";
-import { agencySchema, issuesSchema, type IssuesSchema } from "@clientdb/fixtures";
+import { diffSnapshots, generateId, model, schema, schemaSnapshot, t, type Insert, type InverseRelations, type ForwardRelations, type Row, type Update } from "@baredb/schema";
+import { agencySchema, issuesSchema, type IssuesSchema } from "@baredb/fixtures";
 
 describe("schema runtime metadata", () => {
   it("orders fields with id first and auto-indexes foreign keys", () => {

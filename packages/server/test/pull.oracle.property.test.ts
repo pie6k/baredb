@@ -1,9 +1,9 @@
 import fc from "fast-check";
 import { NextRequest } from "next/server";
 import { expect, it } from "vitest";
-import { createSyncClient, type SyncAction } from "@clientdb/client";
-import { agencySchema, type AgencySchema } from "@clientdb/fixtures";
-import { clientdbHandler, RuleInterpreter, type RowObject } from "@clientdb/server";
+import { createSyncClient, type SyncAction } from "@baredb/client";
+import { agencySchema, type AgencySchema } from "@baredb/fixtures";
+import { baredbHandler, RuleInterpreter, type RowObject } from "@baredb/server";
 import { agencyPermissions } from "./agency";
 import { commandNames, commands, loadOracle, loadPartials, localRows, MODELS, tenant } from "./agencyCommands";
 import { describePg, freshEngine } from "./pg";
@@ -30,7 +30,7 @@ describePg("oracle property over HTTP pull (serverless, Next.js handlers)", () =
               const order = ["clientOrg", "member", "memberPrivate", "team", "teamMembership", "project", "projectShare", "task", "taskWatcher", "comment", "attachment", "timeEntry", "timeRate"];
               await engine.systemWrite(tenant, order.flatMap((model) => world.rows[model]!.map((row) => ({ op: "create" as const, model, id: row.id as string, data: row }))));
               await engine.sequenceNow();
-              const route = clientdbHandler(engine, { auth: (request) => ({ tenantId: tenant, viewerId: request.headers.get("x-viewer") || null }) });
+              const route = baredbHandler(engine, { auth: (request) => ({ tenantId: tenant, viewerId: request.headers.get("x-viewer") || null }) });
               const received: { viewerId: string | null; actions: SyncAction[] }[] = [];
               const clientFor = (viewerId: string | null) =>
                 createSyncClient({

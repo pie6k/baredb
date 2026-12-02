@@ -1,6 +1,6 @@
-import { PROTOCOL_VERSION, type ServerMessage, type StreamMessage, type SyncAction, type SyncPacket, type WireTx } from "@clientdb/core";
-import type { AnySchema } from "@clientdb/schema";
-import { createClient, type ClientDb, type ClientOptions } from "./client";
+import { PROTOCOL_VERSION, type ServerMessage, type StreamMessage, type SyncAction, type SyncPacket, type WireTx } from "@baredb/core";
+import type { AnySchema } from "@baredb/schema";
+import { createClient, type BareDb, type ClientOptions } from "./client";
 import type { ReactiveAtom } from "./reactivity";
 import type { ClientStorage } from "./storage";
 import type { ModelsOption } from "./types";
@@ -53,7 +53,7 @@ export interface SyncClientOptions<S extends AnySchema, M extends ModelsOption<S
 }
 
 export interface SyncClient<S extends AnySchema, M> {
-  readonly db: ClientDb<S, M>;
+  readonly db: BareDb<S, M>;
   /** Resolves when critical models (or everything) are usable, from local storage or the network. */
   ready(level?: "critical" | "all"): Promise<void>;
   readonly status: SyncStatus;
@@ -249,7 +249,7 @@ export function createSyncClient<S extends AnySchema, const M extends ModelsOpti
       const actions = await http.partial(model, field, key);
       db.view.receive({ syncId: null, actions });
     },
-  } as ClientOptions<S, M>) as ClientDb<S, M>;
+  } as ClientOptions<S, M>) as BareDb<S, M>;
   const view = db.view;
 
   function setStatus(next: SyncStatus) {

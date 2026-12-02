@@ -1,12 +1,12 @@
-import ClientDB
-import ClientDBCore
+import BareDB
+import BareDBCore
 import Testing
 
 /// The agency schema exercises keyword names (`private`), enums, owned chains and partial models.
 @MainActor
 @Suite struct AgencyModelsTests {
   @Test func generatedModelsWork() throws {
-    let db = ClientDB(schema: .generated)
+    let db = BareDB(schema: .generated)
     let org = try db.clientOrgs.create(.init(name: "Acme"))
     let member = try db.members.create(.init(name: "Ann", role: .admin, orgId: org.id))
     try db.memberPrivates.create(.init(memberId: member.id, email: "ann@example.com"))

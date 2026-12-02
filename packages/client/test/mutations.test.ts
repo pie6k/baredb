@@ -1,7 +1,7 @@
-import { toRowArray } from "@clientdb/core";
+import { toRowArray } from "@baredb/core";
 import { describe, expect, it } from "vitest";
-import { createClient, TxError } from "@clientdb/client";
-import { issuesSchema } from "@clientdb/fixtures";
+import { createClient, TxError } from "@baredb/client";
+import { issuesSchema } from "@baredb/fixtures";
 import { ids, setup, tick } from "./helpers";
 
 const issueRow = (data: Record<string, unknown>) => toRowArray(issuesSchema.meta.issue, data);

@@ -1,15 +1,15 @@
 /** Tables the engine needs next to the app's own, as created by the models below. */
 export const ENGINE_TABLES = [
-  "clientdb_outbox",
-  "clientdb_log",
-  "clientdb_head",
-  "clientdb_group_touch",
-  "clientdb_tx",
-  "clientdb_viewer_groups",
-  "clientdb_row",
-  "clientdb_rev",
-  "clientdb_migrations",
-  "clientdb_schema",
+  "baredb_outbox",
+  "baredb_log",
+  "baredb_head",
+  "baredb_group_touch",
+  "baredb_tx",
+  "baredb_viewer_groups",
+  "baredb_row",
+  "baredb_rev",
+  "baredb_migrations",
+  "baredb_schema",
 ] as const;
 
 export function missingEngineModels(tableNames: readonly string[]): string[] {
@@ -19,14 +19,14 @@ export function missingEngineModels(tableNames: readonly string[]): string[] {
 
 /**
  * The engine's tables as Prisma models, so `prisma migrate` owns every table in the database and the engine
- * never runs DDL. Paste into schema.prisma (or a `clientdb.prisma` file of a multi-file schema).
+ * never runs DDL. Paste into schema.prisma (or a `baredb.prisma` file of a multi-file schema).
  */
-export function clientdbPrismaModels(): string {
+export function baredbPrismaModels(): string {
   return `// ---------------------------------------------------------------------------------------------------------------------
-// clientdb sync engine tables (from \`npx clientdb-prisma models\`; do not edit)
+// baredb sync engine tables (from \`npx baredb-prisma models\`; do not edit)
 // ---------------------------------------------------------------------------------------------------------------------
 
-model ClientdbOutbox {
+model BaredbOutbox {
   id         BigInt              @id @default(autoincrement())
   tenantId   String              @map("tenant_id")
   xid        Unsupported("xid8") @default(dbgenerated("pg_current_xact_id()"))
@@ -34,57 +34,57 @@ model ClientdbOutbox {
   clientTxId String?             @map("client_tx_id")
   actions    Json
 
-  @@map("clientdb_outbox")
+  @@map("baredb_outbox")
 }
 
-model ClientdbLog {
+model BaredbLog {
   syncId     BigInt  @id @map("sync_id")
   tenantId   String  @map("tenant_id")
   clientId   String? @map("client_id")
   clientTxId String? @map("client_tx_id")
   actions    Json
 
-  @@index([tenantId, syncId], map: "clientdb_log_tenant")
-  @@map("clientdb_log")
+  @@index([tenantId, syncId], map: "baredb_log_tenant")
+  @@map("baredb_log")
 }
 
-model ClientdbHead {
+model BaredbHead {
   id   Int    @id
   head BigInt
 
-  @@map("clientdb_head")
+  @@map("baredb_head")
 }
 
-model ClientdbGroupTouch {
+model BaredbGroupTouch {
   tenantId   String @map("tenant_id")
   groupKey   String @map("group_key")
   lastSyncId BigInt @map("last_sync_id")
 
   @@id([tenantId, groupKey])
-  @@map("clientdb_group_touch")
+  @@map("baredb_group_touch")
 }
 
-model ClientdbTx {
+model BaredbTx {
   tenantId   String   @map("tenant_id")
   clientId   String   @map("client_id")
   clientTxId String   @map("client_tx_id")
   createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
   @@id([tenantId, clientId, clientTxId])
-  @@map("clientdb_tx")
+  @@map("baredb_tx")
 }
 
-model ClientdbViewerGroups {
+model BaredbViewerGroups {
   tenantId String   @map("tenant_id")
   viewerId String   @map("viewer_id")
   groups   String[]
 
   @@id([tenantId, viewerId])
-  @@map("clientdb_viewer_groups")
+  @@map("baredb_viewer_groups")
 }
 
 /// Revision, routing groups and last synced value of every synced row of the app's tables.
-model ClientdbRow {
+model BaredbRow {
   tenantId String   @map("tenant_id")
   model    String
   id       String
@@ -93,31 +93,31 @@ model ClientdbRow {
   data     Json
 
   @@id([tenantId, model, id])
-  @@index([groups], map: "clientdb_row_groups", type: Gin)
-  @@map("clientdb_row")
+  @@index([groups], map: "baredb_row_groups", type: Gin)
+  @@map("baredb_row")
 }
 
-/// Its id sequence (clientdb_rev_id_seq) issues row revisions.
-model ClientdbRev {
+/// Its id sequence (baredb_rev_id_seq) issues row revisions.
+model BaredbRev {
   id BigInt @id @default(autoincrement())
 
-  @@map("clientdb_rev")
+  @@map("baredb_rev")
 }
 
-model ClientdbMigration {
+model BaredbMigration {
   version   Int      @id
   name      String?
   appliedAt DateTime @default(now()) @map("applied_at") @db.Timestamptz(6)
 
-  @@map("clientdb_migrations")
+  @@map("baredb_migrations")
 }
 
-model ClientdbSchema {
+model BaredbSchema {
   id       Int  @id
   snapshot Json
   plan     Json
 
-  @@map("clientdb_schema")
+  @@map("baredb_schema")
 }
 `;
 }

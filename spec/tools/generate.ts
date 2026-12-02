@@ -1,12 +1,12 @@
 /**
  * Regenerates `spec/schemas/*.json` and `spec/vectors/*.json` from the reference implementation
- * (`@clientdb/core`). Run with `yarn spec:generate`; CI checks the committed files are up to date.
+ * (`@baredb/core`). Run with `yarn spec:generate`; CI checks the committed files are up to date.
  */
 import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { agencySchema, issuesSchema } from "@clientdb/fixtures";
-import { exportSchema, type AnySchema } from "@clientdb/schema";
-import { createReplica, runStep, toRowArray, type Op, type Step, type StepInput, type SyncAction, type Vector, type WireTx } from "@clientdb/core";
+import { agencySchema, issuesSchema } from "@baredb/fixtures";
+import { exportSchema, type AnySchema } from "@baredb/schema";
+import { createReplica, runStep, toRowArray, type Op, type Step, type StepInput, type SyncAction, type Vector, type WireTx } from "@baredb/core";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const schemas: Record<string, AnySchema> = { "issues.json": issuesSchema, "agency.json": agencySchema };

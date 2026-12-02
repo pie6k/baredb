@@ -4,7 +4,7 @@ navTitle: "Vercel and Neon"
 description: "A serverless deployment with no background process: connection strings, the release step, and what to watch."
 ---
 
-Without realtime, clientdb runs entirely in Next.js route handlers, so a standard Vercel deployment with a Neon database is enough. No worker, no WebSocket server, nothing to configure in Neon.
+Without realtime, baredb runs entirely in Next.js route handlers, so a standard Vercel deployment with a Neon database is enough. No worker, no WebSocket server, nothing to configure in Neon.
 
 ## Connection strings
 
@@ -25,10 +25,10 @@ Keep `max` small (3 to 5): each serverless instance has its own pool.
 ## The route handler
 
 ```ts title="src/app/api/sync/[...path]/route.ts"
-import { clientdbHandler } from "@clientdb/server/next";
+import { baredbHandler } from "@baredb/server/next";
 import { engine } from "@/sync/engine";
 
-export const { GET, POST } = clientdbHandler(engine, { auth });
+export const { GET, POST } = baredbHandler(engine, { auth });
 ```
 
 No `runtime` or `dynamic` exports: route handlers run on Node.js by default (`pg` needs TCP), and Next 16 rejects both when `cacheComponents` is on. Don't put an edge runtime on a parent layout.
@@ -40,24 +40,24 @@ Run migrations before the new build starts serving:
 ```json title="package.json"
 {
   "scripts": {
-    "vercel-build": "prisma migrate deploy && tsx scripts/clientdb-migrate.ts && next build"
+    "vercel-build": "prisma migrate deploy && tsx scripts/baredb-migrate.ts && next build"
   }
 }
 ```
 
-```ts title="scripts/clientdb-migrate.ts"
+```ts title="scripts/baredb-migrate.ts"
 import pg from "pg";
-import { createEngine } from "@clientdb/server";
-import { prismaTables } from "@clientdb/prisma";
+import { createEngine } from "@baredb/server";
+import { prismaTables } from "@baredb/prisma";
 
 const pool = new pg.Pool({ connectionString: process.env.DIRECT_DATABASE_URL, max: 1 });
 const engine = createEngine({ schema, permissions, pool, tables: prismaTables(datamodel, schema) });
 const { adopted, rerouted } = await engine.migrate();
-console.log("clientdb:", { adopted, rerouted });
+console.log("baredb:", { adopted, rerouted });
 await pool.end();
 ```
 
-`migrate()` adopts rows written outside clientdb, re-routes models whose shape or rules changed, and is safe to run on every deploy.
+`migrate()` adopts rows written outside baredb, re-routes models whose shape or rules changed, and is safe to run on every deploy.
 
 ## Preview branches
 
@@ -66,5 +66,5 @@ Each Neon branch has its own outbox and log, so preview deployments are isolated
 ## What to watch
 
 - **Throughput**: inline sequencing reached 1,399 tx/s across 8 instances in the benchmark. If you outgrow it, run a WebSocket server with `engine.start()` elsewhere; route handlers keep working against the same log.
-- **Log growth**: truncation isn't built yet; prune old `clientdb_log` entries yourself if needed.
+- **Log growth**: truncation isn't built yet; prune old `baredb_log` entries yourself if needed.
 - **Scale-to-zero**: fine. Nothing holds a slot or a long-lived session.

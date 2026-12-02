@@ -13,8 +13,8 @@ import {
   type TxRejection,
   type WireRow,
   type WireTx,
-} from "@clientdb/core";
-import { generateId, type AnySchema, type ModelNames } from "@clientdb/schema";
+} from "@baredb/core";
+import { generateId, type AnySchema, type ModelNames } from "@baredb/schema";
 import { EntityBase, instantiate, Model, type EntityHost } from "./entity";
 import { Query, specKey, type QueryHost, type QuerySpec } from "./query";
 import { signals, type ReactiveAtom, type Reactivity } from "./reactivity";
@@ -687,9 +687,9 @@ export interface ClientApi<S extends AnySchema> {
   readonly view: ClientView;
 }
 
-export type ClientDb<S extends AnySchema, M = {}> = ClientApi<S> & ModelAccessors<S, M>;
+export type BareDb<S extends AnySchema, M = {}> = ClientApi<S> & ModelAccessors<S, M>;
 
-export function createClient<S extends AnySchema, const M extends ModelsOption<S> = {}>(options: ClientOptions<S, M>): ClientDb<S, M> {
+export function createClient<S extends AnySchema, const M extends ModelsOption<S> = {}>(options: ClientOptions<S, M>): BareDb<S, M> {
   const view = new ClientView(options.schema, options as never);
   const api: Record<string, unknown> = {
     schema: options.schema,
@@ -727,7 +727,7 @@ export function createClient<S extends AnySchema, const M extends ModelsOption<S
     Object.defineProperty(accessor, "archived", { get: () => view.allQuery(name, "only") });
     api[name] = accessor;
   }
-  return api as unknown as ClientDb<S, M>;
+  return api as unknown as BareDb<S, M>;
 }
 
 export { EntityBase, Model };

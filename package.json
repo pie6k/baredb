@@ -1,12 +1,12 @@
 {
-  "name": "@clientdb/root",
+  "name": "@baredb/root",
   "version": "0.0.0-dev",
   "private": true,
-  "description": "ClientDB: type-safe, permission-aware sync engine with a fast reactive client store.",
+  "description": "baredb: type-safe, permission-aware sync engine with a fast reactive client store.",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
-    "url": "https://github.com/acapela/clientdb.git"
+    "url": "https://github.com/pie6k/clientdb.git"
   },
   "type": "module",
   "packageManager": "yarn@4.19.0",
@@ -25,16 +25,16 @@
     "bench:server": "node --max-old-space-size=8192 --import tsx bench/server.ts",
     "bench:prisma": "node --max-old-space-size=8192 --import tsx bench/prisma.ts",
     "spec:generate": "node --import tsx spec/tools/generate.ts",
-    "web": "yarn workspace @clientdb/web"
+    "web": "yarn workspace @baredb/web"
   },
   "devDependencies": {
-    "@clientdb/client": "workspace:*",
-    "@clientdb/core": "workspace:*",
-    "@clientdb/fixtures": "workspace:*",
-    "@clientdb/mobx": "workspace:*",
-    "@clientdb/prisma": "workspace:*",
-    "@clientdb/schema": "workspace:*",
-    "@clientdb/server": "workspace:*",
+    "@baredb/client": "workspace:*",
+    "@baredb/core": "workspace:*",
+    "@baredb/fixtures": "workspace:*",
+    "@baredb/mobx": "workspace:*",
+    "@baredb/prisma": "workspace:*",
+    "@baredb/schema": "workspace:*",
+    "@baredb/server": "workspace:*",
     "@prisma/adapter-pg": "^7.10.1",
     "@types/node": "^26.6.11",
     "@types/pg": "^8.23.1",
