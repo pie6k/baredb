@@ -1,6 +1,6 @@
 "use client";
 
-import { createClient, type BareDb, type Collection, type EntityOf } from "@baredb/client";
+import { createDatabaseClient, type BareDb, type Collection, type EntityOf } from "@baredb/client";
 import { LoopbackServer } from "@baredb/client/testing";
 import { live, useLive } from "@baredb/react";
 import { ChevronDownIcon, SearchIcon, ZapIcon } from "lucide-react";
@@ -48,8 +48,8 @@ interface Demo {
 function createBigDb(): Demo {
   const server = new LoopbackServer(bigSchema);
   let db: BigDb;
-  const transport = server.connect((packet) => db.receive(packet));
-  db = createClient({ schema: bigSchema, viewerId: "you", transport });
+  const transport = server.connect((packet) => db.$receive(packet));
+  db = createDatabaseClient({ schema: bigSchema, sync: false, transport });
   const rows: unknown[][] = new Array(ROWS);
   let seed = 7;
   const random = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
@@ -68,7 +68,7 @@ function createBigDb(): Demo {
   }
   server.seed("issue", rows.map((r) => ({ id: r[0], number: r[1], title: r[2], status: r[3], priority: r[4], assignee: r[5], updatedAt: r[6] })) as never);
   const started = performance.now();
-  db.ingest("issue", rows);
+  db.$ingest("issue", rows);
   const loadMs = performance.now() - started;
   const titles: TitleIndex = new Map(rows.map((r) => [r[0] as string, (r[2] as string).toLowerCase()]));
   return { db, titles, loadMs };

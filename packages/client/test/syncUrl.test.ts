@@ -58,11 +58,12 @@ it("keeps absolute urls and strips a trailing slash", async () => {
   expect(server.urls[0]).toBe("https://sync.example.com/v1/bootstrap");
 });
 
-it("explains a relative url without a page location", () => {
+it("can be created without a page location (SSR) and explains a relative url on first use", async () => {
   const original = Object.getOwnPropertyDescriptor(globalThis, "location");
   Object.defineProperty(globalThis, "location", { value: undefined, configurable: true });
   try {
-    expect(() => createDatabaseClient({ schema: issuesSchema, url: "/api/sync", fetch: fakeServer().fetch })).toThrow(/relative.*absolute URL/);
+    const db = createDatabaseClient({ schema: issuesSchema, url: "/api/sync", fetch: fakeServer().fetch, onError: () => {} });
+    await expect(db.$ready()).rejects.toThrow(/relative.*absolute URL/);
   } finally {
     if (original) Object.defineProperty(globalThis, "location", original);
   }
