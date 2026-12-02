@@ -6,14 +6,8 @@ If you use Prisma, you don't write this by hand: [`@clientdb/prisma`](../prisma)
 
 ## Install
 
-The packages aren't on npm yet. Add the clientdb repository to your monorepo and depend on the package from source ([installation](https://clientdblib.vercel.app/docs/installation)):
-
-```json
-{
-  "dependencies": {
-    "@clientdb/schema": "workspace:*"
-  }
-}
+```bash
+npm install @clientdb/schema
 ```
 
 ## Example

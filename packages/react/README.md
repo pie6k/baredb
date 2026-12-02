@@ -4,15 +4,8 @@ React bindings for [clientdb](https://clientdblib.vercel.app). The data is alrea
 
 ## Install
 
-The packages aren't on npm yet. Add the clientdb repository to your monorepo and depend on the package from source ([installation](https://clientdblib.vercel.app/docs/installation)):
-
-```json
-{
-  "dependencies": {
-    "@clientdb/client": "workspace:*",
-    "@clientdb/react": "workspace:*"
-  }
-}
+```bash
+npm install @clientdb/client @clientdb/react
 ```
 
 ## Example

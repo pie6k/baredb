@@ -6,14 +6,8 @@ Apps don't use this package directly; use [`@clientdb/client`](../client) instea
 
 ## Install
 
-The packages aren't on npm yet. Add the clientdb repository to your monorepo and depend on the package from source ([installation](https://clientdblib.vercel.app/docs/installation)):
-
-```json
-{
-  "dependencies": {
-    "@clientdb/core": "workspace:*"
-  }
-}
+```bash
+npm install @clientdb/core
 ```
 
 ## Example

@@ -4,14 +4,8 @@ Prisma integration for [clientdb](https://clientdblib.vercel.app). Start from th
 
 ## Install
 
-The packages aren't on npm yet. Add the clientdb repository to your monorepo and depend on the package from source ([installation](https://clientdblib.vercel.app/docs/installation)):
-
-```json
-{
-  "dependencies": {
-    "@clientdb/prisma": "workspace:*"
-  }
-}
+```bash
+npm install @clientdb/prisma
 ```
 
 ## Example

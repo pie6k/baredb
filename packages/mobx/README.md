@@ -4,17 +4,11 @@ MobX integration for [clientdb](https://clientdblib.vercel.app). With one option
 
 ## Install
 
-The packages aren't on npm yet. Add the clientdb repository to your monorepo and depend on the package from source ([installation](https://clientdblib.vercel.app/docs/installation)). `mobx` is a peer dependency:
-
-```json
-{
-  "dependencies": {
-    "@clientdb/client": "workspace:*",
-    "@clientdb/mobx": "workspace:*",
-    "mobx": "^6"
-  }
-}
+```bash
+npm install @clientdb/client @clientdb/mobx mobx
 ```
+
+`mobx` is a peer dependency.
 
 ## Example
 

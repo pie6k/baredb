@@ -6,14 +6,8 @@ A small rules file per model says who can see and change what. Every read and ev
 
 ## Install
 
-The packages aren't on npm yet. Add the clientdb repository to your monorepo and depend on the package from source ([installation](https://clientdblib.vercel.app/docs/installation)):
-
-```json
-{
-  "dependencies": {
-    "@clientdb/server": "workspace:*"
-  }
-}
+```bash
+npm install @clientdb/server
 ```
 
 ## Example
