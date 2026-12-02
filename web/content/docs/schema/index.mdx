@@ -67,7 +67,7 @@ Relations are declared once, as edges between model objects:
 
 ### Owned relations
 
-`owned: true` (it needs a non-null foreign key) means the child lives and dies with its parent:
+`owned: true` (it needs a non-null foreign key, and takes no `onDelete`) means the child lives and dies with its parent:
 
 - deletes cascade, and undo restores the whole subtree;
 - archive state is inherited;

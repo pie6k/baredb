@@ -24,6 +24,15 @@ describe("schema runtime metadata", () => {
     expect(issuesSchema.meta.issue.ownedChildren.map((c) => c.source)).toEqual(["comment"]);
   });
 
+  it("refuses onDelete next to owned, which always cascades", () => {
+    const parent = model("parent", { id: t.id() });
+    const child = model("child", { id: t.id(), parentId: t.uuid() });
+    // @ts-expect-error owned relations take no onDelete
+    expect(() => schema({ parent, child }, (r) => [r.belongsTo(child, "parentId", parent, { as: "parent", inverse: "children", owned: true, onDelete: "restrict" })])).toThrow(
+      /always cascade; remove onDelete: "restrict"/,
+    );
+  });
+
   it("refuses the removed owned: { inheritAccess } form", () => {
     const parent = model("parent", { id: t.id() });
     const child = model("child", { id: t.id(), parentId: t.uuid() });

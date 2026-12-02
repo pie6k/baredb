@@ -130,6 +130,18 @@ describe("fromPrisma (ShareKit schema)", () => {
     expectTypeOf<"apiToken" extends keyof Row<typeof schema, "note"> ? true : false>().toEqualTypeOf<false>();
   });
 
+  it("refuses owned relations whose Prisma onDelete isn't Cascade", () => {
+    const restrict = {
+      ...datamodel,
+      models: datamodel.models.map((m) =>
+        m.name !== "UploadFile" ? m : { ...m, fields: m.fields.map((f) => (f.name === "upload" ? { ...f, relationOnDelete: "Restrict" } : f)) },
+      ),
+    };
+    expect(() => fromPrisma(restrict as unknown as typeof datamodel, { omit: SECRETS, sync: SYNC, owned: ["UploadFile.upload"] })).toThrow(
+      /owned: UploadFile\.upload .* onDelete: Restrict\. Add onDelete: Cascade/,
+    );
+  });
+
   it("rejects what cannot sync, with actionable errors", () => {
     expect(() => fromPrisma(datamodel, { omit: SECRETS, sync: SYNC, owned: ["Upload.link"] })).toThrow(/non-null foreign key/);
     expect(() => fromPrisma(datamodel, { sync: SYNC, omit: { ...SECRETS, UploadLinkSubscriber: ["linkId"] } })).toThrow(/primary key/);

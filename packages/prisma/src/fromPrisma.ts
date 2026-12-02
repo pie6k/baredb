@@ -267,6 +267,12 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
         if (!back) throw new Error(`${m.name}.${f.name}: no back-relation on ${parent.name}`);
         const nullable = !m.fields.find((x) => x.name === fk)!.isRequired;
         const isOwned = owned.has(`${m.name}.${f.name}`);
+        if (isOwned && !nullable && f.relationOnDelete !== "Cascade") {
+          throw new Error(
+            `owned: ${m.name}.${f.name} deletes its children with the parent, but schema.prisma says onDelete: ${f.relationOnDelete ?? "Restrict (the default)"}. ` +
+              `Add onDelete: Cascade to the relation so Prisma Client and clientdb agree, or drop it from owned.`,
+          );
+        }
         const onDelete: OnDelete =
           f.relationOnDelete === "Cascade" ? "cascade" : f.relationOnDelete === "SetNull" || (!f.relationOnDelete && nullable) ? "setNull" : "restrict";
         edges.push(

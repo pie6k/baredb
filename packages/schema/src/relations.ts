@@ -48,7 +48,8 @@ export interface BelongsToOptions<As extends string, Inv extends string, Nullabl
    * rule of its own the child is readable exactly when the parent is (`parent.canRead()`). Needs a non-null FK.
    */
   readonly owned?: Nullable extends true ? false : Own;
-  readonly onDelete?: Nullable extends true ? OnDelete : Exclude<OnDelete, "setNull">;
+  /** Not with `owned`: owned children always cascade. */
+  readonly onDelete?: Own extends true ? never : Nullable extends true ? OnDelete : Exclude<OnDelete, "setNull">;
 }
 
 export interface RelationBuilder<M extends Record<string, AnyModel>> {
@@ -80,6 +81,9 @@ export function createRelationBuilder<M extends Record<string, AnyModel>>(): Rel
         );
       }
       const owned = ownedOption === true;
+      if (owned && options.onDelete !== undefined) {
+        throw new Error(`Relation ${child.name}.${options.as}: owned relations always cascade; remove onDelete: "${options.onDelete}"`);
+      }
       if (owned && nullable) {
         throw new Error(`Relation ${child.name}.${options.as}: owned relations require a non-null foreign key`);
       }
