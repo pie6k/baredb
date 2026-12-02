@@ -1,5 +1,6 @@
 {
   "name": "@clientdb/client",
+  "description": "clientdb client: the database on the device, with live queries, optimistic writes, offline storage, sync and undo",
   "version": "0.0.0",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {

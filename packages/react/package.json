@@ -1,5 +1,6 @@
 {
   "name": "@clientdb/react",
+  "description": "React bindings for clientdb: live(), useLive() and DatabaseProvider",
   "version": "0.0.0",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {

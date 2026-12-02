@@ -1,5 +1,6 @@
 {
   "name": "@clientdb/core",
+  "description": "clientdb core: the platform-neutral replica and protocol types that clientdb clients build on",
   "version": "0.0.0",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
