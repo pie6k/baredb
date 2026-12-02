@@ -9,7 +9,7 @@ A refused transaction is dropped from the pending stack (its optimistic changes 
 
 | Code | Meaning | Fix |
 |---|---|---|
-| `Forbidden` | a write rule, field rule or `enforce` refused it | check the model's `create` / `update` / `delete` / `archive` rule; `update.when` must hold before and after |
+| `Forbidden` | a write rule or field rule refused it; the message names the branches that failed, e.g. `Forbidden: todo.update (author: no, editor: no)` | check the model's `create` / `update` / `delete` / `archive` rule; `update.when` must hold before and after |
 | `Validation` | unknown field or model, missing required field, a mutator or `validate()` error, or a changed primary-key field | fix the input; the message names the field |
 | `Conflict` | create with an existing id, or a delete restricted by references | use a new id, or delete or re-point the referencing rows |
 | `NotFound` | update or delete of a row that doesn't exist | the row was deleted meanwhile |
@@ -32,6 +32,7 @@ A refused transaction is dropped from the pending stack (its optimistic changes 
 | `AccessCompileError` | a read rule can't be routed, at engine creation | see [what the compiler rejects](/docs/server/groups#what-the-compiler-rejects) |
 | `AccessCompileError` (no viewer condition) | a read branch like `issue.hidden.is(false)` would expose rows to every signed-in user | write `$.all($.authenticated, …)`, or `$.public` for anonymous access |
 | `401 unauthorized` | your handler's `viewer` function returned `null` (and `anonymous: true` is not set) | check the session cookie or bearer token |
+| `503` with code `NotMigrated` | `baredb: refusing to serve clients: …. Run \`await engine.migrate()\` (e.g. in your deploy step) and retry.` The sync route refuses to serve until `engine.migrate()` has run against the current schema and rules | run `engine.migrate()` in your deploy step; when upgrading an existing app, re-run `npx baredb-prisma models` and migrate first, to add the newer engine tables such as `baredb_changes` |
 | `fromPrisma` errors | unsupported Prisma shapes (non-String ids, composite foreign keys, `Bytes`, database-computed defaults on client-created fields) | omit the field or exclude the model |
 
 ## Development warnings
@@ -44,10 +45,10 @@ baredb: upload.files read during render outside useLive()/live(); this component
 
 See [Reactivity](/docs/client/reactivity#the-untracked-read-warning).
 
-**Mismatched `computed` / `effect`** (once): an `effect` from `@baredb/client` read entities of a MobX client, or the reverse.
+**Mismatched `computed` / `effect`** (once): an `effect` or `computed` from `@baredb/client` read data of a client that uses MobX reactivity.
 
 ```text
-baredb: effect() from @baredb/client tracked nothing; this client uses MobX, import effect from @baredb/mobx
+baredb: an effect() or computed() from @baredb/client read data of a client that uses mobx reactivity, so it won't re-run when that data changes. Import computed and effect from @baredb/mobx instead.
 ```
 
 See [Reactivity](/docs/client/reactivity#outside-react).
@@ -55,7 +56,7 @@ See [Reactivity](/docs/client/reactivity#outside-react).
 **Untracked rows** (`baredbHandler` / `createFetchHandler`, first request, unless `NODE_ENV` is `production` or `warnUntracked: false`). With the triggers migration installed this doesn't occur:
 
 ```text
-baredb: 3 uploadLink rows are not tracked (written outside baredb, e.g. by a seed script), so clients never receive them. Install the triggers migration (npx baredb-prisma triggers), or run engine.reconcile() to sync them.
+baredb: 3 uploadLink rows are not tracked (written outside baredb, e.g. by a seed script), so clients never receive them. Run engine.migrate() (or engine.reconcile()) to sync them, and capture future writes with the triggers from `npx baredb-prisma triggers`.
 ```
 
 See [Untracked rows](/docs/guides/untracked-rows).

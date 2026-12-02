@@ -64,8 +64,8 @@ import { schema } from "../src/sync/schema";
 
 const pool = new pg.Pool({ connectionString: process.env.DIRECT_DATABASE_URL, max: 1 });
 const engine = createEngine({ schema, permissions, pool });
-const { adopted, rerouted } = await engine.migrate();
-console.log("baredb:", { adopted, rerouted });
+const { reconciled, rerouted } = await engine.migrate();
+console.log("baredb:", { reconciled, rerouted });
 await pool.end();
 ```
 

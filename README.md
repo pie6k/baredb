@@ -100,7 +100,7 @@ If the server refuses a transaction, the whole transaction is dropped from the p
 
 | Code | Meaning |
 |---|---|
-| `Forbidden` | a write rule or field rule refused it; the message names the failed branches, e.g. `Forbidden: todo.update (author: no, editor: todo is private)` |
+| `Forbidden` | a write rule or field rule refused it; the message names the branches that failed, e.g. `Forbidden: todo.update (author: no, editor: no)` |
 | `Validation` | an unknown field or model, a missing required field, a mutator or `validate()` error, or a changed primary-key field |
 | `Conflict` | create with an existing id, or delete restricted by references |
 | `NotFound` | update or delete of a row that doesn't exist |
@@ -174,6 +174,7 @@ export const schema = fromPrisma(prismaModels, {
   exclude: ["Session", "Account", "Verification"], // never synced
   omit: { User: ["email"] }, // secret columns never leave the server
   owned: ["Member.project"], // children that belong to their parent
+  viewerFields: ["Todo.authorId"], // filled from the signed-in viewer on create
   load: { User: "eager:critical", Project: "eager:critical", Member: "eager:critical" },
 });
 export type Schema = typeof schema;
@@ -395,7 +396,7 @@ export function Providers({ children }: { children: React.ReactNode }) {
 }
 ```
 
-`DatabaseProvider` suspends until the critical models are usable (from IndexedDB or the network), so components don't need to call `db.$ready()` themselves.
+With a `ready` prop, `DatabaseProvider` renders `fallback` until those models are usable (from IndexedDB or the network), so components don't need to call `db.$ready()` themselves.
 
 ```tsx
 // src/components/todos.tsx
@@ -485,7 +486,7 @@ const todo = model(
   {
     id: t.id(),
     projectId: t.uuid(),
-    authorId: t.uuid(),
+    authorId: t.uuid().viewer(), // filled from the signed-in viewer, not part of create input
     assigneeId: t.uuid().nullable(),
     title: t.string(),
     done: t.boolean().default(false),
@@ -606,9 +607,11 @@ Either way, only ids are needed:
 
 **`engine.migrate()` with Prisma**:
 
-- The first run adopts every existing row, about 2 s for 20k rows. Later runs reconcile, adopting rows written outside baredb that the triggers didn't capture (e.g. seeds run before the triggers existed); `MigrateResult.adopted` counts them per model.
+- The first run adopts every existing row, about 2 s for 20k rows. Later runs reconcile, adopting rows written outside baredb that the triggers didn't capture (e.g. seeds run before the triggers existed); `MigrateResult.reconciled` counts them per model.
 - Later runs re-route models whose fields (from a `prisma migrate`) or permission rules changed.
 - It runs no DDL on your tables. Clients built with the old schema get `SchemaOutdatedError`.
+- Until it has run against the current schema and rules, the sync route answers `503` with code `NotMigrated` ("refusing to serve clients … Run `await engine.migrate()` and retry"), so run it in every deploy.
+- Upgrading an existing app: re-run `npx baredb-prisma models` and migrate, to get the engine's newer tables such as `baredb_changes` (the triggers' queue).
 
 The test fixture is ShareKit's real schema, permissions and integration tests in `packages/prisma/test/sharekit`.
 
@@ -637,14 +640,14 @@ export const todoRules = rules("todo", {
 - Models without a `read` rule never sync, and a missing write rule means that operation is refused.
 - `update.when` must hold for the row before **and** after the change, so nobody can move a row out of their own reach or into someone else's.
 - `fields` restricts which fields may change; a function value adds a rule for that field.
-- `enforce` sets fields on the server on every create or update, whatever the client sent, e.g. the author.
+- `enforce` (on `create` only) sets fields on the server for every row the viewer creates, whatever the client sent, e.g. the author. It only fills values; it never refuses a write. Fields filled from the viewer are marked in the schema (`.viewer()`, or `viewerFields` with Prisma), so `create` input doesn't include them.
 - `validate` runs arbitrary async checks (aggregates, uniqueness) in the write transaction.
 
 **Rule language** (fully typed through your relations):
 
 - `row.field.is(value | $.viewer.id)`, `.isNot`, `.in([...])`, `.notIn`, `.isNull()`, `.notNull()`; boolean fields can be used directly (`[todo.done, …]`) or compared (`todo.isPrivate.is(false)`).
 - `row.relation.field…` follows to-one relations; `row.collection.some((child) => { return …; })` expresses membership through child rows.
-- `$.anyOf({ author: …, shared: [a, b] })` is "or" with labeled branches: each key is one branch, and an array value means all of its conditions must hold. Labels appear in `explain()` and in errors, e.g. `Forbidden: todo.update (author: no, editor: todo is private)`.
+- `$.anyOf({ author: …, shared: [a, b] })` is "or" with labeled branches: each key is one branch, and an array value means all of its conditions must hold. Labels appear in `explain()` and in errors, e.g. `Forbidden: todo.update (author: no, editor: no)`.
 - `$.all(a, b)` and `$.any(a, b)` are the unlabeled "and" and "or". `$.not(…)` exists only for whole-rule deny rules (see below).
 - `$.public` (visible to everyone, including anonymous read-only sessions) and `$.authenticated` (every signed-in viewer).
 - `row.relation.canRead()` reuses another model's read rule, and `canRead({ except: ["author"] })` reuses it without some labeled branches.
@@ -719,7 +722,7 @@ export const { $, rules } = createRules(schema, {
 
 Server-side helpers:
 
-- `engine.systemWrite(tenant, ops)` writes without permission checks (seeding, jobs).
+- `engine.systemWrite(ops, { tenant })` writes without permission checks (seeding, jobs); `tenant` is only needed on engine-owned tables with several tenants.
 - `engine.changed({ todo: [todo.id] })` reports rows changed outside baredb, for apps without the triggers; `engine.reconcile()` finds and syncs any that were missed.
 - `engine.resync(model)` announces bulk SQL changes; `engine.resync()` does it for every synced model.
 - `engine.untracked()` lists rows written outside baredb that clients never receive (Prisma tables without triggers); `engine.reconcile()` and `engine.migrate()` adopt them.
@@ -778,7 +781,7 @@ db.$undoGroup(() => { … });                           // several transactions 
   - `useLive(() => …, deps)` re-renders only when the result changes. It tracks what the function reads, not what the component reads afterwards from the returned entities.
   - `live(Component)` tracks every read during the component's render (like MobX `observer`) and memoizes it on its props. Use it for components that render entity fields and relations, e.g. list rows.
   - In development, a field or relation read during render outside both logs a one-time warning, because that component won't update.
-  - `DatabaseProvider` (see the [quickstart](#6-the-client)) suspends until the client is ready and gives `useLive` and `live` the client's reactivity.
+  - `DatabaseProvider` (see the [quickstart](#6-the-client)) gives `useLive` and `live` the client's reactivity; with a `ready` prop it renders `fallback` until the client is ready.
 - **Outside React:** `import { computed, effect } from "@baredb/client"`. `computed(() => { return … }).get()` reads a derived value, and `effect(() => { … })` re-runs when what it read changes and returns a stop function. With MobX, import them from `@baredb/mobx` instead; in development, mixing the two warns once.
 - **MobX:** `createDatabaseClient({ schema, reactivity: mobxReactivity(mobx) })` makes every entity field, relation, collection, status and dirty flag observable. Wrap components in `observer()` and read data directly. Don't use `useLive` inside `observer` components; it throws. Types are identical with either reactivity.
 

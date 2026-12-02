@@ -98,7 +98,7 @@ Don't use `useLive` inside `observer` components: with MobX reactivity it throws
 
 ## `DatabaseProvider`
 
-Wrap your app in `DatabaseProvider` once. It suspends, showing `fallback`, until the client is ready (here: until the critical models are usable), so components can read data right away. It also gives `useLive` and `live()` the client's reactivity, MobX included:
+Wrap your app in `DatabaseProvider` once. With a `ready` prop, it renders `fallback` until the client is ready (here: until the critical models are usable), so components can read data right away. It also gives `useLive` and `live()` the client's reactivity, MobX included:
 
 ```tsx
 // src/app/providers.tsx

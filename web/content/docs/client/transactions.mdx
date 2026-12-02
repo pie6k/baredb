@@ -73,7 +73,7 @@ export const db = createDatabaseClient({
 
 | Code | Meaning |
 |---|---|
-| `Forbidden` | a write rule, field rule or `enforce` refused it |
+| `Forbidden` | a write rule or field rule refused it; the message names the branches that failed, e.g. `Forbidden: todo.update (author: no, editor: no)` |
 | `Validation` | unknown field or model, missing required field, a mutator or `validate()` error, or a changed primary-key field |
 | `Conflict` | create with an existing id, or a delete restricted by references |
 | `NotFound` | update or delete of a row that doesn't exist |

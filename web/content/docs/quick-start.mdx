@@ -55,6 +55,7 @@ import { prismaModels } from "../generated/baredb";
 
 export const schema = fromPrisma(prismaModels, {
   exclude: ["Session", "Account", "Verification"], // never synced
+  viewerFields: ["Todo.authorId"], // filled from the signed-in viewer on create
   load: { User: "eager:critical", Project: "eager:critical", Member: "eager:critical" },
 });
 export type Schema = typeof schema;

@@ -61,8 +61,9 @@ import { fromPrisma } from "@baredb/prisma";
 import { prismaModels } from "@/generated/baredb"; // written by the generator above
 
 export const schema = fromPrisma(prismaModels, {
-  exclude: ["Session"],             // models never sent to devices
-  omit: { User: ["passwordHash"] }, // columns that stay on the server
+  exclude: ["Session"],              // models never sent to devices
+  omit: { User: ["passwordHash"] },  // columns that stay on the server
+  viewerFields: ["Todo.authorId"],   // filled from the signed-in viewer
 });
 export type Schema = typeof schema;`,
   },
@@ -83,7 +84,7 @@ const member = model("member", {
 const todo = model("todo", {
   id: t.id(),
   projectId: t.uuid(),
-  authorId: t.uuid(),
+  authorId: t.uuid().viewer(), // filled from the signed-in viewer
   title: t.string(),
   done: t.boolean().default(false),
   isPrivate: t.boolean().default(false),
@@ -139,7 +140,7 @@ export const todoRules = rules("todo", {
     when: (todo) => {
       return isMember(todo.project);
     },
-    enforce: { authorId: $.viewer.id }, // set on the server, whatever the device sent
+    enforce: { authorId: $.viewer.id }, // set on the server on create, whatever the device sent
   },
   update: {
     when: (todo) => {
@@ -334,6 +335,7 @@ import { fromPrisma } from "@baredb/prisma";
 import { prismaModels } from "@/generated/baredb";
 
 export const schema = fromPrisma(prismaModels, {
+  viewerFields: ["Todo.authorId"],
   load: {
     Comment: { partial: ["todoId"] }, // too many to load up front: fetched per todo, the first time they are read
   },
