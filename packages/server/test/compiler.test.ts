@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { issuesSchema } from "@baredb/fixtures";
-import { AccessCompileError, compileAccess, definePermissions, MemoryData, Router, RuleInterpreter } from "@baredb/server";
+import { AccessCompileError, compileAccess, createRules, definePermissions, MemoryData, Router, RuleInterpreter, type RowRef, type Rule, type RuleSet } from "@baredb/server";
 import { agencyPermissions } from "./agency";
 import { buildWorld, worldShape } from "./world";
 
@@ -34,37 +34,100 @@ describe("access compiler", () => {
     expect(text).toMatchSnapshot();
   });
 
+  /** Permissions over the issues schema from a list of rule sets. */
+  const define = (sets: (helpers: ReturnType<typeof createRules<typeof issuesSchema, "user">>) => RuleSet<typeof issuesSchema>[]) => {
+    const created = createRules(issuesSchema, { viewer: "user" });
+    return definePermissions(issuesSchema, sets(created));
+  };
+
   it("rejects rules outside the routable fragment with explanations", () => {
-    const build = (read: Parameters<typeof definePermissions<typeof issuesSchema, "user">>[2]) => compileAccess(definePermissions(issuesSchema, { viewer: "user" }, read));
+    const build = (sets: Parameters<typeof define>[0]) => compileAccess(define(sets));
     // Intersection of two viewer paths.
     expect(() =>
-      build(({ viewer, and }) => ({
-        issue: { read: (i) => and(i.assigneeId.is(viewer.id), i.team.members.some((m) => m.userId.is(viewer.id))) },
-      })),
+      build(({ $, rules }) => [
+        rules("issue", { read: (i) => $.and(i.assigneeId.is($.viewer.id), i.team.members.some((m) => m.userId.is($.viewer.id))) }),
+      ]),
     ).toThrow(/two viewer access paths/);
     // Inequality with the viewer.
-    expect(() => build(({ viewer }) => ({ issue: { read: (i) => i.assigneeId.isNot(viewer.id) } }))).toThrow(AccessCompileError);
+    expect(() => build(({ $, rules }) => [rules("issue", { read: (i) => i.assigneeId.isNot($.viewer.id) })])).toThrow(AccessCompileError);
     // A deny (negated membership) that applies to only some branches.
-    expect(() => build(({ viewer, not, or }) => ({ issue: { read: (i) => or(i.assigneeId.is(viewer.id), not(i.team.members.some((m) => m.userId.is(viewer.id)))) } }))).toThrow(/whole rule/);
+    expect(() =>
+      build(({ $, rules }) => [rules("issue", { read: (i) => $.or(i.assigneeId.is($.viewer.id), $.not(i.team.members.some((m) => m.userId.is($.viewer.id)))) })]),
+    ).toThrow(/whole rule/);
     // Same name for different access paths.
     expect(() =>
-      build(({ viewer, named, or }) => ({
-        issue: { read: (i) => or(named("x", i.assigneeId.is(viewer.id)), named("x", i.team.members.some((m) => m.userId.is(viewer.id)))) },
-      })),
+      build(({ $, rules }) => [
+        rules("issue", { read: (i) => $.or($.named("x", i.assigneeId.is($.viewer.id)), $.named("x", i.team.members.some((m) => m.userId.is($.viewer.id)))) }),
+      ]),
     ).toThrow(/two different access paths/);
   });
 
-  it("requires an explicit `authenticated` for read branches without a viewer condition", async () => {
-    const build = (read: Parameters<typeof definePermissions<typeof issuesSchema, "user">>[2]) => definePermissions(issuesSchema, { viewer: "user" }, read);
-    const implicit = /read rule of "issue" has no viewer condition .*every signed-in user could read it.*and\(authenticated, …\)/;
-    expect(() => compileAccess(build(({ not }) => ({ issue: { read: (i) => not(i.hidden) } })))).toThrow(implicit);
-    expect(() => compileAccess(build(() => ({ issue: { read: (i) => i.title.is("x") } })))).toThrow(implicit);
-    expect(() => compileAccess(build(() => ({ issue: { read: () => true } })))).toThrow(implicit);
-    // One open branch is enough to leak.
-    expect(() => compileAccess(build(({ viewer, or, not }) => ({ issue: { read: (i) => or(i.assigneeId.is(viewer.id), not(i.hidden)) } })))).toThrow(implicit);
-    expect(() => compileAccess(build(({ not, authenticated }) => ({ issue: { read: () => not(authenticated) } })))).toThrow(/not\(authenticated\) is not supported/);
+  it("combines rule sets and refuses two rule sets for one model or rules from another createRules()", () => {
+    const { $, rules } = createRules(issuesSchema, { viewer: "user" });
+    const other = createRules(issuesSchema, { viewer: "user" });
+    const userRules = rules("user", { read: (u) => u.id.is($.viewer.id) });
+    expect(() => definePermissions(issuesSchema, [userRules, rules("user", { read: (u) => u.id.is($.viewer.id) })])).toThrow(/"user" has rules in two rule sets/);
+    expect(() => definePermissions(issuesSchema, [userRules, other.rules("team", { read: () => other.$.authenticated })])).toThrow(/another createRules/);
+    expect(() => definePermissions(issuesSchema, [])).toThrow(/at least one rule set/);
+    expect(Object.keys(definePermissions(issuesSchema, [userRules]).read)).toEqual(["user"]);
+  });
 
-    const permissions = build(({ and, not, authenticated }) => ({ issue: { read: (i) => and(authenticated, not(i.hidden)) }, user: { read: () => authenticated } }));
+  it("rules.fn needs no name: unnamed conditions get a derived group id, named ones the given id", () => {
+    const { $, rules } = createRules(issuesSchema, { viewer: "user" });
+    const memberCondition = (team: RowRef<typeof issuesSchema, "team">) => team.members.some((m) => m.userId.is($.viewer.id));
+    const unnamed = rules.fn("team", memberCondition);
+    const named = rules.fn("team", memberCondition, { name: "team.member" });
+    const kinds = (isMember: typeof unnamed) => [...compileAccess(definePermissions(issuesSchema, [rules("team", { read: (team) => isMember(team) })])).kinds.keys()];
+    expect(kinds(unnamed)).toEqual(["team.members"]);
+    expect(kinds(named)).toEqual(["team.member"]);
+  });
+
+  it("$.anyOf labels branches: explain shows them, canRead({ except }) drops them, and they never name a group", async () => {
+    const permissions = define(({ $, rules }) => [
+      rules("user", { read: (u) => u.id.is($.viewer.id) }),
+      rules("team", {
+        read: (team) => {
+          return $.anyOf({
+            member: team.members.some((m) => m.userId.is($.viewer.id)),
+            author: [$.authenticated, team.name.is("open")],
+          });
+        },
+      }),
+      rules("teamMember", {
+        read: (member) => {
+          return member.team.canRead({ except: ["author"] });
+        },
+      }),
+      rules("issue", {
+        // The same label in another model is fine: labels are not group names.
+        read: (issue) => {
+          return $.anyOf({ author: issue.assigneeId.is($.viewer.id) });
+        },
+      }),
+    ]);
+    const plan = compileAccess(permissions);
+    expect([...plan.kinds.keys()].sort()).toEqual(["authenticated", "team.members", "user"].sort());
+    expect(plan.routes.teamMember!.map((route) => route.kind)).toEqual(["team.members"]);
+    const db = new MemoryData();
+    const interpreter = new RuleInterpreter(permissions, db);
+    const team = { id: "t1", name: "open" };
+    db.put("team", team);
+    expect(await interpreter.canRead("team", team, { id: "bob" })).toBe(true);
+    expect(await interpreter.canRead("teamMember", { id: "m1", teamId: "t1", userId: "x", role: "member" }, { id: "bob" })).toBe(false);
+  });
+
+  it("requires an explicit `authenticated` for read branches without a viewer condition", async () => {
+    const build = (read: (helpers: ReturnType<typeof createRules<typeof issuesSchema, "user">>) => Rule<typeof issuesSchema, "issue">) =>
+      define((helpers) => [helpers.rules("issue", { read: read(helpers) })]);
+    const implicit = /read rule of "issue" has no viewer condition .*every signed-in user could read it.*and\(authenticated, …\)/;
+    expect(() => compileAccess(build(({ $ }) => (i) => $.not(i.hidden)))).toThrow(implicit);
+    expect(() => compileAccess(build(() => (i) => i.title.is("x")))).toThrow(implicit);
+    expect(() => compileAccess(build(() => () => true))).toThrow(implicit);
+    // One open branch is enough to leak.
+    expect(() => compileAccess(build(({ $ }) => (i) => $.or(i.assigneeId.is($.viewer.id), $.not(i.hidden))))).toThrow(implicit);
+    expect(() => compileAccess(build(({ $ }) => () => $.not($.authenticated)))).toThrow(/not\(authenticated\) is not supported/);
+
+    const permissions = define(({ $, rules }) => [rules("issue", { read: (i) => $.and($.authenticated, $.not(i.hidden)) }), rules("user", { read: () => $.authenticated })]);
     const plan = compileAccess(permissions);
     expect(plan.kinds.get("authenticated")?.anchor).toEqual({ t: "authenticated" });
     expect(plan.explain()).toContain("issue  →  authenticated(*)  if hidden≠true");

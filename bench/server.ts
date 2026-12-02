@@ -1,13 +1,13 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import pg from "pg";
-import { issuesSchema, type IssuesSchema } from "@baredb/fixtures";
+import { issuesSchema } from "@baredb/fixtures";
 import { generateId } from "@baredb/schema";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createSyncClient } from "@baredb/client";
 import { PROTOCOL_VERSION } from "@baredb/core";
-import { connectClient, createEngine, createFetchHandler, createSyncServer, definePermissions, MemorySnapshotStore, requestToken, type RowRef } from "@baredb/server";
+import { connectClient, createEngine, createFetchHandler, createSyncServer, createRules, definePermissions, MemorySnapshotStore, requestToken } from "@baredb/server";
 
 /**
  * Server benchmark on the issues example (design doc §3.5): one team, VISIBLE + HIDDEN issues.
@@ -18,20 +18,20 @@ if (!PG_URL) throw new Error("Set BAREDB_TEST_PG");
 const VISIBLE = Number(process.env.VISIBLE ?? 20_000);
 const HIDDEN = Number(process.env.HIDDEN ?? 5_000);
 
-const permissions = definePermissions(issuesSchema, { viewer: "user" }, ({ viewer, and, or, not, named }) => {
-  const memberOf = (t: RowRef<IssuesSchema, "team">) => named("team.member", t.members.some((m) => m.userId.is(viewer.id)));
-  const adminOf = (t: RowRef<IssuesSchema, "team">) => named("team.admin", t.members.some((m) => and(m.userId.is(viewer.id), m.role.is("admin"))));
-  return {
-    user: { read: (u) => or(u.id.is(viewer.id), u.memberships.some((m) => memberOf(m.team))) },
-    team: { read: (t) => memberOf(t) },
-    teamMember: { read: (m) => memberOf(m.team), update: { when: (m) => adminOf(m.team), fields: ["role"] } },
-    issue: {
-      read: (i) => or(and(not(i.hidden), memberOf(i.team)), and(i.hidden, adminOf(i.team))),
-      update: { when: (i) => memberOf(i.team), fields: { title: true, hidden: (i) => adminOf(i.team) } },
-    },
-    comment: { read: (c) => c.issue.canRead() },
-  };
-});
+const { $, rules } = createRules(issuesSchema, { viewer: "user" });
+const isMember = rules.fn("team", (team) => team.members.some((m) => m.userId.is($.viewer.id)), { name: "team.member" });
+const isAdmin = rules.fn("team", (team) => team.members.some((m) => $.all(m.userId.is($.viewer.id), m.role.is("admin"))), { name: "team.admin" });
+
+const permissions = definePermissions(issuesSchema, [
+  rules("user", { read: (u) => $.any(u.id.is($.viewer.id), u.memberships.some((m) => isMember(m.team))) }),
+  rules("team", { read: (t) => isMember(t) }),
+  rules("teamMember", { read: (m) => isMember(m.team), update: { when: (m) => isAdmin(m.team), fields: ["role"] } }),
+  rules("issue", {
+    read: (i) => $.anyOf({ visible: [$.not(i.hidden), isMember(i.team)], hidden: [i.hidden, isAdmin(i.team)] }),
+    update: { when: (i) => isMember(i.team), fields: { title: true, hidden: (i) => isAdmin(i.team) } },
+  }),
+  rules("comment", { read: (c) => c.issue.canRead() }),
+]);
 
 const percentile = (values: number[], p: number) => {
   const sorted = [...values].sort((a, b) => a - b);
