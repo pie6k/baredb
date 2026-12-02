@@ -3,7 +3,7 @@ import ClientDBCore
 import Foundation
 import GRDB
 
-/// SQLite storage on GRDB with a schema-independent layout: `rows(model, id, row, revision, groups)`,
+/// SQLite storage on GRDB with a schema-independent layout: `rows(model, id, row, revision, groups, fieldGroups)`,
 /// `meta(key, value)` and an `outbox` journal with one record per transaction. WAL mode, one write
 /// transaction per persist delta. App extensions and widgets can open the same file read-only.
 public final class SQLiteStorage: ClientStorage {
@@ -36,6 +36,9 @@ public final class SQLiteStorage: ClientStorage {
           CREATE TABLE outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, transactionId TEXT NOT NULL UNIQUE, tx TEXT NOT NULL);
           """)
     }
+    migrator.registerMigration("v2") { db in
+      try db.execute(sql: "ALTER TABLE rows ADD COLUMN fieldGroups TEXT")
+    }
     try migrator.migrate(writer)
   }
 
@@ -45,34 +48,37 @@ public final class SQLiteStorage: ClientStorage {
       for row in try Row.fetchAll(db, sql: "SELECT key, value FROM meta") { meta[row["key"]] = row["value"] }
       guard let clientId = meta["clientId"] else { return nil }
       var rows: [String: [WireRow]] = [:]
-      let cursor = try Row.fetchCursor(db, sql: "SELECT model, row, revision, groups FROM rows")
+      let cursor = try Row.fetchCursor(db, sql: "SELECT model, row, revision, groups, fieldGroups FROM rows")
       while let row = try cursor.next() {
         let model: String = row["model"]
         var wire = try JSONValue.parse(row["row"] as String).arrayValue ?? []
         wire.append(.number(Double(row["revision"] as Int)))
         wire.append(try (row["groups"] as String?).map(JSONValue.parse) ?? .null)
+        if let fieldGroups = row["fieldGroups"] as String? { wire.append(try JSONValue.parse(fieldGroups)) }
         rows[model, default: []].append(wire)
       }
       let outbox = try String.fetchAll(db, sql: "SELECT tx FROM outbox ORDER BY seq").map { try WireTransaction(json: JSONValue.parse($0)) }
       var hashes: [String: String] = [:]
-      for (k, v) in try meta["modelHashes"].map(JSONValue.parse)?.objectValue ?? [:] { hashes[k] = v.stringValue }
+      for (model, hash) in try meta["modelHashes"].map(JSONValue.parse)?.objectValue ?? [:] { hashes[model] = hash.stringValue }
       let groups = try meta["groups"].map(JSONValue.parse)?.arrayValue?.compactMap(\.stringValue) ?? []
       return StoredState(
         clientId: clientId, schemaHash: meta["schemaHash"] ?? "", modelHashes: hashes,
-        snapshot: ReplicaSnapshot(rows: rows, groups: groups, syncId: meta["syncId"], outbox: outbox))
+        snapshot: ReplicaSnapshot(rows: rows, groups: groups, syncId: meta["syncId"], outbox: outbox),
+        session: try meta["session"].map { SessionState(json: try JSONValue.parse($0)) })
     }
   }
 
   public func write(_ delta: PersistDelta) async throws {
     try await writer.write { db in
-      let upsert = try db.cachedStatement(sql: "INSERT OR REPLACE INTO rows (model, id, row, revision, groups) VALUES (?, ?, ?, ?, ?)")
+      let upsert = try db.cachedStatement(sql: "INSERT OR REPLACE INTO rows (model, id, row, revision, groups, fieldGroups) VALUES (?, ?, ?, ?, ?, ?)")
       let delete = try db.cachedStatement(sql: "DELETE FROM rows WHERE model = ? AND id = ?")
-      for r in delta.rows {
-        if let row = r.row {
-          let groups = r.groups.map { JSONValue.array($0.map(JSONValue.string)).serialized() }
-          try upsert.execute(arguments: [r.model, r.id, JSONValue.array(row).serialized(), r.revision, groups])
+      for persisted in delta.rows {
+        if let row = persisted.row {
+          let groups = persisted.groups.map { JSONValue.array($0.map(JSONValue.string)).serialized() }
+          let fieldGroups = persisted.fieldGroups.map { fieldGroupsJSON($0).serialized() }
+          try upsert.execute(arguments: [persisted.model, persisted.id, JSONValue.array(row).serialized(), persisted.revision, groups, fieldGroups])
         } else {
-          try delete.execute(arguments: [r.model, r.id])
+          try delete.execute(arguments: [persisted.model, persisted.id])
         }
       }
       try Self.setMeta(db, "groups", JSONValue.array(delta.groups.map(JSONValue.string)).serialized())
@@ -89,16 +95,21 @@ public final class SQLiteStorage: ClientStorage {
     }
   }
 
+  public func writeSession(_ session: SessionState) async throws {
+    try await writer.write { db in try Self.setMeta(db, "session", session.json.serialized()) }
+  }
+
   public func dropModels(_ models: [String]) async throws {
     guard !models.isEmpty else { return }
     try await writer.write { db in
-      for m in models { try db.execute(sql: "DELETE FROM rows WHERE model = ?", arguments: [m]) }
+      for model in models { try db.execute(sql: "DELETE FROM rows WHERE model = ?", arguments: [model]) }
     }
   }
 
-  public func outboxPut(_ tx: WireTransaction) async throws {
+  public func outboxPut(_ transaction: WireTransaction) async throws {
     try await writer.write { db in
-      try db.execute(sql: "INSERT OR REPLACE INTO outbox (transactionId, tx) VALUES (?, ?)", arguments: [tx.clientTransactionId, tx.json.serialized()])
+      try db.execute(
+        sql: "INSERT OR REPLACE INTO outbox (transactionId, tx) VALUES (?, ?)", arguments: [transaction.clientTransactionId, transaction.json.serialized()])
     }
   }
 
@@ -109,9 +120,9 @@ public final class SQLiteStorage: ClientStorage {
     }
   }
 
-  public func reset() async throws {
+  public func clear() async throws {
     try await writer.write { db in
-      try db.execute(sql: "DELETE FROM rows; DELETE FROM meta WHERE key IN ('syncId', 'groups')")
+      try db.execute(sql: "DELETE FROM rows; DELETE FROM meta; DELETE FROM outbox")
     }
   }
 

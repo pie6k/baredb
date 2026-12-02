@@ -56,28 +56,3 @@ extension JSONValue {
   /// Decodes a field value (used by generated code).
   @inlinable public func decode<V: FieldValue>(_: V.Type = V.self) -> V { V(json: self) }
 }
-
-/// Total order over field values used by query sorting and range filters: null < booleans < numbers <
-/// strings < everything else; strings compare like JavaScript (UTF-16 code units).
-public func compareJSON(_ a: JSONValue, _ b: JSONValue) -> Int {
-  func rank(_ v: JSONValue) -> Int {
-    switch v {
-    case .null: 0
-    case .bool: 1
-    case .number: 2
-    case .string: 3
-    case .array: 4
-    case .object: 5
-    }
-  }
-  switch (a, b) {
-  case (.bool(let x), .bool(let y)): return x == y ? 0 : (x ? 1 : -1)
-  case (.number(let x), .number(let y)): return x == y ? 0 : (x < y ? -1 : 1)
-  case (.string(let x), .string(let y)): return x == y ? 0 : (x.jsLess(y) ? -1 : 1)
-  default:
-    let (ra, rb) = (rank(a), rank(b))
-    if ra != rb { return ra < rb ? -1 : 1 }
-    let (sa, sb) = (a.serialized(sortedKeys: true), b.serialized(sortedKeys: true))
-    return sa == sb ? 0 : (sa.jsLess(sb) ? -1 : 1)
-  }
-}

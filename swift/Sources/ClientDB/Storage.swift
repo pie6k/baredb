@@ -8,12 +8,15 @@ public struct StoredState: Sendable {
   /// Hash of each model when its rows were written; models whose hash changed are dropped and refetched.
   public var modelHashes: [String: String]
   public var snapshot: ReplicaSnapshot
+  /// The session the stored rows belong to (nil until the server verified one).
+  public var session: SessionState?
 
-  public init(clientId: String, schemaHash: String, modelHashes: [String: String], snapshot: ReplicaSnapshot) {
+  public init(clientId: String, schemaHash: String, modelHashes: [String: String], snapshot: ReplicaSnapshot, session: SessionState? = nil) {
     self.clientId = clientId
     self.schemaHash = schemaHash
     self.modelHashes = modelHashes
     self.snapshot = snapshot
+    self.session = session
   }
 }
 
@@ -25,12 +28,14 @@ public protocol ClientStorage: Sendable {
   func write(_ delta: PersistDelta) async throws
   /// Records the schema and client identity the stored rows belong to.
   func writeIdentity(clientId: String, schemaHash: String, modelHashes: [String: String]) async throws
+  /// Records the session the server verified for the stored rows.
+  func writeSession(_ session: SessionState) async throws
   /// Drops every stored row of these models (their schema changed).
   func dropModels(_ models: [String]) async throws
-  func outboxPut(_ tx: WireTransaction) async throws
+  func outboxPut(_ transaction: WireTransaction) async throws
   func outboxDelete(_ transactionIds: [String]) async throws
-  /// Forgets everything except the outbox (the server asked for a fresh bootstrap).
-  func reset() async throws
+  /// Forgets everything: rows, sync state, session, outbox and identity (sign-out, or another viewer's data).
+  func clear() async throws
 }
 
 /// Keeps everything in memory (tests, previews, ephemeral sessions).
@@ -41,6 +46,7 @@ public actor MemoryStorage: ClientStorage {
   private var rows: [String: OrderedDictionary<String, WireRow>] = [:]
   private var syncId: String?
   private var groups: [String] = []
+  private var session: SessionState?
   private var outbox = OrderedDictionary<String, WireTransaction>()
 
   public init() {}
@@ -49,15 +55,15 @@ public actor MemoryStorage: ClientStorage {
     guard let clientId else { return nil }
     return StoredState(
       clientId: clientId, schemaHash: schemaHash, modelHashes: modelHashes,
-      snapshot: ReplicaSnapshot(rows: rows.mapValues { $0.values }, groups: groups, syncId: syncId, outbox: outbox.values))
+      snapshot: ReplicaSnapshot(rows: rows.mapValues { $0.values }, groups: groups, syncId: syncId, outbox: outbox.values), session: session)
   }
 
   public func write(_ delta: PersistDelta) {
-    for r in delta.rows {
-      if let row = r.row {
-        rows[r.model, default: OrderedDictionary()][r.id] = row + [.number(Double(r.revision)), r.groups.map { .array($0.map(JSONValue.string)) } ?? .null]
+    for persisted in delta.rows {
+      if let wire = persisted.wireRow {
+        rows[persisted.model, default: OrderedDictionary()][persisted.id] = wire
       } else {
-        rows[r.model]?[r.id] = nil
+        rows[persisted.model]?[persisted.id] = nil
       }
     }
     syncId = delta.syncId
@@ -70,19 +76,26 @@ public actor MemoryStorage: ClientStorage {
     self.modelHashes = modelHashes
   }
 
+  public func writeSession(_ session: SessionState) { self.session = session }
+
   public func dropModels(_ models: [String]) {
-    for m in models { rows[m] = nil }
+    for model in models { rows[model] = nil }
   }
 
-  public func outboxPut(_ tx: WireTransaction) { outbox[tx.clientTransactionId] = tx }
+  public func outboxPut(_ transaction: WireTransaction) { outbox[transaction.clientTransactionId] = transaction }
 
   public func outboxDelete(_ transactionIds: [String]) {
     for id in transactionIds { outbox[id] = nil }
   }
 
-  public func reset() {
+  public func clear() {
+    clientId = nil
+    schemaHash = ""
+    modelHashes = [:]
     rows = [:]
     syncId = nil
     groups = []
+    session = nil
+    outbox = OrderedDictionary()
   }
 }

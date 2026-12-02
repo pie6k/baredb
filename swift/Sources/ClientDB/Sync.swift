@@ -12,7 +12,7 @@ public enum SyncStatus: Sendable, Hashable {
   case syncing
   /// Up to date (HTTP) or connected (realtime).
   case online
-  /// The last attempt failed; it is retried with backoff.
+  /// The last attempt failed; it is retried with backoff (unless the server refused the session).
   case offline(String)
   /// The server runs another protocol or schema version; the app must update. Sync stopped.
   case outdated(String)
@@ -35,7 +35,8 @@ public struct SyncOptions: Sendable {
     self.pushDelay = pushDelay
   }
 
-  /// A clientdb server at `url` (the sync mount point, e.g. `https://app.example.com/api/sync`).
+  /// A clientdb server at `url` (the sync mount point, e.g. `https://app.example.com/api/sync`). `token` is sent
+  /// as `Authorization: Bearer` (and `?token=` on the WebSocket) for the server's `session()` to verify.
   public init(
     url: URL, realtime: Bool = false, pollInterval: Duration? = .seconds(30), session: URLSession = .shared,
     token: @escaping @Sendable () async throws -> String? = { nil }
@@ -45,37 +46,45 @@ public struct SyncOptions: Sendable {
 }
 
 extension ClientDB {
-  /// Pulls (and pushes pending writes) now. Call it when the app becomes active.
+  /// Pushes pending writes and brings this device up to date with everything the server committed before the
+  /// call: returns after a pull that started after it (with a pull in flight, the next one; calls made meanwhile
+  /// share it). With a live socket, a barrier on the socket instead of a pull.
   public func sync() async throws {
     guard let sync else { throw SyncError.notConnected }
-    try await sync.pullNow()
-  }
-
-  /// Waits until every local write committed so far is confirmed or rejected by the server.
-  public func settled() async {
-    for tx in replica.outbox() { try? await waitForSettlement(tx.clientTransactionId) }
+    try await sync.sync()
   }
 }
 
-/// The sync state machine: bootstrap, then pull (HTTP) or a live WebSocket, pushes, partial loads,
-/// reloads and reconnects with backoff. Runs on the main actor next to the replica; network IO and
-/// JSON decoding happen in the transport, off the main actor.
+/// The server reported another viewer than the stored data's; the local data is already cleared.
+struct ViewerChanged: Error {}
+
+/// The sync state machine: bootstrap, then pull (HTTP) or a live WebSocket, pushes, lazy loads, server queries,
+/// barriers and reconnects with backoff. Runs on the main actor next to the replica; network IO and JSON
+/// decoding happen in the transport, off the main actor.
 @MainActor
 final class SyncClient {
   private weak var db: ClientDB?
   private let options: SyncOptions
   private var transport: any SyncTransport { options.transport }
   private var running = true
-  private var pulling = false
-  private var pullAgain = false
-  private var pullWaiters: [CheckedContinuation<Void, Error>] = []
   private var pushScheduled = false
   private var live: (any LiveConnection)?
-  private var sentTxIds = Set<String>()
+  /// The live connection once its `hello` is sent; barriers go through it.
+  private var liveReady = false
+  private var barriers: [String: CheckedContinuation<Bool, Never>] = [:]
+  private var sentTransactionIds = Set<String>()
   private var attempt = 0
   private var realtimeUnavailable = false
   private var mainTask: Task<Void, Never>?
   private var pollTask: Task<Void, Never>?
+  /// Pulls (or live barriers) started so far; each `sync()` caller waits for one numbered above the count at its call.
+  private var pullsStarted = 0
+  private var pulling = false
+  private var syncCallers: [(after: Int, continuation: CheckedContinuation<Void, Error>)] = []
+  /// `afterSync()` callers: resumed by the first successful pull numbered above `after`.
+  private var syncWaiters: [(after: Int, continuation: CheckedContinuation<Void, Never>)] = []
+  /// A fresh load after the server answered `reset`.
+  private var startingOver: Task<Void, Error>?
 
   init(db: ClientDB, options: SyncOptions) {
     self.db = db
@@ -88,7 +97,7 @@ final class SyncClient {
     db.syncStatus = status
   }
 
-  func start(refetch: [String]?) {
+  func start(refetch: [String]) {
     mainTask = Task { await self.run(refetch: refetch) }
   }
 
@@ -98,26 +107,34 @@ final class SyncClient {
     pollTask?.cancel()
     live?.close()
     live = nil
+    endBarriers()
     setStatus(.closed)
+    for caller in syncCallers { caller.continuation.resume() }
+    syncCallers = []
+    for waiter in syncWaiters { waiter.continuation.resume() }
+    syncWaiters = []
   }
 
-  private func run(refetch: [String]?) async {
+  private var lazy: Bool { db?.load == .lazy }
+
+  private func run(refetch: [String]) async {
     var refetch = refetch
     while running && !Task.isCancelled {
       do {
         guard let db else { return }
         if db.replica.syncId == nil {
           try await bootstrap(models: nil)
-        } else if let models = refetch, !models.isEmpty {
-          try await bootstrap(models: models)
-          db.refetched(models)
+        } else if !refetch.isEmpty {
+          try await bootstrap(models: refetch)
+          db.refetched(refetch)
         }
-        refetch = nil
-        try await pullNow()
+        refetch = []
+        try await sync()
         attempt = 0
         if options.realtime && !realtimeUnavailable {
           do {
             try await runLive()
+            continue
           } catch where Self.isUnsupported(error) {
             // The platform can't open WebSockets (e.g. Linux with a libcurl built without them): poll instead.
             realtimeUnavailable = true
@@ -130,6 +147,8 @@ final class SyncClient {
           startPolling()
           return
         }
+      } catch is ViewerChanged {
+        continue
       } catch {
         if !handle(error) { return }
       }
@@ -139,7 +158,7 @@ final class SyncClient {
     }
   }
 
-  /// Reports an error; returns false when sync must stop.
+  /// Reports an error; returns false when sync must stop retrying (an outdated client, or a refused session).
   @discardableResult
   private func handle(_ error: Error) -> Bool {
     db?.report(error)
@@ -150,6 +169,10 @@ final class SyncClient {
         running = false
         db?.failReady(error)
         return false
+      case .unauthorized:
+        setStatus(.offline(error.description))
+        db?.failReady(error)
+        return false
       default: break
       }
     }
@@ -158,8 +181,8 @@ final class SyncClient {
   }
 
   private static func isUnsupported(_ error: Error) -> Bool {
-    let ns = error as NSError
-    return ns.domain == NSURLErrorDomain && ns.code == NSURLErrorUnsupportedURL
+    let error = error as NSError
+    return error.domain == NSURLErrorDomain && error.code == NSURLErrorUnsupportedURL
   }
 
   private func startPolling(fallback: Bool = false) {
@@ -168,115 +191,158 @@ final class SyncClient {
       while running && !Task.isCancelled {
         try? await Task.sleep(for: interval)
         guard running else { return }
-        do { try await pullNow() } catch { handle(error) }
+        do { try await sync() } catch { handle(error) }
       }
     }
   }
 
-  private var hello: Hello {
-    Hello(clientId: db?.clientId ?? "", since: db?.replica.syncId, knownGroups: db?.replica.groups.elements ?? [])
+  private func hello(_ transactions: [WireTransaction]) -> Hello {
+    let own = db?.clientId ?? ""
+    var others = OrderedSet<String>()
+    for transaction in transactions where transaction.clientId != own { others.insert(transaction.clientId) }
+    return Hello(clientId: own, since: db?.replica.syncId, knownGroups: db?.replica.groups.elements ?? [], clientIds: others.elements)
+  }
+
+  private func checkMeta(protocol version: Int, schemaHash: String) throws {
+    guard let db else { return }
+    if version != protocolVersion { throw SyncError.server(code: "ProtocolMismatch", message: "server speaks protocol \(version)") }
+    if schemaHash != db.schema.hash { throw SyncError.schemaOutdated(server: schemaHash, client: db.schema.hash) }
   }
 
   // MARK: Bootstrap
 
+  /// A full bootstrap, or a refetch of `models`. A lazy database gets only the session's meta (groups, sync id, viewer).
   private func bootstrap(models: [String]?) async throws {
     guard let db else { return }
     setStatus(.bootstrapping)
-    var meta: (syncId: String, groups: [String])?
-    var critical = Set(db.schema.models.filter { $0.load == .eagerCritical }.map(\.name))
-    for try await message in try await transport.bootstrap(models: models) {
+    var syncId: String?
+    for try await message in try await transport.bootstrap(models: models, lazy: lazy && models == nil) {
       switch message {
-      case .meta(let version, let syncId, let groups, let schemaHash, let viewer):
-        if version != protocolVersion { throw SyncError.server(code: "ProtocolMismatch", message: "server speaks protocol \(version)") }
-        if schemaHash != db.schema.hash { throw SyncError.schemaOutdated(server: schemaHash, client: db.schema.hash) }
-        meta = (syncId, groups)
-        db.setViewer(viewer)
+      case .meta(let version, let metaSyncId, let groups, let schemaHash, let session):
+        try checkMeta(protocol: version, schemaHash: schemaHash)
+        db.verified(session)
+        if models != nil { continue }
+        syncId = metaSyncId
+        let granted = Set(groups)
+        db.receive(SyncPacket(syncId: nil, actions: [.groups(add: groups, remove: db.replica.groups.elements.filter { !granted.contains($0) })]))
       case .rows(let model, let rows):
         db.ingest(model, rows)
-      case .done(let model):
-        critical.remove(model)
-        if critical.isEmpty && models == nil { db.markReady(.critical) }
+      case .covered(let loads):
+        db.markLoaded(loads)
+      case .end:
+        if models == nil { db.receive(SyncPacket(syncId: syncId)) }
       case .error(let code, let message):
         throw SyncError.server(code: code, message: message)
-      case .end, .actions, .reset:
+      case .done, .actions, .reset:
         break
       }
     }
-    guard let meta else { throw SyncError.badResponse("bootstrap without meta") }
-    let known = Set(db.replica.groups.elements)
-    let serverGroups = Set(meta.groups)
-    let full = models == nil
-    db.receive(
-      SyncPacket(
-        syncId: full ? meta.syncId : nil,
-        actions: [.groups(add: meta.groups.filter { !known.contains($0) }, remove: full ? db.replica.groups.elements.filter { !serverGroups.contains($0) } : [])]))
-    if full { db.markReady(.critical) }
+    if models == nil { db.markReady() }
+  }
+
+  /// The server can't catch this client up (it pruned its log past our position, or was restored from a backup):
+  /// loads afresh, dropping rows the server no longer sends, keeping unsent changes.
+  private func startOver() async throws {
+    if let startingOver { return try await startingOver.value }
+    let task = Task { @MainActor in
+      guard let db = self.db else { return }
+      try await db.replaceServerState { try await self.bootstrap(models: nil) }
+    }
+    startingOver = task
+    defer { startingOver = nil }
+    try await task.value
   }
 
   // MARK: Pull / push
 
-  /// Pushes the outbox and applies everything since our sync id. Concurrent calls share one pull loop.
-  func pullNow() async throws {
-    if pulling {
-      pullAgain = true
-      return try await withCheckedThrowingContinuation { pullWaiters.append($0) }
+  /// Returns after a pull (or live barrier) that started after the call succeeded, or throws its error.
+  func sync() async throws {
+    guard running else { return }
+    let after = pullsStarted
+    try await withCheckedThrowingContinuation { continuation in
+      syncCallers.append((after, continuation))
+      Task { await self.drivePulls() }
     }
+  }
+
+  /// Returns once a pull that starts after the call succeeds, however many retries that takes (or on stop).
+  func afterSync() async {
+    guard running else { return }
+    let after = pullsStarted
+    await withCheckedContinuation { syncWaiters.append((after, $0)) }
+  }
+
+  private func drivePulls() async {
+    guard !pulling else { return }
     pulling = true
     defer { pulling = false }
-    do {
-      repeat {
-        pullAgain = false
-        try await pullOnce()
-      } while pullAgain && running
-      if live == nil { setStatus(.online) }
-      db?.markReady(.all)
-      for w in pullWaiters { w.resume() }
-      pullWaiters = []
-    } catch {
-      for w in pullWaiters { w.resume(throwing: error) }
-      pullWaiters = []
-      throw error
+    while running, syncCallers.contains(where: { $0.after >= pullsStarted }) {
+      pullsStarted += 1
+      let number = pullsStarted
+      var failure: Error?
+      do {
+        if !(await liveBarrier()) {
+          try await pullOnce()
+          if live == nil { setStatus(.online) }
+          db?.markReady()
+        }
+      } catch {
+        failure = error
+      }
+      let (due, waiting) = syncCallers.partitioned { $0.after < number }
+      syncCallers = waiting
+      for caller in due {
+        if let failure { caller.continuation.resume(throwing: failure) } else { caller.continuation.resume() }
+      }
+      if failure == nil {
+        let (resumed, remaining) = syncWaiters.partitioned { $0.after < number }
+        syncWaiters = remaining
+        for waiter in resumed { waiter.continuation.resume() }
+      }
     }
   }
 
   private func pullOnce() async throws {
     guard let db else { return }
-    if db.replica.syncId == nil { try await bootstrap(models: nil) }
+    if db.replica.syncId == nil { return try await bootstrap(models: nil) }
+    if let startingOver { try await startingOver.value }
     if live == nil { setStatus(.syncing) }
     let outbox = live == nil ? db.replica.outbox() : []
-    var hello = self.hello
+    var hello = hello(outbox)
     hello.since = db.replica.syncId ?? "0"
-    var actions: [SyncAction] = []
-    for try await message in try await transport.pull(PullRequest(hello: hello, transactions: outbox, pending: outbox.map(\.clientTransactionId))) {
-      switch message {
-      case .meta(let version, _, _, let schemaHash, let viewer):
-        if version != protocolVersion { throw SyncError.server(code: "ProtocolMismatch", message: "server speaks protocol \(version)") }
-        if schemaHash != db.schema.hash { throw SyncError.schemaOutdated(server: schemaHash, client: db.schema.hash) }
-        db.setViewer(viewer)
-      case .actions(let list):
-        actions.append(contentsOf: list)
-      case .end(let syncId, let confirmed, let rejected):
-        db.receive(SyncPacket(syncId: syncId, actions: actions, confirmed: confirmed, rejected: rejected))
-        actions = []
-      case .reset:
-        db.resetReplica()
-        try await bootstrap(models: nil)
-        pullAgain = true
-        return
-      case .error(let code, let message):
-        throw SyncError.server(code: code, message: message)
-      case .rows(let model, let rows):
-        db.ingest(model, rows)
-      case .done:
-        break
+    do {
+      for try await message in try await transport.pull(PullRequest(hello: hello, transactions: outbox, pending: outbox.map(\.clientTransactionId))) {
+        switch message {
+        case .meta(let version, _, _, let schemaHash, let session):
+          try checkMeta(protocol: version, schemaHash: schemaHash)
+          if db.verified(session) { throw ViewerChanged() }
+        case .actions(let actions, let covered):
+          db.receive(SyncPacket(syncId: nil, actions: actions, covered: covered))
+        case .end(let syncId, let confirmed, let rejected):
+          db.receive(SyncPacket(syncId: syncId, confirmed: confirmed, rejected: rejected))
+        case .reset:
+          try await startOver()
+          // The outbox stays: send it now, so its confirmations come from the new position.
+          return try await pullOnce()
+        case .error(let code, let message):
+          throw SyncError.server(code: code, message: message)
+        case .rows(let model, let rows):
+          db.ingest(model, rows)
+        case .covered(let loads):
+          db.markLoaded(loads)
+        case .done:
+          break
+        }
       }
+    } catch is ViewerChanged {
+      try await bootstrap(models: nil)
     }
   }
 
   /// Local writes: send them over the live socket, or schedule a pull that carries them.
   func outboxChanged() {
     guard running else { return }
-    if live != nil {
+    if liveReady {
       Task { await sendOutbox() }
       return
     }
@@ -285,28 +351,55 @@ final class SyncClient {
     Task {
       try? await Task.sleep(for: options.pushDelay)
       pushScheduled = false
-      do { try await pullNow() } catch { handle(error) }
+      do { try await sync() } catch { handle(error) }
     }
   }
 
   private func sendOutbox() async {
     guard let db, let live else { return }
-    let transactions = db.replica.outbox().filter { !sentTxIds.contains($0.clientTransactionId) }
+    let transactions = db.replica.outbox().filter { !sentTransactionIds.contains($0.clientTransactionId) }
     guard !transactions.isEmpty else { return }
-    for tx in transactions { sentTxIds.insert(tx.clientTransactionId) }
-    do { try await live.send(.transactions(transactions)) } catch { for tx in transactions { sentTxIds.remove(tx.clientTransactionId) } }
+    for transaction in transactions { sentTransactionIds.insert(transaction.clientTransactionId) }
+    do {
+      try await live.send(.transactions(transactions))
+    } catch {
+      for transaction in transactions { sentTransactionIds.remove(transaction.clientTransactionId) }
+    }
   }
 
   // MARK: Live
 
+  /// Sends unsent transactions, then `sync`; the server answers `synced` once everything committed before it is
+  /// delivered on this socket. False without an open socket, or when it closes first.
+  private func liveBarrier() async -> Bool {
+    guard liveReady, let connection = live else { return false }
+    await sendOutbox()
+    let id = db?.environment.newId() ?? UUID().uuidString
+    return await withCheckedContinuation { continuation in
+      barriers[id] = continuation
+      Task {
+        do { try await connection.send(.sync(id: id)) } catch { self.barriers.removeValue(forKey: id)?.resume(returning: false) }
+      }
+    }
+  }
+
+  private func endBarriers() {
+    let waiting = barriers
+    barriers = [:]
+    for (_, continuation) in waiting { continuation.resume(returning: false) }
+  }
+
   private func runLive() async throws {
     guard let db, running else { return }
-    let connection = try await transport.connect(hello)
+    let connection = try await transport.connect(hello(db.replica.outbox()))
     live = connection
+    liveReady = true
     db.isLive = true
-    sentTxIds = []
+    sentTransactionIds = []
     defer {
       live = nil
+      liveReady = false
+      endBarriers()
       db.isLive = false
       connection.close()
     }
@@ -314,12 +407,21 @@ final class SyncClient {
     attempt = 0
     // Exactly-once on the server makes resending everything after a reconnect safe.
     await sendOutbox()
+    // A `sync()` whose pull failed is still waiting for one.
+    if !syncCallers.isEmpty || !syncWaiters.isEmpty { Task { try? await self.sync() } }
     for try await message in connection.messages {
       switch message {
-      case .hello(let viewer):
-        db.setViewer(viewer)
+      case .hello(let session), .session(let session):
+        // Another viewer than the stored data's: start over (the next connection resumes from scratch).
+        if db.verified(session) { throw ViewerChanged() }
       case .packet(let packet):
         db.receive(packet)
+      case .synced(let id):
+        barriers.removeValue(forKey: id)?.resume(returning: true)
+      case .reset:
+        // The server closes the socket; the reconnect resumes from where the fresh load ends.
+        try await startOver()
+        return
       case .error(let code, let message):
         throw SyncError.server(code: code, message: message)
       }
@@ -328,24 +430,24 @@ final class SyncClient {
     throw SyncError.badResponse("connection closed")
   }
 
-  // MARK: Partial loads and reloads
+  // MARK: Lazy loads and server queries
 
-  func partial(_ loads: [CoverageLoad]) async throws -> [SyncAction] {
+  func partial(_ loads: [LoadKey]) async throws -> LoadResult {
     try await transport.partial(loads)
   }
 
-  func reload(_ model: String) {
-    Task {
-      guard let db else { return }
-      do {
-        let generation = try db.replica.startReload(model)
-        let actions = try await transport.partial([CoverageLoad(model: model, field: nil, key: .null)])
-        db.replica.receive(SyncPacket(syncId: nil, actions: actions))
-        try db.replica.finishReload(model, generation)
-        db.flush()
-      } catch {
-        handle(error)
-      }
+  func query(_ request: QueryRequest) async throws -> QueryResult {
+    try await transport.query(request)
+  }
+}
+
+extension Array {
+  fileprivate func partitioned(_ isFirst: (Element) -> Bool) -> ([Element], [Element]) {
+    var first: [Element] = []
+    var second: [Element] = []
+    for element in self {
+      if isFirst(element) { first.append(element) } else { second.append(element) }
     }
+    return (first, second)
   }
 }

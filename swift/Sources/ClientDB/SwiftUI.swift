@@ -21,7 +21,7 @@
 
     private var resolved: LiveQuery<T> {
       if let live = holder.query as? LiveQuery<T>, live.spec == query.spec { return live }
-      let live = db.query(T.self, query)
+      let live = db.live(query)
       holder.query = live
       return live
     }

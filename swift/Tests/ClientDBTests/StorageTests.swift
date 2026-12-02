@@ -76,4 +76,22 @@ struct StorageTests {
     #expect(online.issues["i1"]?.title == "A")
     await online.close()
   }
+
+  @Test func restrictedFieldGroupsAndTheSessionAreStored() async throws {
+    let path = tempPath()
+    let storage = try SQLiteStorage(path: path)
+    try await storage.writeIdentity(clientId: "c1", schemaHash: "h", modelHashes: [:])
+    let row = PersistRow(model: "license", id: "l1", row: ["l1", "t1", "pro", .null], revision: 3, groups: ["g1"], fieldGroups: ["key": []])
+    try await storage.write(PersistDelta(rows: [row], syncId: "5", groups: ["g1"]))
+    let session = SessionState(viewer: SessionViewer(model: "user", id: "u1"), claims: ["staff"], readOnly: true)
+    try await storage.writeSession(session)
+
+    let stored = try #require(try await SQLiteStorage(path: path).load())
+    #expect(stored.snapshot.rows["license"] == [["l1", "t1", "pro", .null, 3, ["g1"], ["key": []]]])
+    #expect(stored.snapshot.syncId == "5")
+    #expect(stored.session == session)
+
+    try await storage.clear()
+    #expect(try await storage.load() == nil)
+  }
 }

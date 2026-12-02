@@ -1,40 +1,6 @@
 import ClientDBCore
 import Foundation
 
-public enum FilterOp: String, Sendable, Hashable {
-  case eq, ne, `in`, gt, gte, lt, lte
-}
-
-public struct Filter: Sendable, Hashable {
-  public let field: String
-  public let op: FilterOp
-  public let values: [JSONValue]
-
-  public init(field: String, op: FilterOp, values: [JSONValue]) {
-    self.field = field
-    self.op = op
-    self.values = values
-  }
-
-  func matches(_ value: JSONValue) -> Bool {
-    switch op {
-    case .eq: return value == values[0]
-    case .ne: return value != values[0]
-    case .in: return values.contains(value)
-    case .gt, .gte, .lt, .lte:
-      // Range filters never match null (like SQL).
-      if value.isNull || values[0].isNull { return false }
-      let c = compareJSON(value, values[0])
-      switch op {
-      case .gt: return c > 0
-      case .gte: return c >= 0
-      case .lt: return c < 0
-      default: return c <= 0
-      }
-    }
-  }
-}
-
 public enum SortOrder: Sendable, Hashable {
   case ascending, descending
 }
@@ -46,35 +12,60 @@ public enum ArchivedFilter: Sendable, Hashable {
   case only
 }
 
-/// A filter on one field of `T`, built from a key path: `\.teamId == id`, `\.priority >= 2`, `\.assigneeId == nil`.
+/// A condition on one field of `T`, built from a key path: `\.teamId == id`, `\.priority >= 2`, `\.assigneeId == nil`,
+/// `.contains(\.title, "bug", caseInsensitive: true)`. The operators a field supports depend on its kind
+/// (`spec/replica.md` §9): equality for booleans, ranges for numbers, timestamps and decimals, everything for text.
 @MainActor
 public struct Predicate<T: Entity> {
-  public let filter: Filter
+  public let condition: QueryCondition
 
-  init<V>(_ keyPath: KeyPath<T, V>, _ op: FilterOp, _ values: [JSONValue]) {
+  init<V>(_ keyPath: KeyPath<T, V>, _ op: WhereOperator, _ value: JSONValue, caseInsensitive: Bool = false) {
     guard let field = T.fieldNames[keyPath] else { preconditionFailure("\(keyPath) is not a stored field of \(T.modelName)") }
-    filter = Filter(field: field, op: op, values: values)
+    condition = QueryCondition(field: field, op: op, value: value, caseInsensitive: caseInsensitive)
   }
 
   /// `field IN values`.
-  public static func oneOf<V: FieldValue>(_ keyPath: KeyPath<T, V>, _ values: [V]) -> Predicate { Predicate(keyPath, .in, values.map(\.json)) }
+  public static func oneOf<V: FieldValue>(_ keyPath: KeyPath<T, V>, _ values: [V]) -> Predicate { Predicate(keyPath, .in, .array(values.map(\.json))) }
+
+  public static func contains(_ keyPath: KeyPath<T, String>, _ text: String, caseInsensitive: Bool = false) -> Predicate {
+    Predicate(keyPath, .contains, .string(text), caseInsensitive: caseInsensitive)
+  }
+
+  public static func contains(_ keyPath: KeyPath<T, String?>, _ text: String, caseInsensitive: Bool = false) -> Predicate {
+    Predicate(keyPath, .contains, .string(text), caseInsensitive: caseInsensitive)
+  }
+
+  public static func startsWith(_ keyPath: KeyPath<T, String>, _ text: String, caseInsensitive: Bool = false) -> Predicate {
+    Predicate(keyPath, .startsWith, .string(text), caseInsensitive: caseInsensitive)
+  }
+
+  public static func startsWith(_ keyPath: KeyPath<T, String?>, _ text: String, caseInsensitive: Bool = false) -> Predicate {
+    Predicate(keyPath, .startsWith, .string(text), caseInsensitive: caseInsensitive)
+  }
+
+  public static func endsWith(_ keyPath: KeyPath<T, String>, _ text: String, caseInsensitive: Bool = false) -> Predicate {
+    Predicate(keyPath, .endsWith, .string(text), caseInsensitive: caseInsensitive)
+  }
+
+  public static func endsWith(_ keyPath: KeyPath<T, String?>, _ text: String, caseInsensitive: Bool = false) -> Predicate {
+    Predicate(keyPath, .endsWith, .string(text), caseInsensitive: caseInsensitive)
+  }
 }
 
-@MainActor public func == <T: Entity, V: FieldValue>(lhs: KeyPath<T, V>, rhs: V) -> Predicate<T> { Predicate(lhs, .eq, [rhs.json]) }
-@MainActor public func != <T: Entity, V: FieldValue>(lhs: KeyPath<T, V>, rhs: V) -> Predicate<T> { Predicate(lhs, .ne, [rhs.json]) }
-@MainActor public func > <T: Entity, V: FieldValue & Comparable>(lhs: KeyPath<T, V>, rhs: V) -> Predicate<T> { Predicate(lhs, .gt, [rhs.json]) }
-@MainActor public func >= <T: Entity, V: FieldValue & Comparable>(lhs: KeyPath<T, V>, rhs: V) -> Predicate<T> { Predicate(lhs, .gte, [rhs.json]) }
-@MainActor public func < <T: Entity, V: FieldValue & Comparable>(lhs: KeyPath<T, V>, rhs: V) -> Predicate<T> { Predicate(lhs, .lt, [rhs.json]) }
-@MainActor public func <= <T: Entity, V: FieldValue & Comparable>(lhs: KeyPath<T, V>, rhs: V) -> Predicate<T> { Predicate(lhs, .lte, [rhs.json]) }
-@MainActor public func > <T: Entity, V: FieldValue & Comparable>(lhs: KeyPath<T, V?>, rhs: V) -> Predicate<T> { Predicate(lhs, .gt, [rhs.json]) }
-@MainActor public func >= <T: Entity, V: FieldValue & Comparable>(lhs: KeyPath<T, V?>, rhs: V) -> Predicate<T> { Predicate(lhs, .gte, [rhs.json]) }
-@MainActor public func < <T: Entity, V: FieldValue & Comparable>(lhs: KeyPath<T, V?>, rhs: V) -> Predicate<T> { Predicate(lhs, .lt, [rhs.json]) }
-@MainActor public func <= <T: Entity, V: FieldValue & Comparable>(lhs: KeyPath<T, V?>, rhs: V) -> Predicate<T> { Predicate(lhs, .lte, [rhs.json]) }
+@MainActor public func == <T: Entity, V: FieldValue>(lhs: KeyPath<T, V>, rhs: V) -> Predicate<T> { Predicate(lhs, .is, rhs.json) }
+@MainActor public func > <T: Entity, V: FieldValue & Comparable>(lhs: KeyPath<T, V>, rhs: V) -> Predicate<T> { Predicate(lhs, .gt, rhs.json) }
+@MainActor public func >= <T: Entity, V: FieldValue & Comparable>(lhs: KeyPath<T, V>, rhs: V) -> Predicate<T> { Predicate(lhs, .gte, rhs.json) }
+@MainActor public func < <T: Entity, V: FieldValue & Comparable>(lhs: KeyPath<T, V>, rhs: V) -> Predicate<T> { Predicate(lhs, .lt, rhs.json) }
+@MainActor public func <= <T: Entity, V: FieldValue & Comparable>(lhs: KeyPath<T, V>, rhs: V) -> Predicate<T> { Predicate(lhs, .lte, rhs.json) }
+@MainActor public func > <T: Entity, V: FieldValue & Comparable>(lhs: KeyPath<T, V?>, rhs: V) -> Predicate<T> { Predicate(lhs, .gt, rhs.json) }
+@MainActor public func >= <T: Entity, V: FieldValue & Comparable>(lhs: KeyPath<T, V?>, rhs: V) -> Predicate<T> { Predicate(lhs, .gte, rhs.json) }
+@MainActor public func < <T: Entity, V: FieldValue & Comparable>(lhs: KeyPath<T, V?>, rhs: V) -> Predicate<T> { Predicate(lhs, .lt, rhs.json) }
+@MainActor public func <= <T: Entity, V: FieldValue & Comparable>(lhs: KeyPath<T, V?>, rhs: V) -> Predicate<T> { Predicate(lhs, .lte, rhs.json) }
 
-/// The model-independent part of a query: plain data, comparable, used to intern live queries.
+/// The model-independent part of a local query: plain data, comparable, used to intern live queries.
 public struct QuerySpec: Sendable, Hashable {
   public var model: String
-  public var filters: [Filter] = []
+  public var conditions: [QueryCondition] = []
   public var order: [Sort] = []
   public var limit: Int?
   public var archived: ArchivedFilter = .exclude
@@ -85,15 +76,31 @@ public struct QuerySpec: Sendable, Hashable {
   }
 
   public init(model: String) { self.model = model }
+
+  func adding(_ conditions: [QueryCondition]) -> QuerySpec {
+    var spec = self
+    spec.conditions.append(contentsOf: conditions)
+    return spec
+  }
+
+  /// Sorted by `field` after the current sort fields (replacing an earlier sort by it).
+  func sorted(by field: String, _ order: SortOrder) -> QuerySpec {
+    var spec = self
+    spec.order.removeAll { $0.field == field }
+    spec.order.append(Sort(field: field, order: order))
+    return spec
+  }
 }
 
-/// A declarative, incrementally maintained query:
-/// `Query<Issue>.where(\.teamId == id).sorted(by: \.updatedAt, .descending).limit(50)`.
+/// A local query, built up and then read live: `Query<Issue>.where(\.teamId == id).sorted(by: \.updatedAt, .descending).limit(50)`
+/// for `db.live(_:)` and `@Live`. Collections and live queries chain the same way (`db.issues.where(…)`).
 @MainActor
 public struct Query<T: Entity>: Hashable {
   public private(set) var spec = QuerySpec(model: T.modelName)
 
   public init() {}
+
+  init(spec: QuerySpec) { self.spec = spec }
 
   public static var all: Query { Query() }
 
@@ -101,67 +108,60 @@ public struct Query<T: Entity>: Hashable {
 
   public func `where`(_ predicates: Predicate<T>...) -> Query { adding(predicates) }
 
+  func adding(_ predicates: [Predicate<T>]) -> Query { Query(spec: spec.adding(predicates.map(\.condition))) }
+
   public func sorted<V: FieldValue>(by keyPath: KeyPath<T, V>, _ order: SortOrder = .ascending) -> Query {
     guard let field = T.fieldNames[keyPath] else { preconditionFailure("\(keyPath) is not a stored field of \(T.modelName)") }
-    var q = self
-    q.spec.order.append(.init(field: field, order: order))
-    return q
+    return Query(spec: spec.sorted(by: field, order))
   }
 
-  public func limit(_ n: Int?) -> Query {
-    var q = self
-    q.spec.limit = n
-    return q
+  public func limit(_ count: Int?) -> Query {
+    var query = self
+    query.spec.limit = count
+    return query
   }
 
   public func archived(_ filter: ArchivedFilter) -> Query {
-    var q = self
-    q.spec.archived = filter
-    return q
+    var query = self
+    query.spec.archived = filter
+    return query
   }
 
-  private func adding(_ predicates: [Predicate<T>]) -> Query {
-    var q = self
-    q.spec.filters.append(contentsOf: predicates.map(\.filter))
-    return q
-  }
-
-  public nonisolated static func == (a: Query, b: Query) -> Bool { a.spec == b.spec }
+  public nonisolated static func == (left: Query, right: Query) -> Bool { left.spec == right.spec }
   public nonisolated func hash(into hasher: inout Hasher) { hasher.combine(spec) }
 }
 
-/// A compiled spec: field indexes resolved against the schema.
+/// A spec resolved against the schema: field indexes, the source bucket, and what must be loaded on demand.
 struct CompiledQuery {
   let spec: QuerySpec
-  let filters: [(field: Int, filter: Filter)]
-  let order: [(field: Int, descending: Bool)]
+  let conditionsMatch: ([JSONValue]) -> Bool
+  let order: [(field: Int, kind: FieldKind, descending: Bool)]
   let archivedApplies: Bool
-  /// Equality on an indexed field: the query reads that index bucket instead of the whole table.
+  /// An equality on an indexed field: the query reads that index bucket instead of the whole table. A load key
+  /// is preferred, so that on a lazy model the read loads by it instead of loading the whole model.
   let source: (field: Int, key: JSONValue)?
-  /// Equality on a partial-source field (or a whole partial model): what must be loaded on demand.
-  let coverage: (field: String?, key: JSONValue)?
+  /// The `(field, key)` coverage a read needs (`field` nil: the whole model).
+  let coverage: (field: String?, key: JSONValue)
 
   init(_ spec: QuerySpec, meta: ModelMeta) throws {
     self.spec = spec
-    filters = try spec.filters.map { f in
-      guard let i = meta.fieldIndex[f.field] else { throw CoreError(.validation, "Unknown field \(f.field) on \(meta.name)") }
-      return (i, f)
-    }
-    order = try spec.order.map { s in
-      guard let i = meta.fieldIndex[s.field] else { throw CoreError(.validation, "Unknown field \(s.field) on \(meta.name)") }
-      return (i, s.order == .descending)
+    for condition in spec.conditions { try Where.validate(condition, in: meta) }
+    order = try spec.order.map { sort in
+      guard let index = meta.fieldIndex[sort.field] else { throw CoreError(.validation, "Unknown field \"\(sort.field)\" on \(meta.name)") }
+      let kind = meta.fields[index].kind
+      guard Where.isOrderable(kind) else { throw CoreError(.validation, "\(meta.name) can't be sorted by \(sort.field)") }
+      return (index, kind, sort.order == .descending)
     }
     archivedApplies = meta.archivable || meta.owner != nil
     let indexed = Set(meta.indexes.map { $0[0] })
-    let eq = spec.filters.filter { $0.op == .eq }
-    source = eq.first { indexed.contains($0.field) }.map { (meta.fieldIndex[$0.field]!, $0.values[0]) }
-    if let partial = eq.first(where: { meta.isPartialSource($0.field) }) {
-      coverage = (partial.field, partial.values[0])
-    } else if meta.isPartialSource(nil) {
-      coverage = (nil, .null)
-    } else {
-      coverage = nil
+    var bucket: QueryCondition?
+    for condition in spec.conditions where condition.op == .is && indexed.contains(condition.field) && meta.field(condition.field)?.kind != .decimal {
+      let better = bucket.map { !meta.loadKeys.contains($0.field) && meta.loadKeys.contains(condition.field) } ?? true
+      if better { bucket = condition }
     }
+    source = bucket.map { (meta.fieldIndex[$0.field]!, $0.value) }
+    coverage = bucket.map { ($0.field, $0.value) } ?? (nil, .null)
+    conditionsMatch = Where.rowMatcher(spec.conditions, in: meta)
   }
 
   func matches(_ data: [JSONValue], visible: Bool, archived: Bool) -> Bool {
@@ -173,16 +173,15 @@ struct CompiledQuery {
       case .include: break
       }
     }
-    for (field, filter) in filters where !filter.matches(data[field]) { return false }
-    return true
+    return conditionsMatch(data)
   }
 
   /// Sort order; ties are broken by id so every row has a unique position.
-  func less(_ a: [JSONValue], _ b: [JSONValue]) -> Bool {
-    for (field, descending) in order {
-      let c = compareJSON(a[field], b[field])
-      if c != 0 { return descending ? c > 0 : c < 0 }
+  func less(_ left: [JSONValue], _ right: [JSONValue]) -> Bool {
+    for (field, kind, descending) in order {
+      let comparison = Where.compare(kind, left[field], right[field])
+      if comparison != 0 { return descending ? comparison > 0 : comparison < 0 }
     }
-    return compareJSON(a[0], b[0]) < 0
+    return Where.compare(.id, left[0], right[0]) < 0
   }
 }

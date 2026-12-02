@@ -3,20 +3,24 @@ import ClientDBCore
 import Foundation
 
 /// A tiny in-process sync server for driver tests: applies operations naively (no permissions, no cascades),
-/// keeps a log, and answers bootstrap / pull / partial like the real one.
+/// keeps a log, and answers bootstrap / pull / partial / query / live like the real one.
 actor FakeServer: SyncTransport {
   let schema: Schema
   var rows: [String: OrderedDictionary<String, (row: [JSONValue], revision: Int)>] = [:]
   var log: [(syncId: Int, action: SyncAction)] = []
   var syncId = 0
+  /// Pulls from a position before this answer `reset` (the log was pruned).
+  var prunedBefore = 0
   var applied = Set<String>()
   var groups = ["g1"]
   var reject: @Sendable (WireTransaction) -> String? = { _ in nil }
   var pulls: [PullRequest] = []
+  var bootstraps: [(models: [String]?, lazy: Bool)] = []
   /// One entry per partial request: the coverage keys it asked for.
   var partialRequests: [[String]] = []
+  var queries: [QueryRequest] = []
   var schemaHash: String
-  var viewer: SessionViewer? = SessionViewer(model: "user", id: "u-alice")
+  var session = SessionState(viewer: SessionViewer(model: "user", id: "u-alice"), claims: ["staff"])
 
   init(schema: Schema) {
     self.schema = schema
@@ -25,13 +29,41 @@ actor FakeServer: SyncTransport {
 
   func field(_ model: String, _ id: String, _ index: Int) -> JSONValue? { rows[model]?[id]?.row[index] }
 
-  func setReject(_ f: @escaping @Sendable (WireTransaction) -> String?) { reject = f }
+  func setReject(_ reject: @escaping @Sendable (WireTransaction) -> String?) { self.reject = reject }
   func setSchemaHash(_ hash: String) { schemaHash = hash }
+  func setSession(_ session: SessionState) { self.session = session }
+  /// Commits past the client's position and prunes the log up to there.
+  func pruneLog() {
+    syncId += 1
+    prunedBefore = syncId
+  }
+
+  func invalidate(_ model: String) {
+    syncId += 1
+    log.append((syncId, .invalidate(model: model)))
+    broadcast()
+  }
 
   func seed(_ model: String, _ data: [String: JSONValue]) {
     let meta = schema[model]!
-    let row = meta.fieldNames.map { data[$0] ?? .null }
-    write(model, row)
+    write(model, meta.fieldNames.map { data[$0] ?? .null })
+    broadcast()
+  }
+
+  func remove(_ model: String, _ id: String) {
+    guard let existing = rows[model]?[id] else { return }
+    rows[model]?[id] = nil
+    syncId += 1
+    log.append((syncId, .delete(model: model, id: id, revision: existing.revision + 1, moved: false)))
+  }
+
+  /// Removes a row without logging it (a restore from a backup the client's position doesn't know about).
+  func forget(_ model: String, _ id: String) { rows[model]?[id] = nil }
+
+  func grant(_ group: String) {
+    groups.append(group)
+    syncId += 1
+    log.append((syncId, .groups(add: [group], remove: [])))
     broadcast()
   }
 
@@ -40,35 +72,33 @@ actor FakeServer: SyncTransport {
     let revision = (rows[model]?[id]?.revision ?? 0) + 1
     rows[model, default: OrderedDictionary()][id] = (row, revision)
     syncId += 1
-    log.append((syncId, .upsert(model: model, id: id, revision: revision, row: row, groups: groups)))
+    log.append((syncId, .upsert(model: model, id: id, revision: revision, row: row, groups: groups, fieldGroups: nil)))
   }
 
-  private func remove(_ model: String, _ id: String) {
-    guard let existing = rows[model]?[id] else { return }
-    rows[model]?[id] = nil
-    syncId += 1
-    log.append((syncId, .delete(model: model, id: id, revision: existing.revision + 1, moved: false)))
-  }
-
-  private func apply(_ tx: WireTransaction) -> TransactionRejection? {
-    if let message = reject(tx) { return TransactionRejection(clientTransactionId: tx.clientTransactionId, code: "Forbidden", message: message) }
-    for op in tx.operations {
-      switch op {
+  private func apply(_ transaction: WireTransaction) -> TransactionRejection? {
+    if session.readOnly {
+      return TransactionRejection(clientTransactionId: transaction.clientTransactionId, code: "ReadOnly", message: "this session is read-only")
+    }
+    if let message = reject(transaction) {
+      return TransactionRejection(clientTransactionId: transaction.clientTransactionId, code: "Forbidden", message: message)
+    }
+    for operation in transaction.operations {
+      switch operation {
       case .create(let model, let id, let data):
         let meta = schema[model]!
         write(model, meta.fieldNames.map { $0 == "id" ? .string(id) : data[$0] ?? .null })
       case .update(let model, let id, let data):
         guard var row = rows[model]?[id]?.row else { continue }
         let meta = schema[model]!
-        for (k, v) in data { row[meta.fieldIndex[k]!] = v }
+        for (field, value) in data { row[meta.fieldIndex[field]!] = value }
         write(model, row)
       case .delete(let model, let id):
         remove(model, id)
-      case .archive(let model, let id, let at, let by):
+      case .archive(let model, let id, let archivedAt, let archivedBy):
         guard var row = rows[model]?[id]?.row else { continue }
         let meta = schema[model]!
-        row[meta.fieldIndex["archivedAt"]!] = .number(at)
-        row[meta.fieldIndex["archivedBy"]!] = by.map(JSONValue.string) ?? .null
+        row[meta.fieldIndex["archivedAt"]!] = .number(archivedAt)
+        row[meta.fieldIndex["archivedBy"]!] = archivedBy.map(JSONValue.string) ?? .null
         write(model, row)
       case .unarchive(let model, let id):
         guard var row = rows[model]?[id]?.row else { continue }
@@ -77,30 +107,34 @@ actor FakeServer: SyncTransport {
         row[meta.fieldIndex["archivedBy"]!] = .null
         write(model, row)
       case .restore(let list):
-        for r in list { write(r.model, schema[r.model]!.fieldNames.map { r.data[$0] ?? .null }) }
-      case .call:
-        break
+        for restored in list { write(restored.model, schema[restored.model]!.fieldNames.map { restored.data[$0] ?? .null }) }
       }
     }
     return nil
   }
 
   private func stream(_ messages: [StreamMessage]) -> AsyncThrowingStream<StreamMessage, Error> {
-    AsyncThrowingStream { c in
-      for m in messages { c.yield(m) }
-      c.finish()
+    AsyncThrowingStream { continuation in
+      for message in messages { continuation.yield(message) }
+      continuation.finish()
     }
   }
 
-  nonisolated func bootstrap(models: [String]?) async throws -> AsyncThrowingStream<StreamMessage, Error> { await bootstrapMessages(models) }
+  private var meta: StreamMessage {
+    .meta(protocol: protocolVersion, syncId: String(syncId), groups: groups, schemaHash: schemaHash, session: session)
+  }
 
-  private func bootstrapMessages(_ models: [String]?) -> AsyncThrowingStream<StreamMessage, Error> {
-    var out: [StreamMessage] = [.meta(protocol: protocolVersion, syncId: String(syncId), groups: groups, schemaHash: schemaHash, viewer: viewer)]
-    for meta in schema.models where models?.contains(meta.name) ?? true {
-      if meta.isPartialSource(nil) || meta.load == .partial { continue }
-      let list = (rows[meta.name] ?? OrderedDictionary()).values.map { $0.row + [.number(Double($0.revision)), .array(groups.map(JSONValue.string))] }
-      if !list.isEmpty { out.append(.rows(model: meta.name, rows: list)) }
-      out.append(.done(model: meta.name))
+  nonisolated func bootstrap(models: [String]?, lazy: Bool) async throws -> AsyncThrowingStream<StreamMessage, Error> {
+    await bootstrapMessages(models, lazy: lazy)
+  }
+
+  private func bootstrapMessages(_ models: [String]?, lazy: Bool) -> AsyncThrowingStream<StreamMessage, Error> {
+    bootstraps.append((models, lazy))
+    var out: [StreamMessage] = [meta]
+    for model in schema.models where !lazy && model.load == .eager && (models?.contains(model.name) ?? true) {
+      let list = (rows[model.name] ?? OrderedDictionary()).values.map { $0.row + [.number(Double($0.revision)), .array(groups.map(JSONValue.string))] }
+      if !list.isEmpty { out.append(.rows(model: model.name, rows: list)) }
+      out.append(.done(model: model.name))
     }
     out.append(.end(syncId: String(syncId), confirmed: [], rejected: []))
     return stream(out)
@@ -108,45 +142,79 @@ actor FakeServer: SyncTransport {
 
   nonisolated func pull(_ request: PullRequest) async throws -> AsyncThrowingStream<StreamMessage, Error> { await pullMessages(request) }
 
-  private func pullMessages(_ request: PullRequest) -> AsyncThrowingStream<StreamMessage, Error> {
-    pulls.append(request)
+  private func settle(_ transactions: [WireTransaction]) -> (confirmed: [String], rejected: [TransactionRejection]) {
     var confirmed: [String] = []
     var rejected: [TransactionRejection] = []
-    for tx in request.transactions {
-      if applied.contains(tx.clientTransactionId) {
-        confirmed.append(tx.clientTransactionId)
+    for transaction in transactions {
+      if applied.contains(transaction.clientTransactionId) {
+        confirmed.append(transaction.clientTransactionId)
         continue
       }
-      applied.insert(tx.clientTransactionId)
-      if let r = apply(tx) { rejected.append(r) } else { confirmed.append(tx.clientTransactionId) }
+      applied.insert(transaction.clientTransactionId)
+      if let rejection = apply(transaction) { rejected.append(rejection) } else { confirmed.append(transaction.clientTransactionId) }
     }
+    return (confirmed, rejected)
+  }
+
+  private func pullMessages(_ request: PullRequest) -> AsyncThrowingStream<StreamMessage, Error> {
+    pulls.append(request)
     let since = Int(request.hello.since ?? "0") ?? 0
+    if since < prunedBefore { return stream([meta, .reset(reason: "pruned")]) }
+    let (confirmed, rejected) = settle(request.transactions)
     let actions = log.filter { $0.syncId > since }.map(\.action)
-    return stream([
-      .meta(protocol: protocolVersion, syncId: String(syncId), groups: groups, schemaHash: schemaHash, viewer: viewer),
-      .actions(actions),
-      .end(syncId: String(syncId), confirmed: confirmed, rejected: rejected),
-    ])
+    return stream([meta, .actions(actions, covered: []), .end(syncId: String(syncId), confirmed: confirmed, rejected: rejected)])
   }
 
   nonisolated func push(clientId: String, transactions: [WireTransaction]) async throws -> [PushResult] { [] }
 
-  nonisolated func partial(_ loads: [CoverageLoad]) async throws -> [SyncAction] { await partialActions(loads) }
+  nonisolated func partial(_ loads: [LoadKey]) async throws -> LoadResult { await partialResult(loads) }
 
-  private func partialActions(_ loads: [CoverageLoad]) -> [SyncAction] {
-    partialRequests.append(loads.map { coverageKey($0.model, $0.field, $0.key) })
-    return loads.flatMap { load -> [SyncAction] in
-      let meta = schema[load.model]!
-      return (rows[load.model] ?? OrderedDictionary()).values
-        .filter { load.field == nil || $0.row[meta.fieldIndex[load.field!]!] == load.key }
-        .map { .upsert(model: load.model, id: $0.row[0].stringValue!, revision: $0.revision, row: $0.row, groups: groups) }
+  private func upserts(_ model: String, where matches: ([JSONValue]) -> Bool) -> [SyncAction] {
+    (rows[model] ?? OrderedDictionary()).values.filter { matches($0.row) }.map {
+      .upsert(model: model, id: $0.row[0].stringValue!, revision: $0.revision, row: $0.row, groups: groups, fieldGroups: nil)
     }
+  }
+
+  private func partialResult(_ loads: [LoadKey]) -> LoadResult {
+    partialRequests.append(loads.map(\.coverageKey))
+    let actions = loads.flatMap { load -> [SyncAction] in
+      let meta = schema[load.model]!
+      return upserts(load.model) { load.field == nil || $0[meta.fieldIndex[load.field!]!].jsString == load.key.jsString }
+    }
+    return LoadResult(actions: actions, covered: [])
+  }
+
+  nonisolated func query(_ request: QueryRequest) async throws -> QueryResult { await queryResult(request) }
+
+  private func queryResult(_ request: QueryRequest) -> QueryResult {
+    queries.append(request)
+    let meta = schema[request.model]!
+    let matches = Where.rowMatcher(request.conditions, in: meta)
+    let order = request.order.map { (meta.fieldIndex[$0.field]!, $0.descending) } ?? (0, false)
+    let kind = meta.fields[order.0].kind
+    func less(_ left: [JSONValue], _ right: [JSONValue]) -> Bool {
+      let comparison = Where.compare(kind, left[order.0], right[order.0])
+      if comparison != 0 { return order.1 ? comparison > 0 : comparison < 0 }
+      return Where.compare(.id, left[0], right[0]) < 0
+    }
+    var sorted = (rows[request.model] ?? OrderedDictionary()).values.map(\.row).filter(matches).sorted(by: less)
+    if let after = request.after {
+      var position = Array(repeating: JSONValue.null, count: meta.fields.count)
+      position[0] = .string(after.id)
+      if order.0 != 0 { position[order.0] = after.value }
+      sorted = sorted.filter { less(position, $0) }
+    }
+    let page = Array(sorted.prefix(request.limit))
+    let ids = page.map { $0[0].stringValue! }
+    let cursor = sorted.count > request.limit ? page.last.map { QueryCursor(value: $0[order.0], id: $0[0].stringValue!) } : nil
+    return QueryResult(load: LoadResult(actions: upserts(request.model) { ids.contains($0[0].stringValue!) }, covered: []), ids: ids, cursor: cursor)
   }
 
   // MARK: Live (WebSocket) connections
 
   var lives: [(connection: FakeLive, since: Int)] = []
   var liveEnabled = true
+  var barriers: [String] = []
 
   func setLiveEnabled(_ enabled: Bool) { liveEnabled = enabled }
 
@@ -155,33 +223,44 @@ actor FakeServer: SyncTransport {
   private func open(_ hello: Hello) throws -> FakeLive {
     guard liveEnabled else { throw NSError(domain: NSURLErrorDomain, code: NSURLErrorUnsupportedURL) }
     let live = FakeLive(server: self)
+    live.continuation.yield(.hello(session))
     lives.append((live, Int(hello.since ?? "0") ?? 0))
     broadcast()
     return live
   }
 
-  func received(_ transactions: [WireTransaction], from live: FakeLive) {
-    var confirmed: [String] = []
-    var rejected: [TransactionRejection] = []
-    for tx in transactions {
-      if applied.insert(tx.clientTransactionId).inserted, let r = apply(tx) { rejected.append(r) } else { confirmed.append(tx.clientTransactionId) }
+  func received(_ message: ClientMessage, from live: FakeLive) {
+    switch message {
+    case .transactions(let transactions):
+      let (confirmed, rejected) = settle(transactions)
+      broadcast(to: live, confirmed: confirmed, rejected: rejected)
+    case .sync(let id):
+      barriers.append(id)
+      broadcast()
+      live.continuation.yield(.synced(id: id))
+    case .hello, .token:
+      break
     }
-    broadcast(to: live, confirmed: confirmed, rejected: rejected)
   }
 
-  /// Sends every live connection the actions it hasn't seen (and `live` its settlements).
+  /// Sends every live connection the actions it hasn't seen (and `target` its settlements).
   private func broadcast(to target: FakeLive? = nil, confirmed: [String] = [], rejected: [TransactionRejection] = []) {
-    for i in lives.indices {
-      let (live, since) = lives[i]
+    for index in lives.indices {
+      let (live, since) = lives[index]
       let actions = log.filter { $0.syncId > since }.map(\.action)
       let mine = live === target
       if actions.isEmpty && !mine { continue }
-      lives[i].since = syncId
+      lives[index].since = syncId
       live.continuation.yield(.packet(SyncPacket(syncId: String(syncId), actions: actions, confirmed: mine ? confirmed : [], rejected: mine ? rejected : [])))
     }
   }
 
   func push() { broadcast() }
+
+  /// Tells every live connection the session changed.
+  func sendSession() {
+    for (live, _) in lives { live.continuation.yield(.session(session)) }
+  }
 
   func closeLive() {
     for (live, _) in lives { live.continuation.finish() }
@@ -193,16 +272,13 @@ final class FakeLive: LiveConnection, @unchecked Sendable {
   let server: FakeServer
   let messages: AsyncThrowingStream<ServerMessage, Error>
   let continuation: AsyncThrowingStream<ServerMessage, Error>.Continuation
-  var sent: [ClientMessage] = []
 
   init(server: FakeServer) {
     self.server = server
     (messages, continuation) = AsyncThrowingStream.makeStream()
   }
 
-  func send(_ message: ClientMessage) async throws {
-    if case .transactions(let transactions) = message { await server.received(transactions, from: self) }
-  }
+  func send(_ message: ClientMessage) async throws { await server.received(message, from: self) }
 
   func close() { continuation.finish() }
 }

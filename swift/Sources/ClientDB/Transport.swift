@@ -34,26 +34,16 @@ public protocol LiveConnection: Sendable {
   func close()
 }
 
-/// One coverage to fetch: every row of `model` with `field == key` the viewer may read (`field == nil`: the whole model).
-public struct CoverageLoad: Sendable, Hashable {
-  public let model: String
-  public let field: String?
-  public let key: JSONValue
-
-  public init(model: String, field: String?, key: JSONValue) {
-    self.model = model
-    self.field = field
-    self.key = key
-  }
-}
-
 /// The sync endpoints (`spec/protocol.md`). `HTTPTransport` talks to a real server; tests inject fakes.
 public protocol SyncTransport: Sendable {
-  func bootstrap(models: [String]?) async throws -> AsyncThrowingStream<StreamMessage, Error>
+  /// `models`: only these eager models; `lazy`: no rows at all (the session's meta only).
+  func bootstrap(models: [String]?, lazy: Bool) async throws -> AsyncThrowingStream<StreamMessage, Error>
   func pull(_ request: PullRequest) async throws -> AsyncThrowingStream<StreamMessage, Error>
   func push(clientId: String, transactions: [WireTransaction]) async throws -> [PushResult]
-  /// Rows of partially loaded models for every coverage in `loads`, in one request.
-  func partial(_ loads: [CoverageLoad]) async throws -> [SyncAction]
+  /// Rows of lazy models for every load key in `loads` (with their eager relations), in one request.
+  func partial(_ loads: [LoadKey]) async throws -> LoadResult
+  /// One page of a server query.
+  func query(_ request: QueryRequest) async throws -> QueryResult
   func connect(_ hello: Hello) async throws -> any LiveConnection
 }
 
@@ -86,12 +76,14 @@ public struct HTTPTransport: SyncTransport {
 
   private func check(_ response: URLResponse, body: () async throws -> Data) async throws {
     guard let http = response as? HTTPURLResponse else { throw SyncError.badResponse("not HTTP") }
-    if http.statusCode == 401 || http.statusCode == 403 { throw SyncError.unauthorized }
+    if http.statusCode == 401 { throw SyncError.unauthorized }
     guard (200..<300).contains(http.statusCode) else {
       let data = try await body()
+      // A 403 is the session's refusal, unless it names what was forbidden (a server query outside its rules).
       if let json = try? JSONValue.parse(data), json["t"]?.stringValue == "error" {
         throw SyncError.server(code: json["code"]?.stringValue ?? "Error", message: json["message"]?.stringValue ?? "")
       }
+      if http.statusCode == 403 { throw SyncError.unauthorized }
       throw SyncError.http(status: http.statusCode, body: String(decoding: data, as: UTF8.self))
     }
   }
@@ -133,8 +125,11 @@ public struct HTTPTransport: SyncTransport {
     return try JSONValue.parse(data)
   }
 
-  public func bootstrap(models: [String]?) async throws -> AsyncThrowingStream<StreamMessage, Error> {
-    try await ndjson(request("bootstrap", query: models.map { [URLQueryItem(name: "models", value: $0.joined(separator: ","))] } ?? []))
+  public func bootstrap(models: [String]?, lazy: Bool) async throws -> AsyncThrowingStream<StreamMessage, Error> {
+    var query: [URLQueryItem] = []
+    if let models { query.append(URLQueryItem(name: "models", value: models.joined(separator: ","))) }
+    if lazy { query.append(URLQueryItem(name: "load", value: "lazy")) }
+    return try await ndjson(request("bootstrap", query: query))
   }
 
   public func pull(_ pull: PullRequest) async throws -> AsyncThrowingStream<StreamMessage, Error> {
@@ -147,15 +142,18 @@ public struct HTTPTransport: SyncTransport {
     return try (response["results"]?.arrayValue ?? []).map(PushResult.init(json:))
   }
 
-  public func partial(_ loads: [CoverageLoad]) async throws -> [SyncAction] {
+  public func partial(_ loads: [LoadKey]) async throws -> LoadResult {
     let body: JSONValue = [
       "loads": .array(
         loads.map { load in
           ["model": .string(load.model), "field": load.field.map(JSONValue.string) ?? .null, "key": load.field == nil ? .null : .string(load.key.jsString)]
         })
     ]
-    let response = try await json(request("partial", method: "POST", body: body))
-    return try (response.arrayValue ?? []).map(SyncAction.init(json:))
+    return try LoadResult(json: await json(request("partial", method: "POST", body: body)))
+  }
+
+  public func query(_ query: QueryRequest) async throws -> QueryResult {
+    try QueryResult(json: await json(request("query", method: "POST", body: query.json)))
   }
 
   public func connect(_ hello: Hello) async throws -> any LiveConnection {
