@@ -29,8 +29,9 @@ describe("serverOnly models", () => {
     expect(schemaFromIR(ir).meta.membership!.serverOnly).toBe(true);
   });
 
-  it("refuse the removed spellings", () => {
+  it("refuse the removed spellings (and onDemand, now lazy)", () => {
     expect(() => model("draft", { id: t.id() }, { load: "local" } as never)).toThrow(/serverOnly: true/);
     expect(() => model("log", { id: t.id() }, { sync: false } as never)).toThrow(/replaced by `serverOnly: true`/);
+    expect(() => model("audit", { id: t.id() }, { load: "onDemand" } as never)).toThrow(/use `load: "lazy"`/);
   });
 });

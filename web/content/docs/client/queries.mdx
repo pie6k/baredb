@@ -75,7 +75,7 @@ team.issues.where({ hidden: false }).orderBy("updatedAt", "desc").all;
 
 ## Partial and lazy models
 
-Models loaded `"partial"` fetch per parent; `lazy` and `onDemand` models fetch as a whole. You don't fetch them yourself: reading a collection (`.all`, `.count`, `.first` and so on) fetches whatever it's missing. Reads made in the same tick are batched into one request, and each set of rows is fetched only once.
+Models loaded `"partial"` fetch per parent; `lazy` models fetch as a whole. You don't fetch them yourself: reading a collection (`.all`, `.count`, `.first` and so on) fetches whatever it's missing. Reads made in the same tick are batched into one request, and each set of rows is fetched only once.
 
 Every relation of a partial model is a way in. If comments belong to an issue (`issueId`) and an author (`authorId`), both `issue.comments` and `user.comments` load on their own: reading one user's comments fetches all of them, even when some are already on the device because their issues were opened. Until then `user.comments.status` is `"partial"`, not `"complete"`.
 

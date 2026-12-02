@@ -4,7 +4,7 @@ import { Field, t, type AnyField } from "./fields";
  * `"partial"`: rows load per parent, the first time a parent's collection is read. Every foreign key of the
  * model's relations is a load key (`todo.comments` loads by `todoId`, `user.comments` by `authorId`).
  */
-export type LoadStrategy = "eager:critical" | "eager" | "lazy" | "onDemand" | "partial";
+export type LoadStrategy = "eager:critical" | "eager" | "lazy" | "partial";
 
 export interface ModelOptions<F> {
   readonly load?: LoadStrategy;
@@ -59,6 +59,7 @@ export function model<
   if (typeof load === "object" && load !== null) {
     throw new Error(`Model "${name}": \`load: { partial: [...] }\` was replaced by \`load: "partial"\` (every relation's foreign key is a load key)`);
   }
+  if (load === "onDemand") throw new Error(`Model "${name}": \`load: "onDemand"\` was removed; use \`load: "lazy"\` (they behaved the same)`);
   if (load === "local") throw new Error(`Model "${name}": \`load: "local"\` was removed; use \`serverOnly: true\` for models that never reach clients`);
   if ((options as { sync?: unknown } | undefined)?.sync !== undefined) {
     throw new Error(`Model "${name}": \`sync: false\` was replaced by \`serverOnly: true\``);

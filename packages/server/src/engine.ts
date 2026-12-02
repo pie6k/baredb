@@ -838,7 +838,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   /** Eagerly synced models, `eager:critical` first. */
   eagerModels(): string[] {
     return Object.values(this.schema.meta)
-      .filter((m) => !m.serverOnly && this.plan.routes[m.name] && m.load !== "partial" && m.load !== "lazy" && m.load !== "onDemand")
+      .filter((m) => !m.serverOnly && this.plan.routes[m.name] && m.load !== "partial" && m.load !== "lazy")
       .sort((a, b) => Number(b.load === "eager:critical") - Number(a.load === "eager:critical"))
       .map((m) => m.name);
   }

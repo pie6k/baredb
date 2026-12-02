@@ -18,7 +18,7 @@
           "name": { "type": "string" },
           "hash": { "type": "string", "description": "Covers the model's fields, its relations (with onDelete) and load. Clients compare it, never recompute it." },
           "load": {
-            "enum": ["eager:critical", "eager", "lazy", "onDemand", "partial"],
+            "enum": ["eager:critical", "eager", "lazy", "partial"],
             "description": "\"partial\": rows load per parent; the load keys are the `fk` of every relation whose `child` is this model."
           },
           "serverOnly": { "type": "boolean", "description": "Never synced: clients keep no rows and generate no API for it, nor for relations to or from it." },

@@ -80,13 +80,13 @@ public struct FieldMeta: Sendable {
 
 public enum LoadStrategy: Sendable, Hashable {
   /// `partial`: rows load per parent; every relation's foreign key is a load key (`ModelMeta.loadKeys`).
-  case eagerCritical, eager, lazy, onDemand, partial
+  case eagerCritical, eager, lazy, partial
 
   init(json: JSONValue?) throws {
     switch json {
     case .string("eager:critical"): self = .eagerCritical
-    case .string("lazy"): self = .lazy
-    case .string("onDemand"): self = .onDemand
+    // Older schema files may say "onDemand", which always behaved like "lazy".
+    case .string("lazy"), .string("onDemand"): self = .lazy
     case .string("local"): throw SchemaError("load: \"local\" was removed; server-only models are marked serverOnly; regenerate clientdb.schema.json")
     case .string("partial"): self = .partial
     case .object: throw SchemaError("load: { partial: [...] } was replaced by load: \"partial\"; regenerate clientdb.schema.json")
@@ -203,7 +203,7 @@ public struct ModelMeta: Sendable {
   public func isPartialSource(_ field: String?) -> Bool {
     switch load {
     case .partial: field.map(loadKeys.contains) ?? false
-    case .lazy, .onDemand: true
+    case .lazy: true
     default: false
     }
   }

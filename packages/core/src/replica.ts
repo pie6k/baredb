@@ -797,7 +797,7 @@ export class Replica {
   isPartialSource(meta: ModelMeta, field: string | null): boolean {
     const load = meta.load;
     if (load === "partial") return field !== null && meta.loadKeys.includes(field);
-    return load === "lazy" || load === "onDemand";
+    return load === "lazy";
   }
 
   isCovered(model: string, field: string | null, key: unknown): boolean {
