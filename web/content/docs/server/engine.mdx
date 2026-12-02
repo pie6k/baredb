@@ -1,20 +1,19 @@
 ---
 title: "The engine"
-description: "createEngine wires your schema, permissions and Postgres pool together. Options, lifecycle, server-side writes and mutators."
+description: "createEngine wires your schema, permissions and database together. Options, lifecycle, server-side writes and mutators."
 ---
 
 The engine is the server: it compiles your permissions, checks and applies writes, sequences the log, serves bootstrap and catch-up, and computes per-viewer deltas.
 
 ```ts title="sync/engine.ts"
-import pg from "pg";
 import { createEngine } from "@baredb/server";
 import { permissions } from "./permissions";
 import { schema } from "./schema";
 
-const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
-
-export const engine = createEngine({ schema, permissions, pool });
+export const engine = createEngine({ schema, permissions, database: process.env.DATABASE_URL });
 ```
+
+The engine opens its connection pool on first use (5 connections on serverless hosts such as Vercel), so creating it at module scope costs nothing during a build. Without `database`, it reads `DATABASE_URL` and logs once that it did. In development (`next dev`), one engine per database survives hot reloads of the route module, so edits don't leak connections; when the schema or rules change, the old engine is closed and replaced.
 
 Permissions are compiled when the engine is created; a rule the engine can't route throws `AccessCompileError` right there. See [Groups and routing](/docs/server/groups#what-the-compiler-rejects).
 
@@ -27,7 +26,9 @@ Permissions are compiled when the engine is created; a rule the engine can't rou
 
 | Option | Meaning |
 |---|---|
-| `schema`, `permissions`, `pool` | required; `pool` is a `pg.Pool` |
+| `schema`, `permissions` | required |
+| `database` | a Postgres URL, or a `pg.Pool` to manage connections yourself (default: `DATABASE_URL`) |
+| `directUrl` | the direct, non-pooled connection `migrate()` uses for its session lock (default: `DIRECT_URL`) |
 | `snapshotStore` | optional bootstrap cache: `MemorySnapshotStore`, `FsSnapshotStore` or your own |
 | `rowLevelSecurity` | Postgres RLS on engine-owned tables, per tenant |
 | `migrations` | versioned migrations applied by `engine.migrate()` |
@@ -40,12 +41,14 @@ Permissions are compiled when the engine is created; a rule the engine can't rou
 | Call | What it does |
 |---|---|
 | `engine.install()` | creates engine-owned tables (not needed with Prisma) |
-| `engine.migrate()` | applies migrations, reconciles rows written outside baredb (every run), re-routes changed models |
+| `engine.migrate()` | applies migrations, reconciles rows written outside baredb (every run), re-routes changed models; on a direct connection (`DIRECT_URL`), and a pooler URL is refused |
+| `npx baredb migrate src/sync/engine.ts` | the same from your deploy step: imports the module, migrates, prints the result, closes the pool |
 | `engine.reconcile()` | compares Prisma tables with baredb's last synced copies and syncs the differences (also safe from a cron) |
-| `engine.start()` / `engine.stop()` | runs the background sequencer (for WebSocket servers) |
+| `engine.start()` / `engine.stop()` | runs the background sequencer (`createSyncServer` starts it for you) |
 | `engine.idle()` | waits until the outbox is drained (useful in tests) |
+| `engine.close()` | stops the engine and closes the pool it opened; also `await using engine = createEngine(…)` |
 
-With the HTTP or Next.js handlers you don't call `start()`: sequencing runs inline in requests. See [Outbox and sequencer](/docs/server/outbox).
+Until `engine.migrate()` has run for the current schema and rules, the handlers refuse to serve (`503 NotMigrated`) and log why. With the HTTP or Next.js handlers you don't call `start()`: sequencing runs inline in requests. See [Outbox and sequencer](/docs/server/outbox).
 
 ## Writing from the server
 
@@ -77,17 +80,14 @@ On Prisma tables, writes made with Prisma Client, raw SQL or other services reac
 Mutators are optional, server-side, non-optimistic operations. They run in one transaction with permission checks, and their effects arrive through sync like any other write.
 
 ```ts title="sync/engine.ts"
-import pg from "pg";
 import { createEngine } from "@baredb/server";
 import { permissions } from "./permissions";
 import { schema } from "./schema";
 
-const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
-
 export const engine = createEngine({
   schema,
   permissions,
-  pool,
+  database: process.env.DATABASE_URL,
   mutators: {
     archiveProject: {
       validate: (args) => {

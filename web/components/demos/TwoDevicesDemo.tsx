@@ -1,7 +1,7 @@
 "use client";
 
-import { createDatabaseClient, type BareDb, type EntityOf, type SyncPacket } from "@baredb/client";
-import { LoopbackServer } from "@baredb/client/testing";
+import type { BareDb, EntityOf } from "@baredb/client";
+import { createTestClient } from "@baredb/client/testing";
 import { live, useLive } from "@baredb/react";
 import { CheckIcon, LaptopIcon, PlusIcon, SmartphoneIcon, Trash2Icon, Undo2Icon, WifiIcon, WifiOffIcon } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
@@ -34,39 +34,9 @@ interface Device {
  * editing side stays instant while the other device catches up a moment later.
  */
 function createDemo(latency: { current: number }) {
-  const server = new LoopbackServer(tasksSchema);
-  server.seed("task", SEED);
-
-  const makeDevice = (): Device => {
-    let online = true;
-    const outbox: SyncPacket[] = [];
-    let db: TasksDb;
-    const deliver = (packet: SyncPacket) => setTimeout(() => (online ? db.$receive(packet) : outbox.push(packet)), latency.current);
-    const transport = server.connect(deliver);
-    const pending: Parameters<typeof transport.send>[0][] = [];
-    db = createDatabaseClient({
-      schema: tasksSchema,
-      sync: false,
-      transport: {
-        send: (txs) => {
-          if (!online) return void pending.push(txs);
-          setTimeout(() => transport.send(txs), latency.current);
-        },
-      },
-    });
-    db.$ingest("task", server.snapshot("task"));
-    return {
-      db,
-      setOnline(next) {
-        online = next;
-        if (!next) return;
-        for (const txs of pending.splice(0)) setTimeout(() => transport.send(txs), latency.current);
-        for (const packet of outbox.splice(0)) db.$receive(packet);
-      },
-    };
-  };
-
-  return { laptop: makeDevice(), phone: makeDevice() };
+  const laptop = createTestClient(tasksSchema, { seed: { task: SEED }, latencyMs: () => latency.current });
+  const phone = createTestClient(tasksSchema, { server: laptop.server, latencyMs: () => latency.current });
+  return { laptop, phone };
 }
 
 export function TwoDevicesDemo() {

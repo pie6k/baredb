@@ -10,15 +10,13 @@ Live updates are off by default; `live: true` on the client turns on the WebSock
 
 ```ts title="server.ts"
 import { createServer } from "node:http";
-import pg from "pg";
 import { createEngine, createSyncServer, verifyJwt } from "@baredb/server";
 import { permissions } from "./permissions";
 import { schema } from "./schema";
 
-const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
-const engine = createEngine({ schema, permissions, pool });
-await engine.start(); // background sequencer
+const engine = createEngine({ schema, permissions, database: process.env.DATABASE_URL });
 
+// Also starts the engine's background sequencer (start: false if you start it yourself)
 const syncServer = createSyncServer(engine, {
   viewer: verifyJwt({
     jwks: "https://auth.example.com/.well-known/jwks.json",

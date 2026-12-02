@@ -18,7 +18,7 @@ Start with a small file that creates the helpers once. `rules.fn` defines a cond
 import { createRules } from "@baredb/server";
 import { schema } from "../schema";
 
-export const { $, rules } = createRules(schema, { viewer: "user" });
+export const { $, rules } = createRules(schema);
 
 export const isMember = rules.fn(
   "team",
@@ -136,19 +136,24 @@ export const commentRules = rules("comment", {
 
 `user` and `team` follow the same pattern (`user` reads itself or teammates, `team` reads `isMember(team)`). Finally, one file merges them:
 
-```ts title="sync/permissions/index.ts"
-import { definePermissions } from "@baredb/server";
-import { schema } from "../schema";
-import { commentRules } from "./comment";
-import { issueRules } from "./issue";
-import { teamRules } from "./team";
-import { teamMemberRules } from "./team-member";
-import { userRules } from "./user";
-
-export const permissions = definePermissions(schema, [userRules, teamRules, teamMemberRules, issueRules, commentRules]);
+```ts title="sync/permissions/models.ts"
+export * from "./comment";
+export * from "./issue";
+export * from "./team";
+export * from "./team-member";
+export * from "./user";
 ```
 
-`{ viewer: "user" }` names the model viewers are rows of; `$.viewer.id` is the id your `viewer(request)` callback returns. `definePermissions` fails if two files define rules for the same model; in `strict` mode it also lists models that have no rules.
+```ts title="sync/permissions/index.ts"
+import { definePermissions } from "@baredb/server";
+import * as modelRules from "./models";
+
+export const permissions = definePermissions(modelRules);
+```
+
+`definePermissions` takes every rule set in the module (other exports are ignored) and the schema from them; a list (`definePermissions([userRules, …])`) works too. Viewers are rows of the `user` model unless `createRules(schema, { viewer: "member" })` says otherwise; `$.viewer.id` is the id your `viewer(request)` callback returns.
+
+`definePermissions` fails if two files define rules for the same model. Outside production it is also strict: a model with no rules is an error that names it, so a new model can't silently stay off devices. Say so on purpose with `rules("auditLog", "server-only")`, or pass `{ strict: false }` to let models without rules simply not sync.
 
 ## Rule shapes
 

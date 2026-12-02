@@ -3,7 +3,7 @@ title: "Permission recipes"
 description: "Copy-paste read and write rules for the common shapes: team membership, roles, owner-only, inherited access, public and signed-in data, staff, and deny lists."
 ---
 
-Each recipe is a `rules("model", { … })` call that lives in that model's file and is merged with `definePermissions(schema, [ … ])` (see [Permissions](/docs/server/permissions)). Read rules describe access through who the user is related to (see [why some read rules are rejected](/docs/server/permissions#why-some-read-rules-are-rejected)); write rules can check anything.
+Each recipe is a `rules("model", { … })` call that lives in that model's file and is merged with `definePermissions(modelRules)` (see [Permissions](/docs/server/permissions)). Read rules describe access through who the user is related to (see [why some read rules are rejected](/docs/server/permissions#why-some-read-rules-are-rejected)); write rules can check anything.
 
 The helpers used below:
 
@@ -11,7 +11,7 @@ The helpers used below:
 import { createRules } from "@baredb/server";
 import { schema } from "../schema";
 
-export const { $, rules } = createRules(schema, { viewer: "user" });
+export const { $, rules } = createRules(schema);
 
 export const isMember = rules.fn(
   "team",

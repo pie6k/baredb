@@ -33,7 +33,7 @@ import { createEngine, migration } from "@baredb/server";
 const engine = createEngine({
   schema,
   permissions,
-  pool,
+  database: process.env.DATABASE_URL,
   migrations: [
     migration(1, {
       name: "issue priority",
@@ -56,7 +56,7 @@ Use `prisma migrate` for all DDL, then `engine.migrate()`, which reconciles rows
 
 ```bash
 npx prisma migrate deploy
-node scripts/baredb-migrate.js   # await engine.migrate()
+npx baredb migrate src/sync/engine.ts   # runs engine.migrate() and prints what it did
 ```
 
 The [change triggers](/docs/guides/untracked-rows) are a Prisma migration too. When you add a synced model, generate a new one so its table gets triggers:
