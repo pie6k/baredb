@@ -1,75 +1,103 @@
 ---
 title: "Migrations"
-description: "Schema and permission changes roll out with engine.migrate(): versioned migrations, online re-routing, recomputed memberships. Old clients reload."
+description: "Schema and permission changes roll out with clientdb migrate: a dry run first, then versioned migrations, online re-routing, recomputed memberships and pruning. Old clients reload."
 ---
 
-## No old clients, by design
+Every deploy runs one command after your database migrations. It brings clientdb's stored state in line with the new code: rows routed by changed rules move to the right devices, rows written outside clientdb are picked up, and old log entries are pruned.
 
-The schema has a stable hash, also computed per model and per field. It covers fields, relations (with their `onDelete`) and each model's `load` strategy, so a client still running an older bundle can't, for example, treat a model that became `"partial"` as fully loaded. Bootstrap and pull send it, and a client whose hash differs gets `SchemaOutdatedError` and must reload. There are no compatibility shims or support windows: every client always runs the current schema.
+```bash
+npx prisma migrate deploy
+npx clientdb migrate src/sync/engine.ts
+```
 
-On the client, the sync status becomes `outdated`. Typically you show a "new version available" prompt and reload.
+```text
+clientdb: migrated (applied nothing · rerouted todo · reconciled 3 todo · recomputed viewer groups)
+clientdb: pruned (1204 log entries · 380 transaction ids · archived 2 project)
+```
 
-## `engine.migrate()`
+The module is the one that exports your engine (add `--export <name>` when it exports more than one). The command runs `engine.migrate()`, then `engine.prune()` when the engine sets `retention`, prints what they did and closes the pool. It needs a direct database connection (see [Postgres and Neon](/docs/server/postgres#serverless-vercel-and-similar)).
 
-Run it at deploy time, against a direct connection (it takes a session advisory lock). It compares the stored schema snapshot and access plan with the current ones, then:
+## Dry run
 
-- applies versioned migrations, once each, under the lock, each in its own transaction;
-- re-routes models whose rules or shape changed, online, in batches (changing only `load` or `onDelete` needs no migration: it changes the hash clients compare, not the stored data);
-- recomputes viewer memberships when group kinds change;
-- on Prisma tables, runs `engine.reconcile()`: rows written outside clientdb that clients haven't received yet (seed scripts, admin tools without the change triggers) are synced.
+`--dry-run` prints what the command would do and changes nothing. Run it in CI or before a risky deploy:
 
-```ts
+```bash
+npx clientdb migrate src/sync/engine.ts --dry-run
+```
+
+```text
+clientdb: dry run, nothing applied (would apply nothing · schema changes addField todo.dueAt · would reroute todo · would adopt nothing · no capture triggers on Tag (run npx clientdb-prisma triggers) · would prune 1204 log entries, 380 transaction ids, archived 2 project)
+```
+
+From code, `engine.migrationPlan()` returns the same as an object: pending migrations, schema changes, models to re-route, rows to adopt, missing capture triggers, and what pruning would delete. Its `refusal` says why `migrate()` would stop, or is null.
+
+## Old clients reload, by design
+
+The schema has a stable hash, also computed per model and per field. It covers fields, relations (with `onDelete` and `eager`) and each model's `load` mode, so a client still running an older bundle can't, for example, treat a model that became lazy as fully on the device. Every bootstrap and pull carries the hash, and a client whose hash differs stops with `SchemaOutdatedError`. There are no compatibility shims or support windows: every client runs the current schema.
+
+On the client, `db.$status` becomes `"outdated"`. Show a "new version available" prompt and reload.
+
+With [storage](/docs/storage) on, only the models whose shape changed are dropped and fetched again (`GET …/bootstrap?models=…`); everything else stays on disk.
+
+## What `engine.migrate()` does
+
+It takes a session lock, so concurrent deploys run it one at a time, and compares the stored schema and compiled rules with the current ones:
+
+- applies versioned migrations (engine-owned tables), once each, each in its own transaction;
+- re-routes models whose rules or shape changed, online, in batches. Changing only `load`, `eager` or `onDelete` needs no migration: it changes the hash clients compare, not the stored data;
+- recomputes everyone's groups when group kinds change;
+- on Prisma tables, syncs rows written outside clientdb that devices haven't received (seed scripts, tools that ran before the change triggers existed), as `engine.reconcile()` does.
+
+```ts title="scripts/migrate.ts"
+import { engine } from "../src/sync/engine";
+
 const { applied, rerouted, reconciled, viewersRecomputed } = await engine.migrate();
-// reconciled: { uploadLink: 3 } — rows per model this run synced (always {} on engine-owned tables)
+console.log({ applied, rerouted, reconciled, viewersRecomputed }); // reconciled: { todo: 3 }, rows per model
+await engine.close();
 ```
 
 Because every run reconciles, run it again after seeding a database without triggers. See [Writes made outside clientdb](/docs/guides/untracked-rows).
 
-## Engine-owned tables
-
-```ts
-import { createEngine, migration } from "@clientdb/server";
-
-const engine = createEngine({
-  permissions,
-  migrations: [
-    migration(1, {
-      name: "issue priority",
-      sql: "ALTER TABLE m_issue ADD COLUMN priority integer NOT NULL DEFAULT 0",
-      resync: ["issue"],
-    }),
-  ],
-});
-
-await engine.migrate();
-```
-
-- Changing the schema without a migration is refused.
-- `resync` announces bulk SQL changes: clients get per-row actions, or a model invalidation above `resyncInvalidateThreshold`. Outside migrations, `engine.resync(model)` does the same, and `engine.resync()` with no model covers every synced model.
-- A migration can also take a `run` function for data changes in code.
-
 ## Prisma tables
 
-Use `prisma migrate` for all DDL, then `engine.migrate()`, which reconciles rows written outside clientdb (all of them on the first run), re-routes changed models and applies any data-only clientdb migrations.
+`prisma migrate` owns all DDL. clientdb's part, per deploy, is the command above.
+
+- **New or removed models:** regenerate the [change triggers](/docs/schema/prisma#writes-your-app-makes-with-prisma) so every model's table has them, as a Prisma migration. The dry run lists tables without triggers.
 
 ```bash
-npx prisma migrate deploy
-npx clientdb migrate src/sync/engine.ts   # runs engine.migrate() and prints what it did
-```
-
-The [change triggers](/docs/guides/untracked-rows) are a Prisma migration too. When you add a synced model, generate a new one so its table gets triggers:
-
-```bash
-npx clientdb-prisma triggers > prisma/migrations/20261202_clientdb_triggers/migration.sql
+mkdir -p prisma/migrations/20261202_clientdb_triggers
+npx clientdb-prisma triggers src/sync/schema.ts > prisma/migrations/20261202_clientdb_triggers/migration.sql
 npx prisma migrate dev
 ```
 
+- **Upgrading clientdb:** run `npx clientdb-prisma models` again and migrate, so clientdb's tables have every column the new version uses. `clientdb migrate` stops with an error naming any missing column.
+- **Data-only migrations** (`migrations` below, without `sql` DDL) also work on Prisma tables.
+
+## Engine-owned tables
+
+With a TypeScript schema, clientdb owns the tables, and a schema change needs a versioned migration: `migrate()` refuses one without it, naming the changes.
+
+```ts title="src/sync/engine.ts"
+import { createEngine, migration } from "@clientdb/server";
+import { permissions } from "./permissions";
+
+export const engine = createEngine({
+  permissions,
+  migrations: [
+    migration(1, {
+      name: "todo due date",
+      sql: `ALTER TABLE m_todo ADD COLUMN "dueAt" bigint`, // with dueAt: t.timestamp().nullable() in the schema
+      resync: ["todo"],
+    }),
+  ],
+});
+```
+
+- `sql` runs in the migration's transaction; `run: async ({ client, engine }) => { … }` changes data in code instead.
+- `resync` lists models whose rows the migration changed in bulk: devices get the changed rows, or one reload of the model above `resyncInvalidateThreshold` rows. Outside migrations, `engine.resync(model)` does the same, and `engine.resync()` covers every synced model.
+
 ## Changing permissions
 
-Changing a read rule changes where rows are routed. `engine.migrate()` detects the new access plan and re-routes the affected models online; clients receive the resulting move-ins and move-outs like any other access change.
+Changing a read rule changes where rows go. `engine.migrate()` detects the new rules and re-routes the affected models online; devices receive the rows they gained and lose the ones they lost, like any [access change](/docs/server/access-changes).
 
-Renaming a rule function's `name`, or changing the shape of a condition without a name, creates a new group kind: `engine.migrate()` recomputes every viewer's groups and re-routes the affected models. See [Group ids and names](/docs/server/groups#group-ids-and-names).
-
-## Client storage after a schema change
-
-With IndexedDB storage, if one model's shape changed, only that model's rows are dropped and refetched (`GET …/bootstrap?models=…`). Everything else stays on disk.
+Renaming a rule's `name`, or changing the shape of a condition without one, creates a new group kind: `engine.migrate()` recomputes everyone's groups and re-routes the affected models. See [Group ids and names](/docs/server/groups#group-ids-and-names).
