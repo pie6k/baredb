@@ -1,7 +1,7 @@
 ---
 title: "Postgres, Neon and serverless"
 navTitle: "Postgres and Neon"
-description: "Runs on any Postgres 14+, including Neon with scale-to-zero and branch restores. Tenancy, row-level security, pooling and the snapshot cache."
+description: "Runs on any Postgres 14+, including Neon with scale-to-zero and branch restores. Pooling, the tables clientdb adds, tenancy, row-level security and the snapshot cache."
 ---
 
 ## Any Postgres, Neon included
@@ -10,53 +10,74 @@ The engine needs no logical replication, no `LISTEN/NOTIFY` and no extensions: a
 
 ## Serverless (Vercel and similar)
 
-- Use the **Node.js runtime** (the default for route handlers; `pg` needs TCP). On serverless hosts the engine keeps its pool small (5 connections).
+- Use the **Node.js runtime** (the default for route handlers; `pg` needs TCP). On serverless hosts the engine keeps its pool small (5 connections, 10 elsewhere).
 - Request-time locks are transaction-scoped, so a **transaction-mode pooler** (Neon's pooled URL, PgBouncer) works for the route handlers.
-- `engine.migrate()` takes a session advisory lock, so it runs on a **direct connection**: `DIRECT_URL` (or the `directUrl` option). A pooler URL is refused with a message saying so. Long-running WebSocket servers should use a direct connection too.
+- `engine.migrate()` takes a session advisory lock, so it needs a **direct connection**: `DIRECT_URL`, Prisma's convention, or the `directUrl` option. A pooler URL is refused with a message saying so. Long-running WebSocket servers should use a direct connection too.
 
-```ts title="sync/engine.ts"
-export const engine = createEngine({ permissions, database: process.env.DATABASE_URL }); // pooled URL is fine here
+```ts title="src/sync/engine.ts"
+import { createEngine } from "@clientdb/server";
+import { permissions } from "./permissions";
+
+// DATABASE_URL may be the pooled URL; migrate() uses DIRECT_URL
+export const engine = createEngine({ permissions });
 ```
 
 ```bash
 DIRECT_URL=postgres://…direct… npx clientdb migrate src/sync/engine.ts
 ```
 
+## The tables clientdb adds
+
+With [Prisma](/docs/schema/prisma), your rows stay in your tables, and `npx clientdb-prisma models` adds these models to `schema.prisma`, so your migrations create them. With a TypeScript schema, `engine.migrate()` creates them, plus one table per model.
+
+| Table | Holds |
+|---|---|
+| `clientdb_outbox`, `clientdb_log`, `clientdb_head` | each write's changes, then the sync log in commit order (see [Outbox and sequencer](/docs/server/outbox)). `clientdb_log.created_at` lets `retention.log` prune it |
+| `clientdb_transactions` | the ids of applied device transactions, so a resend applies once; pruned with the log |
+| `clientdb_row` | for Prisma tables: each row's revision, groups, `field_readers` (who reads its [restricted fields](/docs/server/permissions#restricted-fields)) and a snapshot of its last synced values |
+| `clientdb_viewer_groups` | each user's groups |
+| `clientdb_group_touch` | the last write to each group, for the snapshot cache |
+| `clientdb_changes` | ids of rows changed outside clientdb, filled by the [change triggers](/docs/guides/untracked-rows) |
+
+The snapshot in `clientdb_row` is the "before" of the next write made outside clientdb: when Prisma changes a member's role, the engine compares it with the snapshot to work out who gained or lost access. Rows of `serverOnly` models keep a snapshot too, without ever being sent to a device, because rules read them: a membership in a `serverOnly` table still moves rows when it changes.
+
+After upgrading clientdb, run `npx clientdb-prisma models` again and migrate: `clientdb migrate` stops with an error naming any column the tables are missing.
+
 ## Tenancy
 
-Engine-owned tables are multi-tenant: every row, log entry and membership carries a `tenant_id`. Your `viewer(request)` callback sets it by returning `{ viewer: userId, tenant: orgId }` instead of only the id. Bootstrap, pull, groups and the log are all scoped by tenant.
+Engine-owned tables are multi-tenant: every row, log entry and membership carries a tenant. Your session callback sets it, `session: async (request) => { return { viewer: user.id, tenant: user.orgId }; }`, and bootstraps, pulls, groups and the log are all scoped by it. Server writes name it: `engine.systemWrite(operations, { tenant })`.
 
-Prisma-managed tables use a single engine tenant, and you never pass one. Teams or workspaces inside your app are separated by your permission rules.
+Prisma tables use a single tenant, and you never pass one. Teams or workspaces inside your app are separated by your permission rules.
 
 ## Row-level security
 
 With `rowLevelSecurity: true`, every engine transaction sets `clientdb.tenant`, and Postgres policies keep queries inside that tenant, as defense in depth.
 
 ```ts
-const engine = createEngine({ permissions, database: process.env.DATABASE_URL, rowLevelSecurity: true });
+const engine = createEngine({ permissions, rowLevelSecurity: true });
 
-// Your own queries with the same guard:
+// your own queries, with the same guard
 await engine.withTenant(orgId, async (client) => {
   await client.query("SELECT …");
 });
 ```
 
 <Callout type="warning">
-Run the engine as a non-superuser role: superusers bypass RLS. RLS applies to engine-owned tables only.
+Run the engine as a non-superuser role: superusers bypass row-level security. It applies to engine-owned tables only.
 </Callout>
 
 ## Snapshot cache
 
-Bootstrap can be served from an optional `snapshotStore`: `MemorySnapshotStore`, `FsSnapshotStore`, or your own (for example object storage). It holds per-(tenant, model, group) chunks shared by every member of a group, valid exactly until any action touches the group.
+Bootstraps can be served from an optional `snapshotStore`: `MemorySnapshotStore`, `FsSnapshotStore`, or your own (for example object storage). It holds the rows per (tenant, model, group), shared by every member of the group, and each entry is valid until any write touches the group.
 
 ```ts
-import { FsSnapshotStore } from "@clientdb/server";
+import { createEngine, FsSnapshotStore } from "@clientdb/server";
 
-const engine = createEngine({ permissions, database: process.env.DATABASE_URL, snapshotStore: new FsSnapshotStore("/var/cache/clientdb") });
+const engine = createEngine({ permissions, snapshotStore: new FsSnapshotStore("/var/cache/clientdb") });
 ```
 
-In the benchmark, an admin's 25,000-row HTTP bootstrap took 196 ms cold and 92 ms from a warm cache.
+In the benchmark, an admin's 25,000-row bootstrap over HTTP took 196 ms cold and 92 ms from a warm cache.
 
 ## What each write costs
 
-The app's rows, plus one outbox row, moved to the log by the sequencer. On Prisma tables there is also one `clientdb_row` upsert per synced row, about 0.5 to 1 ms per write. Writes made outside clientdb add one small queue row per changed row, inserted by the [change triggers](/docs/guides/untracked-rows) once per statement, so bulk updates stay set-based.
+Your rows, plus one outbox row, moved to the log by the sequencer. On Prisma tables there is also one `clientdb_row` upsert per synced row, about 0.5 to 1 ms per write. Writes made outside clientdb add one small row per changed row to `clientdb_changes`, inserted by the change triggers once per statement, so bulk updates stay set-based.
