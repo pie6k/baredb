@@ -1,6 +1,6 @@
 "use client";
 
-import { DatabaseIcon, DoorOpenIcon, LayersIcon, ServerOffIcon } from "lucide-react";
+import { DatabaseIcon, DoorOpenIcon, InfoIcon, LayersIcon, ServerOffIcon } from "lucide-react";
 import styled from "styled-components";
 import { theme } from "../../ui/theme";
 import { Container, Section, SectionHeader } from "./primitives";
@@ -34,9 +34,9 @@ export function NoLockIn() {
       <Container>
         <SectionHeader
           id="lockin-title"
-          eyebrow="No lock-in"
-          title="It's just your Postgres."
-          lead="baredb is a library, not a platform. You keep your database, your hosting and your data."
+          eyebrow="You own your data"
+          title="No vendor lock-in: it's just your Postgres."
+          lead="baredb is a library, not a platform. All your data lives in normal tables in your own Postgres database, and you keep your hosting."
         />
         <Diagram aria-hidden>
           <Box data-kind="device">Browser / iPhone</Box>
@@ -57,6 +57,14 @@ export function NoLockIn() {
             </Point>
           ))}
         </Grid>
+        <Note>
+          <InfoIcon aria-hidden />
+          <p>
+            <strong>A note on bookkeeping tables.</strong> baredb adds a few tables of its own to your database. They
+            record what each device has already received and power realtime updates. Only the sync engine reads and
+            writes them; your own tables, rows and columns are never changed.
+          </p>
+        </Note>
       </Container>
     </Section>
   );
@@ -112,6 +120,28 @@ const Point = styled.div`
     width: ${theme.size(5)};
     height: ${theme.size(5)};
     ${theme.color.brand.asColor}
+  }
+`;
+
+const Note = styled.div`
+  ${theme.flex.alignStart.gap("related")}
+  max-width: ${theme.size(200)};
+  margin: ${theme.gap.block} auto 0;
+  padding: ${theme.size(4)} ${theme.size(5)};
+  border-radius: ${theme.radius.lg};
+  ${theme.color.brandTint.asBg}
+  ${theme.type.body.secondary.pretty}
+
+  & > svg {
+    flex-shrink: 0;
+    width: ${theme.size(5)};
+    height: ${theme.size(5)};
+    margin-top: ${theme.size(0.25)};
+    ${theme.color.brand.asColor}
+  }
+  strong {
+    ${theme.color.text.asColor}
+    font-weight: 600;
   }
 `;
 

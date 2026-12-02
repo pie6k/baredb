@@ -77,6 +77,10 @@ const Header = styled.div`
 `;
 
 export const Eyebrow = styled.p`
-  ${theme.type.body.medium}
+  padding: ${theme.size(1)} ${theme.size(3.5)};
+  border: 1px solid ${theme.color.brand.alpha(30)};
+  border-radius: ${theme.radius.full};
+  ${theme.color.brandTint.asBg}
   ${theme.color.brand.asColor}
+  ${theme.type.bodyLarge.semibold}
 `;

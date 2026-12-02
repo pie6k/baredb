@@ -1,0 +1,179 @@
+"use client";
+
+import { ChevronDownIcon } from "lucide-react";
+import Link from "next/link";
+import type { ReactNode } from "react";
+import styled from "styled-components";
+import { theme } from "../../ui/theme";
+import { Container, Section, SectionHeader } from "./primitives";
+
+const QUESTIONS: { question: string; answer: ReactNode }[] = [
+  {
+    question: "Can I directly update data in my database?",
+    answer: (
+      <>
+        Yes. Your tables stay normal Postgres tables. A change made outside baredb, from a SQL console, a script or your
+        own server code, reaches devices once baredb knows about it: pass the changed rows to <code>engine.track()</code>{" "}
+        in the same transaction, or run <code>engine.resync()</code> after a bulk change. In development, baredb warns
+        about rows it hasn&rsquo;t seen. <Link href="/docs/guides/untracked-rows">Writes from your server</Link>
+      </>
+    ),
+  },
+  {
+    question: "Can a device ever see data it shouldn't, even for a moment?",
+    answer: (
+      <>
+        No. The server never sends a row to someone whose permissions don&rsquo;t allow it. When access is removed, the
+        device gets only the ids of the rows to delete, never their content. This is checked by automated tests that
+        compare every step against your rules.
+      </>
+    ),
+  },
+  {
+    question: "What if someone loses access while they're offline?",
+    answer: (
+      <>
+        When they reconnect, their device removes the rows they can no longer see. Any changes they made to those rows
+        while offline are refused, removed from the screen, and reported to your app so you can tell them.
+      </>
+    ),
+  },
+  {
+    question: "What happens when two people edit the same thing?",
+    answer: (
+      <>
+        Edits to different fields never conflict. If both change the same field, the change saved last wins, and every
+        device ends up showing the same value. <Link href="/docs/server/conflicts">Conflicts</Link>
+      </>
+    ),
+  },
+  {
+    question: "What if a user has too much data to load up front?",
+    answer: (
+      <>
+        Mark the big models as partial or lazy, like comments or an audit log. They load per parent, or all at once, the
+        first time they&rsquo;re needed, and stay up to date after that. Everything else still loads at once.{" "}
+        <Link href="/docs/client/queries#partial-and-lazy-models">Partial loading</Link>
+      </>
+    ),
+  },
+  {
+    question: "Can I still run logic only on my server?",
+    answer: (
+      <>
+        Yes. Server mutators run on your server for things like aggregates, emails or payments, and their results sync
+        back to devices. Your existing routes and server actions keep working too; they just tell baredb what they
+        changed. <Link href="/docs/server/engine#mutators">Mutators</Link>
+      </>
+    ),
+  },
+  {
+    question: "How do I change my schema later?",
+    answer: (
+      <>
+        Change your Prisma schema and migrate as usual, then run <code>engine.migrate()</code> when you deploy. Devices
+        running an older version of your app notice the change and reload, so nobody is ever on an outdated schema.{" "}
+        <Link href="/docs/server/migrations">Migrations</Link>
+      </>
+    ),
+  },
+  {
+    question: "Can I hide one column, like an email or a password hash?",
+    answer: (
+      <>
+        Yes. Columns listed in <code>omit</code> never leave your server. Read permissions apply to whole rows, so for
+        data only some users may see, put it in its own model with its own rule.
+      </>
+    ),
+  },
+  {
+    question: "Do I need WebSockets, or a separate server?",
+    answer: (
+      <>
+        No. A single Next.js route handler syncs over plain HTTP, and works on Vercel with Neon. When you want instant
+        updates, add the WebSocket server; both use the same data.{" "}
+        <Link href="/docs/transports/http">HTTP and Next.js</Link>
+      </>
+    ),
+  },
+  {
+    question: "Will my coding agent get it right?",
+    answer: (
+      <>
+        That&rsquo;s the goal. There&rsquo;s one small client API and one permissions file instead of dozens of endpoints,
+        everything is typed against your schema, and the docs ship as <Link href="/llms.txt">llms.txt</Link>.
+      </>
+    ),
+  },
+];
+
+export function Faq() {
+  return (
+    <Section aria-labelledby="faq-title" id="faq">
+      <Container>
+        <SectionHeader id="faq-title" eyebrow="Questions" title="Frequently asked questions" />
+        <List>
+          {QUESTIONS.map(({ question, answer }) => (
+            <Item key={question}>
+              <Question>
+                {question}
+                <ChevronDownIcon aria-hidden />
+              </Question>
+              <Answer>{answer}</Answer>
+            </Item>
+          ))}
+        </List>
+      </Container>
+    </Section>
+  );
+}
+
+const List = styled.div`
+  ${theme.flex.column}
+  max-width: ${theme.size(200)};
+  margin-inline: auto;
+  border-top: 1px solid ${theme.color.border};
+`;
+
+const Item = styled.details`
+  border-bottom: 1px solid ${theme.color.border};
+
+  &[open] summary svg {
+    transform: rotate(180deg);
+  }
+`;
+
+const Question = styled.summary`
+  ${theme.flex.alignCenter.justifyBetween.gap("related")}
+  padding: ${theme.size(5)} ${theme.size(1)};
+  ${theme.type.bodyLarge.medium}
+  cursor: pointer;
+  list-style: none;
+  ${theme.state.focusRing}
+
+  &::-webkit-details-marker {
+    display: none;
+  }
+  svg {
+    flex-shrink: 0;
+    width: ${theme.size(5)};
+    height: ${theme.size(5)};
+    ${theme.color.textSecondary.asColor}
+    ${theme.motion.transition("transform")}
+  }
+`;
+
+const Answer = styled.div`
+  padding: 0 ${theme.size(1)} ${theme.size(5)};
+  ${theme.type.body.secondary.pretty}
+
+  code {
+    font-family: ${theme.font.mono};
+    font-size: 0.9em;
+    ${theme.color.text.asColor}
+  }
+  a {
+    ${theme.color.brand.asColor}
+    ${theme.state.underlineOnHover}
+  }
+`;

@@ -1,10 +1,16 @@
-import { AlsoIncluded } from "../components/marketing/AlsoIncluded";
-import { BeforeAfter } from "../components/marketing/BeforeAfter";
+import { Clients } from "../components/marketing/Clients";
 import { ClosingCta } from "../components/marketing/ClosingCta";
+import { Faq } from "../components/marketing/Faq";
 import { Hero } from "../components/marketing/Hero";
+import { HowItWorks } from "../components/marketing/HowItWorks";
+import { Libraries } from "../components/marketing/Libraries";
+import { LocalData } from "../components/marketing/LocalData";
+import { Models } from "../components/marketing/Models";
 import { NoLockIn } from "../components/marketing/NoLockIn";
+import { Offline } from "../components/marketing/Offline";
 import { Playground } from "../components/marketing/Playground";
-import { Setup } from "../components/marketing/Setup";
+import { Realtime } from "../components/marketing/Realtime";
+import { RemoveEndpoints } from "../components/marketing/RemoveEndpoints";
 import { SNIPPETS, type HighlightedSnippets, type SnippetName } from "../components/marketing/snippets";
 import { Speed } from "../components/marketing/Speed";
 import { SiteFooter } from "../components/SiteFooter";
@@ -28,12 +34,18 @@ export default async function Home() {
       <SiteHeader />
       <main id="main">
         <Hero />
-        <BeforeAfter snippets={snippets} />
+        <HowItWorks snippets={snippets} />
         <Playground />
-        <Setup snippets={snippets} />
-        <Speed />
+        <RemoveEndpoints snippets={snippets} />
+        <LocalData snippets={snippets} />
+        <Models snippets={snippets} />
+        <Libraries snippets={snippets} />
         <NoLockIn />
-        <AlsoIncluded snippets={snippets} />
+        <Realtime snippets={snippets} />
+        <Speed />
+        <Clients snippets={snippets} />
+        <Offline />
+        <Faq />
         <ClosingCta />
       </main>
       <SiteFooter />
