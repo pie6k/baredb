@@ -146,7 +146,7 @@ import { createSyncServer, verifyJwt } from "@clientdb/server";
 import { engine } from "./sync/engine";
 
 const syncServer = createSyncServer(engine, {
-  viewer: verifyJwt({ jwks: "https://auth.example.com/.well-known/jwks.json" }), // reads the bearer token
+  viewer: verifyJwt({ jwks: "https://auth.example.com/.well-known/jwks.json", audience: "https://app.example.com" }), // reads the bearer token
   cors: { origin: ["https://app.example.com"] },
 });
 ```
