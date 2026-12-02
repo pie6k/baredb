@@ -5,7 +5,7 @@ description: "Schema and permission changes roll out with engine.migrate(): vers
 
 ## No old clients, by design
 
-The schema has a stable hash, also computed per model and per field. Bootstrap and pull send it, and a client whose hash differs gets `SchemaOutdatedError` and must reload. There are no compatibility shims or support windows: every client always runs the current schema.
+The schema has a stable hash, also computed per model and per field. It covers fields, relations (with their `onDelete`) and each model's `load` strategy, so a client still running an older bundle can't, for example, treat a model that became `"partial"` as fully loaded. Bootstrap and pull send it, and a client whose hash differs gets `SchemaOutdatedError` and must reload. There are no compatibility shims or support windows: every client always runs the current schema.
 
 On the client, the sync status becomes `outdated`. Typically you show a "new version available" prompt and reload.
 
@@ -14,7 +14,7 @@ On the client, the sync status becomes `outdated`. Typically you show a "new ver
 Run it at deploy time, against a direct connection (it takes a session advisory lock). It compares the stored schema snapshot and access plan with the current ones, then:
 
 - applies versioned migrations, once each, under the lock, each in its own transaction;
-- re-routes models whose rules or shape changed, online, in batches;
+- re-routes models whose rules or shape changed, online, in batches (changing only `load` or `onDelete` needs no migration: it changes the hash clients compare, not the stored data);
 - recomputes viewer memberships when group kinds change;
 - on Prisma tables, runs `engine.reconcile()`: rows written outside clientdb that clients haven't received yet (seed scripts, admin tools without the change triggers) are synced.
 

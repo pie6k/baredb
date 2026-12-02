@@ -1,12 +1,10 @@
 import { Field, t, type AnyField } from "./fields";
 
-export type LoadStrategy =
-  | "eager:critical"
-  | "eager"
-  | "lazy"
-  | "onDemand"
-  | "local"
-  | { readonly partial: readonly string[] };
+/**
+ * `"partial"`: rows load per parent, the first time a parent's collection is read. Every foreign key of the
+ * model's relations is a load key (`todo.comments` loads by `todoId`, `user.comments` by `authorId`).
+ */
+export type LoadStrategy = "eager:critical" | "eager" | "lazy" | "onDemand" | "local" | "partial";
 
 export interface ArchivableOptions {
   /** How long archived rows are kept on the server before the purge job hard-deletes them. */
@@ -53,6 +51,10 @@ export function model<
   if (options?.archivable) {
     allFields.archivedAt = t.timestamp().nullable().default(null as never);
     allFields.archivedBy = t.uuid().nullable().default(null as never);
+  }
+  const load: unknown = options?.load;
+  if (typeof load === "object" && load !== null) {
+    throw new Error(`Model "${name}": \`load: { partial: [...] }\` was replaced by \`load: "partial"\` (every relation's foreign key is a load key)`);
   }
   if (!("id" in allFields) || allFields.id!.config.kind !== "id") {
     throw new Error(`Model "${name}" must declare "id: t.id()"`);

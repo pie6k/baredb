@@ -45,10 +45,12 @@ import { prismaModels } from "@/generated/clientdb"; // written by the generator
 // Auth models (Session, Account, …) never sync. Columns that look secret need a decision:
 export const schema = fromPrisma(prismaModels, {
   omit: { User: ["passwordHash"] }, // stays on the server
-  load: { Comment: { partial: ["todoId"] } }, // fetched per todo, the first time they are read
+  load: { Comment: "partial" }, // fetched per todo, the first time they are read
 });
 export type Schema = typeof schema;
 ```
+
+A `"partial"` model loads by each of its foreign keys (`WHERE "todoId" = $1`), so give each one an index: `@@index([todoId])` in `schema.prisma`. Postgres doesn't index foreign keys on its own.
 
 A column whose name looks secret (token, secret, hash, password, salt, key) must be in `omit` or in `sync` before the schema builds, so a new `apiToken` column can't leak to devices. A `/// @clientdb.omit` comment in `schema.prisma` works like `omit`.
 

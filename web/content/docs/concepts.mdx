@@ -55,7 +55,7 @@ See [Move-in and move-out](/docs/server/access-changes).
 
 - **Bootstrap** is a streamed NDJSON response: `meta` (sync id, groups, schema hash), then rows per model with `eager:critical` models first, then the end marker. `db.$ready("critical")` resolves after the critical models, `db.$ready("all")` after everything.
 - **Catch-up** happens on reconnect or pull. It sends the group delta, a snapshot of newly granted groups, then the log range **compacted** to the latest action per row, so clients never see superseded intermediate states.
-- **Partial loads** fetch rows of a `partial` model by key, or a whole `lazy` / `onDemand` model, the first time a collection reads them (`issue.comments.all`). Reads in the same tick share one request. `preload()` starts a fetch early, as an optimisation.
+- **Partial loads** fetch rows of a `partial` model by parent (any of its foreign keys), or a whole `lazy` / `onDemand` model, the first time a collection reads them (`issue.comments.all`). Reads in the same tick share one request. `preload()` starts a fetch early, as an optimisation.
 - **Invalidation**: after a bulk server-side change above a threshold, the server sends `invalidate` and the client re-fetches that model.
 
 ## Revisions and tombstones
@@ -68,7 +68,7 @@ The client keeps, per row, the **server base** and the stack of **pending transa
 
 ## Schema hashes
 
-The schema has a stable hash (also per model and per field). A client whose hash differs from the server's gets `SchemaOutdatedError` and must reload: by design there is no support for old clients. See [Migrations](/docs/server/migrations).
+The schema has a stable hash (also per model and per field) over fields, relations including `onDelete`, and `load` strategies. A client whose hash differs from the server's gets `SchemaOutdatedError` and must reload: by design there is no support for old clients. See [Migrations](/docs/server/migrations).
 
 ## The layers of the client
 

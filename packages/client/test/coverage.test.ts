@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createDatabaseClient, type CoverageLoad } from "@clientdb/client";
-import { issuesSchema } from "@clientdb/fixtures";
+import { agencySchema, issuesSchema } from "@clientdb/fixtures";
 import { testReactivity } from "./helpers";
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -107,6 +107,38 @@ describe("partially loaded collections load themselves when read", () => {
     expect(comments.count).toBe(2);
     await comments.preload();
     expect(calls).toHaveLength(2);
+  });
+
+  it("covers each load key separately: a member's comments aren't complete because a task's are", async () => {
+    const calls: CoverageLoad[][] = [];
+    const stored = [["c1", "k1", "m1", "on k1", false], ["c2", "k2", "m1", "on k2", false]] as const;
+    const db = createDatabaseClient({
+      schema: agencySchema,
+      sync: false,
+      reactivity: testReactivity,
+      loader: async (loads) => {
+        calls.push([...loads]);
+        const index = agencySchema.meta.comment.fieldIndex;
+        const actions = loads.flatMap((load) =>
+          stored.filter((row) => row[index[load.field!]!] === load.key).map((row) => ({ type: "upsert" as const, model: "comment", id: row[0], revision: 1, row: [...row] })),
+        );
+        db.$receive({ syncId: null, actions });
+      },
+    });
+    db.$ingest("member", [["m1", "Ann", "staff", "active", null]]);
+    db.$ingest("team", [["t1", "Studio", "open"]]);
+    db.$ingest("project", [["p1", "t1", "Site", false, null, null]]);
+    db.$ingest("task", ["k1", "k2"].map((id) => [id, "p1", id, "normal", false, null, 1, null, null]));
+
+    await db.task.get("k1")!.comments.preload();
+    const authored = db.member.get("m1")!.comments;
+    expect(db.task.get("k1")!.comments.status).toBe("complete");
+    expect(authored.status).toBe("partial");
+    expect(authored.count).toBe(1);
+    await issue_settle();
+    expect(calls.map((batch) => batch.map((load) => `${load.field}=${String(load.key)}`))).toEqual([["taskId=k1"], ["authorId=m1"]]);
+    expect(authored.status).toBe("complete");
+    expect(authored.all.map((c) => c.body).sort()).toEqual(["on k1", "on k2"]);
   });
 });
 

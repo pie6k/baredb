@@ -16,12 +16,10 @@
         "required": ["name", "hash", "load", "sync", "archivable", "idFrom", "updatedAt", "indexes", "fields"],
         "properties": {
           "name": { "type": "string" },
-          "hash": { "type": "string" },
+          "hash": { "type": "string", "description": "Covers the model's fields, its relations (with onDelete) and load. Clients compare it, never recompute it." },
           "load": {
-            "oneOf": [
-              { "enum": ["eager:critical", "eager", "lazy", "onDemand", "local"] },
-              { "type": "object", "required": ["partial"], "properties": { "partial": { "type": "array", "items": { "type": "string" } } }, "additionalProperties": false }
-            ]
+            "enum": ["eager:critical", "eager", "lazy", "onDemand", "local", "partial"],
+            "description": "\"partial\": rows load per parent; the load keys are the `fk` of every relation whose `child` is this model."
           },
           "sync": { "type": "boolean" },
           "archivable": { "oneOf": [{ "type": "null" }, { "type": "object", "required": ["retain"], "properties": { "retain": { "type": "string" } } }] },

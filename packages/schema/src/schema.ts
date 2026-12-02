@@ -34,12 +34,17 @@ export interface ModelMeta {
   /** Index key lists; every FK is indexed automatically. */
   readonly indexes: readonly (readonly string[])[];
   readonly load: LoadStrategy;
+  /** `load: "partial"`: the foreign keys rows load by (one per relation to a parent); otherwise empty. */
+  readonly loadKeys: readonly string[];
   readonly archivable: ArchivableOptions | null;
   readonly sync: boolean;
   /** Fields the `id` is derived from (joined with `|`), or null when `id` is stored as such. */
   readonly idFrom: readonly string[] | null;
   readonly updatedAtFields: readonly string[];
+  /** Everything a client must agree on: fields, relations (with `onDelete`) and `load`. */
   readonly hash: string;
+  /** Fields and relations without `onDelete` and `load`: what the stored data depends on (migrations). */
+  readonly shapeHash: string;
   readonly fieldHashes: Readonly<Record<string, string>>;
 }
 
@@ -117,7 +122,13 @@ function buildMeta(models: Record<string, AnyModel>, edges: readonly AnyEdge[]):
     const indexes = dedupeIndexes([...fkIndexes, ...declared, ...indexed]);
     const fieldHashes = Object.fromEntries(fieldNames.map((f) => [f, hashString(stableStringify(fieldSignature(fields[f]!)))]));
     const relationsSignature = Object.values(modelForward).map((r) => [r.name, r.fk, r.target, r.owned, r.inheritAccess]);
-    const hash = hashString(stableStringify({ fieldNames, fieldHashes, relationsSignature }));
+    const shapeHash = hashString(stableStringify({ fieldNames, fieldHashes, relationsSignature }));
+    const load = def.options.load ?? "eager";
+    const hash = hashString(stableStringify({ shape: shapeHash, load, onDelete: Object.values(modelForward).map((r) => [r.name, r.onDelete]) }));
+    const loadKeys = load === "partial" ? [...new Set(Object.values(modelForward).map((r) => r.fk))] : [];
+    if (load === "partial" && loadKeys.length === 0) {
+      throw new Error(`Model "${name}" is load: "partial" but has no relation to a parent to load by; use load: "lazy"`);
+    }
     result[name] = {
       name,
       fieldNames,
@@ -128,12 +139,14 @@ function buildMeta(models: Record<string, AnyModel>, edges: readonly AnyEdge[]):
       owner: owners[0] ?? null,
       ownedChildren: Object.values(inverse[name] ?? {}).filter((r) => r.owned),
       indexes,
-      load: def.options.load ?? "eager",
+      load,
+      loadKeys,
       archivable: def.options.archivable ?? null,
       sync: def.options.sync ?? true,
       idFrom: def.options.idFrom ? [...def.options.idFrom] : null,
       updatedAtFields: def.options.updatedAt ? [...def.options.updatedAt] : [],
       hash,
+      shapeHash,
       fieldHashes,
     };
   }
@@ -197,7 +210,14 @@ export type InverseRelations<S extends AnySchema, N extends string> = {
 
 export interface SchemaSnapshot {
   readonly hash: string;
-  readonly models: Record<string, { hash: string; fieldHashes: Record<string, string>; fields: Record<string, FieldConfig> }>;
+  /** `shapeHash` is missing in snapshots written before 0.4, whose `hash` was the shape hash. */
+  readonly models: Record<string, { hash: string; shapeHash?: string; fieldHashes: Record<string, string>; fields: Record<string, FieldConfig> }>;
+}
+
+/** The stored-data shape of a model in a snapshot (what migrations compare). */
+export function snapshotShapeHash(snapshot: SchemaSnapshot, model: string): string | undefined {
+  const entry = snapshot.models[model];
+  return entry ? (entry.shapeHash ?? entry.hash) : undefined;
 }
 
 export function schemaSnapshot(s: AnySchema): SchemaSnapshot {
@@ -208,6 +228,7 @@ export function schemaSnapshot(s: AnySchema): SchemaSnapshot {
         m.name,
         {
           hash: m.hash,
+          shapeHash: m.shapeHash,
           fieldHashes: { ...m.fieldHashes },
           fields: Object.fromEntries(
             Object.entries(m.fields).map(([k, c]) => [k, { ...c, defaultValue: typeof c.defaultValue === "function" ? undefined : c.defaultValue }]),
@@ -232,7 +253,7 @@ export function diffSnapshots(from: SchemaSnapshot, to: SchemaSnapshot): SchemaC
       changes.push({ kind: "addModel", model: name });
       continue;
     }
-    if (before.hash === after.hash) continue;
+    if (snapshotShapeHash(from, name) === snapshotShapeHash(to, name)) continue;
     let fieldChange = false;
     for (const field of Object.keys(after.fieldHashes)) {
       if (!(field in before.fieldHashes)) {

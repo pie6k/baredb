@@ -838,7 +838,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   /** Eagerly synced models, `eager:critical` first. */
   eagerModels(): string[] {
     return Object.values(this.schema.meta)
-      .filter((m) => m.sync !== false && this.plan.routes[m.name] && typeof m.load !== "object" && m.load !== "lazy" && m.load !== "onDemand" && m.load !== "local")
+      .filter((m) => m.sync !== false && this.plan.routes[m.name] && m.load !== "partial" && m.load !== "lazy" && m.load !== "onDemand" && m.load !== "local")
       .sort((a, b) => Number(b.load === "eager:critical") - Number(a.load === "eager:critical"))
       .map((m) => m.name);
   }
@@ -1096,7 +1096,11 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     this.connections.delete(connection);
   }
 
-  /** Rows of a partial model visible to the viewer (`field = key`, or all rows when `field` is null). */
+  /**
+   * Rows of a model visible to the viewer (`field = key`, or all rows when `field` is null: reloads after
+   * `invalidate`). A `load: "partial"` model only loads by one of its load keys (the foreign keys of its
+   * relations); loads by other fields are ignored.
+   */
   async partial(tenantId: string, viewerId: string | null, model: string, field: string | null, key: unknown): Promise<SyncAction[]> {
     return this.partialMany(tenantId, viewerId, [{ model, field, key }]);
   }
@@ -1105,7 +1109,9 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   async partialMany(tenantId: string, viewerId: string | null, loads: readonly { model: string; field: string | null; key: unknown }[]): Promise<SyncAction[]> {
     const wanted = loads.filter((load) => {
       const meta = this.schema.meta[load.model];
-      return meta && this.plan.routes[load.model] && (load.field === null || load.field in meta.fields);
+      if (!meta || !this.plan.routes[load.model]) return false;
+      if (load.field === null) return true;
+      return meta.load === "partial" ? meta.loadKeys.includes(load.field) : load.field in meta.fields;
     });
     if (wanted.length === 0) return [];
     const { groups, found } = await this.withTenant(

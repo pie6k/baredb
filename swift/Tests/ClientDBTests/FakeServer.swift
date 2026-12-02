@@ -97,7 +97,7 @@ actor FakeServer: SyncTransport {
   private func bootstrapMessages(_ models: [String]?) -> AsyncThrowingStream<StreamMessage, Error> {
     var out: [StreamMessage] = [.meta(protocol: protocolVersion, syncId: String(syncId), groups: groups, schemaHash: schemaHash, viewer: viewer)]
     for meta in schema.models where models?.contains(meta.name) ?? true {
-      if meta.isPartialSource(nil) || { if case .partial = meta.load { return true } else { return false } }() { continue }
+      if meta.isPartialSource(nil) || meta.load == .partial { continue }
       let list = (rows[meta.name] ?? OrderedDictionary()).values.map { $0.row + [.number(Double($0.revision)), .array(groups.map(JSONValue.string))] }
       if !list.isEmpty { out.append(.rows(model: meta.name, rows: list)) }
       out.append(.done(model: meta.name))

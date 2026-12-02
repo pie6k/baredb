@@ -79,16 +79,17 @@ public struct FieldMeta: Sendable {
 }
 
 public enum LoadStrategy: Sendable, Hashable {
-  case eagerCritical, eager, lazy, onDemand, local
-  case partial([String])
+  /// `partial`: rows load per parent; every relation's foreign key is a load key (`ModelMeta.loadKeys`).
+  case eagerCritical, eager, lazy, onDemand, local, partial
 
-  init(json: JSONValue?) {
+  init(json: JSONValue?) throws {
     switch json {
     case .string("eager:critical"): self = .eagerCritical
     case .string("lazy"): self = .lazy
     case .string("onDemand"): self = .onDemand
     case .string("local"): self = .local
-    case .object(let o): self = .partial(o["partial"]?.arrayValue?.compactMap(\.stringValue) ?? [])
+    case .string("partial"): self = .partial
+    case .object: throw SchemaError("load: { partial: [...] } was replaced by load: \"partial\"; regenerate clientdb.schema.json")
     default: self = .eager
     }
   }
@@ -143,6 +144,8 @@ public struct ModelMeta: Sendable {
   public let indexes: [[String]]
   public let declaredIndexes: [[String]]
   public let load: LoadStrategy
+  /// `load: partial`: the foreign keys rows load by (one per relation to a parent); otherwise empty.
+  public let loadKeys: [String]
   public let archivable: Bool
   public let archiveRetain: String?
   public let sync: Bool
@@ -173,7 +176,15 @@ public struct ModelMeta: Sendable {
       if seen.insert(index).inserted { indexes.append(index) }
     }
     self.indexes = indexes
-    load = LoadStrategy(json: json["load"])
+    load = try LoadStrategy(json: json["load"])
+    if load == .partial {
+      var keys: [String] = []
+      for r in forward where !keys.contains(r.fk) { keys.append(r.fk) }
+      if keys.isEmpty { throw SchemaError("Model \(name) is load: \"partial\" but has no relation to a parent to load by") }
+      loadKeys = keys
+    } else {
+      loadKeys = []
+    }
     if case .object(let a) = json["archivable"] ?? .null {
       archivable = true
       archiveRetain = a["retain"]?.stringValue
@@ -191,7 +202,7 @@ public struct ModelMeta: Sendable {
   /// Whether `(model, field)` is loaded on demand (`field == nil`: the whole model).
   public func isPartialSource(_ field: String?) -> Bool {
     switch load {
-    case .partial(let fields): field.map(fields.contains) ?? false
+    case .partial: field.map(loadKeys.contains) ?? false
     case .lazy, .onDemand: true
     default: false
     }

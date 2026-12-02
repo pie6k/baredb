@@ -1,4 +1,4 @@
-import { diffSnapshots, hashString, schemaSnapshot, stableStringify, type SchemaSnapshot } from "@clientdb/schema";
+import { diffSnapshots, hashString, schemaSnapshot, snapshotShapeHash, stableStringify, type SchemaSnapshot } from "@clientdb/schema";
 import type { PoolClient } from "pg";
 import type { LogAction, SyncEngine } from "./engine";
 import { Router } from "./permissions/routing";
@@ -125,7 +125,7 @@ export async function runMigrations(engine: SyncEngine, migrations: readonly Mig
     const external = engine.tables.kind === "external";
     const rerouted = Object.keys(plan.models).filter((model) => {
       if (!stored) return external && !!engine.plan.routes[model];
-      return stored.plan.models[model] !== plan.models[model] || (external && stored.snapshot.models[model]?.hash !== snapshot.models[model]?.hash);
+      return stored.plan.models[model] !== plan.models[model] || (external && snapshotShapeHash(stored.snapshot, model) !== snapshotShapeHash(snapshot, model));
     });
     const adopted: Record<string, number> = {};
     if (external) {

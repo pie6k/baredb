@@ -28,7 +28,7 @@ export const schema = fromPrisma(prismaModels, {
   omit: { TeamInvite: ["tokenHash"] },
   sync: { UploadFile: ["objectKey"] },
   owned: ["UploadFile.upload"],
-  load: { Team: "eager:critical", Comment: { partial: ["issueId"] } },
+  load: { Team: "eager:critical", Comment: "partial" },
 });
 ```
 
@@ -40,7 +40,7 @@ Options, all typed against your Prisma models (typos are compile errors):
 - `omit`: columns that never leave the server. They keep their database defaults when clients insert. A `/// @clientdb.omit` comment above a field in schema.prisma does the same.
 - `sync`: columns whose names look secret (they contain `token`, `secret`, `hash`, `password`, `salt` or `key`) but are fine to send to clients, such as `UploadFile.objectKey`. Every such column must be in `omit` or `sync`; otherwise `fromPrisma` fails with a type error and a runtime error that name it. So adding `apiToken` to a synced model in a later migration can't leak it.
 - `owned`: [owned relations](/docs/schema#owned-relations), written `"Child.relationField"`.
-- `load`: a [load strategy](/docs/schema#load-strategies) per model.
+- `load`: a [load strategy](/docs/schema#load-strategies) per model. A `"partial"` model loads by each of its foreign keys, so give each one an index (`@@index([issueId])`): Postgres doesn't index foreign keys on its own, and without one every load scans the table.
 
 The engine's own models (`clientdb_*` tables) are always skipped.
 

@@ -200,7 +200,7 @@ This is why apps built with clientdb feel instant.
 1. **Load everything once.** When Maya opens the app, her device downloads every row she may see and saves it. Next time it starts from that copy, and only fetches what changed.
 2. **It usually fits.** A team's tasks, a company's customers, a project's issues: thousands of rows, not billions. Even 100,000 rows take only about 17 MB in the browser.
 3. **Then everything is instant.** Reading data is a plain function call, and a change shows on screen in the same frame.
-4. **Too big? Load it in parts.** Some data is too much to send up front, like the comments on every todo. Mark it as partial, and each part loads the first time it's needed.
+4. **Too big? Load it in parts.** Some data is too much to send up front, like the comments on every todo. Mark the model partial, and each todo's comments load the first time they're needed.
 
 ```ts
 // src/sync/schema.ts
@@ -209,7 +209,7 @@ import { prismaModels } from "@/generated/clientdb";
 
 export const schema = fromPrisma(prismaModels, {
   load: {
-    Comment: { partial: ["todoId"] }, // fetched per todo, the first time they are read
+    Comment: "partial", // fetched per todo, the first time they are read
   },
   // every other model loads all at once
 });

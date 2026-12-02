@@ -51,7 +51,7 @@ const QUESTIONS: { question: string; answer: ReactNode }[] = [
     question: "What if a user has too much data to load up front?",
     answer: (
       <>
-        Mark the big models as partial or lazy, like comments or an audit log. They load per parent, or all at once, the
+        Mark the big models as partial or lazy, like comments or an audit log. They load per parent (a todo&rsquo;s comments, an author&rsquo;s comments), or all at once, the
         first time they&rsquo;re needed, and stay up to date after that. Everything else still loads at once.{" "}
         <Link href="/docs/client/queries#partial-and-lazy-models">Partial loading</Link>
       </>

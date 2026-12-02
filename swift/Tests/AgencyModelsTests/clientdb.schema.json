@@ -1,11 +1,11 @@
 {
   "format": "clientdb.schema",
   "version": 1,
-  "hash": "91719d99",
+  "hash": "813ec028",
   "models": [
     {
       "name": "member",
-      "hash": "f483356f",
+      "hash": "64a4be93",
       "load": "eager:critical",
       "sync": true,
       "archivable": null,
@@ -70,7 +70,7 @@
     },
     {
       "name": "memberPrivate",
-      "hash": "17656268",
+      "hash": "9113b809",
       "load": "eager",
       "sync": true,
       "archivable": null,
@@ -106,7 +106,7 @@
     },
     {
       "name": "clientOrg",
-      "hash": "61b3f581",
+      "hash": "cc4a78db",
       "load": "eager:critical",
       "sync": true,
       "archivable": null,
@@ -134,7 +134,7 @@
     },
     {
       "name": "team",
-      "hash": "ddc20e73",
+      "hash": "7a292153",
       "load": "eager:critical",
       "sync": true,
       "archivable": null,
@@ -177,7 +177,7 @@
     },
     {
       "name": "teamMembership",
-      "hash": "a5972b2c",
+      "hash": "327d2fb2",
       "load": "eager",
       "sync": true,
       "archivable": null,
@@ -228,7 +228,7 @@
     },
     {
       "name": "project",
-      "hash": "0f9efdcc",
+      "hash": "3dd037a7",
       "load": "eager",
       "sync": true,
       "archivable": {
@@ -299,7 +299,7 @@
     },
     {
       "name": "projectShare",
-      "hash": "d80d6fee",
+      "hash": "c7e9d5cb",
       "load": "eager",
       "sync": true,
       "archivable": null,
@@ -335,7 +335,7 @@
     },
     {
       "name": "task",
-      "hash": "68d1a37e",
+      "hash": "24e511e8",
       "load": "eager",
       "sync": true,
       "archivable": {
@@ -445,7 +445,7 @@
     },
     {
       "name": "taskWatcher",
-      "hash": "9f81ba63",
+      "hash": "42ecece1",
       "load": "eager",
       "sync": true,
       "archivable": null,
@@ -481,12 +481,8 @@
     },
     {
       "name": "comment",
-      "hash": "8a9aca6d",
-      "load": {
-        "partial": [
-          "taskId"
-        ]
-      },
+      "hash": "adc2b13a",
+      "load": "partial",
       "sync": true,
       "archivable": null,
       "idFrom": null,
@@ -540,12 +536,8 @@
     },
     {
       "name": "attachment",
-      "hash": "28dc42bb",
-      "load": {
-        "partial": [
-          "commentId"
-        ]
-      },
+      "hash": "3b0e3a4f",
+      "load": "partial",
       "sync": true,
       "archivable": null,
       "idFrom": null,
@@ -580,7 +572,7 @@
     },
     {
       "name": "timeEntry",
-      "hash": "f97fba28",
+      "hash": "2f16ee10",
       "load": "eager",
       "sync": true,
       "archivable": null,
@@ -624,7 +616,7 @@
     },
     {
       "name": "timeRate",
-      "hash": "0affca16",
+      "hash": "3eab1b35",
       "load": "eager",
       "sync": true,
       "archivable": null,

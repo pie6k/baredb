@@ -11,7 +11,7 @@ The replica is built from the schema IR (`clientdb.schema.json`, `spec/schema-ir
 - **Rows** are arrays in model field order; `id` is always field 0.
 - **Owned children** of a model are the relations with `owned: true` whose `parent` is that model.
 - **Indexes:** a model is indexed on every foreign key and on every declared index's first field. Buckets hold every *known* row (visible or not), keyed by its current `data` (§2).
-- **Partial sources:** `load: { partial: [f…] }` makes field `f` a partial source. `load: "lazy"` and `"onDemand"` make the whole model one (field `null`).
+- **Partial sources:** `load: "partial"` makes each *load key* a partial source: the `fk` of every relation whose `child` is the model (deduplicated, in relation order). A schema with a partial model that has no such relation is invalid. Other fields of a partial model, and the whole model (field `null`), are not partial sources. `load: "lazy"` and `"onDemand"` make the whole model one (field `null`).
 
 ## 2. Row state
 

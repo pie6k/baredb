@@ -60,9 +60,9 @@ export const comment = model("comment", {
   authorId: t.uuid(),
   body: t.string(),
   internal: t.boolean().default(false),
-}, { load: { partial: ["taskId"] } });
+}, { load: "partial" });
 
-export const attachment = model("attachment", { id: t.id(), commentId: t.uuid(), url: t.string() }, { load: { partial: ["commentId"] } });
+export const attachment = model("attachment", { id: t.id(), commentId: t.uuid(), url: t.string() }, { load: "partial" });
 
 export const timeEntry = model("timeEntry", { id: t.id(), taskId: t.uuid(), memberId: t.uuid(), minutes: t.number() });
 

@@ -24,6 +24,7 @@ const user = (id: string, name: string) => ({ id, name });
 const team = (id: string, name: string) => ({ id, name });
 const issue = (id: string, extra: Record<string, unknown> = {}) => ({ id, teamId: "t1", title: `Issue ${id}`, hidden: false, assigneeId: null, updatedAt: 1000, archivedAt: null, archivedBy: null, ...extra });
 const comment = (id: string, issueId: string, body = `c ${id}`) => ({ id, issueId, body });
+const agencyRow = (model: keyof typeof agencySchema.meta, data: Record<string, unknown>) => [...toRowArray(agencySchema.meta[model]!, data), 1, null];
 const full = (model: keyof typeof meta, data: Record<string, unknown>, revision: number, groups?: string[]): SyncAction => ({
   type: "upsert",
   model,
@@ -48,7 +49,7 @@ const update = (model: string, id: string, data: Record<string, unknown>): Opera
 const del = (model: string, id: string): Operation => ({ type: "delete", model, id });
 const create = (model: keyof typeof meta, data: Record<string, unknown>): Operation => ({ type: "create", model, id: data.id as string, data });
 
-const scenarios: { name: string; description: string; steps: StepInput[] }[] = [
+const scenarios: { name: string; description: string; schema?: string; steps: StepInput[] }[] = [
   { name: "ingest", description: "Bulk ingest creates visible rows with revisions and groups.", steps: seed },
   {
     name: "create-confirm",
@@ -122,6 +123,22 @@ const scenarios: { name: string; description: string; steps: StepInput[] }[] = [
     name: "delete-unloaded",
     description: "Deleting a row with partially loaded owned children is not undoable.",
     steps: [...seed, { do: "commit", transactionId: "tx1", operations: [del("issue", "i2")] }, { do: "markCovered", model: "comment", field: "issueId", key: "i1" }, { do: "commit", transactionId: "tx2", operations: [del("issue", "i1")] }],
+  },
+  {
+    name: "delete-unloaded-load-keys",
+    description: "Every foreign key of a partial model is a load key with its own coverage: a task's comments loaded by author are not loaded by task.",
+    schema: "agency.json",
+    steps: [
+      { do: "ingest", model: "member", rows: [agencyRow("member", { id: "m1", name: "Ann", role: "staff", status: "active", orgId: null })] },
+      { do: "ingest", model: "team", rows: [agencyRow("team", { id: "t1", name: "Studio", visibility: "open" })] },
+      { do: "ingest", model: "project", rows: [agencyRow("project", { id: "p1", teamId: "t1", name: "Site", publicLink: false, archivedAt: null, archivedBy: null })] },
+      { do: "ingest", model: "task", rows: ["k1", "k2"].map((id) => agencyRow("task", { id, projectId: "p1", title: `Task ${id}`, sensitivity: "normal", clientVisible: false, assigneeId: null, updatedAt: 1000, archivedAt: null, archivedBy: null })) },
+      { do: "ingest", model: "comment", rows: [agencyRow("comment", { id: "c1", taskId: "k1", authorId: "m1", body: "hi", internal: false })] },
+      { do: "markCovered", model: "comment", field: "authorId", key: "m1" },
+      { do: "commit", transactionId: "tx1", operations: [del("task", "k1")] },
+      { do: "markCovered", model: "comment", field: "taskId", key: "k2" },
+      { do: "commit", transactionId: "tx2", operations: [del("task", "k2")] },
+    ],
   },
   {
     name: "undo-skips-foreign-changes",
@@ -345,8 +362,8 @@ for (let i = 1; i <= 20; i++) scenarios.push({ name: `random-${String(i).padStar
 mkdirSync(`${root}/vectors`, { recursive: true });
 for (const file of readdirSync(`${root}/vectors`)) rmSync(`${root}/vectors/${file}`);
 for (const scenario of scenarios) {
-  const vector = { name: scenario.name, description: scenario.description, schema: "issues.json", clientId: "client-a" };
-  const replica = createReplica(issuesSchema, vector);
+  const vector = { name: scenario.name, description: scenario.description, schema: scenario.schema ?? "issues.json", clientId: "client-a" };
+  const replica = createReplica(schemas[vector.schema]!, vector);
   const steps: Step[] = scenario.steps.map((step) => ({ ...step, expect: runStep(replica, step) }));
   const out: Vector = { ...vector, steps };
   // One step per line: compact, but diffs stay readable.

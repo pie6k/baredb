@@ -56,7 +56,7 @@ describePg("oracle property: every client sees exactly what the rules allow, and
                 await engine.idle();
                 for (const model of MODELS) {
                   const meta = agencySchema.meta[model as keyof typeof agencySchema.meta];
-                  const partial = typeof meta.load === "object";
+                  const partial = meta.load === "partial";
                   const local = localRows(viewer.client.db, model);
                   const expected = new Map<string, RowObject>();
                   for (const row of data.all(model)) if (await oracle.canRead(model, row, { id: viewer.id })) expected.set(row.id as string, row);

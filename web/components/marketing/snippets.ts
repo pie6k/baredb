@@ -327,7 +327,7 @@ import { prismaModels } from "@/generated/clientdb";
 
 export const schema = fromPrisma(prismaModels, {
   load: {
-    Comment: { partial: ["todoId"] }, // too many to load up front: fetched per todo, the first time they are read
+    Comment: "partial", // too many to load up front: fetched per todo, the first time they are read
   },
   // every other model loads all at once
 });`,

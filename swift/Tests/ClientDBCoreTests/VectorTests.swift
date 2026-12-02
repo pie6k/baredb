@@ -28,7 +28,7 @@ final class SchemaCache: @unchecked Sendable {
 @Suite("Conformance vectors (spec/vectors)")
 struct VectorTests {
   @Test func hasVectors() {
-    #expect(vectorFiles.count >= 52)
+    #expect(vectorFiles.count >= 53)
   }
 
   @Test func detectsMismatches() throws {
@@ -50,5 +50,27 @@ struct VectorTests {
     let schema = try schemaCache.schema(vector["schema"]?.stringValue ?? "")
     let mismatch = try Conformance.check(vector: vector, schema: schema)
     #expect(mismatch == nil, "\(mismatch.map(String.init(describing:)) ?? "")")
+  }
+}
+
+@Suite("Partial models")
+struct PartialModelTests {
+  @Test func everyRelationForeignKeyIsALoadKey() throws {
+    let comment = try schemaCache.schema("agency.json")["comment"]!
+    #expect(comment.load == .partial)
+    #expect(comment.loadKeys == ["taskId", "authorId"])
+    #expect(comment.isPartialSource("authorId"))
+    #expect(!comment.isPartialSource("body"))
+    #expect(!comment.isPartialSource(nil))
+    #expect(try schemaCache.schema("agency.json")["task"]!.loadKeys == [])
+  }
+
+  @Test func rejectsTheOldShapeAndPartialModelsWithoutRelations() {
+    let model = { (load: String) in
+      #"{"format":"clientdb.schema","version":1,"hash":"h","models":[{"name":"a","hash":"m","load":\#(load),"sync":true,"archivable":null,"idFrom":null,"updatedAt":[],"indexes":[],"fields":[{"name":"id","kind":"id","nullable":false,"default":null,"indexed":false,"hash":"x"}]}],"relations":[]}"#
+    }
+    #expect(throws: SchemaError.self) { try Schema(json: model(#"{"partial":["bId"]}"#)) }
+    #expect(throws: SchemaError.self) { try Schema(json: model(#""partial""#)) }
+    #expect(throws: Never.self) { try Schema(json: model(#""lazy""#)) }
   }
 }

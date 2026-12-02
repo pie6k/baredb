@@ -5,6 +5,7 @@ export {
   diffSnapshots,
   schema,
   schemaSnapshot,
+  snapshotShapeHash,
   type AnySchema,
   type FieldsOf,
   type ForwardRelationMeta,

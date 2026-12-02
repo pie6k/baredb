@@ -39,6 +39,18 @@ describe("schema runtime metadata", () => {
     ).toThrow(/inverse "as" on "b" collides/);
   });
 
+  it("makes every relation's foreign key a load key of a partial model", () => {
+    expect(agencySchema.meta.comment.load).toBe("partial");
+    expect(agencySchema.meta.comment.loadKeys).toEqual(["taskId", "authorId"]);
+    expect(issuesSchema.meta.comment.loadKeys).toEqual(["issueId"]);
+    expect(agencySchema.meta.task.loadKeys).toEqual([]);
+  });
+
+  it("rejects partial models without a relation to load by, and the 0.3 `{ partial: [...] }` shape", () => {
+    expect(() => schema({ a: model("a", { id: t.id() }, { load: "partial" }) })).toThrow(/no relation to a parent/);
+    expect(() => model("a", { id: t.id(), bId: t.uuid() }, { load: { partial: ["bId"] } as never })).toThrow(/replaced by `load: "partial"`/);
+  });
+
   it("rejects owned relations on nullable foreign keys", () => {
     const a = model("a", { id: t.id(), bId: t.uuid().nullable() });
     const b = model("b", { id: t.id() });
@@ -56,6 +68,25 @@ describe("schema runtime metadata", () => {
       { kind: "addField", model: "a", field: "priority" },
       { kind: "addModel", model: "b" },
     ]);
+  });
+
+  it("hashes load and onDelete for clients, but not into the stored shape migrations compare", () => {
+    const build = (load: "eager" | "partial", onDelete: "restrict" | "cascade") => {
+      const parent = model("parent", { id: t.id() });
+      const child = model("child", { id: t.id(), parentId: t.uuid() }, { load });
+      return schema({ parent, child }, (r) => [r.belongsTo(child, "parentId", parent, { as: "parent", inverse: "children", onDelete })]);
+    };
+    const base = build("eager", "restrict");
+    for (const changed of [build("partial", "restrict"), build("eager", "cascade")]) {
+      expect(changed.hash).not.toBe(base.hash);
+      expect(changed.meta.child.hash).not.toBe(base.meta.child.hash);
+      expect(changed.meta.child.shapeHash).toBe(base.meta.child.shapeHash);
+      expect(diffSnapshots(schemaSnapshot(base), schemaSnapshot(changed))).toEqual([]);
+    }
+    // Snapshots stored before 0.4 have no `shapeHash`; their `hash` was the shape hash.
+    const legacy = schemaSnapshot(base);
+    const stored = { ...legacy, models: Object.fromEntries(Object.entries(legacy.models).map(([k, m]) => [k, { hash: m.shapeHash!, fieldHashes: m.fieldHashes, fields: m.fields }])) };
+    expect(diffSnapshots(stored, schemaSnapshot(build("partial", "cascade")))).toEqual([]);
   });
 
   it("generates time-ordered UUIDv7 ids", () => {
