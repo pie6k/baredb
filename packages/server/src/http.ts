@@ -123,7 +123,7 @@ async function sendFetchResponse(res: ServerResponse, response: Response) {
 
 /**
  * HTTP + WebSocket front for a `SyncEngine` on Node:
- * - `{base}/bootstrap`, `/pull`, `/push`, `/partial` (and `/token`): the fetch handler's endpoints.
+ * - `{base}/bootstrap`, `/pull`, `/push`, `/partial`, `/query` (and `/token`): the fetch handler's endpoints.
  * - `WS  {base}/live`: hello (resume point), then packets down and transactions up.
  *
  * Plug it in with `attach(server)` (node:http), `middleware` (Express, Connect), `fastify` (a Fastify

@@ -1,6 +1,7 @@
-import type { AnySchema, ModelMeta } from "@clientdb/schema";
+import type { AnySchema, FieldKind, ModelMeta } from "@clientdb/schema";
 import type { RowObject } from "../permissions/interpret";
 import { quote, schemaDDL, tableName } from "./ddl";
+import { compileQuery, type QueryColumns, type TableQuery } from "./query";
 
 /** Anything that runs SQL: a `pg` client, or a Prisma transaction through `prismaExecutor`. */
 export interface Queryable {
@@ -60,6 +61,8 @@ export interface Tables {
    * `limit`, at most that many rows, ordered by the filter field (rows of one value come together).
    */
   selectByGroups(q: Queryable, tenantId: string, model: string, groups: readonly string[], filter?: RowFilter, limit?: number): Promise<StoredRecord[]>;
+  /** One page of a server query over rows routed to any of `groups` (see `compileQuery`). */
+  query(q: Queryable, tenantId: string, model: string, groups: readonly string[], query: TableQuery): Promise<StoredRecord[]>;
   /** Streams rows visible through `groups` in batches (needs an open transaction). */
   scanByGroups(q: Queryable, tenantId: string, model: string, groups: readonly string[], batchSize: number): AsyncGenerator<StoredRecord[]>;
   /**
@@ -92,6 +95,15 @@ function nativeRow(meta: ModelMeta, record: Record<string, unknown>): RowObject 
 /** The fields an insert sets: all but generated ones left to the database. */
 function insertedFields(meta: ModelMeta, row: RowObject): string[] {
   return meta.fieldNames.filter((field) => !(meta.fields[field]!.generated && (row[field] === null || row[field] === undefined)));
+}
+
+/** The column type of a native table (see `schemaDDL`), for casting parameters. */
+function nativeType(kind: FieldKind): string {
+  if (kind === "number" || kind === "timestamp") return "double precision";
+  if (kind === "boolean") return "boolean";
+  if (kind === "decimal") return "numeric";
+  if (kind === "json") return "jsonb";
+  return "text";
 }
 
 export class NativeTables implements Tables {
@@ -177,6 +189,20 @@ export class NativeTables implements Tables {
     const page = limit === undefined ? "" : ` ORDER BY ${quote(filter?.field ?? "id")} LIMIT ${Math.max(0, Math.floor(limit))}`;
     const result = await q.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND _groups && $2${where}${page}`, params);
     return result.rows.map((r) => this.record(model, r));
+  }
+
+  async query(q: Queryable, tenantId: string, model: string, groups: readonly string[], query: TableQuery) {
+    const meta = this.meta(model);
+    const columns: QueryColumns = {
+      meta,
+      column: (field) => `t.${quote(field)}`,
+      type: (field) => nativeType(meta.fields[field]!.kind),
+      value: (_field, value) => value,
+    };
+    const params: unknown[] = [tenantId, groups];
+    const { where, orderBy } = compileQuery(columns, query, params);
+    const sql = `SELECT * FROM ${tableName(model)} t WHERE t.tenant_id = $1 AND t._groups && $2${where.map((condition) => ` AND ${condition}`).join("")} ORDER BY ${orderBy} LIMIT $${params.push(query.limit)}`;
+    return (await q.query(sql, params)).rows.map((r) => this.record(model, r));
   }
 
   async *scanByGroups(q: Queryable, tenantId: string, model: string, groups: readonly string[], batchSize: number) {
@@ -461,6 +487,21 @@ export class ExternalTables implements Tables {
     }
     const order = limit === undefined ? "" : ` ORDER BY ${filter ? this.col(model, filter.field) : "r.id"} LIMIT ${Math.max(0, Math.floor(limit))}`;
     const sql = `${this.visibleQuery(model, filter, params)}${order}`;
+    return (await q.query(sql, params)).rows.map((r) => this.record(model, r));
+  }
+
+  async query(q: Queryable, tenantId: string, model: string, groups: readonly string[], query: TableQuery) {
+    const m = this.model(model);
+    const virtualId = (field: string) => field === "id" && !("id" in m.columns);
+    const columns: QueryColumns = {
+      meta: this.schema.meta[model]!,
+      column: (field) => (virtualId(field) ? `(${this.idExpr(model)})` : this.col(model, field)),
+      type: (field) => (virtualId(field) ? "text" : m.columns[field]!.sqlType),
+      value: (field, value) => (virtualId(field) ? value : this.param(model, field, value)),
+    };
+    const params: unknown[] = [tenantId, model, groups];
+    const { where, orderBy } = compileQuery(columns, query, params);
+    const sql = `${this.visibleQuery(model, undefined, params)}${where.map((condition) => ` AND ${condition}`).join("")} ORDER BY ${orderBy} LIMIT $${params.push(query.limit)}`;
     return (await q.query(sql, params)).rows.map((r) => this.record(model, r));
   }
 

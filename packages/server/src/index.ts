@@ -1,5 +1,4 @@
 export {
-  createRules,
   defineModelRules,
   definePermissions,
   defineRule,
@@ -11,7 +10,10 @@ export {
   type ExplicitGroup,
   type FieldRef,
   type ModelPermissions,
+  type ModelQueryRules,
+  type OperatorsFor,
   type PermissionHelpers,
+  type QueryRules,
   type Permissions,
   type RowRef,
   type RuleSet,
@@ -25,9 +27,10 @@ export { RuleInterpreter, type DataAccess, type RowObject } from "./permissions/
 export { compileAccess, describe, AccessCompileError, type AccessPlan, type GroupKind, type Route, type Watch } from "./permissions/compile";
 export { Router, groupKey } from "./permissions/routing";
 export { MemoryData } from "./permissions/memory";
-export { createEngine, SyncEngine, Connection, type ConnectOptions, type EngineOptions, type LogAction, type LogBatch, type MutatorApi, type Mutators } from "./engine";
+export { createEngine, SyncEngine, Connection, QueryError, type ConnectOptions, type EngineOptions, type LogAction, type LogBatch, type MutatorApi, type Mutators } from "./engine";
 export { connectClient, type ConnectedClient } from "./testing";
 export { schemaDDL } from "./pg/ddl";
+export type { TableQuery } from "./pg/query";
 export {
   ExternalTables,
   NativeTables,

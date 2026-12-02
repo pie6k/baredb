@@ -1,6 +1,6 @@
-import { PROTOCOL_VERSION, type WireTransaction } from "@clientdb/core";
+import { PROTOCOL_VERSION, type QueryRequest, type WireTransaction } from "@clientdb/core";
 import { authContext, mintSyncToken, requestToken, verifySyncToken, type AuthContext, type SyncTokenOptions, type ViewerFn } from "./auth";
-import type { SyncEngine } from "./engine";
+import { QueryError, type SyncEngine } from "./engine";
 
 export interface FetchHandlerOptions {
   /**
@@ -169,6 +169,8 @@ function ndjson(iterator: AsyncIterator<unknown>): Response {
  * - `POST …/push`: apply transactions (idempotent), JSON results.
  * - `GET  …/partial?model=&field=&key=`: JSON `{ actions, covered }` for a lazy load (`field` one of the model's load keys).
  * - `POST …/partial` with `{ loads: [{ model, field, key }] }`: the same for many loads at once.
+ * - `POST …/query` with `{ model, where, orderBy, limit, after }`: one page of a server query, JSON
+ *   `{ actions, covered, ids, cursor }`; 403/400 `{ t: "error", code, message }` outside the model's `query` rules.
  * - `GET  …/token` (with `tokens`): a short-lived sync token for the signed-in viewer.
  */
 export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOptions): (request: Request) => Promise<Response> {
@@ -256,6 +258,10 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
       const loads = body.loads.map((load) => ({ model: String(load.model), field: load.field ?? null, key: load.field == null ? null : load.key }));
       return json(await engine.partialMany(ctx.tenantId, ctx.viewerId, loads, { sequenceInline: inline }));
     }
+    if (route === "query" && request.method === "POST") {
+      const body = (await readJson(request, bodyLimit)) as QueryRequest;
+      return json(await engine.query(ctx.tenantId, ctx.viewerId, body, { sequenceInline: inline }));
+    }
     return json({ error: "not found" }, 404);
   };
 
@@ -276,6 +282,7 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
       response = await handle(request);
     } catch (error) {
       if (error instanceof BodyError) response = json({ error: error.message }, error.status);
+      else if (error instanceof QueryError) response = json({ t: "error", code: error.code, message: error.message }, error.code === "Forbidden" ? 403 : 400);
       else {
         console.error("clientdb: request failed", error);
         // Database errors name tables and constraints; outside development, clients only learn that it failed.

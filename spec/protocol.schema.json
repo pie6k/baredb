@@ -154,6 +154,50 @@
       "properties": { "actions": { "type": "array", "items": { "$ref": "#/$defs/SyncAction" } }, "covered": { "type": "array", "items": { "$ref": "#/$defs/LoadKey" } } },
       "additionalProperties": false
     },
+    "QueryCondition": {
+      "description": "One condition of a server query's where (see protocol.md, Server queries).",
+      "type": "object",
+      "required": ["field", "op", "value"],
+      "properties": {
+        "field": { "type": "string" },
+        "op": { "enum": ["is", "in", "gt", "gte", "lt", "lte", "contains", "startsWith", "endsWith"] },
+        "value": {},
+        "mode": { "const": "insensitive" }
+      },
+      "additionalProperties": false
+    },
+    "QueryCursor": {
+      "description": "Position of a page's last row: the order field's value (the id without orderBy) and the id.",
+      "type": "object",
+      "required": ["value", "id"],
+      "properties": { "value": {}, "id": { "type": "string" } },
+      "additionalProperties": false
+    },
+    "QueryRequest": {
+      "description": "Body of POST …/query: one page of rows of model matching every condition, ordered by orderBy then id, after the previous page's cursor.",
+      "type": "object",
+      "required": ["model", "where", "orderBy", "limit", "after"],
+      "properties": {
+        "model": { "type": "string" },
+        "where": { "type": "array", "items": { "$ref": "#/$defs/QueryCondition" } },
+        "orderBy": { "oneOf": [{ "type": "null" }, { "type": "array", "prefixItems": [{ "type": "string" }, { "enum": ["asc", "desc"] }], "minItems": 2, "maxItems": 2 }] },
+        "limit": { "type": "integer", "minimum": 1 },
+        "after": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/QueryCursor" }] }
+      },
+      "additionalProperties": false
+    },
+    "QueryResult": {
+      "description": "Response of POST …/query: a LoadResult (the page's rows and their eager-relation cascade) with the page's ids in order and the cursor of its last row while more rows match (else null).",
+      "type": "object",
+      "required": ["actions", "covered", "ids", "cursor"],
+      "properties": {
+        "actions": { "type": "array", "items": { "$ref": "#/$defs/SyncAction" } },
+        "covered": { "type": "array", "items": { "$ref": "#/$defs/LoadKey" } },
+        "ids": { "type": "array", "items": { "type": "string" } },
+        "cursor": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/QueryCursor" }] }
+      },
+      "additionalProperties": false
+    },
     "ClientMessage": {
       "description": "WebSocket client → server.",
       "oneOf": [

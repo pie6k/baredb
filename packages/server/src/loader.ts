@@ -1,6 +1,7 @@
-import type { LoadKey, LoadResult, SyncAction } from "@clientdb/core";
+import type { LoadKey, LoadResult, QueryCursor, SyncAction } from "@clientdb/core";
 import type { AnySchema, ForwardRelationMeta } from "@clientdb/schema";
 import { isVisible, visibleGroups } from "./permissions/routing";
+import type { TableQuery } from "./pg/query";
 import type { Queryable, StoredRecord, Tables } from "./pg/tables";
 
 /** A row a load delivers. */
@@ -108,6 +109,21 @@ export class RowLoader {
     const ids: string[] = [];
     for (const record of records) if (this.deliver(model, record)) ids.push(String(record.row.id));
     return ids;
+  }
+
+  /**
+   * One page of a server query (rules already checked): up to `limit` rows the viewer may read, in order, as
+   * roots with their cascade. `cursor` is the position of the page's last row while more rows match, else null.
+   */
+  async query(model: string, query: TableQuery): Promise<{ ids: string[]; cursor: QueryCursor | null }> {
+    const records = await this.options.tables.query(this.options.client, this.options.tenantId, model, this.options.groups, { ...query, limit: query.limit + 1 });
+    const page = records.slice(0, query.limit);
+    const ids = this.addRoots(model, page);
+    for (const id of ids) this.covered.push({ model, field: "id", key: id });
+    const last = page[page.length - 1];
+    const cursor = records.length > query.limit && last ? { value: query.orderBy ? (last.row[query.orderBy[0]] ?? null) : String(last.row.id), id: String(last.row.id) } : null;
+    await this.cascade([{ model, ids }]);
+    return { ids, cursor };
   }
 
   /** The cascade under rows already delivered, then the single rows its children point at. */

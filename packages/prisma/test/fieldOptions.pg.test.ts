@@ -1,5 +1,6 @@
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { compareFieldValues, rowMatcher, type QueryCondition, type QueryCursor, type QueryOrder } from "@clientdb/core";
 import { generateId, storageOf } from "@clientdb/schema";
 import { ExternalTables, type ExternalMapping } from "@clientdb/server";
 import { fromPrisma } from "@clientdb/prisma";
@@ -42,5 +43,53 @@ describePg("field options on Prisma-managed tables", () => {
     expect(second).toMatchObject({ number: 2, reference: "R-2", total: "0.10" });
     expect((await tables.snapshot(client, "default", "invoice", id))?.row).toEqual(stored);
     expect((await tables.selectByGroups(client, "default", "invoice", ["g"], { field: "code", values: ["A-2"] })).map((record) => record.row.number)).toEqual([2]);
+  });
+
+  it("answers server queries like the client's evaluator: text operators (% and _ literal, insensitive), decimals, order and cursors", async () => {
+    const schema = fromPrisma(invoices);
+    const meta = schema.meta.invoice!;
+    const tables = new ExternalTables(schema, storageOf(schema) as ExternalMapping);
+    let revision = 10;
+    for (const [code, total] of [["50%_off", "9.5"], ["50 percent", "10"], ["a_b", "100"], ["AxB", "2.25"], ["Ann", "10.00"], ["ann-2", "75"], ["ANNE", "0.5"]] as const) {
+      await tables.insert(client, "default", "invoice", { id: generateId(), number: null, reference: null, total, code }, revision++, ["g"]);
+    }
+    await tables.insert(client, "default", "invoice", { id: generateId(), number: null, reference: null, total: "1", code: "elsewhere-ann" }, revision++, ["other"]);
+    const visible = (await tables.selectByGroups(client, "default", "invoice", ["g"])).map((record) => record.row);
+    const conditions: QueryCondition[][] = [
+      [{ field: "code", op: "contains", value: "%" }],
+      [{ field: "code", op: "contains", value: "_" }],
+      [{ field: "code", op: "startsWith", value: "50%" }],
+      [{ field: "code", op: "contains", value: "ann", mode: "insensitive" }],
+      [{ field: "code", op: "endsWith", value: "B", mode: "insensitive" }],
+      [{ field: "code", op: "gt", value: "B" }],
+      [{ field: "total", op: "gte", value: "10" }],
+      [{ field: "total", op: "in", value: ["10", "0.50"] }],
+      [{ field: "total", op: "is", value: "10" }],
+    ];
+    const orders: (QueryOrder | null)[] = [null, ["code", "asc"], ["total", "desc"], ["number", "asc"]];
+    for (const where of conditions) {
+      for (const orderBy of orders) {
+        const matches = rowMatcher(meta, where);
+        const field = orderBy ? orderBy[0] : "id";
+        const expected = visible
+          .filter((row) => matches(meta.fieldNames.map((name) => row[name])))
+          .sort((left, right) => {
+            const order = compareFieldValues(meta.fields[field]!.kind, left[field], right[field]);
+            if (order !== 0 && orderBy) return orderBy[1] === "desc" ? -order : order;
+            return String(left.id) < String(right.id) ? -1 : String(left.id) > String(right.id) ? 1 : 0;
+          })
+          .map((row) => row.id);
+        const answered: unknown[] = [];
+        let after: QueryCursor | null = null;
+        for (let page = 0; page < 20; page++) {
+          const records = await tables.query(client, "default", "invoice", ["g"], { where, orderBy, after, limit: 3 });
+          answered.push(...records.slice(0, 2).map((record) => record.row.id));
+          if (records.length <= 2) break;
+          const last = records[1]!.row;
+          after = { value: orderBy ? last[orderBy[0]]! : String(last.id), id: String(last.id) };
+        }
+        expect(answered, JSON.stringify({ where, orderBy })).toEqual(expected);
+      }
+    }
   });
 });

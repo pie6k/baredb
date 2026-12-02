@@ -1,4 +1,5 @@
-import { hashString, stableStringify, type AnySchema, type ClientModelNames, type ViewerModel, type ForwardRelations, type InverseRelations, type ModelNames, type Row } from "@clientdb/schema";
+import { operatorsFor, type WhereOperator } from "@clientdb/core";
+import { hashString, stableStringify, type AnySchema, type ClientModelNames, type ModelMeta, type ViewerModel, type ForwardRelations, type InverseRelations, type ModelNames, type Row } from "@clientdb/schema";
 
 /* ------------------------------------------------------------------------------------------------
  * Expression IR recorded by the permission DSL
@@ -191,6 +192,32 @@ export interface ModelPermissions<S extends AnySchema, N extends ModelNames<S>> 
   readonly archive?: { readonly when: Rule<S, N> };
   /** Arbitrary async check run in the write transaction (aggregates are fine here). Return an error message to refuse. */
   readonly validate?: (input: ValidateInput) => Promise<string | null> | string | null;
+  /**
+   * Allows server queries (`db.user.query({ where, orderBy, limit })`): the fields `where` may filter on, each with
+   * its operators, and the largest page. Results are still limited to rows the viewer may read. Without it the model
+   * can't be queried.
+   */
+  readonly query?: QueryRules<Row<S, N>>;
+}
+
+/** Operators a field of type `V` supports: text operators on text, ranges on text and numbers, `is`/`in` on all. */
+export type OperatorsFor<V> = [Exclude<V, null>] extends [string]
+  ? WhereOperator
+  : [Exclude<V, null>] extends [number]
+    ? "is" | "in" | "gt" | "gte" | "lt" | "lte"
+    : [Exclude<V, null>] extends [boolean]
+      ? "is" | "in"
+      : never;
+
+export interface QueryRules<R> {
+  readonly fields: { readonly [F in keyof R as OperatorsFor<R[F]> extends never ? never : F]?: readonly OperatorsFor<R[F]>[] };
+  readonly maxLimit: number;
+}
+
+/** A model's query rules after `definePermissions` checked them. */
+export interface ModelQueryRules {
+  readonly fields: Readonly<Record<string, readonly WhereOperator[]>>;
+  readonly maxLimit: number;
 }
 
 export interface ValidateInput {
@@ -318,9 +345,6 @@ export function defineModelRules<S extends AnySchema, N extends ClientModelNames
     throw new Error(`defineModelRules takes the schema first: defineModelRules(schema, "${String(schema)}", { read, create, update, delete })`);
   }
   if (!schema.meta[model]) throw new Error(`defineModelRules: unknown model "${model}"`);
-  if ((permissions as unknown) === "server-only") {
-    throw new Error(`defineModelRules(schema, "${model}", "server-only") isn't supported: mark the model \`serverOnly: true\` in the schema (\`serverOnly: [...]\` in fromPrisma) instead`);
-  }
   if (schema.meta[model]!.serverOnly) throw new Error(`defineModelRules: "${model}" is serverOnly in the schema, so it never syncs and takes no rules`);
   helpersFor(schema, "defineModelRules");
   return { [RULE_SET]: true, schema, model, permissions: permissions as unknown as ModelPermissions<S, never> };
@@ -358,18 +382,6 @@ export function defineRule<S extends AnySchema, N extends ModelNames<S>>(
   };
 }
 
-/**
- * Removed in 0.5.0. Rules now receive `$` as an argument: use `defineModelRules(schema, model, { … })`,
- * `defineRule(schema, model, (row, $) => …)` and `definePermissions(schema, [rules…])`.
- * @deprecated
- */
-export function createRules(..._removed: ["createRules was removed in 0.5.0: use defineModelRules, defineRule and definePermissions(schema, [...])"]): never {
-  throw new Error(
-    "createRules was removed in 0.5.0: every rule now receives `$` as an argument. Use defineModelRules(schema, \"todo\", { read: (todo, $) => … }) instead of rules(\"todo\", …), " +
-      "defineRule(schema, \"team\", (team, $) => …, { name }) instead of rules.fn, and definePermissions(schema, [todoRules, …], { groups }) to combine them.",
-  );
-}
-
 function explicitGroups(expr: Expr, out: Set<string>): Set<string> {
   switch (expr.t) {
     case "explicit":
@@ -400,7 +412,9 @@ export interface Permissions<S extends AnySchema = AnySchema> {
   rule(model: string, kind: "create" | "update" | "delete" | "archive"): Expr | null;
   fieldRule(model: string, field: string): Expr | null | "forbidden";
   enforced(model: string): Readonly<Record<string, Value>>;
-  /** Changes whenever any rule changes: read and write rules, field rules, `enforce`, `validate` and explicit groups. */
+  /** The model's query rules, or null when it can't be queried. */
+  query(model: string): ModelQueryRules | null;
+  /** Changes whenever any rule changes: read, write, field and query rules, `enforce`, `validate` and explicit groups. */
   readonly fingerprint: string;
 }
 
@@ -462,6 +476,7 @@ export function definePermissions<S extends AnySchema>(
   const writes: Record<string, Partial<Record<"create" | "update" | "delete" | "archive", Expr>>> = {};
   const fieldRules: Record<string, Record<string, Expr | null> | null> = {};
   const enforced: Record<string, Record<string, Value>> = {};
+  const queries: Record<string, ModelQueryRules> = {};
 
   for (const [model, perms] of Object.entries(byModel)) {
     const r = record(model, perms.read as never);
@@ -478,6 +493,7 @@ export function definePermissions<S extends AnySchema>(
     const enforce = perms.create?.enforce as Record<string, unknown> | ((helpers: unknown) => Record<string, unknown>) | undefined;
     const enforcedValues = typeof enforce === "function" ? enforce($) : (enforce ?? {});
     enforced[model] = Object.fromEntries(Object.entries(enforcedValues).map(([f, v]) => [f, toValue(v)]));
+    if (perms.query) queries[model] = queryRules(schema.meta[model]!, perms.query as unknown as ModelQueryRules);
   }
 
   // An owned child without a read rule is readable exactly when its owner is (once the owner is readable).
@@ -516,6 +532,7 @@ export function definePermissions<S extends AnySchema>(
       writes,
       fieldRules,
       enforced,
+      queries,
       validate: Object.fromEntries(Object.entries(byModel).map(([model, perms]) => [model, source(perms.validate)])),
       groups: Object.fromEntries(
         Object.entries(groups).map(([name, group]) => [
@@ -541,5 +558,22 @@ export function definePermissions<S extends AnySchema>(
       return rules[field] ?? null;
     },
     enforced: (model) => enforced[model] ?? {},
+    query: (model) => queries[model] ?? null,
   };
+}
+
+function queryRules(meta: ModelMeta, rules: ModelQueryRules): ModelQueryRules {
+  const caller = `defineModelRules(schema, "${meta.name}", { query })`;
+  if (!Number.isInteger(rules.maxLimit) || rules.maxLimit < 1) throw new Error(`${caller}: maxLimit must be a positive integer`);
+  const fields: Record<string, readonly WhereOperator[]> = {};
+  for (const [field, operators] of Object.entries(rules.fields ?? {})) {
+    const kind = meta.fields[field]?.kind;
+    if (!kind) throw new Error(`${caller}: unknown field "${field}"`);
+    const supported = operatorsFor(kind);
+    for (const operator of operators) {
+      if (!supported.includes(operator)) throw new Error(`${caller}: "${field}" (${kind}) doesn't support "${operator}"`);
+    }
+    fields[field] = [...operators];
+  }
+  return { fields, maxLimit: rules.maxLimit };
 }

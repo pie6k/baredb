@@ -5,7 +5,6 @@ import { createSchema, model, t, type ClientModelNames } from "@clientdb/schema"
 import {
   AccessCompileError,
   compileAccess,
-  createRules,
   defineModelRules,
   definePermissions,
   defineRule,
@@ -86,16 +85,25 @@ describe("access compiler", () => {
     expect(Object.keys(definePermissions(issuesSchema, [userRules], { strict: false }).read)).toEqual(["user"]);
   });
 
-  it("points the removed APIs to the new ones", () => {
-    // @ts-expect-error removed in 0.5.0
-    expect(() => createRules(issuesSchema)).toThrow(/createRules was removed in 0.5.0.*defineModelRules\(schema, "todo".*defineRule.*definePermissions\(schema/);
+  it("points the old call shapes to the current ones", () => {
     const userRules = rules("user", { read: (u, $) => u.id.is($.viewer.id) });
     // @ts-expect-error the old signature, without the schema
     expect(() => definePermissions([userRules])).toThrow(/definePermissions takes the schema first: definePermissions\(schema, \[todoRules, …\]\)/);
     // @ts-expect-error the old rules(model, …), without the schema
     expect(() => defineModelRules("user", { read: () => true })).toThrow(/defineModelRules takes the schema first/);
-    // @ts-expect-error the old spelling
-    expect(() => defineModelRules(issuesSchema, "team", "server-only")).toThrow(/mark the model `serverOnly: true`/);
+  });
+
+  it("checks query rules against the schema", () => {
+    const read = () => true;
+    const queried = define([rules("issue", { read, query: { fields: { title: ["is", "contains", "startsWith"], hidden: ["is"], updatedAt: ["gte"] }, maxLimit: 50 } })]);
+    expect(queried.query("issue")).toEqual({ fields: { title: ["is", "contains", "startsWith"], hidden: ["is"], updatedAt: ["gte"] }, maxLimit: 50 });
+    expect(queried.query("team")).toBeNull();
+    expect(define([rules("issue", { read })]).fingerprint).not.toBe(queried.fingerprint);
+    // @ts-expect-error unknown field
+    expect(() => define([rules("issue", { read, query: { fields: { summary: ["is"] }, maxLimit: 10 } })])).toThrow(/unknown field "summary"/);
+    // @ts-expect-error text operators only on text
+    expect(() => define([rules("issue", { read, query: { fields: { hidden: ["contains"] }, maxLimit: 10 } })])).toThrow(/"hidden" \(boolean\) doesn't support "contains"/);
+    expect(() => define([rules("issue", { read, query: { fields: {}, maxLimit: 0 } })])).toThrow(/maxLimit must be a positive integer/);
   });
 
   it("takes a module of rule sets, uses the schema's viewer, and is strict outside production", () => {

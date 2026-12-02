@@ -13,7 +13,7 @@ export interface ConnectedClient<S extends AnySchema> {
 
 /**
  * Connects a real `@clientdb/client` database client to an in-process engine: the transport calls
- * `engine.mutate`, the loader calls `engine.partial`, and packets from the fanout go to `db.$receive`.
+ * `engine.mutate`, the loader calls `engine.partialMany`, server queries call `engine.query`, and packets from the fanout go to `db.$receive`.
  */
 interface ConnectOptions<S extends AnySchema> {
   readonly viewer: string | null;
@@ -23,6 +23,8 @@ interface ConnectOptions<S extends AnySchema> {
   readonly models?: ModelsOption<S>;
   /** `"lazy"`: a client that loads every model when it is read (`createDatabaseClient({ load })`). */
   readonly load?: "lazy";
+  /** `createDatabaseClient({ eviction })`. */
+  readonly eviction?: { readonly maxRows: number };
 }
 
 export function connectClient<S extends AnySchema>(engine: SyncEngine<S>, options: ConnectOptions<S>): Promise<ConnectedClient<S>>;
@@ -40,6 +42,7 @@ export async function connectClient<S extends AnySchema>(engine: SyncEngine<any>
     reactivity: options.reactivity,
     models: options.models as never,
     load: options.load,
+    eviction: options.eviction,
     transport: {
       send: (transactions) => {
         if (online && connection) void connection.mutate(transactions);
@@ -47,6 +50,7 @@ export async function connectClient<S extends AnySchema>(engine: SyncEngine<any>
       },
     },
     loader: (loads) => current.partialMany(tenantId, viewerId, loads),
+    query: (request) => current.query(tenantId, viewerId, request),
   } as Parameters<typeof createDatabaseClient<S>>[0]) as unknown as ClientDb<S>;
   // What the server would report in `meta` for this session.
   db.$view.setViewer(engine.viewerOf(viewerId));

@@ -1,6 +1,22 @@
 import { hashString, resolveDefault, stableStringify, storageOf, type AnySchema, type ModelNames } from "@clientdb/schema";
-import { PROTOCOL_VERSION, type LoadKey, type LoadResult, type Operation, type SessionViewer, type SyncAction, type SyncPacket, type TransactionRejection, type WireTransaction } from "@clientdb/core";
+import {
+  PROTOCOL_VERSION,
+  assertFieldValue,
+  isOrderable,
+  validateCondition,
+  type LoadKey,
+  type LoadResult,
+  type Operation,
+  type QueryRequest,
+  type QueryResult,
+  type SessionViewer,
+  type SyncAction,
+  type SyncPacket,
+  type TransactionRejection,
+  type WireTransaction,
+} from "@clientdb/core";
 import { RowLoader, type CascadeRoots, type EagerChild } from "./loader";
+import type { TableQuery } from "./pg/query";
 import type { Pool, PoolClient } from "pg";
 import { compileAccess, type AccessPlan } from "./permissions/compile";
 import { RuleInterpreter, type RowObject } from "./permissions/interpret";
@@ -11,6 +27,17 @@ import { ExternalTables, NativeTables, type Queryable, type StoredRecord, type T
 import { isPool, looksPooled, openDatabase } from "./database";
 import pg from "pg";
 import type { SnapshotStore } from "./snapshots";
+
+/** A server query outside the model's `query` rules (`Forbidden`, HTTP 403) or malformed (`Validation`, HTTP 400). */
+export class QueryError extends Error {
+  constructor(
+    readonly code: "Forbidden" | "Validation",
+    message: string,
+  ) {
+    super(message);
+    this.name = "QueryError";
+  }
+}
 
 export type PullMessage =
   | { readonly t: "meta"; readonly protocol: number; readonly syncId: string; readonly groups: readonly string[]; readonly schemaHash: string; readonly viewer: SessionViewer }
@@ -1246,6 +1273,58 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       await loader.load(loads);
       return loader.result();
     });
+  }
+
+  /**
+   * One page of a server query (`POST …/query`): rows of `request.model` the viewer may read that match
+   * `where`, in order, at most `limit`, after `after`; with the rows of their `eager: true` relations. The
+   * model's `query` rules say which fields and operators `where` may use and the largest `limit`; a request
+   * outside them throws a `QueryError`.
+   */
+  async query(tenantId: string, viewerId: string | null, request: QueryRequest, options: { sequenceInline?: boolean } = {}): Promise<QueryResult> {
+    const query = this.checkQuery(request);
+    if (options.sequenceInline !== false) await this.sequenceNow();
+    return this.withLoader(tenantId, viewerId, async (loader) => {
+      const { ids, cursor } = await loader.query(request.model, query);
+      return { ...loader.result(), ids, cursor };
+    });
+  }
+
+  private checkQuery(request: QueryRequest): TableQuery {
+    if (typeof request !== "object" || request === null) throw new QueryError("Validation", "the body must be a query: { model, where, orderBy, limit, after }");
+    const { model, where, orderBy, limit, after } = request;
+    const meta = typeof model === "string" ? this.schema.meta[model] : undefined;
+    if (!meta || meta.serverOnly || !this.plan.routes[model]) throw new QueryError("Validation", `Unknown model ${JSON.stringify(model)}`);
+    const rules = this.permissions.query(model);
+    if (!rules) throw new QueryError("Forbidden", `${model} can't be queried: add \`query: { fields, maxLimit }\` to defineModelRules(schema, "${model}", …)`);
+    if (!Number.isInteger(limit) || limit < 1) throw new QueryError("Validation", `limit must be a positive integer`);
+    if (limit > rules.maxLimit) throw new QueryError("Validation", `limit ${limit} is over ${model}'s query.maxLimit (${rules.maxLimit})`);
+    if (!Array.isArray(where)) throw new QueryError("Validation", "where must be a list of conditions");
+    for (const condition of where) {
+      try {
+        validateCondition(meta, condition);
+      } catch (error) {
+        throw new QueryError("Validation", error instanceof Error ? error.message : String(error));
+      }
+      const allowed = rules.fields[condition.field];
+      if (!allowed) throw new QueryError("Forbidden", `${model}.${condition.field} isn't queryable: list it in ${model}'s query.fields`);
+      if (!allowed.includes(condition.op)) throw new QueryError("Forbidden", `"${condition.op}" on ${model}.${condition.field} isn't allowed: its query.fields allow ${allowed.map((op) => `"${op}"`).join(", ")}`);
+    }
+    if (orderBy !== null && orderBy !== undefined) {
+      const [field, direction] = Array.isArray(orderBy) ? orderBy : [];
+      const kind = typeof field === "string" ? meta.fields[field]?.kind : undefined;
+      if (!kind || !isOrderable(kind)) throw new QueryError("Validation", `can't order ${model} by ${JSON.stringify(field)}`);
+      if (direction !== "asc" && direction !== "desc") throw new QueryError("Validation", `orderBy direction must be "asc" or "desc"`);
+    }
+    if (after !== null && after !== undefined) {
+      if (typeof after !== "object" || typeof after.id !== "string") throw new QueryError("Validation", "after must be a cursor from a previous page: { value, id }");
+      try {
+        assertFieldValue(meta, orderBy ? orderBy[0] : "id", orderBy ? after.value : after.id, orderBy !== null && orderBy !== undefined);
+      } catch (error) {
+        throw new QueryError("Validation", error instanceof Error ? error.message : String(error));
+      }
+    }
+    return { where, orderBy: orderBy ?? null, after: after ?? null, limit };
   }
 
 

@@ -282,6 +282,7 @@ __metadata:
   resolution: "@clientdb/prisma@workspace:packages/prisma"
   dependencies:
     "@clientdb/client": "workspace:*"
+    "@clientdb/core": "workspace:*"
     "@clientdb/schema": "workspace:*"
     "@clientdb/server": "workspace:*"
     "@prisma/adapter-pg": "npm:^7.10.1"

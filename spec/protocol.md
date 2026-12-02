@@ -18,9 +18,10 @@ JSON everywhere; streams are NDJSON (one JSON value per line). Message shapes ar
 | `POST /push`, body `{ clientId, transactions }` | `{ results: [{ clientTransactionId, ok, duplicate?, rejection? }] }` |
 | `GET /partial?model=&field=&key=` | `LoadResult` JSON `{ actions, covered }`: `upsert` actions for the visible rows of `(model, field = key)` (or the whole model without `field`) and the eager-relation cascade under them; `covered` lists the load keys the response delivered completely (see below). `field` must be one of the model's `loadKeys`; other loads return nothing. |
 | `POST /partial`, body `{ loads: [{ model, field, key }] }` | The same for several loads at once (a client's reads in one tick), rows deduplicated; one cascade row limit for the whole response |
+| `POST /query`, body `QueryRequest` | `QueryResult` JSON `{ actions, covered, ids, cursor }`: one page of a server query (see below). Outside the model's query rules: 403 `{ t: "error", code: "Forbidden", message }`; malformed or over `maxLimit`: 400 with `code: "Validation"`. |
 | `WS /live` | client sends `hello` (a `Hello`), then `transactions`; server sends `hello` (the verified `viewer`) first, then `packet` and `error` |
 
-With inline sequencing (the default for HTTP servers), bootstraps, pulls and partial loads first sequence pending changes (capture triggers and external tables), so a server without a background sequencer still answers from current data.
+With inline sequencing (the default for HTTP servers), bootstraps, pulls, partial loads and queries first sequence pending changes (capture triggers and external tables), so a server without a background sequencer still answers from current data.
 
 **Auth:** HTTP requests send `Authorization: Bearer <token>`. WebSocket clients send `?token=` because browsers can't set WebSocket headers. Cookies work for same-origin HTTP. The server derives the viewer from these credentials only, and reports it back as `viewer` in every `meta` (and in the WebSocket `hello`): `{ model, id }` for a row of the viewer model, or `null` for anonymous sessions. Clients never send their viewer; stored local data belongs to the viewer it was stored for, and a client that sees another viewer deletes it.
 
@@ -51,3 +52,22 @@ Whenever a load delivers a row (a requested load in `/partial`, a whole-model lo
 ## What a client keeps
 
 A client holds the rows of eager models wholly, and of lazy models only the ones it loaded. An `upsert` for a row of a lazy model the client doesn't hold is kept only when a complete load matches it: its model loaded whole, or a load key in `covered` (or requested) with that value. Otherwise the client ignores it, so live updates don't pull unrequested rows onto the device. Rows it holds keep updating, and deletes always apply. A client created with `load: "lazy"` treats every model as lazy.
+
+A client tracking its loads for eviction (`eviction: { maxRows }`) may drop the rows of loads it used longest ago, with their coverage; it reads those collections as incomplete and loads them again. The server keeps no state about what a client holds, so nothing changes on the wire.
+
+## Server queries
+
+`POST /query` answers one page of rows matching a predicate, ordered:
+
+```json
+{ "model": "customer", "where": [{ "field": "email", "op": "endsWith", "value": "@acme.com", "mode": "insensitive" }], "orderBy": ["name", "asc"], "limit": 50, "after": null }
+```
+
+- `where` is a list of conditions that must all hold. Operators: `is` (null: the field is null), `in` (a list; null in it matches null), `gt`, `gte`, `lt`, `lte` (numbers, timestamps, decimals and text; null never matches), and on text fields (`id`, `string`, `uuid`, `enum`) `contains`, `startsWith`, `endsWith`, matched literally (`%` and `_` are ordinary characters). `mode: "insensitive"` (text operators only) compares both sides lowercased. Booleans take `is` and `in`; JSON fields take nothing. The semantics are those of the client's evaluator (`replica.md` §9), which the server's SQL agrees with: text compares by code point, decimals by number.
+- `orderBy` is `[field, "asc" | "desc"]` or null. Rows are ordered by the field, nulls first ascending (last descending), then by `id` ascending; without `orderBy`, by `id`.
+- `limit` is the page size, at most the model's `query.maxLimit`.
+- `after` is the `cursor` of the previous page, or null for the first page.
+
+The model's rules decide what may be asked: `defineModelRules(schema, model, { query: { fields: { email: ["is", "endsWith"] }, maxLimit: 100 } })` lists the fields `where` may filter on, each with its operators. A model without `query`, a field or operator not listed, or a `limit` over `maxLimit` is refused. Any field but JSON may order. Results are limited to rows the viewer may read, as for any load.
+
+The answer is a `LoadResult` plus `ids` (the page's rows in order) and `cursor` (`{ value, id }`: the order field's value and the id of the page's last row while more rows match, else null). Its `actions` hold the page's rows and their eager-relation cascade; `covered` holds `(model, "id", id)` for each row of the page and the cascade's load keys. The client applies it like any load: the rows become ordinary rows, merged with the matching rows it already holds, and the query's result is cut at `cursor` so rows the server hasn't sent yet never show between pages.
