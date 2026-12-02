@@ -71,9 +71,9 @@ Relations are declared once, as edges between model objects:
 
 - deletes cascade, and undo restores the whole subtree;
 - archive state is inherited;
-- the child inherits the parent's read access, unless `owned: { inheritAccess: false }`.
+- without a read rule of its own, the child is readable exactly when its parent is (as if you wrote `read: (comment) => { return comment.issue.canRead(); }`). Writes still need rules.
 
-Owned children whose read rule is exactly `parent.canRead()` are re-tagged in bulk when the parent's access changes.
+Give the child its own `read` rule to decide differently. Children readable exactly when their parent is are re-tagged in bulk when the parent's access changes.
 
 ## Load strategies
 

@@ -24,8 +24,6 @@ export interface Edge<
   readonly inverse: Inverse;
   readonly nullable: Nullable;
   readonly owned: Owned;
-  /** Owned children inherit read access from the parent unless explicitly disabled. */
-  readonly inheritAccess: boolean;
   readonly onDelete: OnDelete;
 }
 
@@ -45,8 +43,11 @@ type IsNullableField<C extends AnyModel, K extends keyof C["fields"]> =
 export interface BelongsToOptions<As extends string, Inv extends string, Nullable extends boolean, Own extends boolean> {
   readonly as: As;
   readonly inverse: Inv;
-  /** Owned ⇒ cascade delete with the parent and (by default) inherit its read access. Requires a non-null FK. */
-  readonly owned?: Nullable extends true ? false : Own | { readonly inheritAccess: boolean };
+  /**
+   * The child lives and dies with its parent: deletes cascade, archive state is inherited, and without a read
+   * rule of its own the child is readable exactly when the parent is (`parent.canRead()`). Needs a non-null FK.
+   */
+  readonly owned?: Nullable extends true ? false : Own;
   readonly onDelete?: Nullable extends true ? OnDelete : Exclude<OnDelete, "setNull">;
 }
 
@@ -72,12 +73,16 @@ export function createRelationBuilder<M extends Record<string, AnyModel>>(): Rel
       const fieldConfig = child.fields[fk]?.config;
       if (!fieldConfig) throw new Error(`Relation ${child.name}.${options.as}: unknown field "${fk}"`);
       const nullable = fieldConfig.nullable;
-      const ownedOption = options.owned as boolean | { inheritAccess: boolean } | undefined;
-      const owned = !!ownedOption;
+      const ownedOption: unknown = options.owned;
+      if (typeof ownedOption === "object" && ownedOption !== null) {
+        throw new Error(
+          `Relation ${child.name}.${options.as}: \`owned: { inheritAccess }\` was removed; use \`owned: true\` (give the child its own read rule to not inherit the parent's)`,
+        );
+      }
+      const owned = ownedOption === true;
       if (owned && nullable) {
         throw new Error(`Relation ${child.name}.${options.as}: owned relations require a non-null foreign key`);
       }
-      const inheritAccess = owned && (typeof ownedOption === "object" ? ownedOption.inheritAccess : true);
       const onDelete: OnDelete = owned ? "cascade" : (options.onDelete ?? (nullable ? "setNull" : "restrict"));
       return {
         kind: "belongsTo",
@@ -88,7 +93,6 @@ export function createRelationBuilder<M extends Record<string, AnyModel>>(): Rel
         inverse: options.inverse,
         nullable,
         owned,
-        inheritAccess,
         onDelete,
       } as never;
     },

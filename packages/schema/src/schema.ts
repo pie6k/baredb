@@ -9,7 +9,6 @@ export interface ForwardRelationMeta {
   readonly target: string;
   readonly nullable: boolean;
   readonly owned: boolean;
-  readonly inheritAccess: boolean;
   readonly onDelete: OnDelete;
 }
 
@@ -104,7 +103,6 @@ function buildMeta(models: Record<string, AnyModel>, edges: readonly AnyEdge[]):
       target: edge.parent,
       nullable: edge.nullable,
       owned: edge.owned,
-      inheritAccess: edge.inheritAccess,
       onDelete: edge.onDelete,
     };
     (inverse[edge.parent] ??= {})[edge.inverse] = { name: edge.inverse, source: edge.child, fk: edge.fk, owned: edge.owned };
@@ -122,7 +120,8 @@ function buildMeta(models: Record<string, AnyModel>, edges: readonly AnyEdge[]):
     const indexed = fieldNames.filter((f) => fields[f]!.indexed && f !== "id").map((f) => [f]);
     const indexes = dedupeIndexes([...fkIndexes, ...declared, ...indexed]);
     const fieldHashes = Object.fromEntries(fieldNames.map((f) => [f, hashString(stableStringify(fieldSignature(fields[f]!)))]));
-    const relationsSignature = Object.values(modelForward).map((r) => [r.name, r.fk, r.target, r.owned, r.inheritAccess]);
+    // The fifth slot was `inheritAccess` (always equal to `owned` unless disabled); kept so hashes stay stable.
+    const relationsSignature = Object.values(modelForward).map((r) => [r.name, r.fk, r.target, r.owned, r.owned]);
     const shapeHash = hashString(stableStringify({ fieldNames, fieldHashes, relationsSignature }));
     const load = def.options.load ?? "eager";
     const hash = hashString(

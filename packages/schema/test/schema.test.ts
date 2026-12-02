@@ -20,12 +20,16 @@ describe("schema runtime metadata", () => {
     expect(issuesSchema.meta.issue.forward.team).toMatchObject({ fk: "teamId", target: "team", nullable: false, owned: false, onDelete: "restrict" });
     expect(issuesSchema.meta.issue.forward.assignee).toMatchObject({ nullable: true, onDelete: "setNull" });
     expect(issuesSchema.meta.team.inverse.issues).toMatchObject({ source: "issue", fk: "teamId" });
-    expect(issuesSchema.meta.comment.owner).toMatchObject({ target: "issue", owned: true, inheritAccess: true, onDelete: "cascade" });
+    expect(issuesSchema.meta.comment.owner).toMatchObject({ target: "issue", owned: true, onDelete: "cascade" });
     expect(issuesSchema.meta.issue.ownedChildren.map((c) => c.source)).toEqual(["comment"]);
   });
 
-  it("supports owned relations that cascade without inheriting access", () => {
-    expect(agencySchema.meta.timeRate.owner).toMatchObject({ owned: true, inheritAccess: false });
+  it("refuses the removed owned: { inheritAccess } form", () => {
+    const parent = model("parent", { id: t.id() });
+    const child = model("child", { id: t.id(), parentId: t.uuid() });
+    expect(() =>
+      schema({ parent, child }, (r) => [r.belongsTo(child, "parentId", parent, { as: "parent", inverse: "children", owned: { inheritAccess: false } as never })]),
+    ).toThrow(/was removed; use `owned: true`/);
   });
 
   it("rejects relation names that collide with fields or other relations at runtime", () => {

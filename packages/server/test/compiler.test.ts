@@ -105,6 +105,25 @@ describe("access compiler", () => {
     expect(() => rules("team", "server-only")).toThrow(/was removed: mark the model `serverOnly: true`/);
   });
 
+  it("gives owned children without a read rule their owner's read access, set-based", () => {
+    const { $, rules } = createRules(issuesSchema, { viewer: "user" });
+    const base = [
+      rules("user", { read: (u) => u.id.is($.viewer.id) }),
+      rules("team", { read: (t) => t.members.some((m) => m.userId.is($.viewer.id)) }),
+      rules("teamMember", { read: (m) => m.team.canRead() }),
+    ];
+    // comment has no rule set at all: strict mode doesn't ask for one once issue is readable.
+    const withIssue = definePermissions([...base, rules("issue", { read: (i) => i.team.canRead() })]);
+    expect(withIssue.read.comment).toEqual({ t: "canRead", rels: ["issue"], except: [] });
+    expect(withIssue.rule("comment", "create")).toBeNull();
+    expect(compileAccess(withIssue).inherit.comment).toEqual({ parent: "issue", fk: "issueId" });
+    // A rule set without `read` gets the default too; an explicit read rule wins.
+    expect(definePermissions([...base, rules("issue", { read: () => $.authenticated }), rules("comment", { create: { when: () => $.authenticated } })]).read.comment).toMatchObject({ t: "canRead" });
+    expect(definePermissions([...base, rules("issue", { read: () => $.authenticated }), rules("comment", { read: () => false })]).read.comment).toEqual({ t: "false" });
+    // No default while the owner itself isn't readable.
+    expect(() => definePermissions(base)).toThrow(/no rules for issue, comment/);
+  });
+
   it("rules.fn needs no name: unnamed conditions get a derived group id, named ones the given id", () => {
     const { $, rules } = createRules(issuesSchema, { viewer: "user" });
     const memberCondition = (team: RowRef<typeof issuesSchema, "team">) => team.members.some((m) => m.userId.is($.viewer.id));

@@ -48,7 +48,7 @@ A `moved` delete evicts only that row. A real delete also removes the row's owne
 
 ## Owned subtrees
 
-Children whose read rule is `parent.canRead()` (or owned relations that inherit access) follow their parent. When an issue with 2,000 comments is hidden, the comments are re-tagged set-based, one `UPDATE … RETURNING` per level, and viewers who lose the issue lose its comments with it. In the benchmark this takes 50 ms instead of 358 ms for per-row re-routing.
+Children whose read rule is `parent.canRead()`, and owned children without a read rule, follow their parent. When an issue with 2,000 comments is hidden, the comments are re-tagged set-based, one `UPDATE … RETURNING` per level, and viewers who lose the issue lose its comments with it. In the benchmark this takes 50 ms instead of 358 ms for per-row re-routing.
 
 ## While offline
 

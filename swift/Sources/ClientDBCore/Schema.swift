@@ -107,7 +107,6 @@ public struct RelationIR: Sendable {
   public let inverse: String
   public let nullable: Bool
   public let owned: Bool
-  public let inheritAccess: Bool
   public let onDelete: OnDelete
 
   init(json: JSONValue) throws {
@@ -121,7 +120,6 @@ public struct RelationIR: Sendable {
     inverse = json["inverse"]?.stringValue ?? child
     nullable = json["nullable"]?.boolValue ?? false
     owned = json["owned"]?.boolValue ?? false
-    inheritAccess = json["inheritAccess"]?.boolValue ?? false
     onDelete = json["onDelete"]?.stringValue.flatMap(OnDelete.init(rawValue:)) ?? .restrict
   }
 }

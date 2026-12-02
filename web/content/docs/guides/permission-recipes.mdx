@@ -124,11 +124,11 @@ export const notificationRules = rules("notification", {
 
 ## Children inherit their parent's access
 
+Children of an [owned relation](/docs/schema#owned-relations) are readable exactly when their parent is, with no read rule. Only their writes need rules:
+
 ```ts
+// comment is owned by issue: readable whenever its issue is
 export const commentRules = rules("comment", {
-  read: (comment) => {
-    return comment.issue.canRead();
-  },
   create: {
     when: (comment) => {
       return comment.issue.canRead();
@@ -136,9 +136,15 @@ export const commentRules = rules("comment", {
   },
 });
 
-export const uploadFileRules = rules("uploadFile", {
-  read: (file) => {
-    return file.upload.canRead();
+// uploadFile is owned by upload and never written by clients: it needs no rules at all
+```
+
+For a child that isn't owned, such as an issue in a team, say it yourself:
+
+```ts
+export const issueRules = rules("issue", {
+  read: (issue) => {
+    return issue.team.canRead();
   },
 });
 ```

@@ -555,7 +555,7 @@ export function compileAccess(permissions: Permissions<any>): AccessPlan {
   const inherit: Record<string, { parent: string; fk: string }> = {};
   for (const [model, rule] of Object.entries(permissions.read)) {
     const owner = permissions.schema.meta[model]?.owner;
-    if (!owner || !owner.inheritAccess || rule.t !== "canRead" || rule.except.length || rule.rels.length !== 1 || rule.rels[0] !== owner.name) continue;
+    if (!owner || rule.t !== "canRead" || rule.except.length || rule.rels.length !== 1 || rule.rels[0] !== owner.name) continue;
     inherit[model] = { parent: owner.target, fk: owner.fk };
   }
   return {

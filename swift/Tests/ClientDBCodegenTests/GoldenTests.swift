@@ -51,7 +51,7 @@ struct GoldenTests {
       {"format":"clientdb.schema","version":1,"hash":"h","models":[
       {"name":"team","hash":"t","load":"eager","serverOnly":false,"archivable":false,"idFrom":null,"updatedAt":[],"indexes":[],"fields":[\(field)]},
       {"name":"membership","hash":"m","load":"eager","serverOnly":true,"archivable":false,"idFrom":null,"updatedAt":[],"indexes":[],"fields":[\(field),\(fk)]}],
-      "relations":[{"child":"membership","fk":"teamId","parent":"team","as":"team","inverse":"memberships","nullable":false,"owned":false,"inheritAccess":false,"onDelete":"restrict"}]}
+      "relations":[{"child":"membership","fk":"teamId","parent":"team","as":"team","inverse":"memberships","nullable":false,"owned":false,"onDelete":"restrict"}]}
       """
     let code = try Generator(schemaJSON: json).generate()
     #expect(code.contains("final class Team: Entity"))

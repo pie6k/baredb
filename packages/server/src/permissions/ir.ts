@@ -352,8 +352,11 @@ function isRuleSet(value: unknown): value is RuleSet<AnySchema> {
  * export const permissions = definePermissions(modelRules);
  * ```
  *
- * `strict` (default: on outside production) makes a model without rules an error; mark models that never
- * sync `serverOnly: true` in the schema. Without strict, models without rules simply never sync.
+ * An owned child (`owned: true` relation) without a read rule is readable exactly when its owner is
+ * (`owner.canRead()`); its writes still need rules.
+ *
+ * `strict` (default: on outside production) makes any other model without rules an error; mark models that
+ * never sync `serverOnly: true` in the schema. Without strict, models without rules simply never sync.
  */
 export function definePermissions<S extends AnySchema>(input: readonly RuleSet<S>[] | Readonly<Record<string, unknown>>, options: { readonly strict?: boolean } = {}): Permissions<S> {
   const sets = (Array.isArray(input) ? input : Object.values(input)).filter(isRuleSet) as RuleSet<S>[];
@@ -367,16 +370,6 @@ export function definePermissions<S extends AnySchema>(input: readonly RuleSet<S
     if (declared.has(set.model)) throw new Error(`definePermissions: "${set.model}" has rules in two rule sets`);
     declared.add(set.model);
     byModel[set.model] = set.permissions;
-  }
-  const production = typeof process !== "undefined" && process.env?.NODE_ENV === "production";
-  if (options.strict ?? !production) {
-    const missing = Object.values(schema.meta).filter((meta) => !meta.serverOnly && !declared.has(meta.name)).map((meta) => meta.name);
-    if (missing.length) {
-      throw new Error(
-        `definePermissions: no rules for ${missing.join(", ")}. Add rules("${missing[0]}", { read: … }) to sync it, or mark it \`serverOnly: true\` in the schema (\`serverOnly: [...]\` in fromPrisma) to keep it off clients. ` +
-          `(Checked outside production; pass { strict: false } to let models without rules silently not sync.)`,
-      );
-    }
   }
   const record = (model: string, fn: Rule<S, never> | undefined): Expr | null =>
     fn ? toExpr((fn as (row: unknown) => ExprNode | boolean)(rowRef(schema, model, "row"))) : null;
@@ -399,6 +392,27 @@ export function definePermissions<S extends AnySchema>(input: readonly RuleSet<S
     else if (Array.isArray(fields)) fieldRules[model] = Object.fromEntries(fields.map((f) => [f, null]));
     else fieldRules[model] = Object.fromEntries(Object.entries(fields).map(([f, v]) => [f, v === true ? null : record(model, v as never)]));
     enforced[model] = Object.fromEntries(Object.entries(perms.create?.enforce ?? {}).map(([f, v]) => [f, toValue(v)]));
+  }
+
+  // An owned child without a read rule is readable exactly when its owner is (once the owner is readable).
+  for (let added = true; added; ) {
+    added = false;
+    for (const meta of Object.values(schema.meta)) {
+      if (meta.serverOnly || !meta.owner || read[meta.name] || !read[meta.owner.target]) continue;
+      read[meta.name] = { t: "canRead", rels: [meta.owner.name], except: [] };
+      added = true;
+    }
+  }
+
+  const production = typeof process !== "undefined" && process.env?.NODE_ENV === "production";
+  if (options.strict ?? !production) {
+    const missing = Object.values(schema.meta).filter((meta) => !meta.serverOnly && !declared.has(meta.name) && !read[meta.name]).map((meta) => meta.name);
+    if (missing.length) {
+      throw new Error(
+        `definePermissions: no rules for ${missing.join(", ")}. Add rules("${missing[0]}", { read: … }) to sync it, or mark it \`serverOnly: true\` in the schema (\`serverOnly: [...]\` in fromPrisma) to keep it off clients. ` +
+          `(Checked outside production; pass { strict: false } to let models without rules silently not sync.)`,
+      );
+    }
   }
 
   const source = (fn: unknown) => (typeof fn === "function" ? fn.toString() : null);

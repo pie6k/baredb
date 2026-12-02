@@ -48,7 +48,6 @@ export interface RelationIR {
   readonly inverse: string;
   readonly nullable: boolean;
   readonly owned: boolean;
-  readonly inheritAccess: boolean;
   readonly onDelete: OnDelete;
 }
 
@@ -90,7 +89,6 @@ export function exportSchema(s: AnySchema): SchemaIR {
     inverse: e.inverse,
     nullable: e.nullable,
     owned: e.owned,
-    inheritAccess: e.inheritAccess,
     onDelete: e.onDelete,
   }));
   return { format: "clientdb.schema", version: 1, hash: s.hash, models, relations };
@@ -155,7 +153,7 @@ export function schemaFromIR(ir: SchemaIR): AnySchema {
       r.belongsTo(models[e.child] as never, e.fk as never, models[e.parent] as never, {
         as: e.as,
         inverse: e.inverse,
-        ...(e.owned ? { owned: e.inheritAccess ? true : { inheritAccess: false } } : { onDelete: e.onDelete }),
+        ...(e.owned ? { owned: true } : { onDelete: e.onDelete }),
       } as never),
     ) as never,
   ) as AnySchema;

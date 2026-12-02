@@ -97,7 +97,7 @@ export interface EngineOptions<S extends AnySchema = AnySchema> {
    * set for its transaction (`clientdb.tenant`). Run the engine as a non-superuser role (superusers bypass RLS).
    */
   readonly rowLevelSecurity?: boolean;
-  /** Re-tag pure-inherit owned children set-based when their owner's groups change (default true). */
+  /** @internal Benchmarks: `false` re-routes owned children per row instead of set-based (default true). */
   readonly bulkInherit?: boolean;
   /** Bulk changes above this many rows (per tenant and model) emit one invalidation instead of per-row actions. */
   readonly resyncInvalidateThreshold?: number;

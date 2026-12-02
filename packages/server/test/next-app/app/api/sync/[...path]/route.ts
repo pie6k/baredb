@@ -9,7 +9,7 @@ const permissions = definePermissions([
   rules("team", { read: (team) => team.members.some((member) => member.userId.is($.viewer.id)) }),
   rules("teamMember", { read: (member) => member.team.canRead() }),
   rules("issue", { read: (issue) => issue.team.canRead() }),
-  rules("comment", { read: (comment) => comment.issue.canRead() }),
+  // comment is owned by issue, so it needs no read rule: it is readable exactly when its issue is.
 ]);
 const engine = createEngine({ schema: issuesSchema, permissions, database: process.env.DATABASE_URL });
 

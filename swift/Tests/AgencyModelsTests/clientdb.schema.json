@@ -1,7 +1,7 @@
 {
   "format": "clientdb.schema",
   "version": 1,
-  "hash": "813ec028",
+  "hash": "40b14cdf",
   "models": [
     {
       "name": "member",
@@ -612,7 +612,7 @@
     },
     {
       "name": "timeRate",
-      "hash": "3eab1b35",
+      "hash": "c9a2bf6d",
       "load": "eager",
       "serverOnly": false,
       "archivable": false,
@@ -656,7 +656,6 @@
       "inverse": "guests",
       "nullable": true,
       "owned": false,
-      "inheritAccess": false,
       "onDelete": "setNull"
     },
     {
@@ -667,7 +666,6 @@
       "inverse": "private",
       "nullable": false,
       "owned": true,
-      "inheritAccess": true,
       "onDelete": "cascade"
     },
     {
@@ -678,7 +676,6 @@
       "inverse": "memberships",
       "nullable": false,
       "owned": true,
-      "inheritAccess": true,
       "onDelete": "cascade"
     },
     {
@@ -689,7 +686,6 @@
       "inverse": "teamMemberships",
       "nullable": false,
       "owned": false,
-      "inheritAccess": false,
       "onDelete": "cascade"
     },
     {
@@ -700,7 +696,6 @@
       "inverse": "projects",
       "nullable": false,
       "owned": false,
-      "inheritAccess": false,
       "onDelete": "restrict"
     },
     {
@@ -711,7 +706,6 @@
       "inverse": "shares",
       "nullable": false,
       "owned": true,
-      "inheritAccess": true,
       "onDelete": "cascade"
     },
     {
@@ -722,7 +716,6 @@
       "inverse": "shares",
       "nullable": false,
       "owned": false,
-      "inheritAccess": false,
       "onDelete": "cascade"
     },
     {
@@ -733,7 +726,6 @@
       "inverse": "tasks",
       "nullable": false,
       "owned": true,
-      "inheritAccess": true,
       "onDelete": "cascade"
     },
     {
@@ -744,7 +736,6 @@
       "inverse": "assignedTasks",
       "nullable": true,
       "owned": false,
-      "inheritAccess": false,
       "onDelete": "setNull"
     },
     {
@@ -755,7 +746,6 @@
       "inverse": "watchers",
       "nullable": false,
       "owned": true,
-      "inheritAccess": true,
       "onDelete": "cascade"
     },
     {
@@ -766,7 +756,6 @@
       "inverse": "watching",
       "nullable": false,
       "owned": false,
-      "inheritAccess": false,
       "onDelete": "cascade"
     },
     {
@@ -777,7 +766,6 @@
       "inverse": "comments",
       "nullable": false,
       "owned": true,
-      "inheritAccess": true,
       "onDelete": "cascade"
     },
     {
@@ -788,7 +776,6 @@
       "inverse": "comments",
       "nullable": false,
       "owned": false,
-      "inheritAccess": false,
       "onDelete": "restrict"
     },
     {
@@ -799,7 +786,6 @@
       "inverse": "attachments",
       "nullable": false,
       "owned": true,
-      "inheritAccess": true,
       "onDelete": "cascade"
     },
     {
@@ -810,7 +796,6 @@
       "inverse": "timeEntries",
       "nullable": false,
       "owned": true,
-      "inheritAccess": true,
       "onDelete": "cascade"
     },
     {
@@ -821,7 +806,6 @@
       "inverse": "timeEntries",
       "nullable": false,
       "owned": false,
-      "inheritAccess": false,
       "onDelete": "restrict"
     },
     {
@@ -832,7 +816,6 @@
       "inverse": "rate",
       "nullable": false,
       "owned": true,
-      "inheritAccess": false,
       "onDelete": "cascade"
     }
   ]

@@ -41,8 +41,8 @@ export interface FromPrismaOptions<D extends PrismaDatamodel> {
   /** Fields that never sync (token hashes, secrets). Omitted columns keep their database defaults on insert. */
   readonly omit?: { readonly [N in PrismaModelName<D>]?: readonly ScalarFields<ModelNamed<D, N>>["name"][] };
   /**
-   * Relations (`"Model.relationField"`) whose children belong to the parent: deleted with it client-side
-   * and, unless the permission rules say otherwise, readable exactly when the parent is.
+   * Relations (`"Model.relationField"`) whose children belong to the parent: deleted with it, and, without a
+   * read rule of their own, readable exactly when the parent is.
    */
   readonly owned?: readonly OwnedKey<D>[];
   readonly load?: { readonly [N in PrismaModelName<D>]?: LoadStrategy };

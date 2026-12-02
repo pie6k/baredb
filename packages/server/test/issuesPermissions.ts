@@ -89,10 +89,8 @@ export const issuesPermissions = definePermissions([
       },
     },
   }),
+  // comment is owned by issue: without a read rule it is readable exactly when its issue is.
   rules("comment", {
-    read: (comment) => {
-      return comment.issue.canRead();
-    },
     create: {
       when: (comment) => {
         return comment.issue.canRead();

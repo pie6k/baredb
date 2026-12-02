@@ -117,10 +117,8 @@ export const teamMemberRules = rules("teamMember", {
 ```ts title="sync/permissions/comment.ts"
 import { rules } from "./base";
 
+// comment is owned by issue, so it needs no read rule: it is readable exactly when its issue is
 export const commentRules = rules("comment", {
-  read: (comment) => {
-    return comment.issue.canRead();
-  },
   create: {
     when: (comment) => {
       return comment.issue.canRead();

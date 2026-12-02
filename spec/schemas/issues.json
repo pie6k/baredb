@@ -248,7 +248,6 @@
       "inverse": "memberships",
       "nullable": false,
       "owned": false,
-      "inheritAccess": false,
       "onDelete": "restrict"
     },
     {
@@ -259,7 +258,6 @@
       "inverse": "members",
       "nullable": false,
       "owned": false,
-      "inheritAccess": false,
       "onDelete": "restrict"
     },
     {
@@ -270,7 +268,6 @@
       "inverse": "issues",
       "nullable": false,
       "owned": false,
-      "inheritAccess": false,
       "onDelete": "restrict"
     },
     {
@@ -281,7 +278,6 @@
       "inverse": "assignedIssues",
       "nullable": true,
       "owned": false,
-      "inheritAccess": false,
       "onDelete": "setNull"
     },
     {
@@ -292,7 +288,6 @@
       "inverse": "comments",
       "nullable": false,
       "owned": true,
-      "inheritAccess": true,
       "onDelete": "cascade"
     }
   ]

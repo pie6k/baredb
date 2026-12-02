@@ -87,7 +87,7 @@ export const agencySchema = schema(
     r.belongsTo(attachment, "commentId", comment, { as: "comment", inverse: "attachments", owned: true }),
     r.belongsTo(timeEntry, "taskId", task, { as: "task", inverse: "timeEntries", owned: true }),
     r.belongsTo(timeEntry, "memberId", member, { as: "member", inverse: "timeEntries" }),
-    r.belongsTo(timeRate, "timeEntryId", timeEntry, { as: "timeEntry", inverse: "rate", owned: { inheritAccess: false } }),
+    r.belongsTo(timeRate, "timeEntryId", timeEntry, { as: "timeEntry", inverse: "rate", owned: true }),
   ],
 );
 

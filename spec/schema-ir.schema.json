@@ -57,7 +57,7 @@
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["child", "fk", "parent", "as", "inverse", "nullable", "owned", "inheritAccess", "onDelete"],
+        "required": ["child", "fk", "parent", "as", "inverse", "nullable", "owned", "onDelete"],
         "properties": {
           "child": { "type": "string" },
           "fk": { "type": "string" },
@@ -65,8 +65,7 @@
           "as": { "type": "string" },
           "inverse": { "type": "string" },
           "nullable": { "type": "boolean" },
-          "owned": { "type": "boolean" },
-          "inheritAccess": { "type": "boolean" },
+          "owned": { "type": "boolean", "description": "Deletes cascade, archive state is inherited, and a child without a read rule is readable when its parent is." },
           "onDelete": { "enum": ["restrict", "setNull", "cascade"] }
         },
         "additionalProperties": false
