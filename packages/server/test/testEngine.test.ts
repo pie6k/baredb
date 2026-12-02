@@ -72,7 +72,7 @@ it("in development, reuses one engine per database across hot reloads and replac
       definePermissions(issuesSchema, [defineModelRules(issuesSchema, "user", { read, ...rules })], { strict: false });
     const variants = [
       userPermissions({ update: { when: read, fields: ["name"] } }),
-      userPermissions({ update: { when: read } }),
+      userPermissions({ update: [{ when: read, fields: ["name"] }, { when: (_user, $) => $.authenticated, fields: ["name"] }] }),
       userPermissions({ create: { when: (_user, $) => $.authenticated, enforce: ($) => ({ id: $.viewer.id }) } }),
       userPermissions({ validate: () => null }),
     ];

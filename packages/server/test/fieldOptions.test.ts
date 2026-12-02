@@ -18,7 +18,7 @@ const billingPermissions = definePermissions(billingSchema, [
   defineModelRules(billingSchema, "payment", {
     read: (_row, $) => $.authenticated,
     create: { when: (_row, $) => $.authenticated },
-    update: { when: (_row, $) => $.authenticated },
+    update: { when: (_row, $) => $.authenticated, fields: ["customerId", "amount"] },
   }),
 ]);
 

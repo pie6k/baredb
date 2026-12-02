@@ -17,7 +17,7 @@ const shopPermissions = definePermissions(shopSchema, [
   defineModelRules(shopSchema, "customer", {
     read: (row, $) => $.and($.authenticated, $.not(row.hidden)),
     create: { when: (_row, $) => $.authenticated },
-    update: { when: (_row, $) => $.authenticated },
+    update: { when: (_row, $) => $.authenticated, fields: ["email", "name", "revenue", "hidden"] },
     query: {
       fields: { email: ["is", "contains", "endsWith"], name: ["is", "contains", "startsWith", "endsWith", "gt", "lt"], revenue: ["gte", "lt", "in"] },
       maxLimit: 5,

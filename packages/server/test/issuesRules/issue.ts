@@ -14,20 +14,20 @@ export const issueRules = defineModelRules(issuesSchema, "issue", {
       return isMember(issue.team);
     },
   },
-  update: {
-    when: (issue) => {
-      return isMember(issue.team);
+  update: [
+    {
+      when: (issue) => {
+        return isMember(issue.team);
+      },
+      fields: ["title", "assigneeId", "teamId", "updatedAt"],
     },
-    fields: {
-      title: true,
-      assigneeId: true,
-      updatedAt: true,
-      teamId: true,
-      hidden: (issue) => {
+    {
+      when: (issue) => {
         return isAdmin(issue.team);
       },
+      fields: ["hidden"],
     },
-  },
+  ],
   archive: {
     when: (issue) => {
       return isMember(issue.team);

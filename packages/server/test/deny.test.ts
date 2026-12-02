@@ -35,7 +35,7 @@ const permissions = definePermissions(
     defineModelRules(docsSchema, "doc", {
       // Team members (or auditors for audited docs) — except users blocked on that doc.
       read: (d, $) => $.and($.not(d.blocks.some((b) => b.userId.is($.viewer.id))), $.or(memberOf(d.team), $.and(d.audited, $.group("auditors")))),
-      update: { when: (d) => memberOf(d.team) },
+      update: { when: (d) => memberOf(d.team), fields: ["title", "audited"] },
     }),
     defineModelRules(docsSchema, "docBlock", { read: (b) => b.doc.canRead(), create: { when: (b) => memberOf(b.doc.team) }, delete: { when: (b) => memberOf(b.doc.team) } }),
   ],

@@ -12,7 +12,7 @@ const permissions = definePermissions(todoSchema, [
   defineModelRules(todoSchema, "todo", {
     read: (todo, $) => todo.authorId.is($.viewer.id),
     create: { when: (_todo, $) => $.authenticated, enforce: ($) => ({ authorId: $.viewer.id, status: "open" }) },
-    update: { when: (_todo, $) => $.authenticated },
+    update: { when: (_todo, $) => $.authenticated, fields: ["authorId", "title", "status"] },
   }),
 ]);
 

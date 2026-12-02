@@ -26,7 +26,10 @@ export const makeAgencyPermissions = (options: { restrictedVisibleToTeam?: boole
           $.named("org.guest", $.and(active($), m.teamMemberships.some((tm) => tm.team.projects.some((p) => p.shares.some((s) => guestOf(s.org)))))),
         ),
       create: { when: (_row, $) => admin($) },
-      update: { when: (m, $) => $.or(m.id.is($.viewer.id), admin($)), fields: { name: true, role: (_row, $) => admin($), status: (_row, $) => admin($), orgId: (_row, $) => admin($) } },
+      update: [
+        { when: (m, $) => $.or(m.id.is($.viewer.id), admin($)), fields: ["name"] },
+        { when: (_row, $) => admin($), fields: ["role", "status", "orgId"] },
+      ],
       delete: { when: (_row, $) => admin($) },
       validate: async ({ operation, before, after, db }) => {
         const demotesOwner = before?.role === "owner" && (operation === "delete" || (after !== null && after.role !== "owner"));
@@ -38,7 +41,7 @@ export const makeAgencyPermissions = (options: { restrictedVisibleToTeam?: boole
     defineModelRules(agencySchema, "memberPrivate", {
       read: (p, $) => $.or($.and(active($), p.memberId.is($.viewer.id)), admin($)),
       create: { when: (_row, $) => admin($) },
-      update: { when: (p, $) => $.or(p.memberId.is($.viewer.id), admin($)) },
+      update: { when: (p, $) => $.or(p.memberId.is($.viewer.id), admin($)), fields: ["email"] },
     }),
     defineModelRules(agencySchema, "clientOrg", {
       read: (o, $) => $.or($.named("ws.staff", staff($)), $.named("org.guest", $.and(active($), guestOf(o)))),
@@ -47,19 +50,19 @@ export const makeAgencyPermissions = (options: { restrictedVisibleToTeam?: boole
     defineModelRules(agencySchema, "team", {
       read: (t, $) => $.or($.named("ws.staff", $.and(staff($), t.visibility.is("open"))), teamMember(t), admin($)),
       create: { when: (_row, $) => admin($) },
-      update: { when: (_row, $) => admin($) },
+      update: { when: (_row, $) => admin($), fields: ["name", "visibility"] },
       delete: { when: (_row, $) => admin($) },
     }),
     defineModelRules(agencySchema, "teamMembership", {
       read: (tm) => tm.team.canRead(),
       create: { when: (_row, $) => admin($) },
-      update: { when: (_row, $) => admin($) },
+      update: { when: (_row, $) => admin($), fields: ["teamId", "memberId", "role"] },
       delete: { when: (_row, $) => admin($) },
     }),
     defineModelRules(agencySchema, "project", {
       read: (p, $) => $.or(p.team.canRead(), $.named("org.guest", $.and(active($), p.shares.some((s) => guestOf(s.org)))), $.named("public", $.and(p.publicLink, $.public))),
       create: { when: (p, $) => $.or(admin($), isLead(p.team)) },
-      update: { when: (p, $) => $.or(admin($), isLead(p.team)) },
+      update: { when: (p, $) => $.or(admin($), isLead(p.team)), fields: ["teamId", "name", "publicLink"] },
       archive: { when: (p, $) => $.or(admin($), isLead(p.team)) },
       delete: { when: (_row, $) => admin($) },
     }),
@@ -79,10 +82,10 @@ export const makeAgencyPermissions = (options: { restrictedVisibleToTeam?: boole
           $.and($.not(t.sensitivity.is("normal")), admin($)),
         ),
       create: { when: (t, $) => $.and(t.project.canRead({ except: ["org.guest", "public"] }), staff($)) },
-      update: {
-        when: (t, $) => $.and(t.canRead(), staff($)),
-        fields: { title: true, assigneeId: true, clientVisible: true, updatedAt: true, sensitivity: (t, $) => $.or(admin($), isLead(t.project.team)) },
-      },
+      update: [
+        { when: (t, $) => $.and(t.canRead(), staff($)), fields: ["title", "assigneeId", "clientVisible"] },
+        { when: (t, $) => $.and(t.canRead(), staff($), $.or(admin($), isLead(t.project.team))), fields: ["sensitivity"] },
+      ],
       archive: { when: (t, $) => $.and(t.canRead(), staff($)) },
       delete: { when: (_row, $) => admin($) },
     }),

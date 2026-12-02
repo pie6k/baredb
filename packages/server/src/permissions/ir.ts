@@ -1,5 +1,19 @@
 import { operatorsFor, type WhereOperator } from "@clientdb/core";
-import { hashString, isClaim, stableStringify, type AnySchema, type Claim, type ClientModelNames, type ModelMeta, type ViewerModel, type ForwardRelations, type InverseRelations, type ModelNames, type Row } from "@clientdb/schema";
+import {
+  hashString,
+  isClaim,
+  stableStringify,
+  type AnySchema,
+  type Claim,
+  type ClientModelNames,
+  type ForwardRelations,
+  type InverseRelations,
+  type ModelMeta,
+  type ModelNames,
+  type Row,
+  type Update,
+  type ViewerModel,
+} from "@clientdb/schema";
 
 /* ------------------------------------------------------------------------------------------------
  * Expression IR recorded by the permission DSL
@@ -185,11 +199,12 @@ export interface ModelPermissions<S extends AnySchema, N extends ModelNames<S>> 
    * another value is rejected; nothing is filled in.
    */
   readonly create?: { readonly when: Rule<S, N>; readonly enforce?: Enforced<S, N> | (($: PermissionHelpers<S>) => Enforced<S, N>) };
-  readonly update?: {
-    readonly when: Rule<S, N>;
-    /** Allowed fields; a function value is an extra rule for writing that field. Default: all fields. */
-    readonly fields?: readonly (keyof Row<S, N>)[] | { readonly [F in keyof Row<S, N>]?: true | Rule<S, N> };
-  };
+  /**
+   * Who may change which fields: one group `{ when, fields }`, or a list of them. An update passes when every
+   * field it changes is in a group whose `when` holds before and after the change. `updatedAt` fields are
+   * stamped automatically and belong to every group.
+   */
+  readonly update?: UpdateGroup<S, N> | readonly UpdateGroup<S, N>[];
   readonly delete?: { readonly when: Rule<S, N> };
   /** Governs archive and unarchive. */
   readonly archive?: { readonly when: Rule<S, N> };
@@ -201,6 +216,21 @@ export interface ModelPermissions<S extends AnySchema, N extends ModelNames<S>> 
    * can't be queried.
    */
   readonly query?: QueryRules<Row<S, N>>;
+}
+
+/** Fields an update may change: every field but `id` and generated ones. */
+export type WritableField<S extends AnySchema, N extends ModelNames<S>> = keyof Update<S, N> & string;
+
+/** Fields that may change together, and the condition under which they may. */
+export interface UpdateGroup<S extends AnySchema, N extends ModelNames<S>> {
+  readonly when: Rule<S, N>;
+  readonly fields: readonly WritableField<S, N>[];
+}
+
+/** An update group after `definePermissions` checked it. */
+export interface ModelUpdateGroup {
+  readonly when: Expr;
+  readonly fields: readonly string[];
 }
 
 /** Operators a field of type `V` supports: text operators on text, ranges on text and numbers, `is`/`in` on all. */
@@ -412,14 +442,17 @@ export interface Permissions<S extends AnySchema = AnySchema> {
   readonly read: Readonly<Record<string, Expr>>;
   readonly groups: Readonly<Record<string, ExplicitGroup>>;
   validator(model: string): ModelPermissions<AnySchema, string>["validate"] | undefined;
-  rule(model: string, kind: "create" | "update" | "delete" | "archive"): Expr | null;
-  fieldRule(model: string, field: string): Expr | null | "forbidden";
+  rule(model: string, kind: WriteKind): Expr | null;
+  /** The model's update groups; none when its rows can't be updated. */
+  updateGroups(model: string): readonly ModelUpdateGroup[];
   enforced(model: string): Readonly<Record<string, Value>>;
   /** The model's query rules, or null when it can't be queried. */
   query(model: string): ModelQueryRules | null;
-  /** Changes whenever any rule changes: read, write, field and query rules, `enforce`, `validate` and explicit groups. */
+  /** Changes whenever any rule changes: read, write, update-group and query rules, `enforce`, `validate` and explicit groups. */
   readonly fingerprint: string;
 }
+
+type WriteKind = "create" | "delete" | "archive";
 
 /** Labels of the top-level `$.anyOf` branches of a rule (for rejection messages), or none. */
 export function branchLabels(expr: Expr): string[] {
@@ -476,8 +509,8 @@ export function definePermissions<S extends AnySchema>(
     fn ? toExpr((fn as (row: unknown, helpers: unknown) => Condition)(rowRef(schema, model, "row"), $)) : null;
 
   const read: Record<string, Expr> = {};
-  const writes: Record<string, Partial<Record<"create" | "update" | "delete" | "archive", Expr>>> = {};
-  const fieldRules: Record<string, Record<string, Expr | null> | null> = {};
+  const writes: Record<string, Partial<Record<WriteKind, Expr>>> = {};
+  const updates: Record<string, ModelUpdateGroup[]> = {};
   const enforced: Record<string, Record<string, Value>> = {};
   const queries: Record<string, ModelQueryRules> = {};
 
@@ -485,14 +518,11 @@ export function definePermissions<S extends AnySchema>(
     const r = record(model, perms.read as never);
     if (r) read[model] = r;
     writes[model] = {};
-    for (const kind of ["create", "update", "delete", "archive"] as const) {
+    for (const kind of ["create", "delete", "archive"] as const) {
       const rule = perms[kind] as { when: Rule<S, never> } | undefined;
       if (rule) writes[model]![kind] = record(model, rule.when)!;
     }
-    const fields = perms.update?.fields as readonly string[] | Record<string, true | Rule<S, never>> | undefined;
-    if (!fields) fieldRules[model] = null;
-    else if (Array.isArray(fields)) fieldRules[model] = Object.fromEntries(fields.map((f) => [f, null]));
-    else fieldRules[model] = Object.fromEntries(Object.entries(fields).map(([f, v]) => [f, v === true ? null : record(model, v as never)]));
+    if (perms.update) updates[model] = updateGroups(schema.meta[model]!, perms.update as unknown as UpdateGroup<AnySchema, string> | readonly UpdateGroup<AnySchema, string>[], (rule) => record(model, rule as never)!);
     const enforce = perms.create?.enforce as Record<string, unknown> | ((helpers: unknown) => Record<string, unknown>) | undefined;
     const enforcedValues = typeof enforce === "function" ? enforce($) : (enforce ?? {});
     enforced[model] = Object.fromEntries(Object.entries(enforcedValues).map(([f, v]) => [f, toValue(v)]));
@@ -509,8 +539,8 @@ export function definePermissions<S extends AnySchema>(
     }
   }
 
-  for (const expr of [...Object.values(read), ...Object.values(writes).flatMap((rules) => Object.values(rules)), ...Object.values(fieldRules).flatMap((rules) => Object.values(rules ?? {}))]) {
-    for (const name of explicitGroups(expr ?? { t: "true" }, new Set())) {
+  for (const expr of [...Object.values(read), ...Object.values(writes).flatMap((rules) => Object.values(rules)), ...Object.values(updates).flatMap((groups) => groups.map((group) => group.when))]) {
+    for (const name of explicitGroups(expr, new Set())) {
       if (!groups[name]) throw new Error(`definePermissions: unknown explicit group "${name}" in $.group(); define it with definePermissions(schema, rules, { groups: { ${name}: { members, affects } } })`);
     }
   }
@@ -533,7 +563,7 @@ export function definePermissions<S extends AnySchema>(
       viewer,
       read,
       writes,
-      fieldRules,
+      updates,
       enforced,
       queries,
       validate: Object.fromEntries(Object.entries(byModel).map(([model, perms]) => [model, source(perms.validate)])),
@@ -554,15 +584,28 @@ export function definePermissions<S extends AnySchema>(
     groups,
     validator: (model) => byModel[model]?.validate as ModelPermissions<AnySchema, string>["validate"] | undefined,
     rule: (model, kind) => writes[model]?.[kind] ?? null,
-    fieldRule: (model, field) => {
-      const rules = fieldRules[model];
-      if (rules === undefined || rules === null) return null;
-      if (!(field in rules)) return "forbidden";
-      return rules[field] ?? null;
-    },
+    updateGroups: (model) => updates[model] ?? [],
     enforced: (model) => enforced[model] ?? {},
     query: (model) => queries[model] ?? null,
   };
+}
+
+function updateGroups(meta: ModelMeta, update: UpdateGroup<AnySchema, string> | readonly UpdateGroup<AnySchema, string>[], record: (rule: Rule<AnySchema, string>) => Expr): ModelUpdateGroup[] {
+  const caller = `defineModelRules(schema, "${meta.name}", { update })`;
+  const groups = Array.isArray(update) ? (update as readonly UpdateGroup<AnySchema, string>[]) : [update as UpdateGroup<AnySchema, string>];
+  if (groups.length === 0) throw new Error(`${caller}: give at least one group { when, fields }, or leave update out`);
+  return groups.map((group, index) => {
+    const where = groups.length === 1 ? caller : `${caller}, group ${index + 1}`;
+    if (typeof group?.when !== "function") throw new Error(`${where}: each group needs when: (row, $) => condition`);
+    if (!Array.isArray(group.fields) || group.fields.length === 0) throw new Error(`${where}: list the fields the group may change in fields: ["…"]`);
+    for (const field of group.fields as readonly string[]) {
+      const config = meta.fields[field];
+      if (!config) throw new Error(`${where}: unknown field "${field}"`);
+      if (field === "id" || meta.idFrom?.includes(field)) throw new Error(`${where}: "${field}" identifies the row and can't change`);
+      if (config.generated) throw new Error(`${where}: "${field}" is generated by the database; clients can't write it`);
+    }
+    return { when: record(group.when), fields: [...new Set(group.fields as readonly string[])] };
+  });
 }
 
 function queryRules(meta: ModelMeta, rules: ModelQueryRules): ModelQueryRules {

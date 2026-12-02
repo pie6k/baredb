@@ -27,7 +27,10 @@ const permissions = definePermissions(issuesSchema, [
   defineModelRules(issuesSchema, "teamMember", { read: (m) => isMember(m.team), update: { when: (m) => isAdmin(m.team), fields: ["role"] } }),
   defineModelRules(issuesSchema, "issue", {
     read: (i, $) => $.anyOf({ visible: [$.not(i.hidden), isMember(i.team)], hidden: [i.hidden, isAdmin(i.team)] }),
-    update: { when: (i) => isMember(i.team), fields: { title: true, hidden: (i) => isAdmin(i.team) } },
+    update: [
+      { when: (i) => isMember(i.team), fields: ["title"] },
+      { when: (i) => isAdmin(i.team), fields: ["hidden"] },
+    ],
   }),
   defineModelRules(issuesSchema, "comment", { read: (c) => c.issue.canRead() }),
 ]);

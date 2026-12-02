@@ -22,7 +22,7 @@ import type { TableQuery } from "./pg/query";
 import type { Pool, PoolClient } from "pg";
 import { compileAccess, type AccessPlan } from "./permissions/compile";
 import { RuleInterpreter, type RowObject } from "./permissions/interpret";
-import { branchLabels, type Permissions, type Value } from "./permissions/ir";
+import { branchLabels, type ModelUpdateGroup, type Permissions, type Value } from "./permissions/ir";
 import { Router, claimGroups, isClaimGroup, isVisible, visibleGroups } from "./permissions/routing";
 import { PgAccess } from "./pg/access";
 import { ExternalTables, NativeTables, type Queryable, type StoredRecord, type Tables } from "./pg/tables";
@@ -236,7 +236,50 @@ class TxWriter {
     else this.written.set(key, { model, id, before, beforeGroups, after });
   }
 
-  private async allow(model: string, kind: "create" | "update" | "delete" | "archive", row: RowObject) {
+  /**
+   * Every changed field must be in an update group whose `when` holds before and after the change (`updatedAt`
+   * fields are in every group). A refusal names the fields, and the `$.anyOf` labels of the groups that failed.
+   */
+  private async allowUpdate(model: string, before: RowObject, after: RowObject, changed: readonly string[]) {
+    if (this.system) return;
+    const groups = this.engine.permissions.updateGroups(model);
+    if (groups.length === 0) throw new Rejection("Forbidden", `update is not allowed on ${model}`);
+    const stamped = this.schema.meta[model]!.updatedAtFields;
+    const listed = (group: ModelUpdateGroup, field: string) => group.fields.includes(field) || stamped.includes(field);
+    const unlisted = changed.filter((field) => !groups.some((group) => listed(group, field)));
+    if (unlisted.length) throw new Rejection("Forbidden", `${model}.update ${unlisted.join(", ")} (not in any update group)`);
+    const held = new Map<ModelUpdateGroup, boolean>();
+    const holds = async (group: ModelUpdateGroup) => {
+      let result = held.get(group);
+      if (result === undefined) {
+        result = (await this.interpreter.check(group.when, model, before, this.viewer)) && (await this.interpreter.check(group.when, model, after, this.viewer));
+        held.set(group, result);
+      }
+      return result;
+    };
+    const refused: string[] = [];
+    const failed = new Set<ModelUpdateGroup>();
+    for (const field of changed) {
+      const candidates = groups.filter((group) => listed(group, field));
+      let allowed = false;
+      for (const group of candidates) {
+        if (await holds(group)) {
+          allowed = true;
+          break;
+        }
+      }
+      if (allowed) continue;
+      // An updatedAt field changed alongside refused fields says nothing new.
+      if (!stamped.includes(field) || changed.every((other) => stamped.includes(other))) refused.push(field);
+      for (const group of candidates) failed.add(group);
+    }
+    if (refused.length === 0) return;
+    const labels = [...new Set([...failed].flatMap((group) => branchLabels(group.when)))];
+    const reason = labels.length ? labels.map((label) => `${label}: no`).join(", ") : `no group allows ${refused.length === 1 ? "it" : "them"}`;
+    throw new Rejection("Forbidden", `${model}.update ${refused.join(", ")} (${reason})`, labels);
+  }
+
+  private async allow(model: string, kind: "create" | "delete" | "archive", row: RowObject) {
     if (this.system) return;
     const rule = this.engine.permissions.rule(model, kind);
     if (!rule) throw new Rejection("Forbidden", `${kind} is not allowed on ${model}`);
@@ -349,19 +392,8 @@ class TxWriter {
     if (kind === "update" && this.system) for (const field of meta.updatedAtFields) if (!(field in data)) patch[field] = now;
     const after = { ...before, ...patch };
     if (kind === "update") {
-      await this.allow(model, "update", before);
-      if (!this.system) {
-        this.checkEnforced(model, after, Object.keys(patch));
-        for (const field of Object.keys(patch)) {
-          if (meta.updatedAtFields.includes(field)) continue;
-          const fieldRule = this.engine.permissions.fieldRule(model, field);
-          if (fieldRule === "forbidden") throw new Rejection("Forbidden", `Field "${field}" of ${model} is not writable`);
-          if (fieldRule && !(await this.interpreter.check(fieldRule, model, before, this.viewer))) {
-            throw new Rejection("Forbidden", `Not allowed to change "${field}" of ${model} ${id}`, branchLabels(fieldRule));
-          }
-        }
-      }
-      await this.allow(model, "update", after);
+      this.checkEnforced(model, after, Object.keys(patch));
+      await this.allowUpdate(model, before, after, Object.keys(patch));
     } else {
       await this.allow(model, "archive", before);
     }

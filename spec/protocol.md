@@ -51,7 +51,7 @@ A rejected transaction comes back in `rejected` as `{ clientTransactionId, code,
 
 | Code | Meaning |
 |---|---|
-| `Forbidden` | A rule refused a write. The message names the rule branches that failed. |
+| `Forbidden` | A rule refused a write. The message names the rule branches that failed; for an update, also the fields it refused (`team.update name (admin: no)`, or `(not in any update group)`). |
 | `AccessLost` | The client lost the rows the transaction wrote before it was confirmed. |
 | `Conflict` | A created row already exists, or rows still reference a row being deleted through a `restrict` relation. |
 | `Validation` | Malformed operations, unknown fields, values of the wrong type, generated fields. |
