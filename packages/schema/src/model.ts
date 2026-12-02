@@ -6,15 +6,11 @@ import { Field, t, type AnyField } from "./fields";
  */
 export type LoadStrategy = "eager:critical" | "eager" | "lazy" | "onDemand" | "local" | "partial";
 
-export interface ArchivableOptions {
-  /** How long archived rows are kept on the server before the purge job hard-deletes them. */
-  readonly retain: "forever" | `${number}d`;
-}
-
 export interface ModelOptions<F> {
   readonly load?: LoadStrategy;
   readonly indexes?: readonly (readonly (keyof F & string)[])[];
-  readonly archivable?: ArchivableOptions;
+  /** Adds `archivedAt` and `archivedBy` and enables `archive()` / `unarchive()`. Archived rows are kept. */
+  readonly archivable?: boolean;
   /** Server-only models never sync to clients. */
   readonly sync?: boolean;
   /**
@@ -31,7 +27,7 @@ export type ArchiveFields = {
   archivedBy: Field<string, true, true>;
 };
 
-export type FieldsWithArchive<F, O> = O extends { archivable: ArchivableOptions } ? F & ArchiveFields : F;
+export type FieldsWithArchive<F, O> = O extends { archivable: true } ? F & ArchiveFields : F;
 
 export interface ModelDef<Name extends string = string, F extends Record<string, AnyField> = Record<string, AnyField>> {
   readonly kind: "model";
@@ -48,6 +44,9 @@ export function model<
   const O extends ModelOptions<F> = {},
 >(name: Name, fields: F, options?: O): ModelDef<Name, FieldsWithArchive<F, O>> {
   const allFields: Record<string, AnyField> = { ...fields };
+  if (options?.archivable !== undefined && typeof options.archivable !== "boolean") {
+    throw new Error(`Model "${name}": archivable takes true or false (archived rows are kept; there is no retention setting)`);
+  }
   if (options?.archivable) {
     allFields.archivedAt = t.timestamp().nullable().default(null as never);
     allFields.archivedBy = t.uuid().nullable().default(null as never);

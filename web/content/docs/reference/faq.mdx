@@ -60,5 +60,5 @@ Yes. Reads and writes are plain synchronous calls, and `computed` and `effect` f
 - **BigInt** values beyond 2^53 lose precision on clients.
 - **No field-level read permissions.** Read rules are per row; split sensitive fields into their own model, or `omit` them with Prisma.
 - **Mutators are server-side only**, with no optimistic client preview.
-- **Not built yet:** the purge job for `archivable.retain`; truncation of the sync log; scale-out infrastructure (cells, tenant directory, posting-list delta index); a TC39 Signals adapter.
+- **Not built yet:** automatic purging of archived rows; truncation of the sync log; scale-out infrastructure (cells, tenant directory, posting-list delta index); a TC39 Signals adapter.
 - **Collaborative text editing** is out of scope; the design leaves room for it.

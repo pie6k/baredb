@@ -1,6 +1,6 @@
 import type { AnyField, FieldConfig, FieldIsOptionalOnInsert, FieldValue } from "./fields";
 import { hashString, stableStringify } from "./hash";
-import type { AnyModel, ArchivableOptions, LoadStrategy } from "./model";
+import type { AnyModel, LoadStrategy } from "./model";
 import { createRelationBuilder, type AnyEdge, type Edge, type OnDelete, type RelationBuilder, type ValidateEdges } from "./relations";
 
 export interface ForwardRelationMeta {
@@ -36,7 +36,7 @@ export interface ModelMeta {
   readonly load: LoadStrategy;
   /** `load: "partial"`: the foreign keys rows load by (one per relation to a parent); otherwise empty. */
   readonly loadKeys: readonly string[];
-  readonly archivable: ArchivableOptions | null;
+  readonly archivable: boolean;
   readonly sync: boolean;
   /** Fields the `id` is derived from (joined with `|`), or null when `id` is stored as such. */
   readonly idFrom: readonly string[] | null;
@@ -141,7 +141,7 @@ function buildMeta(models: Record<string, AnyModel>, edges: readonly AnyEdge[]):
       indexes,
       load,
       loadKeys,
-      archivable: def.options.archivable ?? null,
+      archivable: def.options.archivable === true,
       sync: def.options.sync ?? true,
       idFrom: def.options.idFrom ? [...def.options.idFrom] : null,
       updatedAtFields: def.options.updatedAt ? [...def.options.updatedAt] : [],

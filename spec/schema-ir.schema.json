@@ -22,7 +22,7 @@
             "description": "\"partial\": rows load per parent; the load keys are the `fk` of every relation whose `child` is this model."
           },
           "sync": { "type": "boolean" },
-          "archivable": { "oneOf": [{ "type": "null" }, { "type": "object", "required": ["retain"], "properties": { "retain": { "type": "string" } } }] },
+          "archivable": { "type": "boolean" },
           "idFrom": { "oneOf": [{ "type": "null" }, { "type": "array", "items": { "type": "string" } }] },
           "updatedAt": { "type": "array", "items": { "type": "string" } },
           "indexes": { "type": "array", "items": { "type": "array", "items": { "type": "string" } } },

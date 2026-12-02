@@ -38,7 +38,7 @@ export const project = model("project", {
   teamId: t.uuid(),
   name: t.string(),
   publicLink: t.boolean().default(false),
-}, { archivable: { retain: "forever" } });
+}, { archivable: true });
 
 export const projectShare = model("projectShare", { id: t.id(), projectId: t.uuid(), orgId: t.uuid() });
 
@@ -50,7 +50,7 @@ export const task = model("task", {
   clientVisible: t.boolean().default(false),
   assigneeId: t.uuid().nullable(),
   updatedAt: t.timestamp().defaultNow(),
-}, { archivable: { retain: "forever" }, indexes: [["projectId", "updatedAt"]] });
+}, { archivable: true, indexes: [["projectId", "updatedAt"]] });
 
 export const taskWatcher = model("taskWatcher", { id: t.id(), taskId: t.uuid(), memberId: t.uuid() });
 

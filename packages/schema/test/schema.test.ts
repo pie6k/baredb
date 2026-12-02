@@ -12,8 +12,8 @@ describe("schema runtime metadata", () => {
 
   it("adds archive fields to archivable models", () => {
     expect(issuesSchema.meta.issue.fieldNames).toEqual(expect.arrayContaining(["archivedAt", "archivedBy"]));
-    expect(issuesSchema.meta.issue.archivable).toEqual({ retain: "forever" });
-    expect(issuesSchema.meta.comment.archivable).toBeNull();
+    expect(issuesSchema.meta.issue.archivable).toBe(true);
+    expect(issuesSchema.meta.comment.archivable).toBe(false);
   });
 
   it("records forward, inverse and ownership relations", () => {

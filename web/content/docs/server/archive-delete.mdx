@@ -8,7 +8,7 @@ description: "Both are first-class: archive is a reversible soft state that keep
 Models with `archivable` get `archivedAt` and `archivedBy` fields and an `archive` permission rule.
 
 ```ts
-const issue = model("issue", { /* … */ }, { archivable: { retain: "forever" } });
+const issue = model("issue", { /* … */ }, { archivable: true });
 
 // permissions
 export const issueRules = rules("issue", {
@@ -33,7 +33,7 @@ db.issue.includeArchived().all; // everything
 - `archivedBy` is the id of the viewer who archived the row, set by the server from your `viewer(request)` callback.
 
 <Callout type="note">
-`retain` describes how long archived rows should be kept. The purge job that enforces it is not built yet, so archived rows are kept.
+Archived rows are kept until you delete them; there is no automatic purge.
 </Callout>
 
 ## Hard delete

@@ -147,7 +147,6 @@ public struct ModelMeta: Sendable {
   /// `load: partial`: the foreign keys rows load by (one per relation to a parent); otherwise empty.
   public let loadKeys: [String]
   public let archivable: Bool
-  public let archiveRetain: String?
   public let sync: Bool
   public let idFrom: [String]?
   public let updatedAtFields: [String]
@@ -185,12 +184,11 @@ public struct ModelMeta: Sendable {
     } else {
       loadKeys = []
     }
-    if case .object(let a) = json["archivable"] ?? .null {
-      archivable = true
-      archiveRetain = a["retain"]?.stringValue
-    } else {
-      archivable = false
-      archiveRetain = nil
+    switch json["archivable"] ?? .null {
+    case .bool(let value): archivable = value
+    // Older schema files wrote `{ "retain": "forever" }`.
+    case .object: archivable = true
+    default: archivable = false
     }
     sync = json["sync"]?.boolValue ?? true
     idFrom = json["idFrom"]?.arrayValue?.compactMap(\.stringValue)

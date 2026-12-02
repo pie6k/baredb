@@ -1,5 +1,5 @@
 import { t, type AnyField, type FieldConfig, type FieldKind } from "./fields";
-import { model, type AnyModel, type ArchivableOptions, type LoadStrategy } from "./model";
+import { model, type AnyModel, type LoadStrategy } from "./model";
 import type { OnDelete } from "./relations";
 import { schema, type AnySchema } from "./schema";
 
@@ -20,7 +20,7 @@ export interface ModelIR {
   readonly hash: string;
   readonly load: LoadStrategy;
   readonly sync: boolean;
-  readonly archivable: ArchivableOptions | null;
+  readonly archivable: boolean;
   readonly idFrom: readonly string[] | null;
   readonly updatedAt: readonly string[];
   readonly indexes: readonly (readonly string[])[];
@@ -144,7 +144,7 @@ export function schemaFromIR(ir: SchemaIR): AnySchema {
     models[m.name] = model(m.name, fields as never, {
       load: m.load,
       sync: m.sync,
-      ...(m.archivable ? { archivable: m.archivable } : {}),
+      ...(m.archivable ? { archivable: true } : {}),
       ...(m.idFrom ? { idFrom: m.idFrom } : {}),
       ...(m.updatedAt.length ? { updatedAt: m.updatedAt } : {}),
       ...(m.indexes.length ? { indexes: m.indexes } : {}),

@@ -27,7 +27,7 @@ const issue = model(
     assigneeId: t.uuid().nullable(),
     updatedAt: t.timestamp().default(() => Date.now()),
   },
-  { archivable: { retain: "forever" }, indexes: [["teamId", "updatedAt"]] },
+  { archivable: true, indexes: [["teamId", "updatedAt"]] },
 );
 const comment = model("comment", { id: t.id(), issueId: t.uuid(), body: t.string() }, { load: "partial" });
 
@@ -87,7 +87,7 @@ Owned children whose read rule is exactly `parent.canRead()` are re-tagged in bu
 
 ## Other model options
 
-- `archivable: { retain }` adds `archivedAt` and `archivedBy` and enables [archiving](/docs/server/archive-delete).
+- `archivable: true` adds `archivedAt` and `archivedBy` and enables [archiving](/docs/server/archive-delete).
 - `sync: false` makes a model server-only.
 - `indexes: [["teamId", "updatedAt"]]` declares extra indexes for queries.
 - `idFrom` and `updatedAt` are used by Prisma mappings (composite keys, `@updatedAt`).

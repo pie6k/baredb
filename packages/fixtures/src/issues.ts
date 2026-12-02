@@ -16,7 +16,7 @@ export const issue = model("issue", {
   hidden: t.boolean().default(false),
   assigneeId: t.uuid().nullable(),
   updatedAt: t.timestamp().defaultNow(),
-}, { archivable: { retain: "forever" }, indexes: [["teamId", "updatedAt"]] });
+}, { archivable: true, indexes: [["teamId", "updatedAt"]] });
 export const comment = model("comment", { id: t.id(), issueId: t.uuid(), body: t.string() }, { load: "partial" });
 
 export const issuesSchema = schema({ user, team, teamMember, issue, comment }, (r) => [
