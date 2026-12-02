@@ -21,7 +21,7 @@ writeFileSync("clientdb.schema.json", JSON.stringify(exportSchema(schema)));
 
 2. Add the package. In Xcode: **File → Add Package Dependencies…**, paste `https://github.com/pie6k/clientdb`, choose "Up to Next Major Version" from `0.3.0`, and add the **ClientDB** and **ClientDBSQLite** products to your app target. (`ClientDBCore` comes with them; add it alone only if you build your own client on the replica.)
 
-3. Put `clientdb.schema.json` in your app target, then enable the plugin that generates the models: target → **Build Phases → Run Build Tool Plug-ins → +** → **ClientDBPlugin**. On the first build Xcode asks you to trust the plugin once: choose **Trust & Enable**.
+3. Put `clientdb.schema.json` in your app target, then enable the plugin that generates the models: target → **Build Phases → Run Build Tool Plug-ins → +** → **ClientDBPlugin**. On the first build Xcode asks you to trust the plugin once: choose **Trust & Enable**. Headless builds on CI can't answer that prompt: pass `-skipPackagePluginValidation` to `xcodebuild`, or it stops at "Validate plug-in ClientDBPlugin".
 
 With SwiftPM instead of an Xcode project:
 

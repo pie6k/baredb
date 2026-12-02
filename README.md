@@ -282,7 +282,7 @@ struct TodosView: View {
 }
 ```
 
-To add it to an app in Xcode: **File → Add Package Dependencies…**, paste `https://github.com/pie6k/clientdb`, pick version `0.3.0` or later, and add the **ClientDB** and **ClientDBSQLite** products. Put your `clientdb.schema.json` in the target and enable **ClientDBPlugin** under Build Phases → Run Build Tool Plug-ins; Xcode asks once to trust the plugin. Details in [swift/README.md](swift/README.md#install).
+To add it to an app in Xcode: **File → Add Package Dependencies…**, paste `https://github.com/pie6k/clientdb`, pick version `0.3.0` or later, and add the **ClientDB** and **ClientDBSQLite** products. Put your `clientdb.schema.json` in the target and enable **ClientDBPlugin** under Build Phases → Run Build Tool Plug-ins; Xcode asks once to trust the plugin (on CI, pass `-skipPackagePluginValidation` to `xcodebuild`). Details in [swift/README.md](swift/README.md#install).
 
 ## Plugs into the libraries you already use
 
