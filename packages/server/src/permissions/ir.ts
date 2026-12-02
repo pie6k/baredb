@@ -1,4 +1,4 @@
-import type { AnySchema, ForwardRelations, InverseRelations, ModelNames, Row } from "@clientdb/schema";
+import { hashString, stableStringify, type AnySchema, type ForwardRelations, type InverseRelations, type ModelNames, type Row } from "@clientdb/schema";
 
 /* ------------------------------------------------------------------------------------------------
  * Expression IR recorded by the permission DSL
@@ -325,6 +325,8 @@ export interface Permissions<S extends AnySchema = AnySchema> {
   rule(model: string, kind: "create" | "update" | "delete" | "archive"): Expr | null;
   fieldRule(model: string, field: string): Expr | null | "forbidden";
   enforced(model: string): Readonly<Record<string, Value>>;
+  /** Changes whenever any rule changes: read and write rules, field rules, `enforce`, `validate` and explicit groups. */
+  readonly fingerprint: string;
 }
 
 /** Labels of the top-level `$.anyOf` branches of a rule (for rejection messages), or none. */
@@ -396,7 +398,27 @@ export function definePermissions<S extends AnySchema>(input: readonly RuleSet<S
     enforced[model] = Object.fromEntries(Object.entries(perms.create?.enforce ?? {}).map(([f, v]) => [f, toValue(v)]));
   }
 
+  const source = (fn: unknown) => (typeof fn === "function" ? fn.toString() : null);
+  const fingerprint = hashString(
+    stableStringify({
+      schema: schema.hash,
+      viewer: origin.viewer,
+      read,
+      writes,
+      fieldRules,
+      enforced,
+      validate: Object.fromEntries(Object.entries(byModel).map(([model, perms]) => [model, source(perms.validate)])),
+      groups: Object.fromEntries(
+        Object.entries(origin.groups).map(([name, group]) => [
+          name,
+          { members: source(group.members), affects: Object.fromEntries(Object.entries(group.affects ?? {}).map(([model, fn]) => [model, source(fn)])) },
+        ]),
+      ),
+    }),
+  );
+
   return {
+    fingerprint,
     schema,
     viewerModel: origin.viewer,
     read,

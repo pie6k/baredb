@@ -1413,15 +1413,29 @@ const DEV_ENGINES = Symbol.for("clientdb.devEngines");
 
 /**
  * The sync engine. In development (`NODE_ENV=development`), an engine built from a URL (or `DATABASE_URL`) is kept on `globalThis`
- * so hot reloads of the route module reuse it instead of opening a new pool each time; when the schema or
- * rules change, the old engine is closed and replaced.
+ * so hot reloads of the route module reuse it instead of opening a new pool each time; when the schema, any
+ * rule (read, write, field, `enforce`, `validate`, groups), the mutators, migrations or engine settings change,
+ * the old engine is closed and replaced.
  */
 export function createEngine<S extends AnySchema>(options: EngineOptions<S>): SyncEngine<S> {
   const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {};
   // Only under a dev server (`next dev` sets NODE_ENV=development): never in production or tests.
   if (env.NODE_ENV !== "development" || isPool(options.database)) return new SyncEngine(options);
   const slot = options.database ?? env.DATABASE_URL ?? "";
-  const version = hashString(stableStringify({ schema: options.schema.hash, read: options.permissions.read, viewer: options.permissions.viewerModel }));
+  const source = (fn: unknown) => (typeof fn === "function" ? fn.toString() : null);
+  const version = hashString(
+    stableStringify({
+      schema: options.schema.hash,
+      permissions: options.permissions.fingerprint,
+      mutators: Object.fromEntries(Object.entries(options.mutators ?? {}).map(([name, m]) => [name, [source(m.run), source(m.validate)]])),
+      migrations: (options.migrations ?? []).map((m) => [m.version, m.name, m.sql, source(m.run), m.resync]),
+      directUrl: options.directUrl,
+      batchSize: options.batchSize,
+      rowLevelSecurity: options.rowLevelSecurity,
+      bulkInherit: options.bulkInherit,
+      resyncInvalidateThreshold: options.resyncInvalidateThreshold,
+    }),
+  );
   const cache = ((globalThis as Record<symbol, unknown>)[DEV_ENGINES] ??= new Map()) as Map<string, { version: string; engine: SyncEngine<AnySchema> }>;
   const cached = cache.get(slot);
   if (cached?.version === version) return cached.engine as unknown as SyncEngine<S>;
