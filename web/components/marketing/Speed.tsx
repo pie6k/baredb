@@ -20,11 +20,10 @@ export function Speed() {
       <Container>
         <SectionHeader
           id="speed-title"
-          eyebrow="Fast"
-          title="Like having all your data in memory. Because it is."
-          lead="Lists, filters and counts are answered by the browser, not the network, and stay fast with 100,000 items. Inspired by how Linear feels."
+          eyebrow="Performance"
+          title="It's really fast."
+          lead="Lists, filters, sorting and search run in the browser, on data that's already there, so they don't wait for the network. Try it below on 100,000 issues."
         />
-        <HundredKDemo />
         <Numbers>
           {NUMBERS.map((n) => (
             <Tile key={n.label}>
@@ -33,6 +32,7 @@ export function Speed() {
             </Tile>
           ))}
         </Numbers>
+        <HundredKDemo />
         <Footnote>
           Server numbers are measured on one machine with local Postgres, so they exclude network time.{" "}
           <Link href="/docs/reference/benchmarks">Full benchmarks</Link>
@@ -44,7 +44,7 @@ export function Speed() {
 
 const Numbers = styled.div`
   ${theme.grid.columns(2).gap("related")}
-  margin-top: ${theme.gap.block};
+  margin-bottom: ${theme.gap.block};
   ${theme.media.lg} {
     ${theme.grid.columns(4)}
   }

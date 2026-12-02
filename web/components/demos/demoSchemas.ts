@@ -10,6 +10,16 @@ export const task = model("task", {
 
 export const tasksSchema = schema({ task });
 
+/** The "How it works" preview: the todos component from the code tab. */
+export const todo = model("todo", {
+  id: t.id(),
+  title: t.string(),
+  done: t.boolean().default(false),
+  createdAt: t.timestamp().defaultNow(),
+});
+
+export const todosSchema = schema({ todo });
+
 /** The 100k demo: a big issue tracker. */
 export const STATUSES = ["backlog", "todo", "in progress", "done"] as const;
 export const ASSIGNEES = ["Alice", "Bob", "Carmen", "Dmitri", "Eve", "Farid", "Grace", "Hiro"] as const;

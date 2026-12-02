@@ -59,7 +59,7 @@ export function CodeFrameShell({
         <span>{label}</span>
         <CopyButton getText={() => body.current?.querySelector("pre")?.textContent ?? ""} />
       </Header>
-      <Body ref={body} data-wrap={wrap || undefined}>{children}</Body>
+      <Body ref={body} data-slot="code-body" data-wrap={wrap || undefined}>{children}</Body>
     </Frame>
   );
 }
@@ -86,7 +86,7 @@ export function CodeFrame({
   );
 }
 
-const Frame = styled.div`
+export const Frame = styled.div`
   position: relative;
   min-width: 0;
   overflow: hidden;
@@ -107,7 +107,7 @@ const Header = styled.div`
   }
 `;
 
-const Body = styled.div`
+export const Body = styled.div`
   & pre {
     overflow-x: auto;
     padding: ${theme.size(4)};
