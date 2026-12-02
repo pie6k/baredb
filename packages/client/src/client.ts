@@ -60,7 +60,8 @@ export interface ClientOptions<S extends AnySchema, M extends ModelsOption<S>> {
   /**
    * Keep at most `maxRows` rows in memory: past it, the loads used longest ago (a customer and their eager children,
    * a search's pages) are dropped whole, and collections that held them read as not complete until read again.
-   * Loads that something observes, eager models and rows with unsent writes stay.
+   * Loads that something observes (a collection, a server query, or an entity read with `get(id)`), eager models and
+   * rows with unsent writes stay.
    */
   readonly eviction?: { readonly maxRows: number };
   /** Clock and id source (tests). */
@@ -123,6 +124,8 @@ interface Slot {
   entity?: object;
   /** Field atoms, then `archived`, then `dirty`. */
   atoms?: (ReactiveAtom | undefined)[];
+  /** Reported by `get(id)` with eviction on: while observed, no load holding the row is evicted. */
+  observer?: ReactiveAtom;
 }
 
 interface ModelQueries {
@@ -158,6 +161,8 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
   private readonly activeServerQueries = new Set<ServerQueryState<object>>();
   /** Coverage key → observed collections that read through it (they keep their loads from eviction). */
   private readonly observedCoverage = new Map<string, number>();
+  /** Rows observed through `get(id)` (they keep the loads holding them from eviction). */
+  private readonly observedRows = new Set<RowState>();
   private readonly handles = new Map<string, Handle>();
   private readonly sent = new Set<string>();
   private flushScheduled = false;
@@ -372,8 +377,19 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
       if (!row) this.requestCoverage(model, "id", id);
       return undefined;
     }
-    if (this.options.eviction) this.replica.touchCoverage(model, "id", id);
+    if (this.options.eviction) {
+      this.replica.touchCoverage(model, "id", id);
+      if (this.reactivity.isTracking()) this.rowObserver(row).report();
+    }
     return this.entityFor(row);
+  }
+
+  private rowObserver(row: RowState): ReactiveAtom {
+    const slot = (row.slot ??= {}) as Slot;
+    return (slot.observer ??= this.reactivity.atom(`${row.model}#${row.id}.observed`, {
+      onObserved: () => this.observedRows.add(row),
+      onUnobserved: () => this.observedRows.delete(row),
+    }));
   }
 
   isDeleted(row: RowState): boolean {
@@ -649,6 +665,7 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
   private isObserved(load: TrackedLoad): boolean {
     for (const query of this.activeServerQueries) if (query.load === load.id) return true;
     for (const k of load.keys) if (this.observedCoverage.has(k)) return true;
+    for (const row of this.observedRows) if (this.replica.loadHolds(load, row)) return true;
     return false;
   }
 

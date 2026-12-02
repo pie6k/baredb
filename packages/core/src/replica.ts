@@ -940,6 +940,11 @@ export class Replica {
     return this.loads.get(id);
   }
 
+  /** Whether evicting the load could remove the row: the load delivered it, or completed a coverage that includes it. */
+  loadHolds(load: TrackedLoad, row: RowState): boolean {
+    return load.rows.has(row) || includesRow(load.keys, row.table, row.data);
+  }
+
   /** Marks a tracked load as just used. */
   touchLoad(id: number) {
     const load = this.loads.get(id);
@@ -1028,13 +1033,7 @@ export class Replica {
 
   /** Whether a covered load includes this row (by whole model, or by the value of one of its load keys). */
   private coversRow(table: Table, data: readonly unknown[]): boolean {
-    if (this.covered.size === 0) return false;
-    if (this.covered.has(coverageKey(table.name, null, null))) return true;
-    for (const field of table.meta.loadKeys) {
-      const value = data[table.meta.fieldIndex[field]!];
-      if (value !== null && value !== undefined && this.covered.has(coverageKey(table.name, field, value))) return true;
-    }
-    return false;
+    return this.covered.size > 0 && includesRow(this.covered, table, data);
   }
 
   /** A load was requested; upserts of rows it may cover are kept aside until `finishLoad`. */
@@ -1405,4 +1404,14 @@ function hideRestricted(meta: ModelMeta, data: unknown[], fieldGroups: FieldGrou
 
 export function coverageKey(model: string, field: string | null, key: unknown): string {
   return field === null ? `${model}:*` : `${model}.${field}=${String(key)}`;
+}
+
+/** Whether `coverage` (coverage keys) includes the row: the whole model, or the value of one of its load keys. */
+function includesRow(coverage: { has(coverageKey: string): boolean }, table: Table, data: readonly unknown[]): boolean {
+  if (coverage.has(coverageKey(table.name, null, null))) return true;
+  for (const field of table.meta.loadKeys) {
+    const value = data[table.meta.fieldIndex[field]!];
+    if (value !== null && value !== undefined && coverage.has(coverageKey(table.name, field, value))) return true;
+  }
+  return false;
 }
