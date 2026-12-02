@@ -1,10 +1,10 @@
 # @clientdb/mobx
 
-MobX integration for [clientdb](https://clientdb.com). With one option, every entity, relation and query becomes MobX-observable, so you keep writing the stores, computed values and `observer` components you already know.
+MobX integration for [clientdb](https://clientdblib.vercel.app). With one option, every entity, relation and query becomes MobX-observable, so you keep writing the stores, computed values and `observer` components you already know.
 
 ## Install
 
-The packages aren't on npm yet. Add the clientdb repository to your monorepo and depend on the package from source ([installation](https://clientdb.com/docs/installation)). `mobx` is a peer dependency:
+The packages aren't on npm yet. Add the clientdb repository to your monorepo and depend on the package from source ([installation](https://clientdblib.vercel.app/docs/installation)). `mobx` is a peer dependency:
 
 ```json
 {
@@ -44,7 +44,7 @@ class ProjectStats {
 export const Progress = observer(({ stats }: { stats: ProjectStats }) => <progress value={stats.progress} />);
 ```
 
-See [Reactivity](https://clientdb.com/docs/client/reactivity). Full documentation: [clientdb.com/docs](https://clientdb.com/docs).
+See [Reactivity](https://clientdblib.vercel.app/docs/client/reactivity). Full documentation: [clientdblib.vercel.app/docs](https://clientdblib.vercel.app/docs).
 
 ## License
 

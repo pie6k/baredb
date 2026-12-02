@@ -1,6 +1,6 @@
 # clientdb for Swift
 
-The iPhone and Mac client for [clientdb](https://clientdb.com). Build your native apps on the same data as your web app: each keeps its own copy on the device, in SQLite, so it opens instantly, works offline, and shows a change from another device as soon as it's saved.
+The iPhone and Mac client for [clientdb](https://clientdblib.vercel.app). Build your native apps on the same data as your web app: each keeps its own copy on the device, in SQLite, so it opens instantly, works offline, and shows a change from another device as soon as it's saved.
 
 Models are generated from your schema, so `todo.title`, `project.todos` and `Todo.Insert` are typed. Reading is a plain property access, and a change shows on screen immediately and is saved in the background.
 
@@ -37,7 +37,7 @@ In an Xcode project, add the local package and enable the plugin under the targe
 
 ## Example
 
-The same todo app as on [clientdb.com](https://clientdb.com): projects, members and todos.
+The same todo app as on [clientdblib.vercel.app](https://clientdblib.vercel.app): projects, members and todos.
 
 ```swift
 // TodosApp.swift
@@ -104,7 +104,7 @@ struct TodosView: View {
 
 `Insert` has every field, including `authorId`: pass `db.viewerId` yourself. The server's rules check the value (`enforce: { authorId: $.viewer.id }`) and reject a write that names someone else; they never fill it in.
 
-More in the [Swift guide](https://clientdb.com/docs/swift):
+More in the [Swift guide](https://clientdblib.vercel.app/docs/swift):
 
 - Queries: `db.todos.query(.where(\.done == false).sorted(by: \.createdAt))` and relations like `project.todos` stay current as data changes.
 - Writes: `create`, `update`, `archive`, `delete`, `db.transaction { … }` for several changes saved together, and `db.undo()`.

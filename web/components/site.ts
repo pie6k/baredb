@@ -1,4 +1,4 @@
-export const SITE_URL = "https://clientdb.com";
+export const SITE_URL = "https://clientdblib.vercel.app";
 
 export const GITHUB_URL = "https://github.com/pie6k/clientdb";
 

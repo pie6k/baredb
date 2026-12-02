@@ -5,6 +5,8 @@ export default defineConfig({
   format: "esm",
   fixedExtension: false,
   platform: "node",
+  // `clientdb migrate` loads TypeScript modules through the app's own tsx when installed; never bundle it.
+  external: ["tsx", /^tsx\//],
   tsconfig: "tsconfig.build.json",
   dts: { generator: "tsgo" },
 });

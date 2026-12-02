@@ -6,7 +6,7 @@ A type-safe, secure backend and frontend library that replaces all your data end
 
 Offline first · Optimistic updates · Realtime ready · No vendor lock-in · Works with any Node.js server · Undo built in
 
-[Documentation](https://clientdb.com/docs) · [Quick start](https://clientdb.com/docs/quick-start) · [How it works](https://clientdb.com/docs/how-it-works)
+[Documentation](https://clientdblib.vercel.app/docs) · [Quick start](https://clientdblib.vercel.app/docs/quick-start) · [How it works](https://clientdblib.vercel.app/docs/how-it-works)
 
 ---
 
@@ -178,7 +178,7 @@ export const Todos = live(({ projectId }: { projectId: string }) => {
 });
 ```
 
-The [quick start](https://clientdb.com/docs/quick-start) walks through the same steps in an existing Next.js + Prisma app, including the one-time setup: clientdb's bookkeeping tables, the triggers that pick up writes your server makes with Prisma, and the deploy step.
+The [quick start](https://clientdblib.vercel.app/docs/quick-start) walks through the same steps in an existing Next.js + Prisma app, including the one-time setup: clientdb's bookkeeping tables, the triggers that pick up writes your server makes with Prisma, and the deploy step.
 
 ---
 
@@ -338,7 +338,7 @@ Measured on one machine with local Postgres, so network time is excluded. Detail
 | [`@clientdb/core`](packages/core) | The platform-neutral sync core and protocol types that the clients build on |
 | [Swift](swift) | `ClientDB` for iPhone and Mac: generated models, SwiftUI, SQLite |
 
-The packages aren't on npm yet. Add this repository to your monorepo and depend on the packages with `workspace:*`; [Installation](https://clientdb.com/docs/installation) has the steps. Requirements: Node 22+, Postgres 14+, TypeScript 5.5+, and Prisma 7 for the Prisma integration.
+The packages aren't on npm yet. Add this repository to your monorepo and depend on the packages with `workspace:*`; [Installation](https://clientdblib.vercel.app/docs/installation) has the steps. Requirements: Node 22+, Postgres 14+, TypeScript 5.5+, and Prisma 7 for the Prisma integration.
 
 ## Working on clientdb
 

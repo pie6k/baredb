@@ -1,10 +1,10 @@
 # @clientdb/react
 
-React bindings for [clientdb](https://clientdb.com). The data is already on the device, so components read it directly and re-render when what they read changes.
+React bindings for [clientdb](https://clientdblib.vercel.app). The data is already on the device, so components read it directly and re-render when what they read changes.
 
 ## Install
 
-The packages aren't on npm yet. Add the clientdb repository to your monorepo and depend on the package from source ([installation](https://clientdb.com/docs/installation)):
+The packages aren't on npm yet. Add the clientdb repository to your monorepo and depend on the package from source ([installation](https://clientdblib.vercel.app/docs/installation)):
 
 ```json
 {
@@ -44,7 +44,7 @@ const TodoRow = live(({ todo }: { todo: Todo }) => (
 - `DatabaseProvider` and `useDatabase()`: shows a fallback until the data is ready.
 - `useTransactionErrors(listener)`: tells the user when the server refused a change.
 
-See [Reactivity](https://clientdb.com/docs/client/reactivity). Full documentation: [clientdb.com/docs](https://clientdb.com/docs).
+See [Reactivity](https://clientdblib.vercel.app/docs/client/reactivity). Full documentation: [clientdblib.vercel.app/docs](https://clientdblib.vercel.app/docs).
 
 ## License
 
