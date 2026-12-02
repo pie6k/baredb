@@ -140,7 +140,7 @@ public enum Conformance {
       "archived": .array(archived.sorted { $0.jsLess($1) }.map(JSONValue.string)),
       "drafts": .object(drafts),
       "outbox": .array(replica.outbox().map(\.json)),
-      "settled": .array(changes.settled.map { ["txId": .string($0.txId), "rejection": $0.rejection?.json ?? .null] }),
+      "settled": .array(changes.settled.map { ["txId": .string($0.transactionId), "rejection": $0.rejection?.json ?? .null] }),
       "persist": .array(persist.map(\.json)),
       "syncId": replica.syncId.map(JSONValue.string) ?? .null,
       "groups": .array(replica.groups.elements.sorted { $0.jsLess($1) }.map(JSONValue.string)),

@@ -17,7 +17,7 @@ public final class RowState: Hashable {
   public internal(set) var archived = false
   /// Reserved for the shell. The core never reads it.
   public var slot: AnyObject?
-  var txs: [Tx]?
+  var txs: [LocalTransaction]?
   var draft: OrderedDictionary<Int, JSONValue>?
   /// Generation of the last model reload that saw this row.
   var seen = 0
@@ -109,7 +109,7 @@ public enum TransactionMode: String, Sendable {
   case normal, undo, redo, replay
 }
 
-public final class Tx {
+public final class LocalTransaction {
   public let id: String
   public internal(set) var ops: [Op] = []
   var effects = OrderedDictionary<RowState, [Effect]>()
@@ -172,7 +172,7 @@ public struct PersistDelta: Sendable {
 }
 
 public struct Settled: Sendable, Hashable {
-  public let txId: String
+  public let transactionId: String
   public let rejection: TransactionRejection?
 }
 
@@ -230,8 +230,8 @@ public final class Replica {
   private let tableByName: [String: Table]
   public private(set) var groups = OrderedSet<String>()
   public private(set) var syncId: String?
-  private var pending: [Tx] = []
-  private var open: Tx?
+  private var pending: [LocalTransaction] = []
+  private var open: LocalTransaction?
   private var tombstones: [String: Int] = [:]
   private var covered = Set<String>()
   private var undoStack: [UndoEntry] = []
@@ -443,12 +443,12 @@ public final class Replica {
 
   public func begin(_ id: String, mode: TransactionMode = .normal) throws {
     if open != nil { throw CoreError(.validation, "A transaction is already open") }
-    let tx = Tx(id: id, mode: mode)
+    let tx = LocalTransaction(id: id, mode: mode)
     open = tx
     pending.append(tx)
   }
 
-  private func addEffect(_ tx: Tx, _ row: RowState, _ effect: Effect) {
+  private func addEffect(_ tx: LocalTransaction, _ row: RowState, _ effect: Effect) {
     if tx.effects[row] == nil {
       tx.effects[row] = [effect]
       if row.txs == nil { row.txs = [] }
@@ -470,7 +470,7 @@ public final class Replica {
   }
 
   /// `expand` (`spec/replica.md` §4): one op into row effects plus its undo steps.
-  private func expand(_ tx: Tx, _ op: Op, _ touched: inout OrderedSet<RowState>) throws -> Int {
+  private func expand(_ tx: LocalTransaction, _ op: Op, _ touched: inout OrderedSet<RowState>) throws -> Int {
     switch op {
     case .create(let model, let id, let input):
       let table = try self.table(model)
@@ -543,7 +543,7 @@ public final class Replica {
     return row
   }
 
-  private func expandDelete(_ tx: Tx, _ root: RowState, _ touched: inout OrderedSet<RowState>) throws -> Int {
+  private func expandDelete(_ tx: LocalTransaction, _ root: RowState, _ touched: inout OrderedSet<RowState>) throws -> Int {
     var deleted: [RowState] = []
     var seen = Set<RowState>()
     var nulled: [(row: RowState, field: Int, value: String)] = []
@@ -602,7 +602,7 @@ public final class Replica {
   /// Seals the open transaction: unsaved drafts of the rows it touched become update ops. Returns nil
   /// when it has no ops (nothing to send), otherwise the transaction, now in the outbox.
   @discardableResult
-  public func seal() throws -> Tx? {
+  public func seal() throws -> LocalTransaction? {
     guard let tx = open else { throw CoreError(.validation, "No open transaction") }
     for row in tx.draftRows {
       guard let draft = row.draft, row.visible else { continue }
@@ -637,7 +637,7 @@ public final class Replica {
 
   /// begin + apply each op + seal.
   @discardableResult
-  public func commit(_ id: String, _ ops: [Op], mode: TransactionMode = .normal) throws -> Tx? {
+  public func commit(_ id: String, _ ops: [Op], mode: TransactionMode = .normal) throws -> LocalTransaction? {
     try begin(id, mode: mode)
     do {
       for op in ops { try apply(op) }
@@ -648,7 +648,7 @@ public final class Replica {
     return try seal()
   }
 
-  private func remove(_ tx: Tx) {
+  private func remove(_ tx: LocalTransaction) {
     if let i = pending.firstIndex(where: { $0 === tx }) { pending.remove(at: i) }
     for row in tx.effects.keys {
       if row.txs != nil {
@@ -670,7 +670,7 @@ public final class Replica {
 
   // MARK: Undo / redo
 
-  private func recordUndo(_ tx: Tx) {
+  private func recordUndo(_ tx: LocalTransaction) {
     if tx.mode == .replay || tx.undo.isEmpty || !tx.undoable { return }
     if tx.mode == .normal, let group = undoGroupEntry {
       group.txIds.insert(tx.id)
@@ -707,17 +707,17 @@ public final class Replica {
   public var canRedo: Bool { !redoStack.isEmpty }
 
   /// Commits the inverse of the last undo entry as transaction `txId`. Nil when there is nothing to undo.
-  public func undo(_ txId: String) throws -> (tx: Tx?, skipped: [SkippedField])? {
+  public func undo(_ txId: String) throws -> (transaction: LocalTransaction?, skipped: [SkippedField])? {
     guard let entry = undoStack.popLast() else { return nil }
     return try invert(entry, txId, .undo)
   }
 
-  public func redo(_ txId: String) throws -> (tx: Tx?, skipped: [SkippedField])? {
+  public func redo(_ txId: String) throws -> (transaction: LocalTransaction?, skipped: [SkippedField])? {
     guard let entry = redoStack.popLast() else { return nil }
     return try invert(entry, txId, .redo)
   }
 
-  private func invert(_ entry: UndoEntry, _ txId: String, _ mode: TransactionMode) throws -> (tx: Tx?, skipped: [SkippedField]) {
+  private func invert(_ entry: UndoEntry, _ txId: String, _ mode: TransactionMode) throws -> (transaction: LocalTransaction?, skipped: [SkippedField]) {
     var skipped: [SkippedField] = []
     var ops: [Op] = []
     for step in entry.steps.reversed() {
@@ -946,7 +946,7 @@ public final class Replica {
     guard let tx = pending.first(where: { $0.id == txId && $0.sealed }) else { return }
     remove(tx)
     if rejection != nil { dropUndo(for: txId) }
-    settled.append(Settled(txId: txId, rejection: rejection))
+    settled.append(Settled(transactionId: txId, rejection: rejection))
   }
 
   /// Starts re-fetching a model after `invalidate`; rows the reload doesn't see are dropped by `finishReload`.

@@ -178,7 +178,7 @@ public final class BareDB {
     defer { flush() }
     let tx = try replica.commit(txId, ops)
     committed(tx)
-    return Mutation(txId: txId, db: self)
+    return Mutation(transactionId: txId, db: self)
   }
 
   /// Several writes as one transaction (one undo step, one server round trip).
@@ -194,7 +194,7 @@ public final class BareDB {
       throw error
     }
     committed(try replica.seal())
-    return Mutation(txId: txId, db: self)
+    return Mutation(transactionId: txId, db: self)
   }
 
   /// Groups every transaction committed in `body` into one undo step.
@@ -217,8 +217,8 @@ public final class BareDB {
     let txId = env.newId()
     defer { flush() }
     guard let result = redo ? try replica.redo(txId) : try replica.undo(txId) else { return nil }
-    committed(result.tx)
-    return UndoResult(mutation: result.tx.map { _ in Mutation(txId: txId, db: self) }, skipped: result.skipped)
+    committed(result.transaction)
+    return UndoResult(mutation: result.transaction.map { _ in Mutation(transactionId: txId, db: self) }, skipped: result.skipped)
   }
 
   /// Commits the unsaved drafts of these rows as one transaction.
@@ -230,7 +230,7 @@ public final class BareDB {
     for (model, id) in rows { try replica.includeDraft(model, id) }
     let tx = try replica.seal()
     committed(tx)
-    return tx.map { _ in Mutation(txId: txId, db: self) }
+    return tx.map { _ in Mutation(transactionId: txId, db: self) }
   }
 
   func createOp(_ model: String, _ input: RowData) throws -> (Op, String) {
@@ -252,7 +252,7 @@ public final class BareDB {
     return (.create(model: model, id: id, data: data), id)
   }
 
-  private func committed(_ tx: Tx?) {
+  private func committed(_ tx: LocalTransaction?) {
     guard let tx else { return }
     txRows[tx.id] = tx.rows
     for row in tx.rows { entities[row.model]?[row.id]?.value?._row.refreshStatus() }
@@ -300,14 +300,14 @@ public final class BareDB {
 
     if !changes.settled.isEmpty {
       for s in changes.settled {
-        for row in txRows.removeValue(forKey: s.txId) ?? [] { entities[row.model]?[row.id]?.value?._row.refreshStatus() }
-        settledResults[s.txId] = .some(s.rejection)
+        for row in txRows.removeValue(forKey: s.transactionId) ?? [] { entities[row.model]?[row.id]?.value?._row.refreshStatus() }
+        settledResults[s.transactionId] = .some(s.rejection)
         if settledResults.count > 1000, let oldest = settledResults.keys.first { settledResults[oldest] = nil }
-        for w in waiters.removeValue(forKey: s.txId) ?? [] {
+        for w in waiters.removeValue(forKey: s.transactionId) ?? [] {
           if let rejection = s.rejection { w.resume(throwing: rejection) } else { w.resume() }
         }
       }
-      let ids = changes.settled.map(\.txId)
+      let ids = changes.settled.map(\.transactionId)
       enqueueStorage { try await $0.outboxDelete(ids) }
     }
     if let persist = changes.persist { enqueueStorage { try await $0.write(persist) } }

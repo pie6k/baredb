@@ -4,17 +4,17 @@ import Foundation
 /// A committed local transaction. It is visible immediately; `confirmed()` waits for the server.
 @MainActor
 public struct Mutation: Sendable {
-  public let txId: String
+  public let transactionId: String
   weak var db: BareDB?
 
   /// Waits until the server confirms the transaction; throws its `TransactionRejection` when it was rejected
   /// (the local effects are already rolled back by then).
   public func confirmed() async throws {
     guard let db else { return }
-    try await db.waitForSettlement(txId)
+    try await db.waitForSettlement(transactionId)
   }
 
-  public var isPending: Bool { db?.replica.isPending(txId) ?? false }
+  public var isPending: Bool { db?.replica.isPending(transactionId) ?? false }
 }
 
 /// Fields an undo or redo left alone because someone else changed them since.
