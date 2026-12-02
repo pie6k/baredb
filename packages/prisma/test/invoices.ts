@@ -35,6 +35,24 @@ export const invoices = {
   enums: [],
 } as const;
 
+/** Ledger entries with a required relation whose Prisma referential action is the default (Restrict). */
+export const ledger = {
+  models: [
+    { name: "Book", dbName: null, primaryKey: null, fields: [{ ...scalar, name: "id", type: "String", isId: true }, { ...scalar, kind: "object", name: "entries", type: "Entry", isList: true, relationName: "BookToEntry", relationFromFields: [], relationToFields: [] }] },
+    {
+      name: "Entry",
+      dbName: null,
+      primaryKey: null,
+      fields: [
+        { ...scalar, name: "id", type: "String", isId: true },
+        { ...scalar, name: "bookId", type: "String" },
+        { ...scalar, kind: "object", name: "book", type: "Book", relationName: "BookToEntry", relationFromFields: ["bookId"], relationToFields: ["id"] },
+      ],
+    },
+  ],
+  enums: [],
+} as const;
+
 /** The table `invoices` maps to, as Prisma Migrate would create it, plus the engine's row metadata table. */
 export const invoicesSql = [
   `CREATE SEQUENCE invoice_reference`,

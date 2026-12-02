@@ -8,20 +8,18 @@ export const sharekitSchema = fromPrisma(prismaModels, {
   exclude: ["Session", "Account", "Verification", "OutboundEmail"],
   omit: { TeamInvite: ["tokenHash"], Upload: ["uploadTokenHash", "ipHash"], UploadFile: ["multipartUploadId"] },
   notSecret: { Team: ["logoObjectKey"], UploadFile: ["objectKey"] }, // storage keys, not secrets
-  restricted: { Upload: ["uploaderEmail"] }, // team admins only
-  owned: ["UploadFile.upload"],
-  // Notifications stay lazy: they load per user or team when read.
-  load: {
-    User: "eager",
-    Team: "eager",
-    TeamMember: "eager",
-    TeamSlugRedirect: "eager",
-    TeamInvite: "eager",
-    UploadLink: "eager",
-    UploadLinkSubscriber: "eager",
-    Upload: "eager",
-    UploadFile: "eager",
-    NotificationSettings: "eager",
+  // Notifications aren't listed, so they stay lazy: they load per user or team when read.
+  models: {
+    User: { load: "eager" },
+    Team: { load: "eager" },
+    TeamMember: { load: "eager" },
+    TeamSlugRedirect: { load: "eager" },
+    TeamInvite: { load: "eager" },
+    UploadLink: { load: "eager" },
+    UploadLinkSubscriber: { load: "eager" },
+    Upload: { load: "eager", restricted: ["uploaderEmail"] }, // team admins only
+    UploadFile: { load: "eager", relations: { upload: { owned: true } } },
+    NotificationSettings: { load: "eager" },
   },
 });
 
