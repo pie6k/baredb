@@ -32,9 +32,15 @@ export class LoopbackServer {
     for (const name of Object.keys(schema.meta)) this.rows[name] = new Map();
   }
 
+  /**
+   * Connects a client: `receive` gets the current rows at once (an initial snapshot, so it must already be
+   * callable), then every later change.
+   */
   connect(receive: (packet: SyncPacket) => void): Transport & { disconnect(): void } {
     const connection: Connection = { receive, queue: [] };
     this.connections.add(connection);
+    const snapshot = Object.entries(this.rows).flatMap(([model, rows]) => [...rows.values()].map((row) => this.upsertAction(model, row)));
+    if (snapshot.length) receive({ syncId: String(this.syncId), actions: snapshot });
     return {
       send: (txs) => {
         for (const tx of txs) this.handle(tx, connection);

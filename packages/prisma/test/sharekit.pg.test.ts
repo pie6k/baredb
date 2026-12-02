@@ -100,7 +100,7 @@ describePg("ShareKit on Prisma-managed tables", () => {
     await prisma.notificationSettings.create({ data: { userId: ids.alice } });
 
     // The mapping onto Prisma's tables comes with the schema (fromPrisma).
-    engine = createEngine({ schema: sharekitSchema, permissions: sharekitPermissions, pool });
+    engine = createEngine({ schema: sharekitSchema, permissions: sharekitPermissions, database: pool });
     await engine.migrate();
     await engine.start();
   }, 60_000);

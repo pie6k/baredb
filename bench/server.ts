@@ -47,7 +47,7 @@ async function main() {
   url.pathname = `/${name}`;
   const pool = new pg.Pool({ connectionString: url.toString(), max: 20 });
   const snapshotStore = new MemorySnapshotStore();
-  const engine = createEngine({ schema: issuesSchema, permissions, pool, snapshotStore });
+  const engine = createEngine({ schema: issuesSchema, permissions, database: pool, snapshotStore });
   await engine.migrate();
   await engine.start();
   const tenant = "bench";
@@ -200,7 +200,7 @@ async function main() {
     results.hideIssueWith2000CommentsMs = subtree;
 
     // Socket-free (serverless) mode: separate engine instances without start(), sequencing inline.
-    const lambda = createEngine({ schema: issuesSchema, permissions, pool });
+    const lambda = createEngine({ schema: issuesSchema, permissions, database: pool });
     const handler = createFetchHandler(lambda, { viewer: (request) => ({ viewer: request.headers.get("x-viewer"), tenant }) });
     const call = async (path: string, body: unknown) => {
       const response = await handler(new Request(`http://bench/sync/${path}`, { method: "POST", headers: { "content-type": "application/json", "x-viewer": alice }, body: JSON.stringify({ protocol: PROTOCOL_VERSION, ...(body as object) }) }));
@@ -232,7 +232,7 @@ async function main() {
     const pullStart = performance.now();
     const pulled = await call("pull", { clientId: "bench-http", since: before, knownGroups: groups });
     const pull1000Ms = performance.now() - pullStart;
-    const lambdas = Array.from({ length: 8 }, () => createEngine({ schema: issuesSchema, permissions, pool }));
+    const lambdas = Array.from({ length: 8 }, () => createEngine({ schema: issuesSchema, permissions, database: pool }));
     const M = 1000;
     let k = 0;
     const lambdaStart = performance.now();

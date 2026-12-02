@@ -1,4 +1,4 @@
-import { resolveDefault, stableStringify, storageOf, type AnySchema, type ModelNames } from "@baredb/schema";
+import { hashString, resolveDefault, stableStringify, storageOf, type AnySchema, type ModelNames } from "@baredb/schema";
 import { PROTOCOL_VERSION, type Op, type SessionViewer, type SyncAction, type SyncPacket, type TransactionRejection, type WireTransaction } from "@baredb/core";
 import type { Pool, PoolClient } from "pg";
 import { compileAccess, type AccessPlan } from "./permissions/compile";
@@ -7,6 +7,8 @@ import { branchLabels, type Permissions, type Value } from "./permissions/ir";
 import { Router, isVisible, visibleGroups } from "./permissions/routing";
 import { PgAccess } from "./pg/access";
 import { ExternalTables, NativeTables, type Queryable, type StoredRecord, type Tables } from "./pg/tables";
+import { isPool, looksPooled, openDatabase } from "./database";
+import pg from "pg";
 import type { SnapshotStore } from "./snapshots";
 
 export type PullMessage =
@@ -70,7 +72,17 @@ export type Mutators = Record<string, { readonly validate?: (args: unknown) => s
 export interface EngineOptions<S extends AnySchema = AnySchema> {
   readonly schema: S;
   readonly permissions: Permissions<any>;
-  readonly pool: Pool;
+  /**
+   * The database: a Postgres URL or a `pg.Pool`. Default: `DATABASE_URL` (the engine logs once that it used
+   * it). With a URL, the engine owns the pool (`close()` ends it) and, in development, reuses one engine
+   * across hot reloads.
+   */
+  readonly database?: string | Pool;
+  /**
+   * A direct (non-pooled) connection for `migrate()`, which holds a session-level lock. Default:
+   * `DIRECT_URL` (Prisma's convention), else `database` unless that looks like a transaction pooler.
+   */
+  readonly directUrl?: string;
   readonly mutators?: Mutators;
   readonly batchSize?: number;
   /**
@@ -549,13 +561,59 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     this.plan = compileAccess(options.permissions);
     const storage = storageOf(options.schema);
     this.tables = options.tables ?? (storage ? new ExternalTables(options.schema, storage) : new NativeTables(options.schema));
-    // Idle pooled connections can be terminated by the server (failover, restarts); without a listener
-    // node-postgres would crash the process.
-    options.pool.on("error", (error) => console.warn("baredb: idle Postgres connection error", error.message));
+    const dispose = (Symbol as { asyncDispose?: symbol }).asyncDispose;
+    if (dispose) Object.defineProperty(this, dispose, { value: () => this.close() });
   }
 
-  get pool() {
-    return this.options.pool;
+  private opened: { pool: Pool; owned: boolean; url: string | null } | null = null;
+  private directPool: Pool | null = null;
+
+  /** Opened on first use, so creating the engine at module scope (e.g. during `next build`) needs no database. */
+  private get database() {
+    if (!this.opened) {
+      this.opened = openDatabase(this.options.database);
+      // Idle pooled connections can be terminated by the server (failover, restarts); without a listener
+      // node-postgres would crash the process.
+      this.opened.pool.on("error", (error) => console.warn("baredb: idle Postgres connection error", error.message));
+    }
+    return this.opened;
+  }
+
+  get pool(): Pool {
+    return this.directPool ?? this.database.pool;
+  }
+
+  /**
+   * Runs `fn` with the engine on a direct connection (`directUrl`, `DIRECT_URL`, or the database URL when it
+   * isn't a pooler): `migrate()` holds a session-level advisory lock, which a transaction pooler can't keep.
+   */
+  async withDirectConnection<T>(fn: () => Promise<T>): Promise<T> {
+    const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {};
+    const direct = this.options.directUrl ?? env.DIRECT_URL;
+    if (!direct) {
+      const url = this.database.url;
+      if (url && looksPooled(url)) {
+        throw new Error("engine.migrate() needs a direct database connection, but the database URL goes through a transaction pooler. Set DIRECT_URL (or the directUrl option) to the non-pooled URL.");
+      }
+      return fn();
+    }
+    if (looksPooled(direct)) throw new Error("engine.migrate(): DIRECT_URL looks like a pooled connection (pooler host or port); use the direct one");
+    const pool = new pg.Pool({ connectionString: direct, max: 4 });
+    pool.on("error", () => {});
+    this.directPool = pool;
+    try {
+      return await fn();
+    } finally {
+      this.directPool = null;
+      await pool.end();
+    }
+  }
+
+  /** Stops the sequencer and closes the pool the engine opened (a pool passed in stays open). */
+  async close(): Promise<void> {
+    await this.stop();
+    if (this.opened?.owned) await this.opened.pool.end();
+    this.opened = null;
   }
 
   async install() {
@@ -608,8 +666,9 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
 
   /** Starts the sequencer (if this instance wins the lease) or follows the log otherwise. */
   async start() {
-    await this.servingProblem();
+    if (this.running) return;
     this.running = true;
+    await this.servingProblem();
     this.leaseClient = await this.pool.connect();
     const lease = await this.leaseClient.query(`SELECT pg_try_advisory_lock(hashtext('baredb_sequencer')) AS ok`);
     this.leader = lease.rows[0].ok === true;
@@ -1200,7 +1259,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   /** Applies pending migrations and re-routes models whose access plan changed (see `migrations.ts`). */
   async migrate() {
     const { runMigrations } = await import("./migrations");
-    return runMigrations(this, this.options.migrations ?? []);
+    return this.withDirectConnection(() => runMigrations(this as unknown as SyncEngine, this.options.migrations ?? []));
   }
 
   /**
@@ -1334,6 +1393,24 @@ function filterVisible(groups: readonly string[], viewer: ReadonlySet<string>) {
   return visibleGroups(groups, viewer);
 }
 
+const DEV_ENGINES = Symbol.for("baredb.devEngines");
+
+/**
+ * The sync engine. In development (`NODE_ENV=development`), an engine built from a URL (or `DATABASE_URL`) is kept on `globalThis`
+ * so hot reloads of the route module reuse it instead of opening a new pool each time; when the schema or
+ * rules change, the old engine is closed and replaced.
+ */
 export function createEngine<S extends AnySchema>(options: EngineOptions<S>): SyncEngine<S> {
-  return new SyncEngine(options);
+  const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {};
+  // Only under a dev server (`next dev` sets NODE_ENV=development): never in production or tests.
+  if (env.NODE_ENV !== "development" || isPool(options.database)) return new SyncEngine(options);
+  const slot = options.database ?? env.DATABASE_URL ?? "";
+  const version = hashString(stableStringify({ schema: options.schema.hash, read: options.permissions.read, viewer: options.permissions.viewerModel }));
+  const cache = ((globalThis as Record<symbol, unknown>)[DEV_ENGINES] ??= new Map()) as Map<string, { version: string; engine: SyncEngine<AnySchema> }>;
+  const cached = cache.get(slot);
+  if (cached?.version === version) return cached.engine as unknown as SyncEngine<S>;
+  if (cached) void cached.engine.close().catch(() => {});
+  const engine = new SyncEngine(options);
+  cache.set(slot, { version, engine: engine as unknown as SyncEngine<AnySchema> });
+  return engine;
 }

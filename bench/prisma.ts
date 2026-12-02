@@ -87,7 +87,7 @@ async function main() {
   {
     const db = await database("baredb_bench_native");
     const pool = new pg.Pool({ connectionString: db.url, max: 20 });
-    const engine = createEngine({ schema: sharekitSchema, permissions: sharekitPermissions, pool, tables: new NativeTables(sharekitSchema) });
+    const engine = createEngine({ schema: sharekitSchema, permissions: sharekitPermissions, database: pool, tables: new NativeTables(sharekitSchema) });
     await engine.migrate();
     await engine.start();
     const alice = "user_alice";
@@ -141,7 +141,7 @@ async function main() {
     }
     results["prisma.seedViaPrismaMs"] = +(performance.now() - s0).toFixed(0);
 
-    const engine = createEngine({ schema: sharekitSchema, permissions: sharekitPermissions, pool });
+    const engine = createEngine({ schema: sharekitSchema, permissions: sharekitPermissions, database: pool });
     const a0 = performance.now();
     await engine.migrate();
     results["prisma.adoptMs"] = +(performance.now() - a0).toFixed(0);

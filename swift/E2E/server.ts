@@ -29,7 +29,7 @@ await admin.end();
 const url = new URL(PG_URL);
 url.pathname = `/${name}`;
 const pool = new pg.Pool({ connectionString: url.toString(), max: 8 });
-const engine = createEngine({ schema: issuesSchema, permissions: issuesPermissions, pool });
+const engine = createEngine({ schema: issuesSchema, permissions: issuesPermissions, database: pool });
 await engine.migrate();
 await engine.start();
 

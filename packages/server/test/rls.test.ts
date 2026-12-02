@@ -43,7 +43,7 @@ describePg("row-level security tenant guard", () => {
     url.pathname = `/${db}`;
     const appPool = new pg.Pool({ connectionString: url.toString(), max: 6 });
     cleanups.push(() => appPool.end());
-    const app = createEngine({ schema: issuesSchema, permissions: issuesPermissions, pool: appPool, rowLevelSecurity: true });
+    const app = createEngine({ schema: issuesSchema, permissions: issuesPermissions, database: appPool, rowLevelSecurity: true });
     await app.start();
     cleanups.push(() => app.stop());
 

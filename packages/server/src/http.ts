@@ -22,6 +22,11 @@ export interface SyncServerOptions {
   readonly anonymous?: boolean;
   /** Accept sync tokens minted by a handler with the same `tokens.secret` (and serve `GET {base}/token`). */
   readonly tokens?: SyncTokenOptions;
+  /**
+   * Start the engine's sequencer and log fanout (`engine.start()`), which live connections need. Default
+   * true; pass false when you start (and stop) the engine yourself.
+   */
+  readonly start?: boolean;
   readonly basePath?: string;
   /** Sequence inline after pushes and before pulls (default true; safe alongside a background sequencer). */
   readonly inlineSequencing?: boolean;
@@ -37,6 +42,7 @@ export type { ClientMessage, ServerMessage };
  */
 export function createSyncServer(engine: SyncEngine, options: SyncServerOptions) {
   const base = options.basePath ?? "/sync";
+  if (options.start !== false) void engine.start().catch((error: Error) => console.error("baredb: engine.start() failed", error));
   const wss = new WebSocketServer({ noServer: true });
   const sockets = new Set<WebSocket>();
 

@@ -19,7 +19,7 @@ export async function freshEngine(
   const url = new URL(PG_URL!);
   url.pathname = `/${name}`;
   const pool = new pg.Pool({ connectionString: url.toString(), max: 8 });
-  const engine = createEngine({ schema, permissions, pool, ...extra });
+  const engine = createEngine({ schema, permissions, database: pool, ...extra });
   await engine.migrate();
   await engine.start();
   const others: SyncEngine[] = [];
@@ -27,7 +27,7 @@ export async function freshEngine(
     engine,
     pool,
     another(nextPermissions, nextExtra = {}) {
-      const other = createEngine({ schema, permissions: nextPermissions, pool, ...nextExtra });
+      const other = createEngine({ schema, permissions: nextPermissions, database: pool, ...nextExtra });
       others.push(other);
       return other;
     },

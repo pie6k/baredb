@@ -8,24 +8,33 @@ export interface ConnectedClient<S extends AnySchema> {
   /** Drops the connection (the client keeps its local state, like going offline). */
   disconnect(): void;
   /** Reconnects with the client's last sync id and groups (catch-up), optionally to another engine (a deploy). */
-  reconnect(to?: SyncEngine): Promise<void>;
+  reconnect(to?: SyncEngine<any>): Promise<void>;
 }
 
 /**
  * Connects a real `@baredb/client` database client to an in-process engine: the transport calls
  * `engine.mutate`, the loader calls `engine.partial`, and packets from the fanout go to `db.$receive`.
  */
-export async function connectClient<S extends AnySchema>(
-  engine: SyncEngine,
-  options: { schema: S; viewer: string | null; tenant?: string; reactivity?: Reactivity; models?: ModelsOption<S> },
-): Promise<ConnectedClient<S>> {
+interface ConnectOptions<S extends AnySchema> {
+  readonly viewer: string | null;
+  /** Default `"default"`. */
+  readonly tenant?: string;
+  readonly reactivity?: Reactivity;
+  readonly models?: ModelsOption<S>;
+}
+
+export function connectClient<S extends AnySchema>(engine: SyncEngine<S>, options: ConnectOptions<S>): Promise<ConnectedClient<S>>;
+/** With `schema`: a client built against another copy of the schema (e.g. an older app version). */
+export function connectClient<S extends AnySchema>(engine: SyncEngine<any>, options: ConnectOptions<S> & { readonly schema: S }): Promise<ConnectedClient<S>>;
+export async function connectClient<S extends AnySchema>(engine: SyncEngine<any>, options: ConnectOptions<S> & { readonly schema?: S }): Promise<ConnectedClient<S>> {
+  const schema = (options.schema ?? engine.schema) as S;
   const tenantId = options.tenant ?? "default";
   const viewerId = options.viewer;
   let connection: Connection | null = null;
   let online = true;
   const queued: Parameters<Connection["mutate"]>[0][] = [];
   const db = createDatabaseClient({
-    schema: options.schema,
+    schema,
     reactivity: options.reactivity,
     models: options.models as never,
     transport: {
