@@ -11,7 +11,13 @@ Models with `archivable` get `archivedAt` and `archivedBy` fields and an `archiv
 const issue = model("issue", { /* … */ }, { archivable: { retain: "forever" } });
 
 // permissions
-issue: { archive: { when: (i) => memberOf(i.team) } },
+export const issueRules = rules("issue", {
+  archive: {
+    when: (issue) => {
+      return isMember(issue.team);
+    },
+  },
+});
 
 // client
 issue.archive();
@@ -24,7 +30,7 @@ db.issue.includeArchived().all; // everything
 - Archived rows stay synced; default collections hide them.
 - An owned child counts as archived when an ancestor is.
 - Archiving is governed by the `archive` rule (for both archive and unarchive) and can be undone.
-- `archivedBy` is the client's `viewerId`.
+- `archivedBy` is the id of the viewer who archived the row, set by the server from your `viewer(request)` callback.
 
 <Callout type="note">
 `retain` describes how long archived rows should be kept. The purge job that enforces it is not built yet, so archived rows are kept.

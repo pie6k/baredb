@@ -17,6 +17,7 @@ model User {
   name         String
   passwordHash String
   memberships  Member[]
+  todos        Todo[]
 }
 
 model Project {
@@ -44,10 +45,12 @@ model Todo {
   id        String   @id @default(uuid())
   title     String
   done      Boolean  @default(false)
-  private   Boolean  @default(false)
+  isPrivate Boolean  @default(false)
   createdAt DateTime @default(now())
   project   Project  @relation(fields: [projectId], references: [id])
   projectId String
+  author    User     @relation(fields: [authorId], references: [id])
+  authorId  String
 }`,
   },
   schemaFromPrisma: {
@@ -55,9 +58,9 @@ model Todo {
     lang: "ts",
     code: `
 import { fromPrisma } from "@baredb/prisma";
-import { datamodel } from "@/generated/baredb"; // written by the generator above
+import { prismaModels } from "@/generated/baredb"; // written by the generator above
 
-export const schema = fromPrisma(datamodel, {
+export const schema = fromPrisma(prismaModels, {
   exclude: ["Session"],             // models never sent to devices
   omit: { User: ["passwordHash"] }, // columns that stay on the server
 });
@@ -80,9 +83,10 @@ const member = model("member", {
 const todo = model("todo", {
   id: t.id(),
   projectId: t.uuid(),
+  authorId: t.uuid(),
   title: t.string(),
   done: t.boolean().default(false),
-  private: t.boolean().default(false),
+  isPrivate: t.boolean().default(false),
   createdAt: t.timestamp().defaultNow(),
 });
 
@@ -90,102 +94,123 @@ export const schema = createSchema({ user, project, member, todo }, (relations) 
   relations.belongsTo(member, "userId", user, { as: "user", inverse: "memberships" }),
   relations.belongsTo(member, "projectId", project, { as: "project", inverse: "members" }),
   relations.belongsTo(todo, "projectId", project, { as: "project", inverse: "todos" }),
+  relations.belongsTo(todo, "authorId", user, { as: "author", inverse: "todos" }),
 ]);
 export type Schema = typeof schema;`,
   },
-  permissions: {
-    title: "src/sync/permissions.ts",
+  permissionsBase: {
+    title: "src/sync/permissions/base.ts",
     lang: "ts",
     code: `
-import { definePermissions, type RowRef } from "@baredb/server";
-import { schema, type Schema } from "./schema";
+import { createRules } from "@baredb/server";
+import { schema } from "../schema";
 
-export const permissions = definePermissions(schema, { viewer: "user" }, ($) => {
-  // Permission helpers, reused by the rules below
-  const isMember = (project: RowRef<Schema, "project">) => {
-    return project.members.some((member) => {
-      return member.userId.is($.viewer.id);
-    });
-  };
+export const { $, rules } = createRules(schema, { viewer: "user" });
 
-  const isAdmin = (project: RowRef<Schema, "project">) => {
-    return project.members.some((member) => {
-      return $.and(member.userId.is($.viewer.id), member.role.is("admin"));
-    });
-  };
+// Permission helpers: typed conditions, reused by the rules of every model
+export const isMember = rules.fn("project", (project) => {
+  return project.members.some((member) => {
+    return member.userId.is($.viewer.id);
+  });
+});
 
-  return {
-    user: { read: (user) => user.id.is($.viewer.id) },
-    project: { read: (project) => isMember(project) },
-    member: { read: (member) => isMember(member.project) },
-    todo: {
-      read: (todo) => {
-        // Members see todos that aren't private; admins see all of them
-        const isNotPrivate = $.not(todo.private);
-        const memberCanSee = $.and(isNotPrivate, isMember(todo.project));
-        const adminCanSee = isAdmin(todo.project);
-
-        return $.or(memberCanSee, adminCanSee);
-      },
-      create: { when: (todo) => isMember(todo.project) },
-      update: { when: (todo) => isMember(todo.project), fields: ["title", "done"] },
-    },
-  };
+export const isAdmin = rules.fn("project", (project) => {
+  return project.members.some((member) => {
+    return $.all(member.userId.is($.viewer.id), member.role.is("admin"));
+  });
 });`,
+  },
+  permissionsTodo: {
+    title: "src/sync/permissions/todo.ts",
+    lang: "ts",
+    code: `
+import { $, isAdmin, isMember, rules } from "./base";
+
+export const todoRules = rules("todo", {
+  read: (todo) => {
+    // Members see todos that aren't private; a private todo is seen by its author and by admins
+    return $.anyOf({
+      shared: [todo.isPrivate.is(false), isMember(todo.project)],
+      author: todo.authorId.is($.viewer.id),
+      admin: isAdmin(todo.project),
+    });
+  },
+  create: {
+    when: (todo) => {
+      return isMember(todo.project);
+    },
+    enforce: { authorId: $.viewer.id }, // set on the server, whatever the device sent
+  },
+  update: {
+    when: (todo) => {
+      return isMember(todo.project);
+    },
+    fields: ["title", "done"],
+  },
+});`,
+  },
+  permissionsIndex: {
+    title: "src/sync/permissions/index.ts",
+    lang: "ts",
+    code: `
+import { definePermissions } from "@baredb/server";
+import { schema } from "../schema";
+import { memberRules } from "./member"; // member.ts, project.ts and user.ts look like todo.ts
+import { projectRules } from "./project";
+import { todoRules } from "./todo";
+import { userRules } from "./user";
+
+export const permissions = definePermissions(schema, [userRules, projectRules, memberRules, todoRules]);`,
   },
   route: {
     title: "src/app/api/sync/[...path]/route.ts",
     lang: "ts",
     code: `
 import pg from "pg";
-import { prismaTables } from "@baredb/prisma";
 import { createEngine } from "@baredb/server";
 import { baredbHandler } from "@baredb/server/next";
-import { datamodel } from "@/generated/baredb";
 import { getSession } from "@/lib/auth"; // your auth, e.g. Better Auth
 import { permissions } from "@/sync/permissions";
 import { schema } from "@/sync/schema";
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
-const engine = createEngine({ schema, permissions, pool, tables: prismaTables(datamodel, schema) });
+const engine = createEngine({ schema, permissions, pool });
 
 export const { GET, POST } = baredbHandler(engine, {
-  auth: async (request) => {
+  // Who is asking: the signed-in user's id, or null
+  viewer: async (request) => {
     const session = await getSession(request);
-    return session ? { tenantId: "default", viewerId: session.userId } : null;
+    return session?.userId ?? null;
   },
 });`,
   },
   clientSync: {
-    title: "src/sync/client.ts",
+    title: "src/sync/db.ts",
     lang: "ts",
     code: `
 "use client";
-import { createSyncClient, indexedDbStorage, type EntityOf } from "@baredb/client";
-import { getCurrentUserId } from "@/lib/auth"; // your auth
+import { createDatabaseClient, indexedDb, type EntityOf } from "@baredb/client";
 import { schema, type Schema } from "./schema";
 
-const userId = getCurrentUserId();
-
-export const sync = createSyncClient({
+// Talks to /api/sync, the endpoint from step 3. Who the user is comes from the server.
+export const db = createDatabaseClient({
   schema,
-  viewerId: userId,
-  url: "/api/sync", // the endpoint from step 3
-  storage: indexedDbStorage({ name: \`baredb:\${userId}\`, schema }), // keeps the data on the device
+  storage: indexedDb(), // keeps the data on the device
 });
 
-export type Todo = EntityOf<Schema, "todo">;`,
+export type Todo = EntityOf<Schema, "todo">;
+export type Project = EntityOf<Schema, "project">;`,
   },
   clientLive: {
     title: "src/app/Todos.tsx · live()",
     lang: "tsx",
     code: `
 import { live } from "@baredb/react";
-import { sync } from "@/sync/client";
+import { db } from "@/sync/db";
 
 // live() re-renders the component when anything it read changes
 export const Todos = live(({ projectId }: { projectId: string }) => {
-  const todos = sync.db.todo.where({ projectId }).orderBy("createdAt").all;
+  const todos = db.todo.where({ projectId }).orderBy("createdAt").all;
   return (
     <ul>
       {todos.map((todo) => (
@@ -203,11 +228,11 @@ export const Todos = live(({ projectId }: { projectId: string }) => {
     lang: "tsx",
     code: `
 import { useLive } from "@baredb/react";
-import { sync, type Todo } from "@/sync/client";
+import { db, type Todo } from "@/sync/db";
 
 // useLive() re-renders the component when the value it returns changes
 export function Todos({ projectId }: { projectId: string }) {
-  const todos = useLive(() => sync.db.todo.where({ projectId }).orderBy("createdAt").all, [projectId]);
+  const todos = useLive(() => db.todo.where({ projectId }).orderBy("createdAt").all, [projectId]);
   return <ul>{todos.map((todo) => <TodoRow key={todo.id} todo={todo} />)}</ul>;
 }
 
@@ -237,7 +262,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
   if (!member) return new Response("Forbidden", { status: 403 });
 
   const todos = await prisma.todo.findMany({
-    where: { projectId: id, ...(member.role === "admin" ? {} : { private: false }) },
+    where: { projectId: id, ...(member.role === "admin" ? {} : { isPrivate: false }) },
     orderBy: { createdAt: "asc" },
   });
   return Response.json(todos);
@@ -257,7 +282,7 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
   if (!todo) return new Response("Not found", { status: 404 });
 
   const member = await prisma.member.findFirst({ where: { projectId: todo.projectId, userId: user.id } });
-  if (!member || (todo.private && member.role !== "admin")) return new Response("Forbidden", { status: 403 });
+  if (!member || (todo.isPrivate && member.role !== "admin")) return new Response("Forbidden", { status: 403 });
 
   const { done } = await request.json();
   return Response.json(await prisma.todo.update({ where: { id }, data: { done } }));
@@ -306,9 +331,9 @@ export function Todos({ projectId }: { projectId: string }) {
     lang: "ts",
     code: `
 import { fromPrisma } from "@baredb/prisma";
-import { datamodel } from "@/generated/baredb";
+import { prismaModels } from "@/generated/baredb";
 
-export const schema = fromPrisma(datamodel, {
+export const schema = fromPrisma(prismaModels, {
   load: {
     Comment: { partial: ["todoId"] }, // too many to load up front: fetched per todo, when needed
   },
@@ -316,38 +341,32 @@ export const schema = fromPrisma(datamodel, {
 });`,
   },
   localClient: {
-    title: "src/sync/client.ts",
+    title: "src/sync/db.ts",
     lang: "ts",
     code: `
-import { createSyncClient, indexedDbStorage } from "@baredb/client";
+import { createDatabaseClient, indexedDb } from "@baredb/client";
 import { schema } from "./schema";
 
-export const sync = createSyncClient({
-  schema,
-  viewerId: userId,
-  storage: indexedDbStorage({ name: \`baredb:\${userId}\`, schema }),
-});
+export const db = createDatabaseClient({ schema, storage: indexedDb() });
 
-await sync.ready(); // first visit: downloads the data. Later visits: reads it from the device.`,
+await db.$ready(); // first visit: downloads the data. Later visits: reads it from the device.`,
   },
   localWrites: {
     title: "src/app/actions.ts",
     lang: "ts",
     code: `
-import { sync } from "@/sync/client";
-
-const { db } = sync;
+import { db } from "@/sync/db";
 
 const todo = db.todo.get(todoId)!;        // an object, not a promise
 todo.update({ done: true });              // on screen now, saved in the background
 todo.project.todos.where({ done: false }).count; // already counts the change
 
-db.tx(() => {                             // several changes, saved together
+db.$tx(() => {                            // several changes, saved together
   db.todo.create({ projectId: todo.projectId, title: "Write release notes" });
   todo.update({ title: "Ship v2" });
 });
 
-db.undo();                                // undo is built in`,
+db.$undo();                               // undo is built in`,
   },
   localCommentsLive: {
     title: "src/app/Comments.tsx · live()",
@@ -355,7 +374,7 @@ db.undo();                                // undo is built in`,
     code: `
 import { useEffect } from "react";
 import { live } from "@baredb/react";
-import type { Todo } from "@/sync/client";
+import type { Todo } from "@/sync/db";
 import { Spinner } from "@/components/ui";
 
 export const Comments = live(({ todo }: { todo: Todo }) => {
@@ -371,7 +390,7 @@ export const Comments = live(({ todo }: { todo: Todo }) => {
     code: `
 import { useEffect } from "react";
 import { useLive } from "@baredb/react";
-import type { Todo } from "@/sync/client";
+import type { Todo } from "@/sync/db";
 import { Spinner } from "@/components/ui";
 
 export function Comments({ todo }: { todo: Todo }) {
@@ -413,16 +432,16 @@ export class Project extends Model(schema, "project") {
 }`,
   },
   modelsClient: {
-    title: "src/sync/client.ts",
+    title: "src/sync/db.ts",
     lang: "ts",
     code: `
-import { createSyncClient } from "@baredb/client";
+import { createDatabaseClient, indexedDb } from "@baredb/client";
 import { Project, Todo } from "./models";
 import { schema } from "./schema";
 
-export const sync = createSyncClient({
+export const db = createDatabaseClient({
   schema,
-  viewerId: userId,
+  storage: indexedDb(),
   models: { todo: Todo, project: Project },
 });
 
@@ -487,7 +506,7 @@ function OpenTodo({ todo }: { todo: Todo }) {
     lang: "tsx",
     code: `
 import { live, useLive } from "@baredb/react";
-import type { Project } from "@/sync/client";
+import type { Project } from "@/sync/db";
 
 // With live(): re-renders when anything the component read changes
 export const Progress = live(({ project }: { project: Project }) => (
@@ -508,16 +527,19 @@ export function ProgressWithHook({ project }: { project: Project }) {
 import * as mobx from "mobx";
 import { makeAutoObservable } from "mobx";
 import { observer } from "mobx-react-lite";
-import { createSyncClient } from "@baredb/client";
+import { createDatabaseClient } from "@baredb/client";
 import { mobxReactivity } from "@baredb/mobx";
+import type { Project } from "@/sync/db";
+import { schema } from "@/sync/schema";
 
 // One option, and every entity, relation and query is MobX-observable
-const sync = createSyncClient({ schema, viewerId, reactivity: mobxReactivity(mobx) });
+export const db = createDatabaseClient({ schema, reactivity: mobxReactivity(mobx) });
 
 class ProjectStats {
   constructor(private project: Project) {
     makeAutoObservable(this);
   }
+
   get progress() { // a normal MobX computed, over baredb data
     const { todos } = this.project;
     return todos.count ? todos.where({ done: true }).count / todos.count : 0;
@@ -533,7 +555,7 @@ export const Progress = observer(({ stats }: { stats: ProjectStats }) => <progre
 <script setup lang="ts">
 // Live queries are Vue refs: use them in templates, computed() and watch()
 import { useLive } from "@baredb/vue";
-import { sync, type Project } from "@/sync/client";
+import type { Project } from "@/sync/db";
 
 const props = defineProps<{ project: Project }>();
 const todos = useLive(() => props.project.todos.orderBy("createdAt").all);
@@ -553,7 +575,7 @@ const todos = useLive(() => props.project.todos.orderBy("createdAt").all);
 <script lang="ts">
   // Live queries work like Svelte 5 runes
   import { live } from "@baredb/svelte";
-  import type { Project } from "$lib/sync/client";
+  import type { Project } from "$lib/sync/db";
 
   let { project }: { project: Project } = $props();
   const todos = live(() => project.todos.orderBy("createdAt").all);
@@ -571,11 +593,13 @@ const todos = useLive(() => props.project.todos.orderBy("createdAt").all);
     lang: "tsx",
     code: `
 import { For } from "solid-js";
-import { createSyncClient } from "@baredb/client";
+import { createDatabaseClient } from "@baredb/client";
 import { solidReactivity } from "@baredb/solid";
+import type { Project } from "./sync/db";
+import { schema } from "./sync/schema";
 
 // baredb data becomes Solid signals: fine-grained updates, no hooks needed
-const sync = createSyncClient({ schema, viewerId, reactivity: solidReactivity() });
+export const db = createDatabaseClient({ schema, reactivity: solidReactivity() });
 
 export function Todos(props: { project: Project }) {
   return (
@@ -594,28 +618,30 @@ export function Todos(props: { project: Project }) {
     title: "src/main.ts",
     lang: "ts",
     code: `
-import { sync } from "./sync/client";
-
-const { db } = sync;
+import { computed, effect } from "@baredb/client";
+import { db } from "./sync/db";
 
 // computed() and effect() work anywhere, without a UI library
-const left = db.reactivity.computed(() => db.todo.where({ done: false }).count);
+const left = computed(() => {
+  return db.todo.where({ done: false }).count;
+});
 
-db.reactivity.effect(() => {
+effect(() => {
   document.title = \`\${left.get()} todos left\`;
 });`,
   },
 
   realtimeClient: {
-    title: "src/sync/client.ts",
+    title: "src/sync/db.ts",
     lang: "ts",
     code: `
-import { createSyncClient } from "@baredb/client";
+import { createDatabaseClient, indexedDb } from "@baredb/client";
+import { schema } from "./schema";
 
-export const sync = createSyncClient({
+export const db = createDatabaseClient({
   schema,
-  viewerId: userId,
-  realtime: true, // push over a WebSocket; false syncs on load, on focus and after writes
+  storage: indexedDb(),
+  live: true, // push over a WebSocket; without it, syncs on load, on focus and after writes
 });`,
   },
 
@@ -625,7 +651,7 @@ export const sync = createSyncClient({
     code: `
 // React in the browser. Data is kept in IndexedDB.
 import { live, useLive } from "@baredb/react";
-import type { Todo } from "@/sync/client";
+import type { Todo } from "@/sync/db";
 
 // With live()
 export const TodoRow = live(({ todo }: { todo: Todo }) => (
@@ -691,19 +717,15 @@ fun TodosScreen(project: Project) {
 }`,
   },
   clientReactNative: {
-    title: "src/sync/client.ts",
+    title: "src/sync/db.ts",
     lang: "tsx",
     code: `
 // React Native on iOS and Android. The same components as on the web; data is kept in SQLite.
-import { createSyncClient } from "@baredb/client";
-import { sqliteStorage } from "@baredb/react-native";
+import { createDatabaseClient } from "@baredb/client";
+import { sqlite } from "@baredb/react-native";
 import { schema } from "./schema";
 
-export const sync = createSyncClient({
-  schema,
-  viewerId: userId,
-  storage: sqliteStorage({ name: \`baredb-\${userId}\` }),
-});`,
+export const db = createDatabaseClient({ schema, storage: sqlite() });`,
   },
   clientFlutter: {
     title: "lib/todos_view.dart",

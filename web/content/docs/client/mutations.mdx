@@ -33,7 +33,7 @@ issue.save();        // one transaction with the changed fields (or null if noth
 issue.revert();      // or drop the draft
 ```
 
-`issue.set({ ... })` assigns several fields at once. Saving is explicit by default; `createClient({ autoSave: "microtask" })` saves field assignments automatically.
+`issue.set({ ... })` assigns several fields at once. Saving is explicit by default; `createDatabaseClient({ schema, autoSave: "microtask" })` saves field assignments automatically.
 
 ## Archive
 
@@ -71,14 +71,14 @@ interface TxHandle {
 }
 ```
 
-Writes are batched per microtask; `db.flush()` sends them now.
+Writes are batched per microtask; `db.$flush()` sends them now.
 
 ## Server mutators
 
 For logic that must run on the server (aggregates, side effects), call a mutator. It is not optimistic: its results arrive through sync.
 
 ```ts
-await db.call("archiveProject", { projectId }).confirmed;
+await db.$call("archiveProject", { projectId }).confirmed;
 ```
 
 See [Engine › Mutators](/docs/server/engine#mutators).
@@ -88,18 +88,19 @@ See [Engine › Mutators](/docs/server/engine#mutators).
 Entity classes are generated at runtime from the schema, with field accessors and relations on a shared prototype, and rows stored compactly as arrays. Extend them with ordinary classes:
 
 ```ts
-import { Model, createClient } from "@baredb/client";
+import { Model, createDatabaseClient } from "@baredb/client";
+import { issuesSchema } from "./schema";
 
 class Issue extends Model(issuesSchema, "issue") {
   get isMine() {
-    return this.assigneeId === currentUserId;
+    return this.assigneeId === db.$viewer?.id;
   }
   rename(title: string) {
     return this.update({ title });
   }
 }
 
-const db = createClient({ schema: issuesSchema, models: { issue: Issue } });
+export const db = createDatabaseClient({ schema: issuesSchema, models: { issue: Issue } });
 
 // Optional: make relations return your classes everywhere (team.issues → Issue[])
 declare module "@baredb/client" {

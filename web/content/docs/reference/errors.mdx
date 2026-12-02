@@ -9,7 +9,7 @@ A refused transaction is dropped from the pending stack (its optimistic changes 
 
 | Code | Meaning | Fix |
 |---|---|---|
-| `Forbidden` | a write rule, field rule or `preset` refused it | check the model's `create` / `update` / `delete` / `archive` rule; `update.when` must hold before and after |
+| `Forbidden` | a write rule, field rule or `enforce` refused it | check the model's `create` / `update` / `delete` / `archive` rule; `update.when` must hold before and after |
 | `Validation` | unknown field or model, missing required field, a mutator or `validate()` error, or a changed primary-key field | fix the input; the message names the field |
 | `Conflict` | create with an existing id, or a delete restricted by references | use a new id, or delete or re-point the referencing rows |
 | `NotFound` | update or delete of a row that doesn't exist | the row was deleted meanwhile |
@@ -20,9 +20,9 @@ A refused transaction is dropped from the pending stack (its optimistic changes 
 
 | Error | When | Fix |
 |---|---|---|
-| `SchemaOutdatedError` | bootstrap or pull reports another schema hash; `sync.status` becomes `outdated` | reload; ship clients and server together |
+| `SchemaOutdatedError` | bootstrap or pull reports another schema hash; `db.$status` becomes `outdated` | reload; ship clients and server together |
 | `ProtocolMismatch` | the server speaks another protocol version | reload |
-| `createSyncClient: url "…" is relative and there is no page location to resolve it against` | a relative `url` outside a browser (tests, Node, React Native) | pass an absolute URL |
+| `createDatabaseClient: url "…" is relative and there is no page location to resolve it against` | a relative `url` outside a browser (tests, Node, React Native) | pass an absolute URL |
 | `useLive is not used with MobX reactivity` | `useLive` inside a client using `mobxReactivity` | use `observer()` (or `live()`) and read directly |
 
 ## Server errors
@@ -30,8 +30,8 @@ A refused transaction is dropped from the pending stack (its optimistic changes 
 | Error | When | Fix |
 |---|---|---|
 | `AccessCompileError` | a read rule can't be routed, at engine creation | see [what the compiler rejects](/docs/server/groups#what-the-compiler-rejects) |
-| `AccessCompileError` (no viewer condition) | a read branch like `not(i.hidden)` would expose rows to every signed-in user | write `and(authenticated, …)`, or `public` for anonymous access |
-| `401 unauthorized` | your `auth` / `authenticate` function returned `null` | check the session cookie or bearer token |
+| `AccessCompileError` (no viewer condition) | a read branch like `issue.hidden.is(false)` would expose rows to every signed-in user | write `$.all($.authenticated, …)`, or `$.public` for anonymous access |
+| `401 unauthorized` | your handler's `viewer` function returned `null` (and `anonymous: true` is not set) | check the session cookie or bearer token |
 | `fromPrisma` errors | unsupported Prisma shapes (non-String ids, composite foreign keys, `Bytes`, database-computed defaults on client-created fields) | omit the field or exclude the model |
 
 ## Development warnings
@@ -44,10 +44,18 @@ baredb: upload.files read during render outside useLive()/live(); this component
 
 See [Reactivity](/docs/client/reactivity#the-untracked-read-warning).
 
-**Untracked rows** (`baredbHandler` / `createFetchHandler`, first request, unless `NODE_ENV` is `production` or `warnUntracked: false`):
+**Mismatched `computed` / `effect`** (once): an `effect` from `@baredb/client` read entities of a MobX client, or the reverse.
 
 ```text
-baredb: 3 uploadLink rows are not tracked (written outside baredb, e.g. by a seed script), so clients never receive them. Run engine.migrate() to adopt them, and pass app writes to engine.track() in the same transaction.
+baredb: effect() from @baredb/client tracked nothing; this client uses MobX, import effect from @baredb/mobx
+```
+
+See [Reactivity](/docs/client/reactivity#outside-react).
+
+**Untracked rows** (`baredbHandler` / `createFetchHandler`, first request, unless `NODE_ENV` is `production` or `warnUntracked: false`). With the triggers migration installed this doesn't occur:
+
+```text
+baredb: 3 uploadLink rows are not tracked (written outside baredb, e.g. by a seed script), so clients never receive them. Install the triggers migration (npx baredb-prisma triggers), or run engine.reconcile() to sync them.
 ```
 
 See [Untracked rows](/docs/guides/untracked-rows).

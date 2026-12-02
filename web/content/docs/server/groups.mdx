@@ -24,18 +24,31 @@ Bob    (teamMember: member)                ──member──▶ { user|bob,   t
 
 ## How rules become groups
 
-- `team.members.some((m) => m.userId.is(viewer.id))` compiles to a group per team.
-- A membership filter such as `m.role.in([...])` compiles to a separate group kind, so promotion and demotion are group deltas.
-- `row.id.is(viewer.id)` and `row.userId.is(viewer.id)` compile to per-user groups.
-- Viewer-row filters (`viewer.row.role.in(["staff"])`) compile to groups computed from the viewer's own row.
-- `public` compiles to one global group, and so does `authenticated` (for signed-in viewers only).
-- `named("team.admin", expr)` gives the group kind a stable name, which keeps the compiled plan readable and lets `canRead({ except })` exclude it.
+- `team.members.some((member) => { return member.userId.is($.viewer.id); })` compiles to a group per team.
+- A membership filter such as `member.role.in([...])` compiles to a separate group kind, so promotion and demotion are group deltas.
+- `row.id.is($.viewer.id)` and `row.userId.is($.viewer.id)` compile to per-user groups.
+- Viewer-row filters (`$.viewer.row.role.in(["staff"])`) compile to groups computed from the viewer's own row.
+- `$.public` compiles to one global group, and so does `$.authenticated` (for signed-in viewers only).
+- Each label in `$.anyOf({ … })` is one branch of the rule. Labels name branches in `explain()`, in errors and in `canRead({ except })`; they don't change which groups exist.
 
 Print the compiled plan with:
 
 ```ts
+import { compileAccess } from "@baredb/server";
+import { permissions } from "./permissions";
+
 console.log(compileAccess(permissions).explain());
 ```
+
+## Group ids and names
+
+Every group kind has an id, and every row and viewer is tagged with keys built from it, such as `team.member|<teamId>`.
+
+- **Without a name**, the compiler derives the id from the condition's shape, for example `team.members{role∈["admin"]}`. Identical conditions get the same id, so they are shared, wherever you wrote them.
+- **With a name**, `rules.fn("team", (team) => { … }, { name: "team.admin" })` uses `team.admin` as the id. It is readable in `explain()`, in errors and in the client's `db.$groups`, and it doesn't show rule details such as role names to the client.
+- **Ids are stored**: in `baredb_row`, in viewer memberships, in the snapshot cache and in each client's IndexedDB. Renaming a name, or changing the shape of an unnamed condition, counts as a new group kind on the next `engine.migrate()`, which recomputes every viewer's groups and re-routes the affected models. That runs online, but it isn't free. A fixed name protects you from this when you only refactor how a rule is written.
+
+Names are optional. Set one for conditions that many models share, like team membership and admin roles.
 
 ## What this buys you
 
@@ -47,7 +60,12 @@ console.log(compileAccess(permissions).explain());
 ## Deny groups
 
 ```ts
-read: (d) => and(not(d.blocks.some((b) => b.userId.is(viewer.id))), memberOf(d.team)),
+read: (document) => {
+  const blocked = document.blocks.some((block) => {
+    return block.userId.is($.viewer.id);
+  });
+  return $.all($.not(blocked), isMember(document.team));
+},
 ```
 
 This compiles to a per-user deny tag: the row is withheld from blocked users even when another branch allows it. Blocking and unblocking cause move-out and move-in for that user. Denies must apply to the whole rule; the compiler checks this.
@@ -56,31 +74,59 @@ This compiles to a per-user deny tag: the row is withheld from blocked users eve
 
 For logic outside the routable language, declare a group with your own membership function:
 
-```ts
-definePermissions(schema, {
+```ts title="sync/permissions/base.ts"
+import { createRules } from "@baredb/server";
+import { schema } from "../schema";
+
+export const { $, rules } = createRules(schema, {
   viewer: "user",
   groups: {
     auditors: {
-      members: async (viewerId, db) => ((await db.get("user", viewerId))?.auditor ? ["*"] : []),
-      affects: { user: (row) => row.id as string }, // which writes change whose membership ("*" = all viewers)
+      members: async (viewer, db) => {
+        const user = await db.get("user", viewer);
+        return user?.auditor ? ["*"] : [];
+      },
+      // which writes change whose membership ("*" = all viewers)
+      affects: {
+        user: (row) => {
+          return row.id as string;
+        },
+      },
     },
   },
-}, ({ and, group }) => ({
-  doc: { read: (doc) => and(doc.audited, group("auditors")) },
-  project: { read: (p) => group("projectGuests", p.id) }, // anchored at a field of the row
-}));
+});
+```
+
+```ts title="sync/permissions/doc.ts"
+import { $, rules } from "./base";
+
+export const docRules = rules("doc", {
+  read: (doc) => {
+    return $.all(doc.audited, $.group("auditors"));
+  },
+});
+```
+
+```ts title="sync/permissions/project.ts"
+import { $, rules } from "./base";
+
+export const projectRules = rules("project", {
+  read: (project) => {
+    return $.group("projectGuests", project.id); // anchored at a field of the row
+  },
+});
 ```
 
 ## What the compiler rejects
 
 Every read rule must be routable. Rules are rejected with `AccessCompileError` at engine creation when:
 
-- **A branch combines two viewer access paths**, for example member of the team *and* of the project in one `and`. That would need an intersection of groups. Split it into separate branches, or use an explicit group.
-- **A viewer comparison is anything other than equality with `viewer.id`**: no `isNot(viewer.id)`, no ordering. Viewer-row filters must compare the viewer's own fields with literals.
+- **A branch combines two viewer access paths**, for example member of the team *and* of the project in one array (or `$.all`). That would need an intersection of groups. Split it into separate `$.anyOf` branches, or use an explicit group.
+- **A viewer comparison is anything other than equality with `$.viewer.id`**: no `isNot($.viewer.id)`, no ordering. Viewer-row filters must compare the viewer's own fields with literals.
 - **A membership row is filtered by something other than its own fields**, or by viewer-dependent values.
-- **A negation is anything other than a whole-rule deny** of a single-condition membership, that is `and(not(…), or(…))`. `not(public)` and negated explicit groups are rejected too.
-- **A read branch has no viewer condition**, for example `read: (i) => not(i.hidden)`, `read: (u) => u.deletedAt.isNull()` or `() => true`. That would let every signed-in user read the row (on Prisma tables, every user of the app). Write `and(authenticated, not(i.hidden))` if that is intended, or `public` to include anonymous sessions. Whole-rule denies count as a condition; `not(authenticated)` is rejected.
-- **One `named` group name is used for two different access paths.** For example, `or(role.is("OWNER"), role.is("ADMIN"))` under one name; write `role.in(["OWNER", "ADMIN"])` instead.
+- **A `$.not` is anything other than a whole-rule deny** of a single-condition membership, that is `$.all($.not(…), $.anyOf({ … }))`. `$.not($.public)` and negated explicit groups are rejected too.
+- **A read branch has no viewer condition**, for example `issue.hidden.is(false)` alone, `user.deletedAt.isNull()` alone, or `() => { return true; }`. That would let every signed-in user read the row (on Prisma tables, every user of the app). Write `$.all($.authenticated, issue.hidden.is(false))` if that is intended, or `$.public` to include anonymous sessions. Whole-rule denies count as a condition; negating `$.authenticated` is rejected.
+- **One `name` is used for two different conditions.** For example, a rule function named `team.admin` returning `$.any(member.role.is("OWNER"), member.role.is("ADMIN"))` describes two access paths under one name; write `member.role.in(["OWNER", "ADMIN"])` instead. Two rule functions with the same `name` but different bodies are rejected too.
 - **`canRead()` references are cyclic**, or a relation is unknown.
 
 <Callout type="tip">

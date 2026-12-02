@@ -1,74 +1,173 @@
 ---
 title: "Permissions"
-description: "One file that says who may see and change what. It replaces the permission checks in your API routes."
+description: "One file per model that says who may see and change what. It replaces the permission checks in your API routes."
 ---
 
-In a usual app, every API route checks permissions on its own: "is this user a member of this team?", "only admins may hide issues". With baredb there are no per-feature routes, so those checks live in one place instead: `permissions.ts`.
+In a usual app, every API route checks permissions on its own: "is this user a member of this team?", "only admins may hide issues". With baredb there are no per-feature routes, so those checks live in one place instead: a `permissions` folder with one file per model.
 
 It answers two questions for each model:
 
 - **Who may read it?** Each user's device only ever receives the rows their `read` rule allows. If the answer changes (someone is promoted, an issue is hidden), baredb adds or removes rows on their devices to match.
 - **Who may change it, and how?** Every write from a browser is checked on your server against `create`, `update`, `delete` and `archive` rules before it's saved. A refused write is undone on the user's screen.
 
-Rules are written in TypeScript, typed against your models and relations, so `i.team.members` autocompletes and a typo is a compile error.
+Rules are written in TypeScript, typed against your models and relations, so `issue.team.members` autocompletes and a typo is a compile error.
 
-```ts title="sync/permissions.ts"
-import { definePermissions, type RowRef } from "@baredb/server";
-import { schema, type Schema } from "./schema";
+Start with a small file that creates the helpers once. `rules.fn` defines a condition you reuse across models; the parameter type comes from the model name.
 
-export const permissions = definePermissions(schema, { viewer: "user" }, ({ viewer, and, or, not, named }) => {
-  const memberOf = (t: RowRef<Schema, "team">) => named("team.member", t.members.some((m) => m.userId.is(viewer.id)));
-  const adminOf = (t: RowRef<Schema, "team">) =>
-    named("team.admin", t.members.some((m) => and(m.userId.is(viewer.id), m.role.is("admin"))));
+```ts title="sync/permissions/base.ts"
+import { createRules } from "@baredb/server";
+import { schema } from "../schema";
 
-  return {
-    user: { read: (u) => or(u.id.is(viewer.id), u.memberships.some((m) => memberOf(m.team))) },
-    team: { read: (t) => memberOf(t) },
-    teamMember: {
-      read: (m) => memberOf(m.team),
-      create: { when: (m) => adminOf(m.team) },
-      update: { when: (m) => adminOf(m.team), fields: ["role"] },
-      delete: { when: (m) => or(adminOf(m.team), m.userId.is(viewer.id)) },
+export const { $, rules } = createRules(schema, { viewer: "user" });
+
+export const isMember = rules.fn(
+  "team",
+  (team) => {
+    return team.members.some((member) => {
+      return member.userId.is($.viewer.id);
+    });
+  },
+  { name: "team.member" },
+);
+
+export const isAdmin = rules.fn(
+  "team",
+  (team) => {
+    return team.members.some((member) => {
+      return $.all(member.userId.is($.viewer.id), member.role.is("admin"));
+    });
+  },
+  { name: "team.admin" },
+);
+```
+
+Then each model gets its own file:
+
+```ts title="sync/permissions/issue.ts"
+import { $, rules, isAdmin, isMember } from "./base";
+
+export const issueRules = rules("issue", {
+  read: (issue) => {
+    return $.anyOf({
+      visible: [issue.hidden.is(false), isMember(issue.team)],
+      hidden: [issue.hidden, isAdmin(issue.team)],
+    });
+  },
+  create: {
+    when: (issue) => {
+      return isMember(issue.team);
     },
-    issue: {
-      read: (i) => or(and(not(i.hidden), memberOf(i.team)), and(i.hidden, adminOf(i.team))),
-      create: { when: (i) => memberOf(i.team) },
-      update: {
-        when: (i) => memberOf(i.team),
-        fields: { title: true, assigneeId: true, updatedAt: true, teamId: true, hidden: (i) => adminOf(i.team) },
+  },
+  update: {
+    when: (issue) => {
+      return isMember(issue.team);
+    },
+    fields: {
+      title: true,
+      assigneeId: true,
+      updatedAt: true,
+      teamId: true,
+      hidden: (issue) => {
+        return isAdmin(issue.team);
       },
-      archive: { when: (i) => memberOf(i.team) },
-      delete: { when: (i) => memberOf(i.team) },
     },
-    comment: {
-      read: (c) => c.issue.canRead(),
-      create: { when: (c) => c.issue.canRead() },
-      delete: { when: (c) => c.issue.canRead() },
+  },
+  archive: {
+    when: (issue) => {
+      return isMember(issue.team);
     },
-  };
+  },
+  delete: {
+    when: (issue) => {
+      return isMember(issue.team);
+    },
+  },
 });
 ```
 
-`{ viewer: "user" }` names the model viewers are rows of; `viewer.id` is the id your auth function returns.
+```ts title="sync/permissions/team-member.ts"
+import { $, rules, isAdmin, isMember } from "./base";
+
+export const teamMemberRules = rules("teamMember", {
+  read: (member) => {
+    return isMember(member.team);
+  },
+  create: {
+    when: (member) => {
+      return isAdmin(member.team);
+    },
+  },
+  update: {
+    when: (member) => {
+      return isAdmin(member.team);
+    },
+    fields: ["role"],
+  },
+  delete: {
+    when: (member) => {
+      return $.anyOf({
+        admin: isAdmin(member.team),
+        self: member.userId.is($.viewer.id),
+      });
+    },
+  },
+});
+```
+
+```ts title="sync/permissions/comment.ts"
+import { rules } from "./base";
+
+export const commentRules = rules("comment", {
+  read: (comment) => {
+    return comment.issue.canRead();
+  },
+  create: {
+    when: (comment) => {
+      return comment.issue.canRead();
+    },
+  },
+  delete: {
+    when: (comment) => {
+      return comment.issue.canRead();
+    },
+  },
+});
+```
+
+`user` and `team` follow the same pattern (`user` reads itself or teammates, `team` reads `isMember(team)`). Finally, one file merges them:
+
+```ts title="sync/permissions/index.ts"
+import { definePermissions } from "@baredb/server";
+import { schema } from "../schema";
+import { commentRules } from "./comment";
+import { issueRules } from "./issue";
+import { teamRules } from "./team";
+import { teamMemberRules } from "./team-member";
+import { userRules } from "./user";
+
+export const permissions = definePermissions(schema, [userRules, teamRules, teamMemberRules, issueRules, commentRules]);
+```
+
+`{ viewer: "user" }` names the model viewers are rows of; `$.viewer.id` is the id your `viewer(request)` callback returns. `definePermissions` fails if two files define rules for the same model; in `strict` mode it also lists models that have no rules.
 
 ## Rule shapes
 
 ```ts
-model: {
-  read: (row) => expr,                                       // which viewers receive the row
-  create: { when: (row) => expr, preset: { authorId: viewer.id } },
-  update: { when: (row) => expr, fields: ["title"] },        // or { title: true, hidden: (row) => expr }
-  delete: { when: (row) => expr },
-  archive: { when: (row) => expr },                          // archive and unarchive
-  validate: async ({ op, before, after, viewerId, db }) => null, // or an error message
-}
+rules("model", {
+  read: (row) => { return condition; },                                    // which viewers receive the row
+  create: { when: (row) => { return condition; }, enforce: { authorId: $.viewer.id } },
+  update: { when: (row) => { return condition; }, fields: ["title"] },     // or { title: true, hidden: (row) => { return condition; } }
+  delete: { when: (row) => { return condition; } },
+  archive: { when: (row) => { return condition; } },                       // archive and unarchive
+  validate: async ({ op, before, after, viewer, db }) => { return null; }, // or an error message
+});
 ```
 
 - **Models without a `read` rule never sync**, and a missing write rule means that operation is refused.
 - **`update.when` must hold before and after the change**, so nobody can move a row out of their own reach or into someone else's.
 - **`fields`** restricts which fields may change; a function value adds a rule for that field.
-- **`preset`** forces values on create, for example the author.
-- **`validate`** runs arbitrary async checks (aggregates, uniqueness) inside the write transaction.
+- **`enforce`** sets fields on the server on every create and update, whatever the client sent, for example the author.
+- **`validate`** runs arbitrary async checks (aggregates, uniqueness) inside the write transaction. `viewer` is the viewer's id.
 
 ## The rule language
 
@@ -76,20 +175,28 @@ Fully typed through your relations:
 
 | Expression | Meaning |
 |---|---|
-| `row.field.is(value)` / `.is(viewer.id)` | equality |
+| `row.field.is(value)` / `.is($.viewer.id)` | equality |
 | `.isNot`, `.in([...])`, `.notIn([...])` | comparisons with literals |
 | `.isNull()`, `.notNull()` | null checks |
-| `row.flag` | a boolean field used directly, e.g. `and(i.hidden, …)` |
+| `row.flag` / `row.flag.is(false)` | a boolean field used directly, or its negation, e.g. `[issue.hidden, …]` |
 | `row.relation.field…` | follow to-one relations |
-| `row.collection.some((child) => …)` | membership through child rows |
-| `and`, `or`, `not` | combinators |
-| `h.public` | everyone, including anonymous read-only sessions |
-| `authenticated` | every signed-in viewer (one global group) |
+| `row.collection.some((child) => { … })` | membership through child rows |
+| `$.anyOf({ label: condition, other: [a, b] })` | "or" with labeled branches; an array means all of its conditions must hold |
+| `$.all(a, b)`, `$.any(a, b)` | unlabeled "and" and "or" |
+| `$.not(condition)` | only for [deny rules](#deny-rules) that apply to the whole rule |
+| `$.public` | everyone, including anonymous read-only sessions |
+| `$.authenticated` | every signed-in viewer (one global group) |
 | `row.relation.canRead()` | reuse another model's read rule |
-| `canRead({ except: ["name"] })` | reuse it without some named branches |
-| `named("team.admin", expr)` | give a branch a stable group name |
-| `viewer.row.field` | compare the viewer's own fields with literals, e.g. `viewer.row.role.in(["staff"])` |
-| `group("auditors")`, `group("guests", p.id)` | an [explicit group](/docs/server/groups#explicit-groups) |
+| `canRead({ except: ["label"] })` | reuse it without some labeled branches or named rule functions |
+| `rules.fn("team", (team) => { … }, { name })` | a reusable condition; `name` (optional) gives it a readable, stable group id |
+| `$.viewer.row.field` | compare the viewer's own fields with literals, e.g. `$.viewer.row.role.in(["staff"])` |
+| `$.group("auditors")`, `$.group("guests", project.id)` | an [explicit group](/docs/server/groups#explicit-groups) |
+
+The labels in `$.anyOf` show up in `explain()` and in errors, so a refused write says which branches failed:
+
+```text
+Forbidden: teamMember.delete (admin: needs team.admin, self: no)
+```
 
 ## Why some read rules are rejected
 
@@ -99,30 +206,43 @@ Write rules have no such limit: they run on the server for each write, so they c
 
 The full list of rejected shapes, and how baredb turns rules into deliveries, is in [Under the hood: groups and routing](/docs/server/groups).
 
-## Every signed-in user: `authenticated`
+## Every signed-in user: `$.authenticated`
 
-Every read branch needs a viewer condition. A rule like `read: (i) => not(i.hidden)` would let every signed-in user read the row (on Prisma tables, every user of the app), so it is a compile error. Say so explicitly when that is what you mean:
+Every read branch needs a viewer condition. A rule like `read: (issue) => { return issue.hidden.is(false); }` would let every signed-in user read the row (on Prisma tables, every user of the app), so it is a compile error. Say so explicitly when that is what you mean:
 
-```ts
-definePermissions(schema, { viewer: "user" }, ({ and, not, authenticated }) => ({
-  announcement: { read: (a) => and(authenticated, not(a.draft)) }, // any signed-in user, never anonymous
-}));
+```ts title="sync/permissions/announcement.ts"
+import { $, rules } from "./base";
+
+export const announcementRules = rules("announcement", {
+  read: (announcement) => {
+    return $.all($.authenticated, announcement.draft.is(false)); // any signed-in user, never anonymous
+  },
+});
 ```
 
-`authenticated` compiles to one global group for signed-in viewers. `not(authenticated)` is rejected. Use `public` instead to include anonymous sessions.
+`$.authenticated` compiles to one global group for signed-in viewers. Negating it is rejected. Use `$.public` instead to include anonymous sessions.
 
 ## Public data and anonymous sessions
 
-```ts
-definePermissions(schema, { viewer: "user" }, (h) => ({
+```ts title="sync/permissions/post.ts"
+import { $, rules, isMember } from "./base";
+
+export const postRules = rules("post", {
   // Published posts are readable by everyone, signed in or not; drafts only by the team.
-  post: { read: (p) => h.or(h.and(p.published, h.public), memberOf(p.team)) },
-}));
+  read: (post) => {
+    return $.anyOf({
+      published: [post.published, $.public],
+      team: isMember(post.team),
+    });
+  },
+});
 ```
 
-`public` is a reserved word in JavaScript, so read it from the helpers object (`h.public`) rather than destructuring it.
+When your `viewer(request)` callback returns `null` and the handler sets `anonymous: true`, the session is read-only and sees only `$.public` rows. Without `anonymous: true`, `null` is answered with 401.
 
-A client created with `viewerId: null` (and auth returning `viewerId: null`) is read-only and sees only `public` rows.
+## Deny rules
+
+`$.not` is only for rules that withhold a row from some viewers whatever else allows it, such as a block list: `$.all($.not(blockedByViewer), isMember(document.team))`. See [Deny lists](/docs/guides/permission-recipes#deny-lists). Everywhere else, negate a field with `.is(false)`.
 
 ## Field-level read access
 
@@ -130,4 +250,4 @@ There isn't any: read rules are per row. Put sensitive fields in their own model
 
 ## Testing your rules
 
-`compileAccess(permissions).explain()` prints how baredb understood your rules. To check what each user actually receives, see [Testing](/docs/guides/testing). baredb's own test suite checks the engine against a reference implementation of the rules: after any sequence of changes, every simulated user must hold exactly what the rules allow.
+`compileAccess(permissions).explain()` prints how baredb understood your rules, branch labels included. To check what each user actually receives, see [Testing](/docs/guides/testing). baredb's own test suite checks the engine against a reference implementation of the rules: after any sequence of changes, every simulated user must hold exactly what the rules allow.

@@ -59,7 +59,10 @@ let db = try await BareDB.open(
     token: { await session.token() }
   )
 )
+try await db.ready(.critical)  // critical models usable, from SQLite or the network
 ```
+
+The server decides who the user is from the token (its `viewer` callback); the client never sends a user id of its own.
 
 ## Reads
 

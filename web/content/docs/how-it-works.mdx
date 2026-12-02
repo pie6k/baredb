@@ -19,7 +19,9 @@ Alice and Bob get different copies: each one only ever receives what your permis
 Your components read from that local copy, like reading a variable:
 
 ```tsx
-const issues = useLive(() => db.issue.where({ teamId }).orderBy("updatedAt", "desc").all, [teamId]);
+const todos = useLive(() => {
+  return db.todo.where({ projectId }).orderBy("createdAt", "desc").all;
+}, [projectId]);
 ```
 
 No request, no loading state, no cache to manage. Filtering and sorting happen in memory and stay fast with 100,000 rows. When the data changes, the component re-renders on its own.
@@ -29,7 +31,7 @@ No request, no loading state, no cache to manage. Filtering and sorting happen i
 <Picture n={3} />
 
 ```ts
-issue.update({ title: "Fix the login redirect" });
+todo.update({ title: "Fix the login redirect" });
 ```
 
 The change shows on screen immediately and is sent to your server in the background. The server checks it against your permissions file. If it's allowed, it's saved to Postgres. If not, the change is undone on the user's screen and you get an error you can show. Nobody can write around your rules from the browser.
@@ -40,15 +42,15 @@ This is why you don't need API routes per feature: one route serves everything, 
 
 <Picture n={4} />
 
-Once a change is saved, baredb sends it to every other device that is allowed to see it. Open tabs pick it up within milliseconds with realtime, or on their next sync without it (on load, on focus and after each write). A device that was offline catches up when it reconnects, getting only what changed while it was away.
+Once a change is saved, baredb sends it to every other device that is allowed to see it. Open tabs pick it up on their next sync (on load, on focus and after each write), or within milliseconds with live updates turned on. A device that was offline catches up when it reconnects, getting only what changed while it was away.
 
-Changes your own server code makes with Prisma sync the same way; you mark them with one call.
+Changes your own server code makes with Prisma or SQL sync the same way: small database triggers notice them, so that code doesn't change.
 
 ## 5. When permissions change, data appears and disappears correctly
 
 <Picture n={5} />
 
-Permissions aren't fixed. People get promoted, removed from teams, issues get hidden. When that happens, baredb works out who just gained access and who just lost it, sends the newly visible rows to the first group and tells the second to remove theirs. You write no code for this; it follows from the same permissions file.
+Permissions aren't fixed. People get promoted, removed from projects, todos get marked private. When that happens, baredb works out who just gained access and who just lost it, sends the newly visible rows to the first group and tells the second to remove theirs. You write no code for this; it follows from the same permissions file.
 
 ## That's the whole model
 

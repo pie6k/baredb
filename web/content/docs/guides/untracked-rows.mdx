@@ -1,42 +1,57 @@
 ---
-title: "Server-side writes and untracked rows"
+title: "Writes made outside baredb"
 navTitle: "Writes from your server"
-description: "Rows your app writes outside baredb (Prisma Client, seed scripts, SQL) reach clients only once tracked, resynced or adopted. How to find and fix them."
+description: "Rows your app writes outside baredb (Prisma Client, seed scripts, SQL, other services) reach clients through Postgres triggers, with engine.reconcile() as the safety net."
 ---
 
-On Prisma-managed tables, baredb keeps sync metadata for each row in a side table (`baredb_row`). A row that was written without baredb knowing has no metadata, so it has no routing groups and no client ever receives it. These are **untracked rows**.
+On Prisma-managed tables, baredb keeps sync metadata for each row in a side table (`baredb_row`): the last copy it sent to clients, and its routing groups. Writes from browsers go through baredb, so it always knows about them. Writes your server makes directly need one more piece, so baredb learns which rows changed.
 
 ## Where they come from
 
-- seed scripts and fixtures that use Prisma Client directly;
-- admin tools, background jobs, tRPC routers and server actions that write with Prisma without calling `engine.track`;
-- bulk SQL, backfills and manual fixes in a SQL console.
+- server actions, tRPC routers, background jobs and admin tools that write with Prisma Client;
+- seed scripts and fixtures;
+- bulk SQL, backfills, manual fixes in a SQL console, and other services sharing the database.
 
-## The warning
+## Default: Postgres triggers
 
-In development, `baredbHandler` and `createFetchHandler` check on their first request and warn once:
+Generate a migration that adds change triggers to every synced table, and apply it like any other Prisma migration:
 
-```text
-baredb: 3 uploadLink rows are not tracked (written outside baredb, e.g. by a seed script), so clients never receive them. Run engine.migrate() to adopt them, and pass app writes to engine.track() in the same transaction.
+```bash
+npx baredb-prisma triggers > prisma/migrations/20261202_baredb_triggers/migration.sql
+npx prisma migrate dev
 ```
 
-The check is on by default unless `NODE_ENV` is `production`. Turn it off with `warnUntracked: false`:
+From then on, every insert, update and delete on a synced table records the changed ids in a queue, in the same transaction as the write. The engine drains the queue on the next pull or push (or right away when `engine.start()` runs), reads the rows, and syncs them like writes from browsers. Your write code needs no baredb calls:
 
-```ts
-export const { GET, POST } = baredbHandler(engine, { auth, warnUntracked: false });
+```ts title="app/teams/actions.ts"
+"use server";
+import { prisma } from "@/lib/prisma";
+
+export async function createInbox(teamId: string) {
+  await prisma.uploadLink.create({ data: { teamId, title: "Inbox" } });
+}
 ```
 
-## Fixing them
+- **Catches everything:** Prisma Client (nested writes and `createMany`/`updateMany`/`deleteMany` included), raw SQL, other services, and rows Postgres changed by cascade (`ON DELETE CASCADE`, `SET NULL`).
+- **Atomic:** the queue entry commits or rolls back with your write.
+- **Same treatment as browser writes:** the rows reach every user who may see them, and the access changes they cause are applied.
+- **Regenerate it when you add a synced model**, so the new table gets triggers too. Prisma ignores triggers, so `prisma migrate diff` reports no drift.
 
-**Inserted rows: adopt them.** `engine.migrate()` adopts untracked rows on every run, not just the first, and reports how many:
+## Safety net: `engine.reconcile()`
 
-```ts
-const { adopted } = await engine.migrate(); // { uploadLink: 3 }
+`engine.reconcile()` compares your tables with baredb's last synced copies and syncs every difference: new rows, changed rows and deleted rows.
+
+```ts title="scripts/baredb-reconcile.ts"
+import { engine } from "@/sync/engine";
+
+const reconciled = await engine.reconcile(); // { uploadLink: 3 }
 ```
 
-Run it after seeding a database, and in every deploy.
+- It also runs inside `engine.migrate()` on every deploy, so run `engine.migrate()` again after seeding a database without triggers.
+- Run it from a cron if some writes may bypass the triggers (for example before the trigger migration was applied).
+- Where Prisma marks a column `@updatedAt`, it only scans rows changed since the last run; otherwise it compares the whole table, which is fine for thousands of rows but slow for millions.
 
-**Updated rows or bulk changes: resync.** Rows that baredb already tracks but that you changed behind its back stay stale until resynced:
+**Bulk changes: resync.** To send a whole model again, for example after a large backfill, use resync:
 
 ```ts
 await engine.resync("upload"); // one model
@@ -45,18 +60,53 @@ await engine.resync();         // every synced model
 
 Above `resyncInvalidateThreshold`, clients receive one `invalidate` per model instead of per-row actions.
 
-**Going forward: track app writes.** Pass the changed rows to `engine.track` inside the same transaction, so the sync log commits or rolls back with your write:
+## Without triggers: `engine.changed`
+
+If you can't add triggers to your tables, tell the engine which rows you wrote. Model names are typed keys:
+
+```ts title="app/teams/actions.ts"
+"use server";
+import { prisma } from "@/lib/prisma";
+import { engine } from "@/sync/engine";
+
+export async function createInbox(teamId: string) {
+  const link = await prisma.uploadLink.create({ data: { teamId, title: "Inbox" } });
+  await engine.changed({ uploadLink: [link.id] });
+}
+```
+
+To make it atomic with the write, call it inside the transaction:
 
 ```ts
 import { prismaExecutor } from "@baredb/prisma";
+import { prisma } from "@/lib/prisma";
+import { engine } from "@/sync/engine";
 
 await prisma.$transaction(async (tx) => {
   const link = await tx.uploadLink.create({ data: { teamId, title: "Inbox" } });
-  await engine.track(prismaExecutor(tx), [{ model: "uploadLink", id: link.id }]);
+  await engine.changed({ uploadLink: [link.id] }, { tx: prismaExecutor(tx) });
 });
 ```
 
-Tracked writes get the same treatment as writes from browsers: they reach every user who may see them, access changes they cause are applied, and rows Postgres deleted or updated by cascade (`ON DELETE CASCADE`, `SET NULL`) are synced too.
+Called after the transaction, a crash between the write and `engine.changed` leaves the row unsent until `engine.reconcile()` runs. Each write site must list every id it touched, including nested creates and `*Many` calls; triggers do this for you.
+
+## The warning
+
+Without triggers, rows written outside baredb and not passed to `engine.changed` have no sync metadata, so no client receives them. In development, `baredbHandler` and `createFetchHandler` check on their first request and warn once:
+
+```text
+baredb: 3 uploadLink rows are not synced (written outside baredb, and no baredb triggers are installed), so clients never receive them. Run engine.reconcile() to sync them, or install the triggers with `npx baredb-prisma triggers`.
+```
+
+With the triggers installed, it doesn't occur. The check is on by default unless `NODE_ENV` is `production`. Turn it off with `warnUntracked: false`:
+
+```ts title="app/api/sync/[...path]/route.ts"
+import { baredbHandler } from "@baredb/server/next";
+import { engine } from "@/sync/engine";
+import { getViewer } from "@/sync/viewer";
+
+export const { GET, POST } = baredbHandler(engine, { viewer: getViewer, warnUntracked: false });
+```
 
 ## Checking from code
 
@@ -70,7 +120,8 @@ It returns an empty list on engine-owned tables, where every write goes through 
 
 | Situation | Fix |
 |---|---|
-| Rows inserted by a seed or admin tool | `engine.migrate()` (adopts on every run) |
+| App code, scripts, SQL and other services writing to Prisma tables | the trigger migration (`npx baredb-prisma triggers`) |
+| Rows written before the triggers existed, or any drift | `engine.reconcile()` (also runs in every `engine.migrate()`) |
 | Rows changed in bulk with SQL | `engine.resync(model)` or `engine.resync()` |
-| App code writing with Prisma Client | `engine.track(prismaExecutor(tx), changes)` in the same transaction |
+| An app that can't use triggers | `engine.changed({ model: [ids] })`, inside the transaction for atomicity |
 | Not sure | `engine.untracked()`, or read the dev warning |

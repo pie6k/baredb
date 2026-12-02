@@ -18,7 +18,9 @@ No. With Prisma, rows stay in Prisma's tables; the engine keeps its metadata in 
 
 ## What if my server code writes with Prisma directly?
 
-Call `engine.track(prismaExecutor(tx), changes)` in the same transaction. Untracked writes stay invisible to clients until a later tracked write touches the row, you run `engine.resync(model)` (or `engine.resync()` for all models), or, for inserts, the next `engine.migrate()` adopts them. In development the handler warns about untracked rows on its first request. See [Untracked rows](/docs/guides/untracked-rows).
+That works without any baredb calls in your write code. Install the triggers migration once (`npx baredb-prisma triggers`), and Postgres records the ids of every changed row: Prisma writes (nested and `*Many` included), raw SQL, other services and `ON DELETE CASCADE`. The engine syncs them on the next pull or push, or immediately when `engine.start()` runs. Regenerate the migration when you add a synced model.
+
+As a safety net, `await engine.reconcile()` compares your tables with baredb's last synced copies and syncs the differences; it also runs inside `engine.migrate()`, and you can run it from a cron. If you'd rather not use triggers, pass the changed ids yourself with `await engine.changed({ project: [project.id] })`, inside the write's transaction to make it atomic. See [Untracked rows](/docs/guides/untracked-rows).
 
 ## How is this different from caching API responses?
 
@@ -42,17 +44,17 @@ They reload. A schema hash mismatch puts the client in `outdated` state. There a
 
 ## My read rule fails with AccessCompileError
 
-Every read branch needs a viewer condition. For data every signed-in user may read, write `and(authenticated, …)`; for anonymous access, `public`. See [Permissions](/docs/server/permissions#every-signed-in-user-authenticated).
+Every read branch needs a viewer condition. For data every signed-in user may read, write `$.all($.authenticated, …)`; for anonymous access, `$.public`. See [Permissions](/docs/server/permissions#every-signed-in-user-authenticated).
 
 ## Can I use it without React?
 
-Yes. Reads and writes are plain synchronous calls, and `db.reactivity.effect` works anywhere. With MobX, every surface is observable.
+Yes. Reads and writes are plain synchronous calls, and `computed` and `effect` from `@baredb/client` work anywhere (from `@baredb/mobx` with a MobX client). With MobX, every surface is observable. See [Outside React](/docs/client/reactivity#outside-react).
 
 ## Limits
 
 - **Not on npm yet.** Consume from source; see [Installation](/docs/installation). The license is not decided yet.
-- **Untracked app writes don't sync** until tracked, resynced, or adopted by the next `engine.migrate()` (inserts only; the handlers warn about them in development).
-- **One engine tenant on Prisma tables** (`"default"`). Tenancy inside the app comes from your rules. Row-level security applies to engine-owned tables only.
+- **Writes made outside baredb need the triggers migration.** Without it, they sync only after `engine.reconcile()` or `engine.changed()` (the handlers warn about them in development).
+- **One tenant on Prisma tables.** Tenancy inside the app comes from your rules. Row-level security applies to engine-owned tables only.
 - **`fromPrisma` rejects** non-String ids, composite foreign keys, `@map` on enum values, `Bytes` and other unsupported types, and database-computed defaults (`autoincrement()`, `dbgenerated()`) on fields clients create.
 - **No `archivable` option with Prisma.** Model soft deletes as normal fields.
 - **BigInt** values beyond 2^53 lose precision on clients.

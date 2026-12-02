@@ -12,10 +12,10 @@ const QUESTIONS: { question: string; answer: ReactNode }[] = [
     question: "Can I directly update data in my database?",
     answer: (
       <>
-        Yes. Your tables stay normal Postgres tables. A change made outside baredb, from a SQL console, a script or your
-        own server code, reaches devices once baredb knows about it: pass the changed rows to <code>engine.track()</code>{" "}
-        in the same transaction, or run <code>engine.resync()</code> after a bulk change. In development, baredb warns
-        about rows it hasn&rsquo;t seen. <Link href="/docs/guides/untracked-rows">Writes from your server</Link>
+        Yes. Your tables stay normal Postgres tables. baredb installs small Postgres triggers that note which rows
+        changed, so a write from a SQL console, a script, another service or your own server code reaches devices on
+        its own, with no extra code. <code>engine.reconcile()</code> is there as a safety net.{" "}
+        <Link href="/docs/guides/untracked-rows">Writes made outside baredb</Link>
       </>
     ),
   },
@@ -62,8 +62,8 @@ const QUESTIONS: { question: string; answer: ReactNode }[] = [
     answer: (
       <>
         Yes. Server mutators run on your server for things like aggregates, emails or payments, and their results sync
-        back to devices. Your existing routes and server actions keep working too; they just tell baredb what they
-        changed. <Link href="/docs/server/engine#mutators">Mutators</Link>
+        back to devices. Your existing routes and server actions keep working too, and their writes reach devices
+        through the triggers. <Link href="/docs/server/engine#mutators">Mutators</Link>
       </>
     ),
   },
@@ -71,7 +71,8 @@ const QUESTIONS: { question: string; answer: ReactNode }[] = [
     question: "How do I change my schema later?",
     answer: (
       <>
-        Change your Prisma schema and migrate as usual, then run <code>engine.migrate()</code> when you deploy. Devices
+        Change your Prisma schema and migrate as usual, then run <code>engine.migrate()</code> when you deploy. When you add a synced model, regenerate the
+        triggers migration too. Devices
         running an older version of your app notice the change and reload, so nobody is ever on an outdated schema.{" "}
         <Link href="/docs/server/migrations">Migrations</Link>
       </>
@@ -100,7 +101,7 @@ const QUESTIONS: { question: string; answer: ReactNode }[] = [
     question: "Will my coding agent get it right?",
     answer: (
       <>
-        That&rsquo;s the goal. There&rsquo;s one small client API and one permissions file instead of dozens of endpoints,
+        That&rsquo;s the goal. There&rsquo;s one small client API and one set of permission rules instead of dozens of endpoints,
         everything is typed against your schema, and the docs ship as <Link href="/llms.txt">llms.txt</Link>.
       </>
     ),

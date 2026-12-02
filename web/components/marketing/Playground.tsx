@@ -32,9 +32,9 @@ export function Playground() {
         <Rule>
           <LockIcon aria-hidden />
           <span>
-            The rule in this demo: <strong>private todos are only visible to admins.</strong>
+            The rule in this demo: <strong>private todos are only visible to their author and to admins.</strong>
           </span>
-          <RuleCode>read: (todo) =&gt; $.or($.and($.not(todo.private), isMember(todo.project)), isAdmin(todo.project))</RuleCode>
+          <RuleCode>read: (todo) =&gt; $.anyOf(&#123; shared: [todo.isPrivate.is(false), isMember(todo.project)], author: todo.authorId.is($.viewer.id), admin: isAdmin(todo.project) &#125;)</RuleCode>
         </Rule>
         <Board>
           <Panel role="region" aria-label="Admin">

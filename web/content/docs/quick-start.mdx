@@ -6,7 +6,7 @@ description: "Add baredb to the Next.js + Prisma app you already have. Everythin
 
 By the end of this page, your existing app's data will be available in the browser, instantly readable and writable, and kept in sync with Postgres. Nothing new to host: it all runs in a Next.js route handler, so it works on Vercel and Neon as is.
 
-The examples come from a real file-sharing app with teams, members, upload links and uploads. Swap in your own models as you go.
+The examples come from a small todo app: users, projects, project members (with the role `member` or `admin`) and todos. Swap in your own models as you go.
 
 Here's what you'll add, and why:
 
@@ -14,11 +14,11 @@ Here's what you'll add, and why:
 |---|---|---|
 | 1 | A Prisma generator and a few bookkeeping tables | baredb reads your models from `schema.prisma` and needs a place to track what it has synced |
 | 2 | `schema.ts` | picks which models and columns go to browsers |
-| 3 | `permissions.ts` | says who may read and write what (this replaces your API checks) |
-| 4 | a route handler | the one endpoint browsers talk to |
-| 5 | a deploy step | lets baredb pick up rows that existed before it |
-| 6 | the client | reads and writes from React |
-| 7 | one call in your server code | so changes your server makes reach browsers too |
+| 3 | a `permissions/` folder, one file per model | says who may read and write what (this replaces your API checks) |
+| 4 | the engine and a route handler | the one endpoint browsers talk to |
+| 5 | a triggers migration | so changes your server makes with Prisma (or SQL) reach browsers too, without changing that code |
+| 6 | a deploy step | lets baredb pick up rows that existed before it |
+| 7 | the client | reads and writes from React |
 
 New to the idea? Read [How it works, in 5 pictures](/docs/how-it-works) first; it takes two minutes.
 
@@ -51,183 +51,311 @@ The generator fails with a clear message when the engine models are missing.
 
 ```ts title="src/sync/schema.ts"
 import { fromPrisma } from "@baredb/prisma";
-import { datamodel } from "../generated/baredb";
+import { prismaModels } from "../generated/baredb";
 
-export const schema = fromPrisma(datamodel, {
-  exclude: ["Session", "Account", "Verification", "OutboundEmail"], // never synced
-  omit: { TeamInvite: ["tokenHash"], Upload: ["uploadTokenHash", "ipHash"] }, // secret columns never leave the server
-  owned: ["UploadFile.upload"], // children that belong to their parent
-  load: { User: "eager:critical", Team: "eager:critical", TeamMember: "eager:critical" },
+export const schema = fromPrisma(prismaModels, {
+  exclude: ["Session", "Account", "Verification"], // never synced
+  load: { User: "eager:critical", Project: "eager:critical", Member: "eager:critical" },
 });
 export type Schema = typeof schema;
 ```
 
-Everything is typed against your datamodel: a misspelled model or field is a compile error. See [Prisma](/docs/schema/prisma) for the mapping.
+Everything is typed against your Prisma models: a misspelled model or field is a compile error. `schema` also remembers which table and columns each model uses, so it's the only thing the rest of your code passes around. Use `omit` to keep secret columns on the server and `owned` for children that belong to their parent; see [Prisma](/docs/schema/prisma) for the mapping.
 
 ## 3. Permissions, server only
 
-```ts title="src/sync/permissions.ts"
-import { definePermissions, type RowRef } from "@baredb/server";
-import { schema, type Schema } from "./schema";
+Start with a base file. `createRules` gives you `$`, the permission helpers (such as `$.viewer.id`, the signed-in user), and `rules`, typed against your schema. Conditions you use in several models go here as rule functions:
 
-export const permissions = definePermissions(schema, { viewer: "user" }, ({ viewer, and, or, named }) => {
-  const memberOf = (t: RowRef<Schema, "team">) => named("team.member", t.members.some((m) => m.userId.is(viewer.id)));
-  const adminOf = (t: RowRef<Schema, "team">) =>
-    named("team.admin", t.members.some((m) => and(m.userId.is(viewer.id), m.role.in(["OWNER", "ADMIN"]))));
-  return {
-    user: { read: (u) => or(u.id.is(viewer.id), u.teamMemberships.some((m) => memberOf(m.team))) },
-    team: { read: (t) => memberOf(t), update: { when: (t) => adminOf(t), fields: ["name", "brandColor"] } },
-    teamMember: {
-      read: (m) => memberOf(m.team),
-      update: { when: (m) => adminOf(m.team), fields: ["role"] },
-      delete: { when: (m) => or(adminOf(m.team), m.userId.is(viewer.id)) },
+```ts title="src/sync/permissions/base.ts"
+import { createRules } from "@baredb/server";
+import { schema } from "../schema";
+
+export const { $, rules } = createRules(schema, { viewer: "user" });
+
+export const isMember = rules.fn("project", (project) => {
+  return project.members.some((member) => {
+    return member.userId.is($.viewer.id);
+  });
+});
+
+export const isAdmin = rules.fn(
+  "project",
+  (project) => {
+    return project.members.some((member) => {
+      return $.all(member.userId.is($.viewer.id), member.role.is("admin"));
+    });
+  },
+  { name: "project.admin" }, // optional: a stable, readable id for a widely shared condition
+);
+```
+
+Then one file per model:
+
+```ts title="src/sync/permissions/todo.ts"
+import { $, rules, isAdmin, isMember } from "./base";
+
+export const todoRules = rules("todo", {
+  read: (todo) => {
+    return $.anyOf({
+      shared: [todo.isPrivate.is(false), isMember(todo.project)],
+      author: todo.authorId.is($.viewer.id),
+      admin: isAdmin(todo.project),
+    });
+  },
+  create: {
+    when: (todo) => {
+      return isMember(todo.project);
     },
-    teamInvite: { read: (i) => adminOf(i.team) }, // admins only; promotion and demotion sync automatically
-    uploadLink: {
-      read: (l) => memberOf(l.team),
-      create: { when: (l) => memberOf(l.team) },
-      update: { when: (l) => memberOf(l.team) },
+    enforce: { authorId: $.viewer.id },
+  },
+  update: {
+    when: (todo) => {
+      return isMember(todo.project);
     },
-    upload: { read: (u) => memberOf(u.team), update: { when: (u) => memberOf(u.team), fields: ["deletedAt"] } },
-    uploadFile: { read: (f) => f.upload.canRead() },
-    notification: { read: (n) => n.userId.is(viewer.id), delete: { when: (n) => n.userId.is(viewer.id) } },
-  };
+    fields: ["title", "done"],
+  },
+  delete: {
+    when: (todo) => {
+      return $.anyOf({
+        author: todo.authorId.is($.viewer.id),
+        admin: isAdmin(todo.project),
+      });
+    },
+  },
 });
 ```
 
-Models without a `read` rule never sync, and a missing write rule refuses that operation. See [Permissions](/docs/server/permissions).
+`$.anyOf` passes when any one of its branches does. Each key is a short label for a branch, and an array means every condition in it must hold. The labels show up in errors, for example `Forbidden: todo.delete (author: no, admin: no)`. `enforce` sets fields on the server for every todo this user creates, whatever the browser sent, so nobody can create a todo in someone else's name.
+
+```ts title="src/sync/permissions/project.ts"
+import { rules, isAdmin, isMember } from "./base";
+
+export const projectRules = rules("project", {
+  read: (project) => {
+    return isMember(project);
+  },
+  update: {
+    when: (project) => {
+      return isAdmin(project);
+    },
+    fields: ["name"],
+  },
+});
+```
+
+```ts title="src/sync/permissions/member.ts"
+import { $, rules, isAdmin, isMember } from "./base";
+
+export const memberRules = rules("member", {
+  read: (member) => {
+    return isMember(member.project);
+  },
+  update: {
+    when: (member) => {
+      return isAdmin(member.project);
+    },
+    fields: ["role"], // promotion and demotion sync automatically
+  },
+  delete: {
+    when: (member) => {
+      return $.anyOf({
+        admin: isAdmin(member.project),
+        leaving: member.userId.is($.viewer.id),
+      });
+    },
+  },
+});
+```
+
+```ts title="src/sync/permissions/user.ts"
+import { $, rules, isMember } from "./base";
+
+export const userRules = rules("user", {
+  read: (user) => {
+    return $.anyOf({
+      self: user.id.is($.viewer.id),
+      teammate: user.memberships.some((membership) => {
+        return isMember(membership.project);
+      }),
+    });
+  },
+});
+```
+
+Finally, merge the files:
+
+```ts title="src/sync/permissions/index.ts"
+import { definePermissions } from "@baredb/server";
+import { schema } from "../schema";
+import { memberRules } from "./member";
+import { projectRules } from "./project";
+import { todoRules } from "./todo";
+import { userRules } from "./user";
+
+export const permissions = definePermissions(schema, [userRules, projectRules, memberRules, todoRules]);
+```
+
+Models without a `read` rule never sync, and a missing write rule refuses that operation. Defining the same model in two files is an error. See [Permissions](/docs/server/permissions).
 
 ## 4. The engine and the route handler
 
 ```ts title="src/sync/engine.ts"
 import pg from "pg";
 import { createEngine } from "@baredb/server";
-import { prismaTables } from "@baredb/prisma";
-import { datamodel } from "../generated/baredb";
 import { permissions } from "./permissions";
 import { schema } from "./schema";
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
-export const engine = createEngine({ schema, permissions, pool, tables: prismaTables(datamodel, schema) });
+export const engine = createEngine({ schema, permissions, pool });
 ```
 
 ```ts title="src/app/api/sync/[...path]/route.ts"
 import { baredbHandler } from "@baredb/server/next";
-import { engine } from "@/sync/engine";
 import { auth } from "@/lib/auth"; // e.g. Better Auth
+import { engine } from "@/sync/engine";
 
 export const { GET, POST } = baredbHandler(engine, {
-  auth: async (request) => {
+  viewer: async (request) => {
     const session = await auth.api.getSession({ headers: request.headers });
-    // Prisma-managed tables use the single engine tenant "default".
-    return session ? { tenantId: "default", viewerId: session.user.id } : null;
+    return session?.user.id ?? null; // the id of a `user` row, or null when signed out
   },
 });
 ```
 
-The handler serves `GET …/bootstrap`, `POST …/pull`, `POST …/push` and `GET …/partial`. Same-origin requests carry the session cookie.
+`viewer(request)` is the only place baredb learns who is signed in: the browser never says who it is, your server does. Returning `null` answers 401. The handler serves `GET …/bootstrap`, `POST …/pull`, `POST …/push` and `GET …/partial`. Same-origin requests carry the session cookie.
 
 No route segment config is needed: route handlers run on Node.js by default (Postgres needs TCP), and a handler that reads the request is always dynamic. Don't add `export const runtime` or `export const dynamic`: Next 16 rejects both when `cacheComponents` is on, which `create-next-app` enables by default.
 
-## 5. Adopt existing rows, once per deploy
+## 5. Install the change triggers
+
+Your app keeps writing with Prisma in tRPC routers, server actions and webhooks. For browsers to see those changes, baredb ships Postgres triggers that note which rows changed. They come as a regular Prisma migration:
+
+```bash
+npx baredb-prisma triggers > prisma/migrations/20261202_baredb_triggers/migration.sql
+npx prisma migrate dev
+```
+
+After that, your write code needs no baredb calls at all:
+
+```ts title="src/app/projects/actions.ts"
+"use server";
+import { prisma } from "@/lib/prisma";
+
+export async function addTodo(projectId: string, authorId: string, title: string) {
+  await prisma.todo.create({ data: { projectId, authorId, title } }); // nothing else to add
+}
+```
+
+The triggers catch nested writes, `createMany` / `updateMany` / `deleteMany`, raw SQL, other services and rows removed by `ON DELETE CASCADE`. They are part of the same transaction as the write, so nothing is lost if it rolls back. The engine picks the changes up on the next pull or push. Regenerate the migration when you add a synced model.
+
+As a safety net, `await engine.reconcile()` compares your tables with what baredb last synced and sends any differences. `engine.migrate()` runs it too (next step), and you can also run it from a cron job. See [Prisma](/docs/schema/prisma#syncing-writes-your-app-makes).
+
+## 6. Adopt existing rows, once per deploy
 
 ```ts title="scripts/baredb-migrate.ts"
 // Run after `prisma migrate deploy`, e.g. in your release step.
 import { engine } from "../src/sync/engine";
 
-await engine.migrate(); // adopts rows written outside baredb; re-routes models whose shape or rules changed
+await engine.migrate(); // adopts existing rows, reconciles, re-routes models whose shape or rules changed
 process.exit(0);
 ```
 
 <Callout type="warning">
 Run `engine.migrate()` against a direct (non-pooled) connection: it takes a session-level advisory lock.
 
-Every run adopts rows baredb hasn't seen yet (inserted by seed scripts, admin tools or anything else that skipped `engine.track`), so run it again after seeding. In development, the handler warns on its first request when such rows exist. See [Untracked rows](/docs/guides/untracked-rows).
+The first run adopts every row that existed before baredb. Every later run also reconciles your tables with baredb's copies, so anything written before the triggers were installed is picked up. See [Untracked rows](/docs/guides/untracked-rows).
 </Callout>
 
-## 6. The client
+## 7. The client
 
-```ts title="src/sync/client.ts"
+```ts title="src/sync/db.ts"
 "use client";
-import { createSyncClient, indexedDbStorage } from "@baredb/client";
+import { createDatabaseClient, indexedDb } from "@baredb/client";
 import { schema } from "./schema";
 
-export function startSync(userId: string) {
-  return createSyncClient({
-    schema,
-    url: "/api/sync", // the default; relative URLs resolve against the page
-    viewerId: userId,
-    realtime: false, // socket-free: syncs on load, on focus/online, and after writes
-    storage: indexedDbStorage({ name: `baredb:${userId}`, schema }),
-    multiTab: { name: `baredb:${userId}` },
-  });
-}
-```
-
-```tsx title="Using it"
-// once, e.g. in a provider component
-const sync = startSync(session.user.id);
-await sync.ready("critical"); // critical models usable (from IndexedDB or the network)
-
-// any component
-import { live, useLive } from "@baredb/react";
-import type { EntityOf } from "@baredb/client";
-import type { Schema } from "@/sync/schema";
-
-type Upload = EntityOf<Schema, "upload">;
-
-// live() tracks every field and relation read while rendering: status and file count stay current.
-const UploadRow = live(({ upload }: { upload: Upload }) => (
-  <li>{upload.status} · {upload.files.count} files</li>
-));
-
-function Uploads({ teamId }: { teamId: string }) {
-  const uploads = useLive(() => sync.db.upload.where({ teamId }).orderBy("createdAt", "desc").limit(50).all, [teamId]);
-  return uploads.map((u) => <UploadRow key={u.id} upload={u} />);
-}
-```
-
-`useLive` tracks only what its function reads: here, which uploads are in the list. Reading `u.files.count` or `u.status` in `Uploads` itself would not be tracked, and the row would keep showing its first value (for example "0 files" when files arrive after their upload). Read per-row data inside a `live()` component, or inside `useLive`. In development, such untracked reads during render log a warning. See [Reactivity](/docs/client/reactivity).
-
-```ts
-// writes: optimistic, then confirmed by the server
-await sync.db.uploadLink.get(linkId)!.update({ title: "Inbox" }).confirmed;
-```
-
-## 7. Keep server-side Prisma writes in sync
-
-Wherever the app writes with Prisma (tRPC routers, server actions, webhooks), pass the changed rows to `engine.track` inside the same transaction:
-
-```ts
-import { prismaExecutor } from "@baredb/prisma";
-
-await prisma.$transaction(async (tx) => {
-  const upload = await tx.upload.create({
-    data: { teamId, linkId, uploadTokenHash, files: { create: files } },
-    include: { files: true },
-  });
-  await engine.track(prismaExecutor(tx), [
-    { model: "upload", id: upload.id },
-    ...upload.files.map((f) => ({ model: "uploadFile", id: f.id })),
-  ]);
+export const db = createDatabaseClient({
+  schema,
+  storage: indexedDb(), // keeps data and unsent changes on the device; tabs share one connection
 });
 ```
 
-Clients see the new upload on their next sync, or immediately with [realtime](/docs/transports/websocket).
+That's all the configuration. The client syncs with `/api/sync` over plain HTTP: on load, when the window regains focus, after writes and on an interval. Creating it at module level is safe: it does nothing until it's first used in the browser. The local data is kept per signed-in user automatically.
+
+Wrap your app in `DatabaseProvider`. It waits until the critical models are loaded (from IndexedDB or the network) and shows the fallback meanwhile:
+
+```tsx title="src/app/providers.tsx"
+"use client";
+import { DatabaseProvider } from "@baredb/react";
+import { Spinner } from "@/components/spinner";
+import { db } from "@/sync/db";
+
+export function Providers({ children }: { children: React.ReactNode }) {
+  return (
+    <DatabaseProvider db={db} ready="critical" fallback={<Spinner />}>
+      {children}
+    </DatabaseProvider>
+  );
+}
+```
+
+Then read models straight from `db` in any component:
+
+```tsx title="src/app/projects/[projectId]/todos.tsx"
+"use client";
+import type { EntityOf } from "@baredb/client";
+import { live, useLive } from "@baredb/react";
+import { db } from "@/sync/db";
+import type { Schema } from "@/sync/schema";
+
+type Todo = EntityOf<Schema, "todo">;
+
+// live() tracks every field and relation read while rendering: the checkbox and author stay current.
+const TodoRow = live(({ todo }: { todo: Todo }) => {
+  return (
+    <li>
+      <input
+        type="checkbox"
+        checked={todo.done}
+        onChange={() => {
+          todo.update({ done: !todo.done });
+        }}
+      />
+      {todo.title} · {todo.author.name}
+    </li>
+  );
+});
+
+export function Todos({ projectId }: { projectId: string }) {
+  const todos = useLive(() => {
+    return db.todo.where({ projectId }).orderBy("createdAt", "desc").limit(50).all;
+  }, [projectId]);
+
+  return <ul>{todos.map((todo) => <TodoRow key={todo.id} todo={todo} />)}</ul>;
+}
+```
+
+`useLive` tracks only what its function reads: here, which todos are in the list. Reading `todo.done` or `todo.author.name` in `Todos` itself would not be tracked, and the row would keep showing its first value. Read per-row data inside a `live()` component, or inside `useLive`. In development, such untracked reads during render log a warning. See [Reactivity](/docs/client/reactivity).
+
+```ts
+// writes: optimistic, then confirmed by the server
+await todo.update({ title: "Ship it" }).confirmed;
+```
+
+On sign-out, call `await db.$clear()` to delete the local data and unsent changes, so the next person on a shared computer doesn't see them.
 
 ## What you have now
 
 - When someone opens your app, their browser downloads the data they may see and saves it. The next visit starts from that copy, even offline, and fetches only what changed.
 - Reads come from that copy, so your components render immediately.
-- Writes show up at once and are checked against `permissions.ts` on your server before they're saved.
-- Changes your server makes with Prisma reach browsers too, once you pass them to `engine.track`.
-- When someone's access changes (promoted, removed from a team), the right data appears on or disappears from their devices.
+- Writes show up at once and are checked against your permissions on your server before they're saved.
+- Changes your server makes with Prisma or SQL reach browsers too, with no extra code, thanks to the triggers.
+- When someone's access changes (promoted, removed from a project), the right data appears on or disappears from their devices.
 
 ## Check it works: the two-browser test
 
 1. Sign in as one user in your normal browser and as a teammate in a private window.
-2. Open the same list in both.
-3. Rename something in one window. It changes there immediately, and in the other window on its next sync (switch to it: syncing on focus is on by default), or within milliseconds with [realtime](/docs/transports/websocket).
-4. Remove the teammate from the team in your database (or your admin UI, using `engine.track`). Their window loses the team's data on its next sync.
+2. Open the same project in both.
+3. Rename a todo in one window. It changes there immediately, and in the other window on its next sync (switch to it: syncing on focus is on by default), or within milliseconds with [live updates](/docs/transports/websocket).
+4. Remove the teammate from the project in your database (Prisma Studio, psql or your admin UI). Their window loses the project's data on its next sync.
 
 Next: write the rules for the rest of your models with the [permission recipes](/docs/guides/permission-recipes), or learn [how React components stay up to date](/docs/client/reactivity).

@@ -16,14 +16,14 @@ Run it at deploy time, against a direct connection (it takes a session advisory 
 - applies versioned migrations, once each, under the lock, each in its own transaction;
 - re-routes models whose rules or shape changed, online, in batches;
 - recomputes viewer memberships when group kinds change;
-- on Prisma tables, adopts rows written outside baredb since the last run (seed scripts, admin tools), so clients start receiving them.
+- on Prisma tables, runs `engine.reconcile()`: rows written outside baredb that clients haven't received yet (seed scripts, admin tools without the change triggers) are synced.
 
 ```ts
-const { applied, rerouted, adopted, viewersRecomputed } = await engine.migrate();
-// adopted: { uploadLink: 3 } — rows per model this run adopted (always {} on engine-owned tables)
+const { applied, rerouted, reconciled, viewersRecomputed } = await engine.migrate();
+// reconciled: { uploadLink: 3 } — rows per model this run synced (always {} on engine-owned tables)
 ```
 
-Because every run adopts, run it again after seeding a database. See [Untracked rows](/docs/guides/untracked-rows).
+Because every run reconciles, run it again after seeding a database without triggers. See [Writes made outside baredb](/docs/guides/untracked-rows).
 
 ## Engine-owned tables
 
@@ -52,16 +52,25 @@ await engine.migrate();
 
 ## Prisma tables
 
-Use `prisma migrate` for all DDL, then `engine.migrate()`, which adopts rows written outside baredb (all of them on the first run), re-routes changed models and applies any data-only baredb migrations.
+Use `prisma migrate` for all DDL, then `engine.migrate()`, which reconciles rows written outside baredb (all of them on the first run), re-routes changed models and applies any data-only baredb migrations.
 
 ```bash
 npx prisma migrate deploy
 node scripts/baredb-migrate.js   # await engine.migrate()
 ```
 
+The [change triggers](/docs/guides/untracked-rows) are a Prisma migration too. When you add a synced model, generate a new one so its table gets triggers:
+
+```bash
+npx baredb-prisma triggers > prisma/migrations/20261202_baredb_triggers/migration.sql
+npx prisma migrate dev
+```
+
 ## Changing permissions
 
 Changing a read rule changes where rows are routed. `engine.migrate()` detects the new access plan and re-routes the affected models online; clients receive the resulting move-ins and move-outs like any other access change.
+
+Renaming a rule function's `name`, or changing the shape of a condition without a name, creates a new group kind: `engine.migrate()` recomputes every viewer's groups and re-routes the affected models. See [Group ids and names](/docs/server/groups#group-ids-and-names).
 
 ## Client storage after a schema change
 

@@ -48,7 +48,7 @@ Inline sequencing passes are serialized by a transaction-scoped advisory lock (t
 | Client update, confirmed, p50 / p99 | 1.91 / 3.76 ms | 2.45 / 4.87 ms |
 | Client create until sequenced, p50 | 1.72 ms | 2.74 ms |
 | Adopting 20,000 existing rows (`engine.migrate()`) | n/a | 1.95 s |
-| App write with Prisma, p50: plain / with `engine.track` | n/a | 1.34 / 4.67 ms |
+| App write with Prisma, p50: plain / with `engine.changed` | n/a | 1.34 / 4.67 ms |
 
 On Prisma tables each write also updates a side-table row and each read joins it, about 0.5 to 1 ms per write.
 

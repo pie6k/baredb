@@ -14,14 +14,30 @@ That one idea changes how you build an app:
 - **Everyone stays up to date.** When someone changes something, everyone else who can see it gets the change, in every open tab and device. When someone loses access, the data disappears from their devices too.
 
 ```tsx title="A component, start to finish"
-function Issues({ teamId }: { teamId: string }) {
-  const issues = useLive(() => db.issue.where({ teamId }).orderBy("updatedAt", "desc").all, [teamId]);
-  return issues.map((issue) => <IssueRow key={issue.id} issue={issue} />);
+import type { EntityOf } from "@baredb/client";
+import { live, useLive } from "@baredb/react";
+import { db } from "@/sync/db";
+import type { Schema } from "@/sync/schema";
+
+type Todo = EntityOf<Schema, "todo">;
+
+function Todos({ projectId }: { projectId: string }) {
+  const todos = useLive(() => {
+    return db.todo.where({ projectId }).orderBy("createdAt", "desc").all;
+  }, [projectId]);
+  return todos.map((todo) => <TodoRow key={todo.id} todo={todo} />);
 }
 
-const IssueRow = live(({ issue }: { issue: Issue }) => (
-  <input value={issue.title} onChange={(e) => issue.update({ title: e.target.value })} />
-));
+const TodoRow = live(({ todo }: { todo: Todo }) => {
+  return (
+    <input
+      value={todo.title}
+      onChange={(event) => {
+        todo.update({ title: event.target.value });
+      }}
+    />
+  );
+});
 ```
 
 No `fetch`, no API route, no cache keys. The rename is checked against your permissions on the server, and every teammate looking at the list sees it.
