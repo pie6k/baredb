@@ -102,6 +102,18 @@ The server keeps the value a client sends and stamps `updatedAt` fields itself o
 - `includeDraft` adds a row's draft to the open transaction.
 - `abort` drops the drafts of rows included in the aborted transaction.
 
+### 4.3 Previews (client-local, never on the wire)
+
+A transaction begun in mode `preview` is a local-only overlay, e.g. the optimistic preview of a call to the app's own backend (`$action` with `optimistic`). It expands and replays like any transaction, ordered with the others by when it began, so visible rows show its effects on top of server state, and server rows that arrive meanwhile stay under it. It differs in that:
+
+- it is never in the outbox, never counted as pending, never confirmed or rejected, and never persisted (it changes no `base`);
+- it records no undo entry;
+- `setDraft` inside it applies the values at once as an `update` operation, and `includeDraft` does nothing, so a row's own unsaved draft stays out of the preview; a preview's `delete` keeps the deleted rows' drafts;
+- a lost group (§7) and `clear` drop it without settling it;
+- **discardPreview(transactionId)** removes it and recomputes the rows it touched: rows only it created are gone, others show their server state and remaining transactions again.
+
+A shell runs a preview's writes without the read-only check (nothing is sent) and discards the preview when the backend call fails or once a pull that started after the call has completed.
+
 ## 5. Archived
 
 `archived(row)` = `visible` and (own `archivedAt` ≠ null, or the owner row, via the owned relation, is visible and archived). It is recomputed when the row changes, and propagated to owned children (through the bucket on their foreign key) whenever it flips. A row ingested or received before its owner is updated when the owner arrives.
@@ -116,6 +128,7 @@ A sealed transaction with undo steps creates an entry `{ transactionIds, steps }
 | `undo` | the redo stack |
 | `redo` | the undo stack |
 | `replay` (outbox restore) | none |
+| `preview` (§4.3) | none |
 
 `undo(transactionId)` pops an entry and builds inverse operations, walking its steps from last to first:
 
@@ -186,7 +199,7 @@ A conformance vector (`spec/vector.schema.json`) lists steps. After each step, t
 - `skipped` (undo and redo) and `unloaded` (commits containing a delete), when present;
 - `reload`.
 
-Step kinds: `ingest`, `commit` (with optional mode), `draft`, `revertDraft`, `save` (begin, `includeDraft` the listed rows, seal), `receive`, `undo`, `redo`, `undoGroup` (nested steps, observed once), `markCovered`, `beginLoad`, `finishLoad`, `reload` (`startReload`, `beginLoad`, `finishLoad` with the packet's actions, `finishReload`) and `load`. A vector with `load: "lazy"` runs against a replica created with that option.
+Step kinds: `ingest`, `commit` (with optional mode), `draft`, `revertDraft`, `discardPreview`, `save` (begin, `includeDraft` the listed rows, seal), `receive`, `undo`, `redo`, `undoGroup` (nested steps, observed once), `markCovered`, `beginLoad`, `finishLoad`, `reload` (`startReload`, `beginLoad`, `finishLoad` with the packet's actions, `finishReload`) and `load`. A vector with `load: "lazy"` runs against a replica created with that option.
 
 ## 9. Predicates (`where`)
 

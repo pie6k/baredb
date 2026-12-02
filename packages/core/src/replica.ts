@@ -99,7 +99,11 @@ export type UndoStep =
   | { readonly kind: "archive"; readonly model: string; readonly id: string; readonly archivedAt: number; readonly archivedBy: string | null }
   | { readonly kind: "unarchive"; readonly model: string; readonly id: string };
 
-export type TransactionMode = "normal" | "undo" | "redo" | "replay";
+/**
+ * `"preview"`: a local-only transaction (`$action`'s optimistic preview). It changes visible rows like any other,
+ * but is never in the outbox, never persisted, never undoable and never settled; `discardPreview` removes it.
+ */
+export type TransactionMode = "normal" | "undo" | "redo" | "replay" | "preview";
 
 export interface LocalTransaction {
   readonly id: string;
@@ -374,7 +378,7 @@ export class Replica {
       return;
     }
     const { exists, data } = this.replay(row, true);
-    if (!exists && row.draft) {
+    if (!exists && row.draft && !row.transactions?.some((tx) => tx.mode === "preview")) {
       row.draft = undefined;
       this.drafts.add(row);
     }
@@ -440,10 +444,17 @@ export class Replica {
    * Drafts (unsaved edits)
    * ------------------------------------------------------------------------------------------ */
 
-  /** Records unsaved field values. Inside an open transaction they are saved when it seals. */
+  /**
+   * Records unsaved field values. Inside an open transaction they are saved when it seals; inside a preview they
+   * apply at once as an update, so the row's own unsaved draft stays out of the preview.
+   */
   setDraft(model: string, id: string, data: RowData) {
     const row = this.get(model, id);
     if (!row) throw new CoreError("NotFound", `Cannot modify deleted ${model} ${id}`);
+    if (this.open?.mode === "preview") {
+      this.apply({ type: "update", model, id, data });
+      return;
+    }
     const meta = row.table.meta;
     const draft = (row.draft ??= new Map());
     for (const [name, value] of Object.entries(data)) {
@@ -475,7 +486,7 @@ export class Replica {
   includeDraft(model: string, id: string) {
     const row = this.tables[model]?.rows.get(id);
     if (!this.open) throw new CoreError("Validation", "No open transaction");
-    if (row?.draft) this.open.draftRows.add(row);
+    if (row?.draft && this.open.mode !== "preview") this.open.draftRows.add(row);
   }
 
   /* --------------------------------------------------------------------------------------------
@@ -629,7 +640,7 @@ export class Replica {
     // A restore is a create: the database fills generated fields in again.
     const snapshots = deleted.map((row) => ({ model: row.model, data: withoutGenerated(row.table.meta, toRowObject(row.table.meta, this.replay(row, false).data)) }));
     for (const row of deleted) {
-      if (row.draft) {
+      if (row.draft && tx.mode !== "preview") {
         row.draft = undefined;
         this.drafts.add(row);
       }
@@ -717,17 +728,28 @@ export class Replica {
     }
   }
 
+  /** Sealed transactions for the server: everything sealed except previews. */
+  private unsettled(): LocalTransaction[] {
+    return this.pending.filter((tx) => tx.sealed && tx.mode !== "preview");
+  }
+
   /** Sealed transactions not yet confirmed or rejected, in commit order. */
   outbox(): WireTransaction[] {
-    return this.pending.filter((tx) => tx.sealed).map((tx) => ({ clientId: tx.clientId, clientTransactionId: tx.id, operations: tx.operations }));
+    return this.unsettled().map((tx) => ({ clientId: tx.clientId, clientTransactionId: tx.id, operations: tx.operations }));
   }
 
   get pendingCount(): number {
-    return this.pending.filter((tx) => tx.sealed).length;
+    return this.unsettled().length;
   }
 
   isPending(transactionId: string): boolean {
-    return this.pending.some((tx) => tx.id === transactionId && tx.sealed);
+    return this.unsettled().some((tx) => tx.id === transactionId);
+  }
+
+  /** Removes a sealed preview and its effects; rows only it created are gone, the others show their server state again. */
+  discardPreview(transactionId: string) {
+    const tx = this.pending.find((t) => t.id === transactionId && t.mode === "preview");
+    if (tx) this.remove(tx);
   }
 
   /* --------------------------------------------------------------------------------------------
@@ -735,7 +757,7 @@ export class Replica {
    * ------------------------------------------------------------------------------------------ */
 
   private recordUndo(tx: LocalTransaction) {
-    if (tx.mode === "replay" || tx.undo.length === 0 || !tx.undoable) return;
+    if (tx.mode === "replay" || tx.mode === "preview" || tx.undo.length === 0 || !tx.undoable) return;
     if (tx.mode === "normal" && this.undoGroupEntry) {
       this.undoGroupEntry.transactionIds.add(tx.id);
       this.undoGroupEntry.steps.push(...tx.undo);
@@ -1245,7 +1267,7 @@ export class Replica {
         row.revision = 0;
         this.persist(row);
         for (const tx of [...(row.transactions ?? [])]) {
-          if (tx.sealed) this.settle(tx.id, { clientTransactionId: tx.id, code: "AccessLost", message: `Lost access to ${table.name} ${row.id}` });
+          if (tx.sealed && tx.mode !== "preview") this.settle(tx.id, { clientTransactionId: tx.id, code: "AccessLost", message: `Lost access to ${table.name} ${row.id}` });
         }
         this.recompute(row);
       }
@@ -1277,7 +1299,7 @@ export class Replica {
   }
 
   private settle(transactionId: string, rejection: TransactionRejection | null) {
-    const tx = this.pending.find((t) => t.id === transactionId && t.sealed);
+    const tx = this.unsettled().find((t) => t.id === transactionId);
     if (!tx) return;
     this.remove(tx);
     if (rejection) this.dropUndoFor(transactionId);
@@ -1338,7 +1360,10 @@ export class Replica {
   clear() {
     if (this.open) this.abort();
     for (const table of Object.values(this.tables)) for (const row of [...table.rows.values()]) this.drop(row);
-    for (const tx of this.pending.splice(0)) this.settled.push({ transactionId: tx.id, rejection: { clientTransactionId: tx.id, code: "AccessLost", message: "local data was cleared" } });
+    for (const tx of this.pending.splice(0)) {
+      if (tx.mode === "preview") continue;
+      this.settled.push({ transactionId: tx.id, rejection: { clientTransactionId: tx.id, code: "AccessLost", message: "local data was cleared" } });
+    }
     this.undoStack.length = 0;
     this.redoStack.length = 0;
     this.undoGroupEntry = null;

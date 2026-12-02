@@ -19,7 +19,7 @@
       "type": "object",
       "required": ["do"],
       "properties": {
-        "do": { "enum": ["ingest", "commit", "draft", "revertDraft", "save", "receive", "undo", "redo", "undoGroup", "markCovered", "beginLoad", "finishLoad", "reload", "load"] },
+        "do": { "enum": ["ingest", "commit", "draft", "revertDraft", "discardPreview", "save", "receive", "undo", "redo", "undoGroup", "markCovered", "beginLoad", "finishLoad", "reload", "load"] },
         "expect": { "$ref": "#/$defs/Observation" },
         "packet": { "$ref": "protocol.schema.json#/$defs/SyncPacket" },
         "operations": { "type": "array", "items": { "$ref": "protocol.schema.json#/$defs/Operation" } },

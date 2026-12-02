@@ -26,6 +26,7 @@ export type StepInput =
   | { readonly do: "commit"; readonly transactionId: string; readonly operations: readonly Operation[]; readonly mode?: TransactionMode }
   | { readonly do: "draft"; readonly model: string; readonly id: string; readonly data: Record<string, unknown> }
   | { readonly do: "revertDraft"; readonly model: string; readonly id: string }
+  | { readonly do: "discardPreview"; readonly transactionId: string }
   /** Seals the drafts of these rows as transaction `transactionId`. */
   | { readonly do: "save"; readonly transactionId: string; readonly rows: readonly (readonly [string, string])[] }
   | { readonly do: "receive"; readonly packet: SyncPacket }
@@ -105,6 +106,8 @@ function perform(replica: Replica, step: StepInput, extra: { skipped?: Observati
       return replica.setDraft(step.model, step.id, step.data);
     case "revertDraft":
       return replica.revertDraft(step.model, step.id);
+    case "discardPreview":
+      return replica.discardPreview(step.transactionId);
     case "save":
       replica.begin(step.transactionId);
       for (const [model, id] of step.rows) replica.includeDraft(model, id);

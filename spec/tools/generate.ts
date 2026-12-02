@@ -210,6 +210,20 @@ const scenarios: { name: string; description: string; schema?: string; load?: "l
     ],
   },
   {
+    name: "previews",
+    description:
+      "A preview transaction changes visible rows on top of server state, keeps the row's own draft out, is never in the outbox or undoable, and discardPreview removes it.",
+    steps: [
+      ...seed,
+      { do: "draft", model: "issue", id: "i1", data: { title: "Draft" } },
+      { do: "commit", transactionId: "p1", mode: "preview", operations: [update("issue", "i1", { hidden: true }), create("issue", issue("n1", { title: "Preview" })), del("issue", "i2")] },
+      { do: "receive", packet: { syncId: "2", actions: [full("issue", issue("i1", { assigneeId: "u2" }), 2)] } },
+      { do: "commit", transactionId: "tx1", operations: [update("issue", "i3", { title: "Mine" })] },
+      { do: "receive", packet: { syncId: "3", actions: [], confirmed: ["p1"] } },
+      { do: "discardPreview", transactionId: "p1" },
+    ],
+  },
+  {
     name: "validation-errors",
     description: "Unknown fields, key changes, duplicates and missing rows are refused locally.",
     steps: [

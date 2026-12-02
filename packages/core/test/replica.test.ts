@@ -171,3 +171,54 @@ describe("Replica restricted fields", () => {
     expect(r.get("license", "l1")!.data).toEqual(["l1", "Seat", undefined]);
   });
 });
+
+describe("Previews (local-only transactions)", () => {
+  const seeded = () => {
+    const r = new Replica(issuesSchema, { clientId: "c" });
+    r.ingest("issue", [[...toRowArray(issuesSchema.meta.issue, issue("i1")), 1, ["team|t1"]]]);
+    r.receive({ syncId: "1", actions: [{ type: "groups", add: ["team|t1"], remove: [] }] });
+    r.take();
+    return r;
+  };
+
+  it("applies drafts written inside a preview at once, leaving the row's own draft unsaved", () => {
+    const r = seeded();
+    r.setDraft("issue", "i1", { title: "Typing" });
+    r.begin("p1", "preview");
+    r.setDraft("issue", "i1", { hidden: true });
+    r.includeDraft("issue", "i1");
+    r.seal();
+    expect(r.get("issue", "i1")!.data.slice(2, 4)).toEqual(["Typing", true]);
+    expect(r.draftFields(r.get("issue", "i1")!)).toEqual(["title"]);
+    expect(r.outbox()).toEqual([]);
+    expect(r.pendingCount).toBe(0);
+    expect(r.canUndo).toBe(false);
+    r.discardPreview("p1");
+    expect(r.get("issue", "i1")!.data.slice(2, 4)).toEqual(["Typing", false]);
+  });
+
+  it("keeps the draft of a row a preview deletes, and shows both again once discarded", () => {
+    const r = seeded();
+    r.setDraft("issue", "i1", { title: "Typing" });
+    r.commit("p1", [{ type: "delete", model: "issue", id: "i1" }], "preview");
+    expect(r.get("issue", "i1")).toBeUndefined();
+    r.discardPreview("p1");
+    expect(r.get("issue", "i1")!.data[2]).toBe("Typing");
+  });
+
+  it("is dropped without a settlement when its rows' groups are lost or the replica is cleared", () => {
+    const r = seeded();
+    r.commit("p1", [{ type: "update", model: "issue", id: "i1", data: { title: "Preview" } }], "preview");
+    r.commit("tx1", [{ type: "update", model: "issue", id: "i1", data: { hidden: true } }]);
+    r.take();
+    r.receive({ syncId: "2", actions: [{ type: "groups", add: [], remove: ["team|t1"] }] });
+    expect(r.take().settled.map((settled) => settled.transactionId)).toEqual(["tx1"]);
+    expect(r.get("issue", "i1")).toBeUndefined();
+
+    const cleared = seeded();
+    cleared.commit("p1", [{ type: "update", model: "issue", id: "i1", data: { title: "Preview" } }], "preview");
+    cleared.take();
+    cleared.clear();
+    expect(cleared.take().settled).toEqual([]);
+  });
+});
