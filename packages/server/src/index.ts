@@ -38,6 +38,7 @@ export {
   type MetaItem,
   type PagedRecord,
   type Queryable,
+  type RowFilter,
   type StoredRecord,
   type Tables,
 } from "./pg/tables";
@@ -67,7 +68,8 @@ export {
   type ViewerResult,
 } from "./auth";
 export { MemorySnapshotStore, FsSnapshotStore, type SnapshotChunk, type SnapshotStore } from "./snapshots";
-export type { BootstrapMessage } from "./engine";
+export type { BootstrapMessage, BootstrapOptions } from "./engine";
+export { RowLoader, type CascadeRoots, type EagerChild, type LoadedRow, type RowLoaderOptions } from "./loader";
 export { migration, reroute, recomputeViewers, runMigrations, type MigrateResult, type Migration, type MigrationContext } from "./migrations";
 export { createFetchHandler, type CorsOptions, type FetchHandlerOptions, type PartialRequestBody, type PullRequestBody, type PushRequestBody } from "./fetch";
 export { clientdbHandler, type ClientdbHandlerOptions } from "./next";

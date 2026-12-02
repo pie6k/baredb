@@ -13,12 +13,14 @@ JSON everywhere; streams are NDJSON (one JSON value per line). Message shapes ar
 
 | Request | Response |
 |---|---|
-| `GET /bootstrap[?models=a,b]` | NDJSON: `meta`; then per `eager` model, `rows`* and `done`; then `end`. With `models`, only those models are sent (a client refetching models whose hash changed). |
+| `GET /bootstrap[?models=a,b][?load=lazy]` | NDJSON: `meta`; then per `eager` model, `rows`* and `done`; then the eager-relation cascade under those rows (`rows`* per model, without `done`) and one `covered` with its load keys; then `end`. With `models`, only those models are sent (a client refetching models whose hash changed), without a cascade. With `load=lazy`, only `meta` and `end` (a client that loads every model when it is read). |
 | `POST /pull`, body `PullRequest` | NDJSON: `meta`; `actions`* (group delta, snapshot of newly granted groups, the log range compacted to the latest action per row); `end` with `syncId`, `confirmed`, `rejected`. Or `reset` when the client's `since` is ahead of the server (start over with a bootstrap). Pushed `transactions` are applied before pulling. |
 | `POST /push`, body `{ clientId, transactions }` | `{ results: [{ clientTransactionId, ok, duplicate?, rejection? }] }` |
-| `GET /partial?model=&field=&key=` | JSON array of `upsert` actions: visible rows of `(model, field = key)`, or the whole model without `field`. `field` must be one of the model's `loadKeys`; other loads return nothing. |
-| `POST /partial`, body `{ loads: [{ model, field, key }] }` | The same for several loads at once (a client's reads in one tick), rows deduplicated |
+| `GET /partial?model=&field=&key=` | `LoadResult` JSON `{ actions, covered }`: `upsert` actions for the visible rows of `(model, field = key)` (or the whole model without `field`) and the eager-relation cascade under them; `covered` lists the load keys the response delivered completely (see below). `field` must be one of the model's `loadKeys`; other loads return nothing. |
+| `POST /partial`, body `{ loads: [{ model, field, key }] }` | The same for several loads at once (a client's reads in one tick), rows deduplicated; one cascade row limit for the whole response |
 | `WS /live` | client sends `hello` (a `Hello`), then `transactions`; server sends `hello` (the verified `viewer`) first, then `packet` and `error` |
+
+With inline sequencing (the default for HTTP servers), bootstraps, pulls and partial loads first sequence pending changes (capture triggers and external tables), so a server without a background sequencer still answers from current data.
 
 **Auth:** HTTP requests send `Authorization: Bearer <token>`. WebSocket clients send `?token=` because browsers can't set WebSocket headers. Cookies work for same-origin HTTP. The server derives the viewer from these credentials only, and reports it back as `viewer` in every `meta` (and in the WebSocket `hello`): `{ model, id }` for a row of the viewer model, or `null` for anonymous sessions. Clients never send their viewer; stored local data belongs to the viewer it was stored for, and a client that sees another viewer deletes it.
 
@@ -31,3 +33,21 @@ JSON everywhere; streams are NDJSON (one JSON value per line). Message shapes ar
 - **Deletes:** `delete` with `moved: true` means the row left the viewer's groups. Without `moved`, the row was deleted on the server, and its owned children are deleted with it.
 - `groups` actions change the viewer's memberships; the rows of newly granted groups follow in the same response or packet.
 - `invalidate` asks the client to re-fetch a model through `/partial` without `field`.
+
+## Load keys and eager-relation cascades
+
+A **load key** `{ model, field, key }` names every row of `model` with `field = key` the viewer may read; `field: null` (and `key: null`) names the whole model. A model's load keys are `id`, its unique fields and its foreign keys (`loadKeys` in the schema).
+
+Whenever a load delivers a row (a requested load in `/partial`, a whole-model load, or an eager row of a bootstrap), the server also delivers the row's children through `eager: true` relations, in the same response, and theirs in turn:
+
+- The cascade goes down only, from a parent to its children through eager relations.
+- The rows a cascaded child points at through its other relations come along as single rows, without a cascade of their own.
+- It stops at a model already on its path (a cycle), and at a bootstrap's eager models (already sent whole).
+- It delivers at most `cascadeRowLimit` rows per response (default 5,000; the requested rows don't count).
+- Read rules apply to every row, as for any load.
+
+`covered` (the `covered` field of a `LoadResult`, or a bootstrap's `covered` message) lists the load keys whose rows the response holds completely: each requested load, `(child model, fk, parent id)` for each parent whose eager children all came, and `(model, "id", id)` for each single row a child points at. When the row limit cuts a cascade, the parents it cut through are left out; a client loads them when they are read.
+
+## What a client keeps
+
+A client holds the rows of eager models wholly, and of lazy models only the ones it loaded. An `upsert` for a row of a lazy model the client doesn't hold is kept only when a complete load matches it: its model loaded whole, or a load key in `covered` (or requested) with that value. Otherwise the client ignores it, so live updates don't pull unrequested rows onto the device. Rows it holds keep updating, and deletes always apply. A client created with `load: "lazy"` treats every model as lazy.

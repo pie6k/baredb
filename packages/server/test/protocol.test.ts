@@ -47,11 +47,12 @@ describePg("wire protocol v2 (spec/protocol.schema.json)", () => {
     expect(rows.rows[0]!.length).toBe(issuesSchema.meta.issue.fieldNames.length + 2);
 
     const partial = await engine.partial(tenant, ids.bob, "comment", "issueId", ids.i1);
-    for (const action of partial) check("SyncAction", action);
-    expect(partial[0]).toMatchObject({ type: "upsert", row: ["c1", ids.i1, "hi"] });
+    check("LoadResult", partial);
+    expect(partial.actions[0]).toMatchObject({ type: "upsert", row: ["c1", ids.i1, "hi"] });
+    expect(partial.covered).toEqual([{ model: "comment", field: "issueId", key: ids.i1 }]);
     // A lazy model loads only by its load keys (and wholly without a field).
-    expect(await engine.partial(tenant, ids.bob, "comment", "body", "hi")).toEqual([]);
-    expect(await engine.partial(tenant, ids.bob, "comment", null, undefined)).toHaveLength(1);
+    expect(await engine.partial(tenant, ids.bob, "comment", "body", "hi")).toEqual({ actions: [], covered: [] });
+    expect((await engine.partial(tenant, ids.bob, "comment", null, undefined)).actions).toHaveLength(1);
 
     const packets: SyncPacket[] = [];
     const bob = await engine.connect({ tenantId: tenant, viewerId: ids.bob, clientId: "bob", send: (p) => packets.push(p) });
@@ -76,7 +77,7 @@ describePg("wire protocol v2 (spec/protocol.schema.json)", () => {
     for (const m of pulled) check("StreamMessage", m);
     check("PullRequest", { protocol: PROTOCOL_VERSION, clientId: "x", since: "0", knownGroups: [], transactions: [{ clientId: "x", clientTransactionId: "y", operations: [{ type: "delete", model: "issue", id: "z" }] }] });
     const only: { t: string; model?: string }[] = [];
-    for await (const m of engine.bootstrap(tenant, ids.bob, undefined, ["comment"])) only.push(m as never);
+    for await (const m of engine.bootstrap(tenant, ids.bob, { models: ["comment"] })) only.push(m as never);
     expect(only.filter((m) => m.t === "rows" || m.t === "done").every((m) => m.model === "comment")).toBe(true);
 
     const handler = createFetchHandler(engine, { viewer: () => ({ viewer: ids.bob, tenant }) });

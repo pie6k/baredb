@@ -34,7 +34,7 @@ export interface SyncServerOptions {
   readonly start?: boolean;
   /** Where the endpoints and `/live` are served (default `"/api/sync"`, the client's default `url`). */
   readonly basePath?: string;
-  /** Sequence inline after pushes and before pulls (default true; safe alongside a background sequencer). */
+  /** Sequence inline after pushes and before pulls, bootstraps and lazy loads (default true; safe alongside a background sequencer). */
   readonly inlineSequencing?: boolean;
   /** Warn on the first request about rows written outside clientdb (default: on unless `NODE_ENV` is `production`). */
   readonly warnUntracked?: boolean;

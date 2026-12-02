@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { NextRequest } from "next/server";
 import { expect, it } from "vitest";
-import { createDatabaseClient, type SyncAction } from "@clientdb/client";
+import { createDatabaseClient, type LoadResult, type SyncAction } from "@clientdb/client";
 import { agencySchema, type AgencySchema } from "@clientdb/fixtures";
 import { clientdbHandler, RuleInterpreter, type RowObject } from "@clientdb/server";
 import { agencyPermissions } from "./agency";
@@ -44,7 +44,7 @@ describePg("oracle property over HTTP pull (serverless, Next.js handlers)", () =
                     if (/\/(pull|bootstrap|partial)$/.test(request.nextUrl.pathname)) {
                       const text = await response.clone().text();
                       const actions: SyncAction[] = [];
-                      if (request.nextUrl.pathname.endsWith("/partial")) actions.push(...(JSON.parse(text) as SyncAction[]));
+                      if (request.nextUrl.pathname.endsWith("/partial")) actions.push(...(JSON.parse(text) as LoadResult).actions);
                       else
                         for (const line of text.trim().split("\n")) {
                           const m = JSON.parse(line);

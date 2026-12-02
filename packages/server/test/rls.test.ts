@@ -75,9 +75,9 @@ describePg("row-level security tenant guard", () => {
     await app.idle();
     expect(alice.db.$pendingCount).toBe(0);
     const partial = await app.partial("tenant-a", a.user, "issue", null, undefined);
-    expect(partial).toHaveLength(3);
+    expect(partial.actions).toHaveLength(3);
     // A viewer of tenant B asking tenant A's data gets nothing (no groups there).
-    expect(await app.partial("tenant-a", b.user, "issue", null, undefined)).toEqual([]);
+    expect(await app.partial("tenant-a", b.user, "issue", null, undefined)).toEqual({ actions: [], covered: [{ model: "issue", field: null, key: null }] });
     expect((await app.resync("issue")).rows).toBe(5);
   });
 });

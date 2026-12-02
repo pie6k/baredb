@@ -88,11 +88,11 @@ describePg("field options on engine-owned tables", () => {
     const { engine, ann } = await setup();
     const bob = generateId();
     await engine.systemWrite([{ type: "create", model: "customer", id: bob, data: { id: bob, email: "bob@example.com", name: "Bob" } }]);
-    const ids = (actions: SyncAction[]) => actions.flatMap((action) => (action.type === "upsert" ? [action.id] : [])).sort();
-    expect(ids(await engine.partial("default", ann, "customer", "email", "bob@example.com"))).toEqual([bob]);
-    expect(ids(await engine.partial("default", ann, "customer", "id", ann))).toEqual([ann]);
-    expect(ids(await engine.partial("default", ann, "customer", null, null))).toEqual([ann, bob].sort());
-    expect(await engine.partial("default", ann, "customer", "name", "Bob")).toEqual([]);
+    const ids = (actions: readonly SyncAction[]) => actions.flatMap((action) => (action.type === "upsert" ? [action.id] : [])).sort();
+    expect(ids((await engine.partial("default", ann, "customer", "email", "bob@example.com")).actions)).toEqual([bob]);
+    expect(ids((await engine.partial("default", ann, "customer", "id", ann)).actions)).toEqual([ann]);
+    expect(ids((await engine.partial("default", ann, "customer", null, null)).actions)).toEqual([ann, bob].sort());
+    expect((await engine.partial("default", ann, "customer", "name", "Bob")).actions).toEqual([]);
     expect(engine.eagerModels()).toEqual([]);
   });
 

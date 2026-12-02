@@ -17,8 +17,9 @@ export interface FetchHandlerOptions {
    */
   readonly tokens?: SyncTokenOptions;
   /**
-   * Sequence inline (after pushes, before pulls) so no long-running process is needed. Defaults to true;
-   * set false when a background sequencer (`engine.start()`) runs elsewhere.
+   * Sequence inline (after pushes; before pulls, bootstraps and lazy loads, captured external writes
+   * included) so no long-running process is needed. Defaults to true; set false when a background sequencer
+   * (`engine.start()`) runs elsewhere.
    */
   readonly inlineSequencing?: boolean;
   /**
@@ -129,7 +130,7 @@ export interface PullRequestBody {
   readonly transactions?: readonly WireTransaction[];
 }
 
-/** Body of `POST …/partial`: the coverages a client read in one tick. */
+/** Body of `POST …/partial`: the load keys a client read in one tick. */
 export interface PartialRequestBody {
   readonly loads: readonly { readonly model: string; readonly field: string | null; readonly key: string | null }[];
 }
@@ -163,11 +164,11 @@ function ndjson(iterator: AsyncIterator<unknown>): Response {
 /**
  * Fetch-standard (`Request` → `Response`) sync endpoints, usable from any runtime that speaks the Fetch
  * API (Next.js route handlers, Node, Bun, Deno with a Postgres driver). Routes by the last path segment:
- * - `GET  …/bootstrap`: NDJSON full bootstrap.
+ * - `GET  …/bootstrap`: NDJSON bootstrap (`?load=lazy`: only `meta` and `end`).
  * - `POST …/pull`: NDJSON catch-up from `since` (optionally pushing `transactions` first).
  * - `POST …/push`: apply transactions (idempotent), JSON results.
- * - `GET  …/partial?model=&field=&key=`: JSON upsert actions for a lazy load (`field` one of the model's load keys).
- * - `POST …/partial` with `{ loads: [{ model, field, key }] }`: the same for many coverages at once.
+ * - `GET  …/partial?model=&field=&key=`: JSON `{ actions, covered }` for a lazy load (`field` one of the model's load keys).
+ * - `POST …/partial` with `{ loads: [{ model, field, key }] }`: the same for many loads at once.
  * - `GET  …/token` (with `tokens`): a short-lived sync token for the signed-in viewer.
  */
 export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOptions): (request: Request) => Promise<Response> {
@@ -211,7 +212,12 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
     if (route === "token" && request.method === "GET" && options.tokens) return json(await mintSyncToken(ctx, options.tokens));
     if (route === "bootstrap" && request.method === "GET") {
       const models = url.searchParams.get("models");
-      return ndjson(engine.bootstrap(ctx.tenantId, ctx.viewerId, undefined, models ? models.split(",") : undefined)[Symbol.asyncIterator]());
+      const bootstrap = engine.bootstrap(ctx.tenantId, ctx.viewerId, {
+        models: models ? models.split(",") : undefined,
+        load: url.searchParams.get("load") === "lazy" ? "lazy" : undefined,
+        sequenceInline: inline,
+      });
+      return ndjson(bootstrap[Symbol.asyncIterator]());
     }
     if (route === "pull" && request.method === "POST") {
       const body = (await readJson(request, bodyLimit)) as PullRequestBody;
@@ -240,14 +246,15 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
       return json({ results });
     }
     if (route === "partial" && request.method === "GET") {
-      const field = url.searchParams.get("field");
-      const actions = await engine.partial(ctx.tenantId, ctx.viewerId, url.searchParams.get("model") ?? "", field || null, url.searchParams.get("key"));
-      return json(actions);
+      const field = url.searchParams.get("field") || null;
+      const load = { model: url.searchParams.get("model") ?? "", field, key: field === null ? null : url.searchParams.get("key") };
+      return json(await engine.partialMany(ctx.tenantId, ctx.viewerId, [load], { sequenceInline: inline }));
     }
     if (route === "partial" && request.method === "POST") {
       const body = (await readJson(request, bodyLimit)) as PartialRequestBody;
       if (!Array.isArray(body?.loads) || body.loads.length > 1000) return json({ error: "loads (at most 1000) are required" }, 400);
-      return json(await engine.partialMany(ctx.tenantId, ctx.viewerId, body.loads.map((load) => ({ model: String(load.model), field: load.field ?? null, key: load.key }))));
+      const loads = body.loads.map((load) => ({ model: String(load.model), field: load.field ?? null, key: load.field == null ? null : load.key }));
+      return json(await engine.partialMany(ctx.tenantId, ctx.viewerId, loads, { sequenceInline: inline }));
     }
     return json({ error: "not found" }, 404);
   };

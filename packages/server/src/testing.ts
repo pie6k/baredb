@@ -21,6 +21,8 @@ interface ConnectOptions<S extends AnySchema> {
   readonly tenant?: string;
   readonly reactivity?: Reactivity;
   readonly models?: ModelsOption<S>;
+  /** `"lazy"`: a client that loads every model when it is read (`createDatabaseClient({ load })`). */
+  readonly load?: "lazy";
 }
 
 export function connectClient<S extends AnySchema>(engine: SyncEngine<S>, options: ConnectOptions<S>): Promise<ConnectedClient<S>>;
@@ -37,16 +39,14 @@ export async function connectClient<S extends AnySchema>(engine: SyncEngine<any>
     schema,
     reactivity: options.reactivity,
     models: options.models as never,
+    load: options.load,
     transport: {
       send: (transactions) => {
         if (online && connection) void connection.mutate(transactions);
         else queued.push(transactions);
       },
     },
-    loader: async (loads) => {
-      const actions = await current.partialMany(tenantId, viewerId, loads);
-      db.$receive({ syncId: null, actions });
-    },
+    loader: (loads) => current.partialMany(tenantId, viewerId, loads),
   } as Parameters<typeof createDatabaseClient<S>>[0]) as unknown as ClientDb<S>;
   // What the server would report in `meta` for this session.
   db.$view.setViewer(engine.viewerOf(viewerId));

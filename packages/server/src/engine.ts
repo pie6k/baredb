@@ -1,5 +1,6 @@
 import { hashString, resolveDefault, stableStringify, storageOf, type AnySchema, type ModelNames } from "@clientdb/schema";
-import { PROTOCOL_VERSION, type Operation, type SessionViewer, type SyncAction, type SyncPacket, type TransactionRejection, type WireTransaction } from "@clientdb/core";
+import { PROTOCOL_VERSION, type LoadKey, type LoadResult, type Operation, type SessionViewer, type SyncAction, type SyncPacket, type TransactionRejection, type WireTransaction } from "@clientdb/core";
+import { RowLoader, type CascadeRoots, type EagerChild } from "./loader";
 import type { Pool, PoolClient } from "pg";
 import { compileAccess, type AccessPlan } from "./permissions/compile";
 import { RuleInterpreter, type RowObject } from "./permissions/interpret";
@@ -28,7 +29,19 @@ export type BootstrapMessage =
   /** Rows as arrays in schema field order, followed by `_revision` and the viewer-visible groups. */
   | { readonly t: "rows"; readonly model: string; readonly rows: readonly unknown[][] }
   | { readonly t: "done"; readonly model: string }
+  /** Load keys the eager-relation cascade of the bootstrap delivered completely. */
+  | { readonly t: "covered"; readonly covered: readonly LoadKey[] }
   | { readonly t: "end" };
+
+export interface BootstrapOptions {
+  /** Only these eager models (a client refetching models whose hash changed). */
+  readonly models?: readonly string[];
+  /** `"lazy"`: no rows, only `meta` and `end` (a client that loads every model lazily). */
+  readonly load?: "lazy";
+  readonly batchSize?: number;
+  /** Sequence pending changes first (captured external writes included), so the snapshot is current. Default true. */
+  readonly sequenceInline?: boolean;
+}
 
 /* ------------------------------------------------------------------------------------------------
  * Log format
@@ -105,6 +118,16 @@ export interface EngineOptions<S extends AnySchema = AnySchema> {
   readonly resyncInvalidateThreshold?: number;
   /** Migrations applied by `migrate()`. */
   readonly migrations?: readonly import("./migrations").Migration[];
+  /**
+   * At most this many rows per load come through `eager: true` relations (default 5,000). Load keys a cut
+   * cascade didn't deliver completely stay partial on the client, which loads them when they are read.
+   */
+  readonly cascadeRowLimit?: number;
+  /**
+   * Warn (once per viewer) when one bootstrap sends more rows than this (default 20,000); `false` turns
+   * the warning off.
+   */
+  readonly bootstrapRowWarning?: number | false;
   /** Test hook: observe every packet delivered to every connection. */
   readonly onDeliver?: (connection: Connection, packet: SyncPacket) => void;
 }
@@ -589,6 +612,10 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   private timer: ReturnType<typeof setInterval> | null = null;
   private fanoutQueue: Promise<void> = Promise.resolve();
   private lastPublished = 0;
+  /** `eager: true` relations by parent model. */
+  private readonly eagerChildren = new Map<string, EagerChild[]>();
+  /** Viewers (`tenant\0viewer`) already warned about a large bootstrap. */
+  private readonly warnedBootstraps = new Set<string>();
 
   constructor(readonly options: EngineOptions<S>) {
     this.schema = engineSchema(options);
@@ -596,6 +623,15 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     this.plan = compileAccess(options.permissions);
     const storage = storageOf(this.schema);
     this.tables = options.tables ?? (storage ? new ExternalTables(this.schema, storage) : new NativeTables(this.schema));
+    for (const meta of Object.values(this.schema.meta)) {
+      if (meta.serverOnly || !this.plan.routes[meta.name]) continue;
+      for (const relation of Object.values(meta.forward)) {
+        if (!relation.eager) continue;
+        let children = this.eagerChildren.get(relation.target);
+        if (!children) this.eagerChildren.set(relation.target, (children = []));
+        children.push({ model: meta.name, relation });
+      }
+    }
     const dispose = (Symbol as { asyncDispose?: symbol }).asyncDispose;
     if (dispose) Object.defineProperty(this, dispose, { value: () => this.close() });
   }
@@ -881,12 +917,41 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     return row;
   }
 
+  /** A loader for one response of the viewer, in the caller's read-only transaction (see `RowLoader`). */
+  rowLoader(client: Queryable, tenantId: string, groups: readonly string[], delivered?: ReadonlySet<string>): RowLoader {
+    return new RowLoader({
+      schema: this.schema,
+      tables: this.tables,
+      served: (model) => !!this.plan.routes[model],
+      eagerChildren: (model) => this.eagerChildren.get(model) ?? [],
+      client,
+      tenantId,
+      groups,
+      cascadeLimit: this.options.cascadeRowLimit ?? 5_000,
+      delivered,
+    });
+  }
+
+  /** Runs `fn` with a `RowLoader` for the viewer over one consistent read-only snapshot. */
+  async withLoader<T>(tenantId: string, viewerId: string | null, fn: (loader: RowLoader) => Promise<T>): Promise<T> {
+    return this.withTenant(
+      tenantId,
+      async (client) => fn(this.rowLoader(client, tenantId, await this.viewerGroups(tenantId, viewerId, client))),
+      "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+    );
+  }
+
   /**
-   * Streams a full bootstrap: meta (sync id, groups, schema hash), then rows per eager model in batches.
-   * With a snapshot store, rows come from per-group chunks that are valid while
-   * no action has touched the group since the chunk was built.
+   * Streams a bootstrap: meta (sync id, groups, schema hash), then rows per eager model in batches, then the
+   * rows of `eager: true` relations under them and the load keys those complete (`covered`). With a snapshot
+   * store, eager rows come from per-group chunks that are valid while no action has touched the group since
+   * the chunk was built.
    */
-  async *bootstrap(tenantId: string, viewerId: string | null, batchSize = 2000, models?: readonly string[]): AsyncGenerator<BootstrapMessage> {
+  async *bootstrap(tenantId: string, viewerId: string | null, options: BootstrapOptions = {}): AsyncGenerator<BootstrapMessage> {
+    if (options.sequenceInline !== false) await this.sequenceNow();
+    const batchSize = options.batchSize ?? 2000;
+    const eagerModels = this.eagerModels();
+    const models = options.load === "lazy" ? [] : eagerModels.filter((model) => !options.models || options.models.includes(model));
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
@@ -896,9 +961,11 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       const visible = new Set(groups);
       yield { t: "meta", protocol: PROTOCOL_VERSION, syncId: String(head), groups, schemaHash: this.schema.hash, viewer: this.viewerOf(viewerId) };
       const store = this.options.snapshotStore;
-      for (const model of this.eagerModels()) {
-        if (models && !models.includes(model)) continue;
+      const counts = new Map<string, number>();
+      const roots: CascadeRoots[] = [];
+      for (const model of models) {
         const meta = this.schema.meta[model]!;
+        const ids: string[] = [];
         if (store) {
           const sent = new Set<string>();
           const touches = await client.query(`SELECT group_key, last_sync_id FROM clientdb_group_touch WHERE tenant_id = $1 AND group_key = ANY($2)`, [tenantId, groups]);
@@ -919,6 +986,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
               const id = row[0] as string;
               if (sent.has(id) || !isVisible(row[fields + 1] as string[], visible)) continue;
               sent.add(id);
+              ids.push(id);
               const copy = row.slice();
               copy[fields + 1] = visibleGroups(row[fields + 1] as string[], visible);
               out.push(copy);
@@ -928,13 +996,32 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
           }
         } else {
           for await (const batch of this.tables.scanByGroups(client, tenantId, model, groups, batchSize)) {
-            const rows = batch.filter((record) => isVisible(record.groups, visible)).map((record) => this.wireRow(model, record, visible));
-            if (rows.length) yield { t: "rows", model, rows };
+            const visibleRecords = batch.filter((record) => isVisible(record.groups, visible));
+            for (const record of visibleRecords) ids.push(String(record.row.id));
+            if (visibleRecords.length) yield { t: "rows", model, rows: visibleRecords.map((record) => this.wireRow(model, record, visible)) };
           }
         }
+        counts.set(model, ids.length);
+        roots.push({ model, ids });
         yield { t: "done", model };
       }
+      if (roots.length && !options.models) {
+        const loader = this.rowLoader(client, tenantId, groups, new Set(eagerModels));
+        await loader.cascade(roots);
+        const byModel = new Map<string, unknown[][]>();
+        for (const row of loader.rows) {
+          let rows = byModel.get(row.model);
+          if (!rows) byModel.set(row.model, (rows = []));
+          rows.push(loader.wireRow(row));
+        }
+        for (const [model, rows] of byModel) {
+          counts.set(model, (counts.get(model) ?? 0) + rows.length);
+          for (let i = 0; i < rows.length; i += batchSize) yield { t: "rows", model, rows: rows.slice(i, i + batchSize) };
+        }
+        if (loader.covered.length) yield { t: "covered", covered: loader.covered };
+      }
       await client.query("COMMIT");
+      this.warnLargeBootstrap(tenantId, viewerId, counts);
       yield { t: "end" };
     } catch (error) {
       await client.query("ROLLBACK").catch(() => {});
@@ -942,6 +1029,26 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     } finally {
       client.release();
     }
+  }
+
+  /** Logs once per viewer when a bootstrap sent more rows than `bootstrapRowWarning`. */
+  private warnLargeBootstrap(tenantId: string, viewerId: string | null, counts: ReadonlyMap<string, number>) {
+    const limit = this.options.bootstrapRowWarning ?? 20_000;
+    if (limit === false) return;
+    let total = 0;
+    for (const count of counts.values()) total += count;
+    if (total <= limit) return;
+    const key = `${tenantId}\u0000${viewerId ?? ""}`;
+    if (this.warnedBootstraps.has(key)) return;
+    this.warnedBootstraps.add(key);
+    const format = (count: number) => count.toLocaleString("en-US");
+    // The models that make up the bulk of it: each with at least a tenth of the rows, and at least the largest.
+    const largest = [...counts].filter(([, count]) => count > 0).sort((a, b) => b[1] - a[1]);
+    const named = largest.filter(([, count], index) => index === 0 || count * 10 >= total);
+    console.warn(
+      `clientdb: a bootstrap for viewer ${viewerId ?? "(anonymous)"} sent ${format(total)} eager rows (${named.map(([model, count]) => `${model}: ${format(count)}`).join(", ")}). ` +
+        `Make large models lazy, or raise bootstrapRowWarning.`,
+    );
   }
 
   private async snapshot(tenantId: string, groups: readonly string[], visibleGroups: ReadonlySet<string>, client?: PoolClient): Promise<SyncAction[]> {
@@ -1122,44 +1229,23 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
 
   /**
    * Rows of a model visible to the viewer: `field = key` for one of the model's load keys (`id`, unique fields,
-   * foreign keys), or all rows when `field` is null (whole-model reads, reloads after `invalidate`). Loads by
-   * other fields are ignored.
+   * foreign keys), or all rows when `field` is null (whole-model reads, reloads after `invalidate`), with the
+   * rows of their `eager: true` relations. Loads by other fields are ignored.
    */
-  async partial(tenantId: string, viewerId: string | null, model: string, field: string | null, key: unknown): Promise<SyncAction[]> {
+  async partial(tenantId: string, viewerId: string | null, model: string, field: string | null, key: unknown): Promise<LoadResult> {
     return this.partialMany(tenantId, viewerId, [{ model, field, key }]);
   }
 
-  /** `partial` for several coverages at once (a client's reads in one tick): one transaction, rows deduplicated. */
-  async partialMany(tenantId: string, viewerId: string | null, loads: readonly { model: string; field: string | null; key: unknown }[]): Promise<SyncAction[]> {
-    const wanted = loads.filter((load) => {
-      const meta = this.schema.meta[load.model];
-      if (!meta || !this.plan.routes[load.model]) return false;
-      return load.field === null || meta.loadKeys.includes(load.field);
+  /**
+   * `partial` for several loads at once (a client's reads in one tick): one snapshot, rows deduplicated, one
+   * cascade row limit. `covered` lists every load key the answer completes, the requested ones included.
+   */
+  async partialMany(tenantId: string, viewerId: string | null, loads: readonly LoadKey[], options: { sequenceInline?: boolean } = {}): Promise<LoadResult> {
+    if (options.sequenceInline !== false) await this.sequenceNow();
+    return this.withLoader(tenantId, viewerId, async (loader) => {
+      await loader.load(loads);
+      return loader.result();
     });
-    if (wanted.length === 0) return [];
-    const { groups, found } = await this.withTenant(
-      tenantId,
-      async (client) => {
-        const groups = await this.viewerGroups(tenantId, viewerId, client);
-        const found: { model: string; record: StoredRecord }[] = [];
-        for (const load of wanted) {
-          const records = await this.tables.selectByGroups(client, tenantId, load.model, groups, load.field === null ? undefined : { field: load.field, value: load.key });
-          for (const record of records) found.push({ model: load.model, record });
-        }
-        return { groups, found };
-      },
-      "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
-    );
-    const visible = new Set(groups);
-    const seen = new Set<string>();
-    const out: SyncAction[] = [];
-    for (const { model, record } of found) {
-      const id = String(record.row.id);
-      if (!isVisible(record.groups, visible) || seen.has(`${model}:${id}`)) continue;
-      seen.add(`${model}:${id}`);
-      out.push({ type: "upsert", model, id, revision: record.revision, row: rowArray(this.schema, model, record.row), groups: visibleGroups(record.groups, visible) });
-    }
-    return out;
   }
 
 
@@ -1464,6 +1550,8 @@ export function createEngine<S extends AnySchema>(options: EngineOptions<S>): Sy
       rowLevelSecurity: options.rowLevelSecurity,
       bulkInherit: options.bulkInherit,
       resyncInvalidateThreshold: options.resyncInvalidateThreshold,
+      cascadeRowLimit: options.cascadeRowLimit,
+      bootstrapRowWarning: options.bootstrapRowWarning,
     }),
   );
   const cache = ((globalThis as Record<symbol, unknown>)[DEV_ENGINES] ??= new Map()) as Map<string, { version: string; engine: SyncEngine<AnySchema> }>;

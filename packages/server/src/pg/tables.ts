@@ -13,6 +13,12 @@ export interface StoredRecord {
   readonly groups: string[];
 }
 
+/** Rows whose `field` holds one of `values`. */
+export interface RowFilter {
+  readonly field: string;
+  readonly values: readonly unknown[];
+}
+
 export interface PagedRecord extends StoredRecord {
   readonly tenantId: string;
   readonly id: string;
@@ -49,7 +55,11 @@ export interface Tables {
   forget(q: Queryable, tenantId: string, model: string, id: string): Promise<void>;
   /** The row as last synced (external tables), used as the "before" state of tracked writes. */
   snapshot(q: Queryable, tenantId: string, model: string, id: string): Promise<StoredRecord | null>;
-  selectByGroups(q: Queryable, tenantId: string, model: string, groups: readonly string[], filter?: { field: string; value: unknown }): Promise<StoredRecord[]>;
+  /**
+   * Rows routed to any of `groups`, optionally only those whose `field` is one of `filter.values`. With
+   * `limit`, at most that many rows, ordered by the filter field (rows of one value come together).
+   */
+  selectByGroups(q: Queryable, tenantId: string, model: string, groups: readonly string[], filter?: RowFilter, limit?: number): Promise<StoredRecord[]>;
   /** Streams rows visible through `groups` in batches (needs an open transaction). */
   scanByGroups(q: Queryable, tenantId: string, model: string, groups: readonly string[], batchSize: number): AsyncGenerator<StoredRecord[]>;
   /**
@@ -162,10 +172,10 @@ export class NativeTables implements Tables {
     return null;
   }
 
-  async selectByGroups(q: Queryable, tenantId: string, model: string, groups: readonly string[], filter?: { field: string; value: unknown }) {
-    const result = filter
-      ? await q.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND ${quote(filter.field)} = $2 AND _groups && $3`, [tenantId, filter.value, groups])
-      : await q.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND _groups && $2`, [tenantId, groups]);
+  async selectByGroups(q: Queryable, tenantId: string, model: string, groups: readonly string[], filter?: RowFilter, limit?: number) {
+    const params: unknown[] = [tenantId, groups];    const where = filter ? ` AND ${quote(filter.field)} = ANY($${params.push(filter.values)})` : "";
+    const page = limit === undefined ? "" : ` ORDER BY ${quote(filter?.field ?? "id")} LIMIT ${Math.max(0, Math.floor(limit))}`;
+    const result = await q.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND _groups && $2${where}${page}`, params);
     return result.rows.map((r) => this.record(model, r));
   }
 
@@ -432,19 +442,25 @@ export class ExternalTables implements Tables {
     return r ? { row: (typeof r.data === "string" ? JSON.parse(r.data) : r.data) as RowObject, revision: Number(r.revision), groups: r.groups as string[] } : null;
   }
 
-  private visibleQuery(model: string, filter?: { field: string; value: unknown }, params: unknown[] = []) {
-    const extra = filter ? ` AND ${this.col(model, filter.field)} = $${params.push(this.param(model, filter.field, filter.value))}${this.cast(model, filter.field)}` : "";
+  private visibleQuery(model: string, filter?: RowFilter, params: unknown[] = []) {
+    const extra = filter ? ` AND ${this.col(model, filter.field)} = ANY($${params.push(filter.values.map((value) => this.param(model, filter.field, value)))}${this.cast(model, filter.field)}[])` : "";
     return `SELECT ${this.selectList(model)}, r.revision::text AS _revision, r.groups AS _groups FROM ${META} r JOIN ${quote(this.model(model).table)} t ON ${this.metaJoin(model)}
             WHERE r.tenant_id = $1 AND r.model = $2 AND r.groups && $3::text[]${extra}`;
   }
 
-  async selectByGroups(q: Queryable, tenantId: string, model: string, groups: readonly string[], filter?: { field: string; value: unknown }) {
+  async selectByGroups(q: Queryable, tenantId: string, model: string, groups: readonly string[], filter?: RowFilter, limit?: number) {
     const params: unknown[] = [tenantId, model, groups];
     if (filter && filter.field === "id" && !("id" in this.model(model).columns)) {
-      const row = await this.get(q, tenantId, model, String(filter.value), null);
-      return row && row.groups.some((g) => groups.includes(g)) ? [row] : [];
+      const out: StoredRecord[] = [];
+      for (const value of filter.values) {
+        if (limit !== undefined && out.length >= limit) break;
+        const row = await this.get(q, tenantId, model, String(value), null);
+        if (row && row.groups.some((g) => groups.includes(g))) out.push(row);
+      }
+      return out;
     }
-    const sql = this.visibleQuery(model, filter, params);
+    const order = limit === undefined ? "" : ` ORDER BY ${filter ? this.col(model, filter.field) : "r.id"} LIMIT ${Math.max(0, Math.floor(limit))}`;
+    const sql = `${this.visibleQuery(model, filter, params)}${order}`;
     return (await q.query(sql, params)).rows.map((r) => this.record(model, r));
   }
 
