@@ -1,8 +1,10 @@
-import { diffSnapshots, hashString, schemaSnapshot, snapshotShapeHash, stableStringify, type SchemaSnapshot } from "@clientdb/schema";
+import { diffSnapshots, hashString, schemaSnapshot, snapshotShapeHash, stableStringify, type SchemaChange, type SchemaSnapshot } from "@clientdb/schema";
 import type { PoolClient } from "pg";
 import type { LogAction, SyncEngine } from "./engine";
 import { Router } from "./permissions/routing";
 import { PgAccess } from "./pg/access";
+import type { Queryable } from "./pg/tables";
+import { prunable, type PruneResult } from "./retention";
 
 export interface MigrationContext {
   /** The migration's own transaction. */
@@ -35,6 +37,107 @@ export interface MigrateResult {
   readonly viewersRecomputed: boolean;
 }
 
+/** What `migrate()` would do now (`clientdb migrate --dry-run`), read without writing anything. */
+export interface MigrationPlan {
+  /** Whether `migrate()` has never run on this database. */
+  readonly firstRun: boolean;
+  /** Migrations not applied yet. */
+  readonly pending: readonly { readonly version: number; readonly name: string | null }[];
+  /** Models and fields added, removed or changed since the last run. */
+  readonly changes: readonly SchemaChange[];
+  /** Why `migrate()` would refuse to run, or null. */
+  readonly refusal: string | null;
+  /** Models whose rows get new routing groups (their rules or shape changed). */
+  readonly rerouted: readonly string[];
+  /** Rows written outside clientdb and never tracked, per model, which `migrate()` adopts (external tables). */
+  readonly untracked: Readonly<Record<string, number>>;
+  /** Whether every viewer's groups are recomputed (group kinds changed). */
+  readonly viewersRecomputed: boolean;
+  /** Models resynced by pending migrations (`resync`). */
+  readonly resync: readonly string[];
+  /** Capture triggers against the synced models (external tables; see `engine.captureDrift()`). */
+  readonly triggers: { readonly missing: readonly string[]; readonly unsynced: readonly string[] };
+  /** What `engine.prune()` would delete; null without `retention`. */
+  readonly prune: PruneResult | null;
+}
+
+type PlanFingerprint = ReturnType<typeof planFingerprint>;
+
+interface StoredState {
+  readonly snapshot: SchemaSnapshot;
+  readonly plan: PlanFingerprint;
+}
+
+/** The schema and access plan the last `migrate()` recorded; null when it never ran. */
+async function storedState(q: Queryable): Promise<StoredState | null> {
+  const exists = await q.query(`SELECT to_regclass('clientdb_schema') AS t`);
+  if (!exists.rows[0].t) return null;
+  return ((await q.query(`SELECT snapshot, plan FROM clientdb_schema WHERE id = 1`)).rows[0] as StoredState | undefined) ?? null;
+}
+
+const describeChanges = (changes: readonly SchemaChange[]) => changes.map((change) => `${change.kind} ${change.model}${"field" in change ? `.${change.field}` : ""}`).join(", ");
+
+/** What changed since `stored`: schema changes, models to re-route, and whether viewer groups need recomputing. */
+function compare(engine: SyncEngine, stored: StoredState | null) {
+  const snapshot = schemaSnapshot(engine.schema);
+  const plan = planFingerprint(engine);
+  const external = engine.tables.kind === "external";
+  const changes = stored ? diffSnapshots(stored.snapshot, snapshot) : [];
+  // External tables hold rows written before the engine existed: the first run routes every synced model. Later,
+  // models whose shape or access plan changed are re-routed as a whole.
+  const rerouted = Object.keys(plan.models).filter((model) => {
+    if (!stored) return external && !!engine.plan.routes[model];
+    return stored.plan.models[model] !== plan.models[model] || (external && snapshotShapeHash(stored.snapshot, model) !== snapshotShapeHash(snapshot, model));
+  });
+  return { snapshot, plan, changes, rerouted, viewersRecomputed: !!stored && stored.plan.kinds !== plan.kinds };
+}
+
+/** With engine-owned tables a schema change needs a migration; external tables (e.g. Prisma's) belong to the app's own. */
+function refusal(engine: SyncEngine, changes: readonly SchemaChange[], pending: number): string | null {
+  if (engine.tables.kind === "external" || changes.length === 0 || pending > 0) return null;
+  return `Schema changed without a migration: ${describeChanges(changes)}`;
+}
+
+async function untrackedRows(engine: SyncEngine, q: Queryable): Promise<Record<string, number>> {
+  const untracked: Record<string, number> = {};
+  if (engine.tables.kind !== "external") return untracked;
+  for (const model of Object.keys(engine.plan.routes)) {
+    const rows = await engine.tables.countUntracked(q, model);
+    if (rows > 0) untracked[model] = rows;
+  }
+  return untracked;
+}
+
+/** What `runMigrations` would do, read in one read-only transaction. */
+export async function planMigrations(engine: SyncEngine, migrations: readonly Migration[]): Promise<MigrationPlan> {
+  return engine.withTenant(
+    "*",
+    async (client) => {
+      const applied = (await client.query(`SELECT to_regclass('clientdb_migrations') AS t`)).rows[0].t
+        ? new Set((await client.query(`SELECT version FROM clientdb_migrations`)).rows.map((row) => Number(row.version)))
+        : new Set<number>();
+      const pending = [...migrations].sort((left, right) => left.version - right.version).filter((candidate) => !applied.has(candidate.version));
+      const stored = await storedState(client);
+      const { changes, rerouted, viewersRecomputed } = compare(engine, stored);
+      const installed = !!(await client.query(`SELECT to_regclass('clientdb_log') AS t`)).rows[0].t;
+      const retention = engine.retention.log !== null || engine.retention.archived !== null;
+      return {
+        firstRun: stored === null,
+        pending: pending.map((candidate) => ({ version: candidate.version, name: candidate.name ?? null })),
+        changes,
+        refusal: refusal(engine, changes, pending.length),
+        rerouted,
+        untracked: installed ? await untrackedRows(engine, client) : {},
+        viewersRecomputed,
+        resync: [...new Set(pending.flatMap((candidate) => candidate.resync ?? []))],
+        triggers: await engine.captureDrift(client),
+        prune: !retention ? null : installed ? await prunable(engine, engine.retention) : { logEntries: 0, transactions: 0, archived: {}, archivedKept: {} },
+      };
+    },
+    "BEGIN READ ONLY",
+  );
+}
+
 /**
  * Per-model fingerprint of routing: a model's routes plus the group kinds those routes use, so a changed
  * rule or group kind re-routes only the models that use it.
@@ -58,9 +161,7 @@ export function planFingerprint(engine: SyncEngine) {
  * Serving an unmigrated plan would compute viewer groups that no stored row carries yet.
  */
 export async function migrationProblem(engine: SyncEngine): Promise<string | null> {
-  const exists = await engine.pool.query(`SELECT to_regclass('clientdb_schema') AS t`);
-  if (!exists.rows[0].t) return "engine.migrate() has never run on this database";
-  const stored = (await engine.pool.query(`SELECT snapshot, plan FROM clientdb_schema WHERE id = 1`)).rows[0] as { snapshot: SchemaSnapshot; plan: ReturnType<typeof planFingerprint> } | undefined;
+  const stored = await storedState(engine.pool);
   if (!stored) return "engine.migrate() has never run on this database";
   const plan = planFingerprint(engine);
   const models = Object.keys(plan.models).filter((model) => stored.plan.models?.[model] !== plan.models[model]);
@@ -68,7 +169,7 @@ export async function migrationProblem(engine: SyncEngine): Promise<string | nul
     return `the permission rules changed since the last engine.migrate() (${models.length ? `models: ${models.join(", ")}` : "group kinds"})`;
   }
   const changes = diffSnapshots(stored.snapshot, schemaSnapshot(engine.schema));
-  if (changes.length) return `the schema changed since the last engine.migrate() (${changes.map((c) => `${c.kind} ${c.model}${"field" in c ? `.${c.field}` : ""}`).join(", ")})`;
+  if (changes.length) return `the schema changed since the last engine.migrate() (${describeChanges(changes)})`;
   return null;
 }
 
@@ -111,42 +212,20 @@ export async function runMigrations(engine: SyncEngine, migrations: readonly Mig
       for (const model of m.resync ?? []) resyncModels.add(model);
     }
 
-    const stored = (await lock.query(`SELECT snapshot, plan FROM clientdb_schema WHERE id = 1`)).rows[0] as { snapshot: SchemaSnapshot; plan: ReturnType<typeof planFingerprint> } | undefined;
-    const snapshot = schemaSnapshot(engine.schema);
-    const plan = planFingerprint(engine);
-    // With external tables the schema belongs to the app's migrations (e.g. `prisma migrate`), not to ours.
-    if (stored && engine.tables.kind !== "external") {
-      const changes = diffSnapshots(stored.snapshot, snapshot);
-      if (changes.length && applied.length === 0) {
-        throw new Error(`Schema changed without a migration: ${changes.map((c) => `${c.kind} ${c.model}${"field" in c ? `.${c.field}` : ""}`).join(", ")}`);
-      }
-    }
-    // External tables (e.g. Prisma's) hold rows written outside the engine (before it existed, seeds, admin
-    // tools): every run adopts rows that have no routing metadata yet; models whose shape or access plan
-    // changed are re-routed as a whole.
-    const external = engine.tables.kind === "external";
-    const rerouted = Object.keys(plan.models).filter((model) => {
-      if (!stored) return external && !!engine.plan.routes[model];
-      return stored.plan.models[model] !== plan.models[model] || (external && snapshotShapeHash(stored.snapshot, model) !== snapshotShapeHash(snapshot, model));
-    });
-    const adopted: Record<string, number> = {};
-    if (external) {
-      for (const model of Object.keys(engine.plan.routes)) {
-        const n = await engine.tables.countUntracked(lock, model);
-        if (n > 0) adopted[model] = n;
-      }
-    }
-    const viewersRecomputed = !!stored && stored.plan.kinds !== plan.kinds;
+    const { snapshot, plan, changes, rerouted, viewersRecomputed } = compare(engine, await storedState(lock));
+    const refused = refusal(engine, changes, applied.length);
+    if (refused) throw new Error(refused);
+    const adopted = await untrackedRows(engine, lock);
     for (const model of rerouted) await reroute(engine, model);
     for (const model of Object.keys(adopted)) if (!rerouted.includes(model)) await reroute(engine, model, 500, { untracked: true });
-    if (external && (rerouted.length || Object.keys(adopted).length)) await engine.pool.query(`ANALYZE clientdb_row`);
+    if (engine.tables.kind === "external" && (rerouted.length || Object.keys(adopted).length)) await engine.pool.query(`ANALYZE clientdb_row`);
     if (viewersRecomputed) await recomputeViewers(engine);
     for (const model of resyncModels) await engine.resync(model);
     await lock.query(`INSERT INTO clientdb_schema (id, snapshot, plan) VALUES (1, $1, $2) ON CONFLICT (id) DO UPDATE SET snapshot = EXCLUDED.snapshot, plan = EXCLUDED.plan`, [JSON.stringify(snapshot), JSON.stringify(plan)]);
     engine.markMigrated();
     engine.wake();
     const reconciled: Record<string, number> = { ...adopted };
-    if (external) for (const [model, n] of Object.entries(await engine.reconcile())) reconciled[model] = (reconciled[model] ?? 0) + n;
+    for (const [model, n] of Object.entries(await engine.reconcile())) reconciled[model] = (reconciled[model] ?? 0) + n;
     return { applied, rerouted, reconciled, viewersRecomputed };
   } finally {
     await lock.query(`SELECT pg_advisory_unlock(hashtext('clientdb_migrate'))`).catch(() => {});

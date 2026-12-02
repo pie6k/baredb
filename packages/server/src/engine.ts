@@ -1649,12 +1649,22 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
 
   /** Synced models whose table has no capture triggers (external tables): writes outside clientdb won't sync. */
   async uncaptured(): Promise<string[]> {
-    if (this.tables.kind !== "external") return [];
+    return (await this.captureDrift()).missing;
+  }
+
+  /**
+   * The capture triggers against the synced models (external tables): `missing` lists synced models whose table has
+   * none, `unsynced` the tables that have them but no synced model (excluded or server-only since).
+   */
+  async captureDrift(q: Queryable = this.pool): Promise<{ missing: string[]; unsynced: string[] }> {
+    if (this.tables.kind !== "external") return { missing: [], unsynced: [] };
     const tables = this.tables as ExternalTables;
     const captured = new Set(
-      (await this.pool.query(`SELECT DISTINCT tgrelid::regclass::text AS t FROM pg_trigger WHERE tgname = 'clientdb_capture_update' AND NOT tgisinternal`)).rows.map((r) => String(r.t).replace(/^"|"$/g, "")),
+      (await q.query(`SELECT DISTINCT tgrelid::regclass::text AS t FROM pg_trigger WHERE tgname = 'clientdb_capture_update' AND NOT tgisinternal`)).rows.map((r) => String(r.t).replace(/^"|"$/g, "")),
     );
-    return Object.keys(this.plan.routes).filter((model) => !captured.has(tables.mapping.models[model]!.table));
+    const synced = Object.keys(this.plan.routes).filter((model) => !this.schema.meta[model]?.serverOnly);
+    const syncedTables = new Set(synced.map((model) => tables.mapping.models[model]!.table));
+    return { missing: synced.filter((model) => !captured.has(tables.mapping.models[model]!.table)), unsynced: [...captured].filter((table) => !syncedTables.has(table)).sort() };
   }
 
   /** Applies operations without permission checks (seeding, migrations, server jobs). `tenant` defaults to `"default"`. */
@@ -1683,6 +1693,12 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   async migrate() {
     const { runMigrations } = await import("./migrations");
     return this.withDirectConnection(() => runMigrations(this as unknown as SyncEngine, this.options.migrations ?? []));
+  }
+
+  /** What `migrate()` and `prune()` would do now, read without writing anything (`clientdb migrate --dry-run`). */
+  async migrationPlan() {
+    const { planMigrations } = await import("./migrations");
+    return planMigrations(this as unknown as SyncEngine, this.options.migrations ?? []);
   }
 
   /**

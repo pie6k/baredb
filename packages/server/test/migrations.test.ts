@@ -63,6 +63,42 @@ describePg("migrations", () => {
     await expect(withMigration.migrate()).resolves.toMatchObject({ applied: [1] });
   });
 
+  it("migrationPlan() reports what migrate() would do and applies nothing", async () => {
+    const env = await freshEngine(issuesSchema, issuesPermissions);
+    cleanups.push(env.close);
+    await seedIssues(env.engine, "plan", 2);
+    expect(await env.engine.migrationPlan()).toEqual({
+      firstRun: false,
+      pending: [],
+      changes: [],
+      refusal: null,
+      rerouted: [],
+      untracked: {},
+      viewersRecomputed: false,
+      resync: [],
+      triggers: { missing: [], unsynced: [] },
+      prune: null,
+    });
+
+    const changed = createSchema({ ...issuesModels, user: model({ name: t.string(), avatar: t.string().nullable() }, { load: "eager" }) }) as unknown as typeof issuesSchema;
+    const permissions = definePermissions(changed, [defineModelRules(changed, "user", { read: (user, $) => user.id.is($.viewer.id) })], { strict: false });
+    const { createEngine } = await import("@clientdb/server");
+    const stored = async () => {
+      return (await env.pool.query(`SELECT snapshot, plan FROM clientdb_schema`)).rows;
+    };
+    const before = await stored();
+    const refused = await createEngine({ permissions, database: env.pool }).migrationPlan();
+    expect(refused).toMatchObject({ changes: [{ kind: "addField", model: "user", field: "avatar" }], refusal: "Schema changed without a migration: addField user.avatar" });
+    expect(refused.rerouted).toEqual(expect.arrayContaining(["user", "issue"]));
+
+    const avatar = migration(1, { name: "avatar", sql: `ALTER TABLE m_user ADD COLUMN IF NOT EXISTS avatar text`, resync: ["user"] });
+    const planned = await createEngine({ permissions, database: env.pool, migrations: [avatar], retention: { log: "1h" } }).migrationPlan();
+    expect(planned).toMatchObject({ pending: [{ version: 1, name: "avatar" }], refusal: null, resync: ["user"], prune: { logEntries: 0, transactions: 0 } });
+    expect(await stored()).toEqual(before);
+    expect((await env.pool.query(`SELECT count(*)::int AS n FROM clientdb_migrations`)).rows[0].n).toBe(0);
+    expect((await env.pool.query(`SELECT to_regclass('m_user') IS NOT NULL AS exists, (SELECT count(*)::int FROM information_schema.columns WHERE table_name = 'm_user' AND column_name = 'avatar') AS avatar`)).rows[0]).toEqual({ exists: true, avatar: 0 });
+  });
+
   it("bulk changes reach clients as per-row actions below the threshold and as an invalidation above it", async () => {
     const env = await freshEngine(issuesSchema, issuesPermissions, { resyncInvalidateThreshold: 5 });
     cleanups.push(env.close);

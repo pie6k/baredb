@@ -4,6 +4,7 @@ import { promisify } from "node:util";
 import pg from "pg";
 import { afterEach, expect, it, vi } from "vitest";
 import { issuesSchema } from "@clientdb/fixtures";
+import { generateId } from "@clientdb/schema";
 import { createEngine } from "@clientdb/server";
 import { issuesPermissions } from "./issuesPermissions";
 import { describePg, PG_URL } from "./pg";
@@ -68,17 +69,51 @@ describePg("engine lifecycle", () => {
     }
   });
 
-  it("`clientdb migrate <module>` migrates the module's engine, prints the result and exits", async () => {
+  it("`clientdb migrate <module>` migrates the module's engine, prunes, prints the results and exits", async () => {
     const database = await freshDatabase();
-    const root = fileURLToPath(new URL("../../..", import.meta.url));
-    const { stdout } = await run(process.execPath, ["packages/server/bin/clientdb.mjs", "migrate", "packages/server/test/fixtures/cliEngine.ts"], {
-      cwd: root,
-      env: { ...process.env, CLIENTDB_CLI_DATABASE: database, NODE_ENV: "production" },
-    });
-    expect(stdout).toMatch(/clientdb: migrated \(applied nothing · rerouted nothing · reconciled nothing\)/);
+    const { stdout } = await migrateCli(database);
+    expect(stdout).toContain("clientdb: migrated (applied 1 · rerouted nothing · reconciled nothing)\n");
+    expect(stdout).toContain("clientdb: pruned (0 log entries · 0 transaction ids · archived nothing)\n");
     const client = new pg.Client({ connectionString: database });
     await client.connect();
     expect((await client.query(`SELECT count(*)::int AS n FROM clientdb_schema`)).rows[0].n).toBe(1);
     await client.end();
   });
+
+  it("`clientdb migrate <module> --dry-run` prints what migrate would do and changes nothing", async () => {
+    const database = await freshDatabase();
+    const client = new pg.Client({ connectionString: database });
+    await client.connect();
+    cleanups.push(() => client.end());
+    const tables = async () => {
+      return (await client.query(`SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename`)).rows.map((row) => row.tablename as string);
+    };
+
+    const first = await migrateCli(database, "--dry-run");
+    expect(first.stdout).toBe("clientdb: dry run, nothing applied (first run · would apply 1 (issue-title) · schema changes nothing · would reroute nothing · would adopt nothing · would prune 0 log entries, 0 transaction ids, archived nothing)\n");
+    expect(await tables()).toEqual([]);
+
+    await migrateCli(database);
+    const engine = createEngine({ schema: issuesSchema, permissions: issuesPermissions, database });
+    cleanups.push(() => engine.close());
+    for (const name of ["Alice", "Bob"]) {
+      const id = generateId();
+      await engine.systemWrite([{ type: "create", model: "user", id, data: { id, name } }]);
+    }
+    await engine.sequenceNow();
+    await client.query(`UPDATE clientdb_log SET created_at = now() - interval '60 days'`);
+    const before = { tables: await tables(), log: (await client.query(`SELECT count(*)::int AS n FROM clientdb_log`)).rows[0].n };
+    const again = await migrateCli(database, "--dry-run");
+    expect(again.stdout).toBe("clientdb: dry run, nothing applied (would apply nothing · schema changes nothing · would reroute nothing · would adopt nothing · would prune 1 log entries, 0 transaction ids, archived nothing)\n");
+    expect({ tables: await tables(), log: (await client.query(`SELECT count(*)::int AS n FROM clientdb_log`)).rows[0].n }).toEqual(before);
+    expect(before.log).toBe(2);
+  });
 });
+
+async function migrateCli(database: string, ...flags: string[]) {
+  const root = fileURLToPath(new URL("../../..", import.meta.url));
+  return run(process.execPath, ["packages/server/bin/clientdb.mjs", "migrate", "packages/server/test/fixtures/cliEngine.ts", ...flags], {
+    cwd: root,
+    env: { ...process.env, CLIENTDB_CLI_DATABASE: database, NODE_ENV: "production" },
+  });
+}

@@ -216,6 +216,7 @@ describePg("retention", () => {
     cleanups.push(() => alice.disconnect());
     expect(alice.db.issue.archived.count).toBe(2);
 
+    await expect(engine.migrationPlan()).resolves.toMatchObject({ prune: { archived: { issue: 1 } } });
     expect(await engine.prune()).toEqual({ logEntries: 0, transactions: 0, archived: { issue: 1 }, archivedKept: {} });
     await until(() => alice.db.issue.archived.count === 1);
     expect(alice.db.issue.archived.all.map((issue) => issue.id)).toEqual([ids.second]);

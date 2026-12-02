@@ -95,7 +95,7 @@ export {
 export { MemorySnapshotStore, FsSnapshotStore, type SnapshotChunk, type SnapshotStore } from "./snapshots";
 export type { BootstrapMessage, BootstrapOptions } from "./engine";
 export { RowLoader, type CascadeRoots, type EagerChild, type LoadedRow, type RowLoaderOptions } from "./loader";
-export { migration, reroute, recomputeViewers, runMigrations, type MigrateResult, type Migration, type MigrationContext } from "./migrations";
+export { migration, reroute, recomputeViewers, runMigrations, type MigrateResult, type Migration, type MigrationContext, type MigrationPlan } from "./migrations";
 export { createFetchHandler, type CorsOptions, type FetchHandlerOptions, type SessionOptions, type PartialRequestBody, type PullRequestBody, type PushRequestBody } from "./fetch";
 export { clientdbHandler, type ClientdbHandlerOptions } from "./next";
 export { projectFor, ResetRequired, type PullMessage, type PushResult } from "./engine";
