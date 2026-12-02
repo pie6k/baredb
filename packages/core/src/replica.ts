@@ -587,8 +587,6 @@ export class Replica {
       }
       case "delete":
         return this.expandDelete(tx, this.visibleRow(op.model, op.id), touched);
-      case "call":
-        return { unloaded: 0 };
     }
   }
 
@@ -822,7 +820,7 @@ export class Replica {
     this.begin(transactionId, mode);
     try {
       for (const op of operations) {
-        if (op.type !== "restore" && op.type !== "create" && op.type !== "call" && !this.get(op.model, op.id)) continue;
+        if (op.type !== "restore" && op.type !== "create" && !this.get(op.model, op.id)) continue;
         this.apply(op);
       }
     } catch (error) {

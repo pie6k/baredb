@@ -142,8 +142,6 @@ export interface DatabaseApi<S extends AnySchema> {
   $computed<T>(fn: () => T, equals?: (a: T, b: T) => boolean): ReactiveComputed<T>;
   /** Runs `fn` now and whenever this client's data it read changes, with the client's reactivity. Returns a disposer. */
   $effect(fn: () => void): () => void;
-  /** Calls a server-side mutator. */
-  $call(name: string, args: unknown): TransactionHandle;
   /**
    * Resolves when the eager models are usable, from local storage or the network. Starts the client if it
    * hasn't started yet; safe to call any number of times. While the server can't be reached it stays pending
@@ -180,7 +178,7 @@ export interface DatabaseApi<S extends AnySchema> {
 export type ClientDb<S extends AnySchema, M = {}> = DatabaseApi<S> & ModelAccessors<S, M>;
 
 /** Members of `DatabaseApi` that write: a read-only client has none of them. */
-type WriteMembers = "$transaction" | "$undo" | "$redo" | "$undoGroup" | "$canUndo" | "$canRedo" | "$call" | "$viewer";
+type WriteMembers = "$transaction" | "$undo" | "$redo" | "$undoGroup" | "$canUndo" | "$canRedo" | "$viewer";
 
 /** A client created with `readOnly: true`: no create, update, delete, archive, transactions or undo in its types. */
 export type ReadOnlyClientDb<S extends AnySchema, M = {}> = Omit<DatabaseApi<S>, WriteMembers> & {
@@ -1023,7 +1021,6 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
     $onTransactionError: (listener: (rejection: TransactionRejection) => void) => view.onTransactionError(listener),
     $redo: () => view.redo(),
     $undoGroup: <T>(fn: () => T) => view.undoGroup(fn),
-    $call: (name: string, args: unknown) => view.call(name, args),
     $receive: (packet: SyncPacket) => view.receive(packet),
     $ingest: (model: string, rows: readonly WireRow[]) => view.ingest(model, rows),
     $markCovered: (model: string, field: string | null, key: unknown) => view.markCovered(model, field, key),

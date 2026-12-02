@@ -71,7 +71,6 @@ A transaction is `{ id, clientId, operations }` (the creating client; transactio
   For each visited row, an owned child model that is not covered on that foreign key for the row's id counts as one *unloaded descendant*. Effects: `delete` on every visited row (dropping its draft), then the `setNull` effects.
 
   Undo steps, only when there are no unloaded descendants: one silent `update(fk: parent id, expect fk: null)` per nulled row, then `restore(all visited rows as they were, with generated fields null)`: the database fills those in again. Otherwise the transaction is marked not undoable.
-- **call:** no local effect.
 
 `seal()` first turns the drafts of rows touched by the transaction into one `update` operation per row, holding only fields that differ from the replay without draft. If the transaction then has no operations, it disappears. Otherwise it joins the outbox in commit order and its undo entry is recorded (§6).
 
@@ -92,7 +91,7 @@ A new uuid for a field is `environment.newId()` (UUIDv7), after `<prefix>_` when
 - when `data` sets a field of the model's `updatedAt` list, or changes no other field of `current`, `data` is unchanged;
 - otherwise each `updatedAt` field `data` doesn't set becomes `environment.now()`, so the operation sent to the server carries it.
 
-The server keeps the value a client sends and stamps `updatedAt` fields itself only on updates made on the server (system writes, mutators). Undo and redo restore the recorded values and are not stamped again.
+The server keeps the value a client sends and stamps `updatedAt` fields itself only on updates made on the server (system writes). Undo and redo restore the recorded values and are not stamped again.
 
 ### 4.2 Drafts
 

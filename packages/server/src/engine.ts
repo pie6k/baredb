@@ -100,18 +100,6 @@ export interface LogBatch {
   readonly actions: readonly LogAction[];
 }
 
-export interface MutatorApi {
-  get(model: string, id: string): Promise<RowObject | null>;
-  find(model: string, field: string, value: unknown): Promise<RowObject[]>;
-  apply(op: Operation): Promise<void>;
-  /** Applies operations without permission checks (explicit escalation, e.g. audit rows). */
-  asSystem(): { apply(op: Operation): Promise<void> };
-  /** The verified viewer's id. */
-  readonly viewer: string | null;
-}
-
-export type Mutators = Record<string, { readonly validate?: (args: unknown) => string | null; run(api: MutatorApi, args: unknown): Promise<void> }>;
-
 /** A refused write: who tried what, and why. No row data, so it is safe to log. */
 export interface WriteRejectedEvent {
   readonly session: Session;
@@ -155,7 +143,6 @@ export interface EngineOptions<S extends AnySchema = AnySchema> {
    * `DIRECT_URL` (Prisma's convention), else `database` unless that looks like a transaction pooler.
    */
   readonly directUrl?: string;
-  readonly mutators?: Mutators;
   readonly batchSize?: number;
   /**
    * Where model rows live. Default: the tables the schema maps to (`fromPrisma` maps onto Prisma's tables),
@@ -217,8 +204,6 @@ interface Written {
 
 class TxWriter {
   private readonly written = new Map<string, Written>();
-  /** Depth of mutator runs: their writes are made on the server, so the server stamps `updatedAt`. */
-  private inMutator = 0;
   private readonly interpreter: RuleInterpreter;
   private readonly router: Router;
   private readonly viewer: { readonly id: string | null; readonly claims: ReadonlySet<string> };
@@ -308,35 +293,6 @@ class TxWriter {
       }
       case "delete":
         return this.delete(op.model, op.id);
-      case "call": {
-        const mutator = this.engine.options.mutators?.[op.name];
-        if (!mutator) throw new Rejection("Validation", `Unknown mutator "${op.name}"`);
-        const error = mutator.validate?.(op.args);
-        if (error) throw new Rejection("Validation", error);
-        const systemWriter = new TxWriter(this.engine, this.db, { viewer: this.viewerId, tenant: this.db.tenantId, claims: [...this.viewer.claims], readOnly: false }, true);
-        this.inMutator++;
-        try {
-          await mutator.run(
-            {
-              viewer: this.viewerId,
-              get: (m, id) => this.db.get(m, id),
-              find: (m, f, v) => this.db.find(m, f, v),
-              apply: (inner) => this.apply(inner),
-              asSystem: () => ({
-                apply: async (inner) => {
-                  await systemWriter.apply(inner);
-                  for (const entry of systemWriter.written.values()) this.record(entry.model, entry.id, entry.before, entry.beforeGroups, entry.after);
-                  systemWriter.written.clear();
-                },
-              }),
-            },
-            op.args,
-          );
-        } finally {
-          this.inMutator--;
-        }
-        return;
-      }
     }
   }
 
@@ -388,9 +344,9 @@ class TxWriter {
       if (!Object.is(before[name], value)) patch[name] = value;
     }
     if (Object.keys(patch).length === 0) return;
-    // Clients stamp `updatedAt` on their own updates; writes made on the server (system, mutators) get it here.
+    // Clients stamp `updatedAt` on their own updates; system writes get it here.
     const now = Date.now();
-    if (kind === "update" && (this.system || this.inMutator > 0)) for (const field of meta.updatedAtFields) if (!(field in data)) patch[field] = now;
+    if (kind === "update" && this.system) for (const field of meta.updatedAtFields) if (!(field in data)) patch[field] = now;
     const after = { ...before, ...patch };
     if (kind === "update") {
       await this.allow(model, "update", before);
@@ -579,9 +535,8 @@ class TxWriter {
   }
 }
 
-/** The model an operation writes (a restore's first row's; none for a mutator call). */
+/** The model an operation writes (a restore's first row's). */
 function operationModel(op: Operation): string | null {
-  if (op.type === "call") return null;
   if (op.type === "restore") return op.rows[0]?.model ?? null;
   return op.model;
 }
@@ -1746,7 +1701,7 @@ function engineSchema<S extends AnySchema>(options: EngineOptions<S>): S {
 /**
  * The sync engine. In development (`NODE_ENV=development`), an engine built from a URL (or `DATABASE_URL`) is kept on `globalThis`
  * so hot reloads of the route module reuse it instead of opening a new pool each time; when the schema, any
- * rule (read, write, field, `enforce`, `validate`, groups), the mutators, migrations or engine settings change,
+ * rule (read, write, field, `enforce`, `validate`, groups), the migrations or engine settings change,
  * the old engine is closed and replaced.
  */
 export function createEngine<S extends AnySchema>(options: EngineOptions<S>): SyncEngine<S> {
@@ -1759,7 +1714,6 @@ export function createEngine<S extends AnySchema>(options: EngineOptions<S>): Sy
     stableStringify({
       schema: engineSchema(options).hash,
       permissions: options.permissions.fingerprint,
-      mutators: Object.fromEntries(Object.entries(options.mutators ?? {}).map(([name, m]) => [name, [source(m.run), source(m.validate)]])),
       migrations: (options.migrations ?? []).map((m) => [m.version, m.name, m.sql, source(m.run), m.resync]),
       directUrl: options.directUrl,
       batchSize: options.batchSize,

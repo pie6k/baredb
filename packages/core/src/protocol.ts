@@ -14,9 +14,7 @@ export type Operation =
   | { readonly type: "archive"; readonly model: string; readonly id: string; readonly archivedAt: number; readonly archivedBy: string | null }
   | { readonly type: "unarchive"; readonly model: string; readonly id: string }
   /** Re-creates hard-deleted rows (undo of a delete) with their original ids. */
-  | { readonly type: "restore"; readonly rows: readonly { readonly model: string; readonly data: RowData }[] }
-  /** Custom server mutator call. */
-  | { readonly type: "call"; readonly name: string; readonly args: unknown };
+  | { readonly type: "restore"; readonly rows: readonly { readonly model: string; readonly data: RowData }[] };
 
 export interface WireTransaction {
   readonly clientId: string;

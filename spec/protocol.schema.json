@@ -37,8 +37,7 @@
             "rows": { "type": "array", "items": { "type": "object", "required": ["model", "data"], "properties": { "model": { "type": "string" }, "data": { "$ref": "#/$defs/RowData" } }, "additionalProperties": false } }
           },
           "additionalProperties": false
-        },
-        { "type": "object", "required": ["type", "name", "args"], "properties": { "type": { "const": "call" }, "name": { "type": "string" }, "args": {} }, "additionalProperties": false }
+        }
       ]
     },
     "WireTransaction": {

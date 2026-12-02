@@ -38,8 +38,6 @@ export {
   type EngineOptions,
   type LogAction,
   type LogBatch,
-  type MutatorApi,
-  type Mutators,
   type WriteRejectedEvent,
 } from "./engine";
 export { connectClient, type ConnectedClient } from "./testing";

@@ -152,8 +152,6 @@ export class LoopbackServer {
           actions.push(this.upsertAction(entry.model, row));
         }
         return;
-      case "call":
-        return;
     }
   }
 

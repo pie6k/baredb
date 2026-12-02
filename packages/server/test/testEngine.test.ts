@@ -66,13 +66,13 @@ it("in development, reuses one engine per database across hot reloads and replac
     const second = createEngine({ schema: issuesSchema, permissions: changed, database });
     expect(second).not.toBe(first);
 
-    // Write rules, field lists, enforce and validate count too, not only read rules.
+    // Write rules, update groups, enforce and validate count too, not only read rules.
     const read = defineRule(issuesSchema, "user", (user, $) => user.id.is($.viewer.id));
     const userPermissions = (rules: Omit<ModelPermissions<typeof issuesSchema, "user">, "read">) =>
       definePermissions(issuesSchema, [defineModelRules(issuesSchema, "user", { read, ...rules })], { strict: false });
     const variants = [
-      userPermissions({ update: { when: read } }),
       userPermissions({ update: { when: read, fields: ["name"] } }),
+      userPermissions({ update: { when: read } }),
       userPermissions({ create: { when: (_user, $) => $.authenticated, enforce: ($) => ({ id: $.viewer.id }) } }),
       userPermissions({ validate: () => null }),
     ];
@@ -83,8 +83,8 @@ it("in development, reuses one engine per database across hot reloads and replac
       expect(createEngine({ schema: issuesSchema, permissions, database })).toBe(next);
       previousEngine = next;
     }
-    const withMutator = createEngine({ schema: issuesSchema, permissions: variants[3]!, database, mutators: { ping: { run: async () => {} } } });
-    expect(withMutator).not.toBe(previousEngine);
+    const withSetting = createEngine({ schema: issuesSchema, permissions: variants[3]!, database, cascadeRowLimit: 10 });
+    expect(withSetting).not.toBe(previousEngine);
   } finally {
     (process.env as Record<string, string | undefined>).NODE_ENV = previous;
   }

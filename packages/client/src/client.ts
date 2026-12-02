@@ -802,10 +802,6 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
     }
   }
 
-  call(name: string, args: unknown): TransactionHandle {
-    return this.applyOp({ type: "call", name, args }).handle;
-  }
-
   /* --------------------------------------------------------------------------------------------
    * Undo / redo
    * ------------------------------------------------------------------------------------------ */
