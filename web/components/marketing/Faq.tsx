@@ -51,9 +51,9 @@ const QUESTIONS: { question: string; answer: ReactNode }[] = [
     question: "What if a user has too much data to load up front?",
     answer: (
       <>
-        Mark the big models as partial or lazy, like comments or an audit log. They load per parent (a todo&rsquo;s comments, an author&rsquo;s comments), or all at once, the
-        first time they&rsquo;re needed, and stay up to date after that. Everything else still loads at once.{" "}
-        <Link href="/docs/client/queries#partial-and-lazy-models">Partial loading</Link>
+        Only models marked eager load up front. The others, like comments or an audit log, load per parent (a todo&rsquo;s comments, an author&rsquo;s comments), or all at once, the
+        first time they&rsquo;re needed, and stay up to date after that.{" "}
+        <Link href="/docs/client/queries#partial-and-lazy-models">Lazy loading</Link>
       </>
     ),
   },
@@ -61,9 +61,9 @@ const QUESTIONS: { question: string; answer: ReactNode }[] = [
     question: "Can I still run logic only on my server?",
     answer: (
       <>
-        Yes. Server mutators run on your server for things like aggregates, emails or payments, and their results sync
-        back to devices. Your existing routes and server actions keep working too, and their writes reach devices
-        through the triggers. <Link href="/docs/server/engine#mutators">Mutators</Link>
+        Yes. Your existing routes and server actions keep working for things like aggregates, emails or payments, and
+        their writes reach devices through the triggers. <code>db.$action</code> calls one and waits until its changes
+        are on the device, optionally showing the outcome at once. <Link href="/docs/quick-start#5-install-the-change-triggers">Server actions</Link>
       </>
     ),
   },

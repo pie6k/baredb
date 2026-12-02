@@ -85,34 +85,33 @@ export type Schema = typeof schema;`,
     title: "src/sync/schema.ts",
     lang: "ts",
     code: `
-import { model, schema as createSchema, t } from "@clientdb/schema";
+import { createSchema, model, t } from "@clientdb/schema";
 
-const user = model("user", { name: t.string() });
-const project = model("project", { name: t.string() });
-const member = model("member", {
-  userId: t.uuid(),
-  projectId: t.uuid(),
+// Each model gets an id. t.belongsTo adds the key column (member.user → member.userId) and both sides of the relation
+const user = model({ name: t.string() });
+const project = model({ name: t.string() });
+const member = model({
+  user: t.belongsTo("user", { inverse: "memberships" }),
+  project: t.belongsTo("project", { inverse: "members" }),
   role: t.enum(["member", "admin"]).default("member"),
 });
-const todo = model("todo", {
-  projectId: t.uuid(),
-  authorId: t.uuid(),
+const todo = model({
+  project: t.belongsTo("project", { inverse: "todos" }),
+  author: t.belongsTo("user", { inverse: "todos" }),
   title: t.string(),
   done: t.boolean().default(false),
   isPrivate: t.boolean().default(false),
   createdAt: t.timestamp().defaultNow(),
 });
-const comment = model("comment", { todoId: t.uuid(), authorId: t.uuid(), body: t.string() });
+const comment = model({
+  // comments belong to their todo: deleted with it, readable when it is
+  todo: t.belongsTo("todo", { inverse: "comments", owned: true }),
+  author: t.belongsTo("user", { inverse: "comments" }),
+  body: t.string(),
+});
 
-// Each model gets an id; each relation is named after its foreign key (member.userId → member.user)
-export const schema = createSchema({ user, project, member, todo, comment }, (relations) => [
-  relations.belongsTo(member, "userId", user, { inverse: "memberships" }),
-  relations.belongsTo(member, "projectId", project, { inverse: "members" }),
-  relations.belongsTo(todo, "projectId", project, { inverse: "todos" }),
-  relations.belongsTo(todo, "authorId", user, { inverse: "todos" }),
-  relations.belongsTo(comment, "todoId", todo, { inverse: "comments", owned: true }),
-  relations.belongsTo(comment, "authorId", user, { inverse: "comments" }),
-]);
+// Models are named by their key
+export const schema = createSchema({ user, project, member, todo, comment });
 export type Schema = typeof schema;`,
   },
   permissionsBase: {

@@ -26,7 +26,7 @@ const STORY: { title: string; text: string; picture: ReactNode }[] = [
   },
   {
     title: "Too big? Load it in parts",
-    text: "Some data is too much to send up front, like the comments on every todo. Mark the model partial, and each todo's comments load the first time they're needed.",
+    text: "Some data is too much to send up front, like the comments on every todo. Leave the model lazy, and each todo's comments load the first time they're needed.",
     picture: <PartialPicture />,
   },
 ];
