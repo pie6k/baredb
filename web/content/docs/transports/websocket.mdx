@@ -1,39 +1,37 @@
 ---
 title: "WebSocket: realtime"
 navTitle: "WebSocket"
-description: "Instant push over a WebSocket, with catch-up on reconnect. Runs on Node next to a background sequencer."
+description: "Instant updates over a WebSocket, with catch-up on reconnect, sync tokens for a socket on another host, and sessions checked again while the socket is open."
 ---
 
-Live updates are off by default; `live: true` on the client turns on the WebSocket. Changes are then pushed the moment they are sequenced; in the benchmark, a commit becomes visible on another client in about 2 ms (p50).
+Live updates are off by default; `live: true` on the client opens a WebSocket. Changes then reach every device the moment the server has ordered them: in the benchmark, a write shows on another device in about 2 ms (p50). The examples use the todo app from the [quick start](/docs/quick-start).
 
 ## Server
 
-```ts title="server.ts"
+The socket needs a long-running process: `createSyncServer` on Node.js. It serves the same HTTP endpoints as the [Next.js handler](/docs/transports/http) plus `WS /live`, and starts the engine's background sequencer.
+
+```ts title="src/server.ts"
 import { createServer } from "node:http";
-import { createEngine, createSyncServer, verifyJwt } from "@clientdb/server";
-import { permissions } from "./permissions";
+import { createSyncServer, verifyJwt } from "@clientdb/server";
+import { engine } from "./sync/engine";
 
-const engine = createEngine({ permissions });
-
-// Also starts the engine's background sequencer (start: false if you start it yourself)
 const syncServer = createSyncServer(engine, {
-  viewer: verifyJwt({
+  session: verifyJwt({
     jwks: "https://auth.example.com/.well-known/jwks.json",
     issuer: "https://auth.example.com",
     audience: "https://app.example.com", // the audience your app's tokens carry
-    viewer: (claims) => {
-      return claims.sub; // or look up the user row by an external id
+    session: (claims) => {
+      return claims.sub ? { viewer: claims.sub } : null; // or look up the user row by an external id
     },
   }),
-  basePath: "/api/sync", // default, the client's default url
 });
 
 const server = createServer();
-syncServer.attach(server);
+syncServer.attach(server); // /api/sync/… and WS /api/sync/live
 server.listen(4000);
 ```
 
-`createSyncServer` serves the same HTTP endpoints as the fetch handler (`/bootstrap`, `/pull`, `/push`, `/partial`) plus `WS /live`. For Express, Fastify, Hono, CORS and graceful shutdown, see [Node.js servers](/docs/transports/node).
+For Express, Fastify, Hono, CORS and graceful shutdown, see [Node.js servers](/docs/transports/node).
 
 ## Client
 
@@ -56,41 +54,60 @@ export const db = createDatabaseClient({
 
 Browsers can't set headers on WebSockets, so the token travels as a query parameter there; the server reads either form.
 
-### Live updates on another host
+## Live updates on another host
 
-If your app keeps its session cookie and only the WebSocket runs elsewhere, let your route handler hand out short-lived sync tokens instead:
+Often the app keeps its session cookie and its Next.js route, and only the socket runs elsewhere. The route then hands out short-lived **sync tokens**: signed tokens carrying the whole session (the viewer, claims, read-only and tenant), so the socket server never asks your app who is signed in.
 
 ```ts title="src/app/api/sync/[...path]/route.ts"
 import { clientdbHandler } from "@clientdb/server/next";
-import { getSession } from "@/lib/auth"; // your auth library
+import { getSyncSession } from "@/sync/session"; // the session callback from the HTTP page
 import { engine } from "@/sync/engine";
 
 export const { GET, POST } = clientdbHandler(engine, {
-  viewer: async (request) => {
-    const session = await getSession(request);
-    return session?.userId ?? null;
-  },
-  tokens: { secret: process.env.CLIENTDB_SECRET }, // adds GET /api/sync/token
+  session: getSyncSession,
+  tokens: { secret: process.env.CLIENTDB_SECRET! }, // adds GET /api/sync/token
 });
+```
+
+```ts title="src/live-server.ts"
+import { createServer } from "node:http";
+import { createSyncServer } from "@clientdb/server";
+import { engine } from "./sync/engine";
+
+// no session callback: every request carries a sync token signed with the same secret
+const syncServer = createSyncServer(engine, { tokens: { secret: process.env.CLIENTDB_SECRET! } });
+
+const server = createServer();
+syncServer.attach(server);
+server.listen(4000);
 ```
 
 ```ts
 export const db = createDatabaseClient({ schema, live: { url: "wss://live.example.com/api/sync" } });
 ```
 
-The client fetches a token from `/api/sync/token` and refreshes it by itself, so long-lived credentials never end up in WebSocket URLs.
+The client fetches a token from `/api/sync/token` (with the page's cookie) and opens the socket with it. Long-lived credentials never end up in WebSocket URLs.
 
-## The session
+## Sessions are checked again while the socket is open
 
-1. The client sends `hello` with its protocol version, client id, last sync id and known groups.
-2. The server answers with a catch-up: the group delta, a snapshot of newly granted groups, then the log range since the client's sync id, compacted to the latest action per row, plus confirmations for transactions it already applied.
-3. From then on the server sends a `packet` per sequenced batch; the client sends `transactions` as the user writes.
+A socket can stay open for hours, longer than a sign-in or a claim lasts. So the server checks its session again every `tokens.ttlSeconds` (5 minutes by default):
 
-Writes made while disconnected are resent after reconnect and deduplicated by the server.
+- **Opened with a sync token:** the client fetches a new token before the current one expires and sends it over the socket; the server takes the new token's session. If the token expires without a new one, the server closes the socket.
+- **Opened otherwise** (a cookie, or your auth provider's token): the server calls your `session` callback again with the original upgrade request.
+
+When the claims or the read-only flag changed, the device receives the new session (`db.$session` updates) and the rows it gained or lost, as for any [access change](/docs/server/access-changes). When the user signed out, became someone else, or the token expired, the server closes the socket with code 4401 and the client reconnects with fresh credentials.
+
+## What happens on the socket
+
+1. The client sends `hello` with its protocol version, client id and the last sync id it has.
+2. The server answers with its own `hello`, the verified session, then the catch-up: changes to the user's groups, the rows of newly granted groups, and the log since the device's sync id, compacted to the latest change per row, plus confirmations of transactions it already applied.
+3. From then on the server sends a `packet` per batch of writes, and the client sends `transactions` as the user writes. Writes made while disconnected are sent again after reconnecting and applied once.
+
+`db.$sync()` on a live client sends a barrier, `{ t: "sync", id }`, instead of a pull. The server answers `synced` once the transactions the socket sent before it are applied and everything committed before it has been delivered, so `$sync()` and [`$action`](/docs/client/mutations#server-logic-with-action) resolve with the server's changes on the device. If the socket closes first, the client pulls over HTTP instead.
 
 ## Reconnects
 
-The client reconnects with exponential backoff (`reconnect: { minDelayMs, maxDelayMs }`). `db.$reconnectNow()` skips the wait. Catch-up after 1,000 changes made while offline took 7 ms in the benchmark.
+The client reconnects with backoff (`reconnect: { minDelayMs, maxDelayMs }`, 250 ms up to 10 s). `db.$reconnectNow()` skips the wait. Catching up on 1,000 changes made while offline took 7 ms in the benchmark.
 
 ## Swift on Linux
 
