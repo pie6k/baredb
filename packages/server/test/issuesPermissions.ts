@@ -20,7 +20,7 @@ export const isAdmin = rules.fn(
   { name: "team.admin" },
 );
 
-export const issuesPermissions = definePermissions(issuesSchema, [
+export const issuesPermissions = definePermissions([
   rules("user", {
     read: (user) => {
       return $.any(user.id.is($.viewer.id), user.memberships.some((membership) => isMember(membership.team)));

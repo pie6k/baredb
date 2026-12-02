@@ -165,7 +165,7 @@ describePg("migrations", () => {
 
     // A deploy with changed rules: the new engine refuses until it is migrated.
     const { $, rules } = createRules(issuesSchema, { viewer: "user" });
-    const changed = definePermissions(issuesSchema, [rules("user", { read: (user) => user.id.is($.viewer.id) })]);
+    const changed = definePermissions([rules("user", { read: (user) => user.id.is($.viewer.id) })], { strict: false });
     const next = env.another(changed);
     const errors: unknown[] = [];
     const original = console.error;

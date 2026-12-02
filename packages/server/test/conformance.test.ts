@@ -20,7 +20,7 @@ const vectors = readdirSync(spec)
   .filter((v) => v.schema === "issues.json" && v.steps.every((s) => LOCAL_STEPS.has(s.do)));
 
 const { rules } = createRules(issuesSchema, { viewer: "user" });
-const everyone = definePermissions(issuesSchema, [rules("user", {})]);
+const everyone = definePermissions([rules("user", {})], { strict: false });
 
 describePg("server conformance with spec/vectors (expand rules)", () => {
   it(`replays the local writes of ${vectors.length} vectors`, async () => {

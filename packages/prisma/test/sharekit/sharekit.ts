@@ -18,7 +18,7 @@ export const { $, rules } = createRules(sharekitSchema, { viewer: "user" });
 const isMember = rules.fn("team", (team) => team.members.some((m) => m.userId.is($.viewer.id)), { name: "team.member" });
 const isAdmin = rules.fn("team", (team) => team.members.some((m) => $.all(m.userId.is($.viewer.id), m.role.in(["OWNER", "ADMIN"]))), { name: "team.admin" });
 
-export const sharekitPermissions = definePermissions(sharekitSchema, [
+export const sharekitPermissions = definePermissions([
   rules("user", {
     read: (u) => $.any(u.id.is($.viewer.id), u.teamMemberships.some((m) => isMember(m.team))),
     update: { when: (u) => u.id.is($.viewer.id), fields: ["name", "image"] },

@@ -32,7 +32,7 @@ const { $, rules } = createRules(docsSchema, {
 
 const memberOf = (team: RowRef<DocsSchema, "team">) => team.members.some((m) => m.userId.is($.viewer.id));
 
-const permissions = definePermissions(docsSchema, [
+const permissions = definePermissions([
   rules("user", { read: () => $.authenticated }),
   rules("team", { read: (t) => memberOf(t) }),
   rules("teamMember", { read: (m) => memberOf(m.team) }),
