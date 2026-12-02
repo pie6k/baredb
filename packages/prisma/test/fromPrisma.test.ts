@@ -6,6 +6,10 @@ import { baredbPrismaModels, fromPrisma, prismaMapping, prismaTriggersSql } from
 import { prismaModels as datamodel } from "./sharekit/generated/baredb";
 import { sharekitSchema, type SharekitSchema } from "./sharekit/sharekit";
 
+/** ShareKit's columns that look secret but are storage keys. */
+const SYNC = { Team: ["logoObjectKey"], UploadFile: ["objectKey"] } as const;
+const SECRETS = { TeamInvite: ["tokenHash"], Upload: ["uploadTokenHash", "ipHash"] } as const;
+
 describe("fromPrisma (ShareKit schema)", () => {
   it("infers rows from schema.prisma: ids, nullability, enums, BigInt, DateTime, lists", () => {
     type Team = Row<SharekitSchema, "team">;
@@ -90,16 +94,42 @@ describe("fromPrisma (ShareKit schema)", () => {
   });
 
   it("leaves viewerFields out of create input (filled from the signed-in viewer)", () => {
-    const withViewer = fromPrisma(datamodel, { exclude: ["Session", "Account", "Verification", "OutboundEmail"], viewerFields: ["UploadLink.createdByUserId"] });
+    const withViewer = fromPrisma(datamodel, { exclude: ["OutboundEmail"], omit: SECRETS, sync: SYNC, viewerFields: ["UploadLink.createdByUserId"] });
     expect(withViewer.meta.uploadLink.fields.createdByUserId).toMatchObject({ defaultKind: "viewer", hasDefault: true });
     expectTypeOf<"createdByUserId" extends keyof Insert<typeof withViewer, "uploadLink"> ? true : false>().toEqualTypeOf<false>();
     expectTypeOf<"createdByUserId" extends keyof Insert<SharekitSchema, "uploadLink"> ? true : false>().toEqualTypeOf<true>();
-    expect(() => fromPrisma(datamodel, { viewerFields: ["Team.plan"] })).toThrow(/not a String field/);
+    expect(() => fromPrisma(datamodel, { omit: SECRETS, sync: SYNC, viewerFields: ["Team.plan"] })).toThrow(/not a String field/);
+  });
+
+  it("refuses secret-looking columns until each is omitted or allowed, and excludes auth models by default", () => {
+    // @ts-expect-error the type names the undecided columns
+    expect(() => fromPrisma(datamodel, { omit: { TeamInvite: ["tokenHash"], Upload: ["uploadTokenHash", "ipHash"] } })).toThrow(
+      /Team\.logoObjectKey, UploadFile\.objectKey look secret .*Add each to `omit` .* or to `sync`/,
+    );
+    const schema = fromPrisma(datamodel, { omit: { TeamInvite: ["tokenHash"], Upload: ["uploadTokenHash", "ipHash"] }, sync: SYNC });
+    expect(Object.keys(schema.meta)).not.toContain("session");
+    expect(Object.keys(schema.meta)).not.toContain("account");
+    expect("objectKey" in schema.meta.uploadFile.fields).toBe(true);
+    // Auth models come back only when included, and then their secrets need a decision too.
+    // @ts-expect-error Account.password and the tokens are undecided
+    expect(() => fromPrisma(datamodel, { include: ["Account"], omit: { TeamInvite: ["tokenHash"], Upload: ["uploadTokenHash", "ipHash"] }, sync: SYNC })).toThrow(/Account\.accessToken/);
+  });
+
+  it("keeps columns marked `/// @baredb.omit` in schema.prisma off clients, in types and at runtime", () => {
+    const field = <const N extends string, const Doc extends string | null = null>(name: N, documentation: Doc = null as Doc) =>
+      ({ ...datamodel.models[0]!.fields[0]!, name, isId: name === "id", hasDefaultValue: false, default: null, documentation }) as const;
+    const models = {
+      models: [{ name: "Note", dbName: null, primaryKey: null, fields: [field("id"), field("body"), field("apiToken", "@baredb.omit")] }],
+      enums: [],
+    } as const;
+    const schema = fromPrisma(models);
+    expect(Object.keys(schema.meta.note.fields)).toEqual(["id", "body"]);
+    expectTypeOf<"apiToken" extends keyof Row<typeof schema, "note"> ? true : false>().toEqualTypeOf<false>();
   });
 
   it("rejects what cannot sync, with actionable errors", () => {
-    expect(() => fromPrisma(datamodel, { owned: ["Upload.link"] })).toThrow(/non-null foreign key/);
-    expect(() => fromPrisma(datamodel, { omit: { UploadLinkSubscriber: ["linkId"] } })).toThrow(/primary key/);
+    expect(() => fromPrisma(datamodel, { omit: SECRETS, sync: SYNC, owned: ["Upload.link"] })).toThrow(/non-null foreign key/);
+    expect(() => fromPrisma(datamodel, { sync: SYNC, omit: { ...SECRETS, UploadLinkSubscriber: ["linkId"] } })).toThrow(/primary key/);
     const autoincrement = {
       models: [{ name: "Counter", dbName: null, primaryKey: null, fields: [{ ...datamodel.models[0]!.fields[0]!, type: "Int", default: { name: "autoincrement", args: [] }, hasDefaultValue: true }] }],
       enums: [],

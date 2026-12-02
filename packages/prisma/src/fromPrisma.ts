@@ -26,6 +26,13 @@ type OwnedKey<D extends PrismaDatamodel> = { [N in PrismaModelName<D>]: `${N}.${
 export interface FromPrismaOptions<D extends PrismaDatamodel> {
   /** Models that never sync (auth sessions, secrets, server-side queues). */
   readonly exclude?: readonly PrismaModelName<D>[];
+  /** Auth models excluded by default (`Session`, `Account`, `Verification`, `VerificationToken`) to sync anyway. */
+  readonly include?: readonly PrismaModelName<D>[];
+  /**
+   * Columns whose names look secret (token, secret, hash, password, salt, key) that are fine to sync. Every such
+   * column must be in `omit` or here, so a new `apiToken` column never reaches browsers by accident.
+   */
+  readonly sync?: { readonly [N in PrismaModelName<D>]?: readonly ScalarFields<ModelNamed<D, N>>["name"][] };
   /** Fields that never sync (token hashes, secrets). Omitted columns keep their database defaults on insert. */
   readonly omit?: { readonly [N in PrismaModelName<D>]?: readonly ScalarFields<ModelNamed<D, N>>["name"][] };
   /**
@@ -42,8 +49,25 @@ export interface FromPrismaOptions<D extends PrismaDatamodel> {
   readonly viewerFields?: readonly ScalarKey<D>[];
 }
 
-type ExcludedOf<O> = O extends { readonly exclude: readonly (infer X)[] } ? X : never;
-type OmittedOf<O, N> = O extends { readonly omit: infer Om } ? (N extends keyof Om ? (Om[N] extends readonly (infer F)[] | undefined ? F : never) : never) : never;
+/** Auth-library models that never sync unless `include` names them. */
+export const AUTH_MODELS = ["Session", "Account", "Verification", "VerificationToken"] as const;
+type IncludedOf<O> = O extends { readonly include: readonly (infer X)[] } ? X : never;
+type ExcludedOf<O> = (O extends { readonly exclude: readonly (infer X)[] } ? X : never) | Exclude<(typeof AUTH_MODELS)[number], IncludedOf<O>>;
+type ListedOf<O, Key extends string, N> = O extends { readonly [K in Key]: infer Om } ? (N extends keyof Om ? (Om[N] extends readonly (infer F)[] | undefined ? F : never) : never) : never;
+/** Fields with a `/// @baredb.omit` comment in schema.prisma. */
+type CommentOmitted<M extends PrismaModel> = Extract<M["fields"][number], { readonly documentation: `${string}@baredb.omit${string}` }>["name"];
+type OmittedOf<O, N, M extends PrismaModel = PrismaModel> = ListedOf<O, "omit", N> | CommentOmitted<M>;
+
+type SecretWord = "token" | "secret" | "hash" | "password" | "salt" | "key";
+type LooksSecret<F extends string> = Lowercase<F> extends `${string}${SecretWord}${string}` ? true : false;
+/** `Model.field` keys of synced columns that look secret and are neither omitted nor listed in `sync`. */
+type UndecidedSecrets<D extends PrismaDatamodel, O> = {
+  [N in Kept<D, O>]: {
+    [F in ScalarFields<ModelNamed<D, N>>["name"]]: LooksSecret<F> extends true ? (F extends OmittedOf<O, N, ModelNamed<D, N>> | ListedOf<O, "sync", N> | "id" ? never : `${N}.${F}`) : never;
+  }[ScalarFields<ModelNamed<D, N>>["name"]];
+}[Kept<D, O>];
+/** A type error naming the undecided columns (the runtime check names them too). */
+type SecretCheck<D extends PrismaDatamodel, O> = [UndecidedSecrets<D, O>] extends [never] ? unknown : { readonly "add these columns to omit or sync": UndecidedSecrets<D, O> };
 type OwnedOf<O> = O extends { readonly owned: readonly (infer X)[] } ? X : never;
 type Kept<D extends PrismaDatamodel, O> = Exclude<PrismaModelName<D>, ExcludedOf<O>>;
 
@@ -77,7 +101,7 @@ type FieldsFor<D extends PrismaDatamodel, M extends PrismaModel, Omitted, Viewer
 type ViewerFieldsOf<O, N extends string> = O extends { readonly viewerFields: readonly (infer X)[] } ? (X extends `${N}.${infer F}` ? F : never) : never;
 
 type ModelsFor<D extends PrismaDatamodel, O> = {
-  [N in Kept<D, O> as Uncapitalize<N>]: ModelDef<Uncapitalize<N>, FieldsFor<D, ModelNamed<D, N>, OmittedOf<O, N>, ViewerFieldsOf<O, N>>>;
+  [N in Kept<D, O> as Uncapitalize<N>]: ModelDef<Uncapitalize<N>, FieldsFor<D, ModelNamed<D, N>, OmittedOf<O, N, ModelNamed<D, N>>, ViewerFieldsOf<O, N>>>;
 };
 
 type BackRelation<D extends PrismaDatamodel, R extends PrismaField> = Extract<
@@ -170,13 +194,17 @@ function scalarField(dm: PrismaDatamodel, model: PrismaModel, f: PrismaField): A
 }
 
 
+const SECRET = /token|secret|hash|password|salt|key/i;
+
 /**
  * The baredb schema of a Prisma datamodel: models (camelCase keys, like Prisma Client), fields with their
  * nullability and defaults, ids (composite keys become a virtual `id`), and relations from foreign keys with
  * their back-relations as inverses and Prisma's referential actions as `onDelete`.
  */
-export function fromPrisma<const D extends PrismaDatamodel, const O extends FromPrismaOptions<D> = {}>(datamodel: D, options?: O): PrismaSchema<D, O> {
-  const excluded = new Set<string>(options?.exclude ?? []);
+export function fromPrisma<const D extends PrismaDatamodel, const O extends FromPrismaOptions<D> = {}>(datamodel: D, options?: O & SecretCheck<D, O>): PrismaSchema<D, O> {
+  const included = new Set<string>(options?.include ?? []);
+  const excluded = new Set<string>([...(options?.exclude ?? []), ...AUTH_MODELS.filter((name) => !included.has(name) && datamodel.models.some((m) => m.name === name))]);
+  const allowed = (options?.sync ?? {}) as Record<string, readonly string[] | undefined>;
   const owned = new Set<string>(options?.owned ?? []);
   const omit = (options?.omit ?? {}) as Record<string, readonly string[] | undefined>;
   const load = (options?.load ?? {}) as Record<string, LoadStrategy | undefined>;
@@ -195,7 +223,7 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
 
   const models: Record<string, AnyModel> = {};
   for (const m of kept) {
-    const omitted = new Set(omit[m.name] ?? []);
+    const omitted = new Set([...(omit[m.name] ?? []), ...m.fields.filter((f) => f.documentation?.includes("@baredb.omit")).map((f) => f.name)]);
     for (const name of omitted) if (!m.fields.some((f) => f.name === name)) throw new Error(`omit: ${m.name} has no field "${name}"`);
     const idFrom = idFromOf(m);
     const fields: Record<string, AnyField> = { id: t.id() };
@@ -212,6 +240,21 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
       ...(idFrom ? { idFrom } : {}),
       ...(updatedAt.length ? { updatedAt } : {}),
     } as never);
+  }
+
+  const undecided: string[] = [];
+  for (const m of kept) {
+    for (const f of m.fields) {
+      if ((f.kind !== "scalar" && f.kind !== "enum") || f.name === "id" || !SECRET.test(f.name)) continue;
+      if (omit[m.name]?.includes(f.name) || allowed[m.name]?.includes(f.name) || f.documentation?.includes("@baredb.omit")) continue;
+      undecided.push(`${m.name}.${f.name}`);
+    }
+  }
+  if (undecided.length) {
+    throw new Error(
+      `fromPrisma: ${undecided.join(", ")} ${undecided.length === 1 ? "looks" : "look"} secret (the name matches ${SECRET}). ` +
+        `Add ${undecided.length === 1 ? "it" : "each"} to \`omit\` to keep it on the server, or to \`sync\` to send it to clients (or add \`/// @baredb.omit\` above it in schema.prisma).`,
+    );
   }
 
   const built = schema(models as never, (r) => {

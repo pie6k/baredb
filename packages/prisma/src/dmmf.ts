@@ -18,6 +18,8 @@ export interface PrismaField {
   readonly relationFromFields: readonly string[] | null;
   readonly relationToFields: readonly string[] | null;
   readonly relationOnDelete: string | null;
+  /** The field's `///` comment (`/// @baredb.omit` keeps it off clients). */
+  readonly documentation: string | null;
 }
 
 export interface PrismaModel {
@@ -71,6 +73,7 @@ export function datamodelSubset(dmmf: DmmfDatamodelLike): PrismaDatamodel {
         relationFromFields: (f.relationFromFields as string[] | undefined) ?? null,
         relationToFields: (f.relationToFields as string[] | undefined) ?? null,
         relationOnDelete: (f.relationOnDelete as string | undefined) ?? null,
+        documentation: (f.documentation as string | undefined) ?? null,
       })),
     })),
     enums: dmmf.enums.map((e) => ({ name: e.name, dbName: e.dbName ?? null, values: e.values.map((v) => ({ name: v.name, dbName: v.dbName ?? null })) })),
