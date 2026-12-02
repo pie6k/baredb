@@ -1,4 +1,4 @@
-import { resolveDefault, type AnySchema } from "@baredb/schema";
+import { resolveDefault, stableStringify, storageOf, type AnySchema, type ModelNames } from "@baredb/schema";
 import { PROTOCOL_VERSION, type Op, type SessionViewer, type SyncAction, type SyncPacket, type TxRejection, type WireTx } from "@baredb/core";
 import type { Pool, PoolClient } from "pg";
 import { compileAccess, type AccessPlan } from "./permissions/compile";
@@ -6,7 +6,7 @@ import { RuleInterpreter, type RowObject } from "./permissions/interpret";
 import { branchLabels, type Permissions, type Value } from "./permissions/ir";
 import { Router, isVisible, visibleGroups } from "./permissions/routing";
 import { PgAccess } from "./pg/access";
-import { NativeTables, type Queryable, type StoredRecord, type Tables } from "./pg/tables";
+import { ExternalTables, NativeTables, type Queryable, type StoredRecord, type Tables } from "./pg/tables";
 import type { SnapshotStore } from "./snapshots";
 
 export type PullMessage =
@@ -66,13 +66,16 @@ export interface MutatorApi {
 
 export type Mutators = Record<string, { readonly validate?: (args: unknown) => string | null; run(api: MutatorApi, args: unknown): Promise<void> }>;
 
-export interface EngineOptions {
-  readonly schema: AnySchema;
+export interface EngineOptions<S extends AnySchema = AnySchema> {
+  readonly schema: S;
   readonly permissions: Permissions<any>;
   readonly pool: Pool;
   readonly mutators?: Mutators;
   readonly batchSize?: number;
-  /** Where model rows live: engine-owned tables (default) or existing tables such as Prisma's (`ExternalTables`). */
+  /**
+   * Where model rows live. Default: the tables the schema maps to (`fromPrisma` maps onto Prisma's tables),
+   * otherwise engine-owned tables. Pass `new NativeTables(schema)` to force engine-owned tables.
+   */
   readonly tables?: Tables;
   /** Optional bootstrap cache shared by all members of a group. */
   readonly snapshotStore?: SnapshotStore;
@@ -322,6 +325,8 @@ class TxWriter {
     const before = await this.db.tables.snapshot(this.db.client, this.db.tenantId, model, id);
     const current = await this.db.getStored(model, id, true);
     if (!before && !current) return;
+    // Already recorded (e.g. by changed() in the writing transaction, then again from the trigger queue).
+    if (before && current && stableStringify(before.row) === stableStringify(current.row)) return;
     this.record(model, id, before?.row ?? null, before?.groups ?? [], current?.row ?? null);
     if (current || !before) return;
     for (const childMeta of Object.values(this.schema.meta)) {
@@ -517,9 +522,12 @@ export class Connection {
  * Engine
  * ---------------------------------------------------------------------------------------------- */
 
-export class SyncEngine {
+/** Ids per model key, e.g. `{ project: [projectId], member: memberIds }`. */
+export type ChangedRows<S extends AnySchema> = { readonly [N in ModelNames<S>]?: readonly string[] };
+
+export class SyncEngine<S extends AnySchema = AnySchema> {
   readonly plan: AccessPlan;
-  readonly schema: AnySchema;
+  readonly schema: S;
   readonly permissions: Permissions<any>;
   readonly tables: Tables;
   private readonly connections = new Set<Connection>();
@@ -532,11 +540,12 @@ export class SyncEngine {
   private fanoutQueue: Promise<void> = Promise.resolve();
   private lastPublished = 0;
 
-  constructor(readonly options: EngineOptions) {
+  constructor(readonly options: EngineOptions<S>) {
     this.schema = options.schema;
     this.permissions = options.permissions;
     this.plan = compileAccess(options.permissions);
-    this.tables = options.tables ?? new NativeTables(options.schema);
+    const storage = storageOf(options.schema);
+    this.tables = options.tables ?? (storage ? new ExternalTables(options.schema, storage) : new NativeTables(options.schema));
     // Idle pooled connections can be terminated by the server (failover, restarts); without a listener
     // node-postgres would crash the process.
     options.pool.on("error", (error) => console.warn("baredb: idle Postgres connection error", error.message));
@@ -627,7 +636,7 @@ export class SyncEngine {
     }
     // Publishing always tails the log, so batches sequenced by other processes (inline/serverless) reach
     // this process's WebSocket connections too.
-    this.passRunning = (this.leader ? this.sequencePass().then((n) => this.followAll().then(() => n)) : this.followPass()).finally(() => {
+    this.passRunning = (this.leader ? this.drainChanges().then(() => this.sequencePass()).then((n) => this.followAll().then(() => n)) : this.followPass()).finally(() => {
       this.passRunning = null;
       if (this.wakeRequested) {
         this.wakeRequested = false;
@@ -647,6 +656,7 @@ export class SyncEngine {
 
   /** Sequences until the outbox is empty (inline mode: after a push, before a pull). */
   async sequenceNow(maxPasses = 100): Promise<number> {
+    await this.drainChanges();
     let total = 0;
     for (let i = 0; i < maxPasses; i++) {
       const n = await this.sequencePass();
@@ -1038,7 +1048,8 @@ export class SyncEngine {
       const client = await this.pool.connect();
       try {
         await client.query("BEGIN");
-        await client.query(`SELECT set_config('baredb.tenant', $1, true)`, [ctx.tenantId]);
+        // `baredb.writer`: the capture triggers skip the engine's own writes (they are logged here).
+        await client.query(`SELECT set_config('baredb.tenant', $1, true), set_config('baredb.writer', 'engine', true)`, [ctx.tenantId]);
         if (ctx.clientId && !system) {
           // Idempotency: a client resending after a reconnect must not apply a transaction twice.
           const fresh = await client.query(`INSERT INTO baredb_tx (tenant_id, client_id, client_tx_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING 1`, [ctx.tenantId, ctx.clientId, tx.clientTxId]);
@@ -1069,15 +1080,22 @@ export class SyncEngine {
   }
 
   /**
-   * Records writes the app made itself (outside `mutate`), inside the app's own transaction: pass that
-   * transaction as `q` (a `pg` client, or `prismaExecutor(tx)` for Prisma). Computes routing, access deltas
-   * and the log entry exactly like an engine write; returns the number of actions.
+   * Syncs rows the app wrote itself (Prisma Client, raw SQL), by id: `{ project: [id], member: ids }`. Pass
+   * the app's transaction as `db` (a `pg` client, or `prismaExecutor(tx)`) so the sync log commits with the
+   * write; without it the engine records the change in its own transaction, after yours. With the capture
+   * triggers (`npx baredb-prisma triggers`) this happens automatically. Returns the number of log actions.
    */
-  async track(q: Queryable, changes: readonly { readonly model: string; readonly id: string }[], options: { tenantId?: string } = {}): Promise<number> {
+  async changed(rows: ChangedRows<S>, options: { db?: Queryable; tenantId?: string } = {}): Promise<number> {
     const tenantId = options.tenantId ?? (this.tables.kind === "external" ? "default" : undefined);
-    if (!tenantId) throw new Error("track() needs a tenantId with engine-owned tables");
-    await q.query(`SELECT set_config('baredb.tenant', $1, true)`, [tenantId]);
-    const writer = new TxWriter(this, new PgAccess(q, this.schema, tenantId, true, this.tables), null, true);
+    if (!tenantId) throw new Error("changed() needs a tenantId with engine-owned tables");
+    const changes = Object.entries(rows as Record<string, readonly string[] | undefined>).flatMap(([model, ids]) => (ids ?? []).map((id) => ({ model, id })));
+    if (!options.db) return this.withTenant(tenantId, (client) => this.recordChanges(client, tenantId, changes));
+    await options.db.query(`SELECT set_config('baredb.tenant', $1, true)`, [tenantId]);
+    return this.recordChanges(options.db, tenantId, changes);
+  }
+
+  private async recordChanges(q: Queryable, tenantId: string, changes: readonly { readonly model: string; readonly id: string }[]): Promise<number> {
+    const writer = new TxWriter(this as unknown as SyncEngine, new PgAccess(q, this.schema, tenantId, true, this.tables), null, true);
     const seen = new Set<string>();
     for (const change of changes) {
       if (!this.schema.meta[change.model]) throw new Error(`Unknown model "${change.model}"`);
@@ -1087,6 +1105,69 @@ export class SyncEngine {
     if (actions.length) await q.query(`INSERT INTO baredb_outbox (tenant_id, client_id, client_tx_id, actions) VALUES ($1, NULL, NULL, $2::jsonb)`, [tenantId, JSON.stringify(actions)]);
     this.wake();
     return actions.length;
+  }
+
+  /**
+   * Turns rows recorded by the capture triggers (`baredb_changes`) into sync-log entries, in batches.
+   * Runs before every sequencing pass (inline in requests, or in `start()`'s background loop).
+   */
+  async drainChanges(batchSize = 500): Promise<number> {
+    if (this.tables.kind !== "external") return 0;
+    let total = 0;
+    for (;;) {
+      const n = await this.withTenant("default", async (client) => {
+        const taken = await client.query(`DELETE FROM baredb_changes WHERE id IN (SELECT id FROM baredb_changes ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED) RETURNING model, row_id`, [batchSize]);
+        const changes = taken.rows
+          .filter((r) => this.schema.meta[r.model] && this.schema.meta[r.model]!.sync !== false)
+          .map((r) => ({ model: r.model as string, id: r.row_id as string }));
+        if (changes.length) await this.recordChanges(client, "default", changes);
+        return taken.rows.length;
+      });
+      total += n;
+      if (n < batchSize) return total;
+    }
+  }
+
+  /**
+   * Repairs drift between the app's tables and what clients hold (external tables): rows changed, inserted or
+   * deleted without the engine noticing (triggers missing or disabled, a restore). Compares every row with
+   * its last synced copy in `baredb_row`, so it reads whole tables: run it from a job, not per request.
+   * Returns the number of rows synced per model.
+   */
+  async reconcile(options: { models?: readonly ModelNames<S>[] } = {}): Promise<Record<string, number>> {
+    const result: Record<string, number> = {};
+    if (this.tables.kind !== "external") return result;
+    const tables = this.tables as ExternalTables;
+    await this.drainChanges();
+    for (const model of (options.models as readonly string[] | undefined) ?? Object.keys(this.plan.routes)) {
+      if (this.schema.meta[model]?.sync === false) continue;
+      let after: { tenantId: string; id: string } | null = null;
+      let changedRows = 0;
+      for (;;) {
+        const page = await this.withTenant("default", (client) => tables.pageWithSnapshots(client, model, after, 1000));
+        if (page.length === 0) break;
+        const stale = page.filter((record) => !record.snapshot || stableStringify(record.snapshot) !== stableStringify(record.row)).map((record) => ({ model, id: record.id }));
+        if (stale.length) await this.withTenant("default", (client) => this.recordChanges(client, "default", stale));
+        changedRows += stale.length;
+        const last = page[page.length - 1]!;
+        after = { tenantId: last.tenantId, id: last.id };
+      }
+      const deleted = await this.withTenant("default", (client) => tables.deletedIds(client, "default", model));
+      if (deleted.length) await this.withTenant("default", (client) => this.recordChanges(client, "default", deleted.map((id) => ({ model, id }))));
+      changedRows += deleted.length;
+      if (changedRows) result[model] = changedRows;
+    }
+    return result;
+  }
+
+  /** Synced models whose table has no capture triggers (external tables): writes outside baredb won't sync. */
+  async uncaptured(): Promise<string[]> {
+    if (this.tables.kind !== "external") return [];
+    const tables = this.tables as ExternalTables;
+    const captured = new Set(
+      (await this.pool.query(`SELECT DISTINCT tgrelid::regclass::text AS t FROM pg_trigger WHERE tgname = 'baredb_capture_update' AND NOT tgisinternal`)).rows.map((r) => String(r.t).replace(/^"|"$/g, "")),
+    );
+    return Object.keys(this.plan.routes).filter((model) => !captured.has(tables.mapping.models[model]!.table));
   }
 
   /** Applies ops without permission checks (seeding, migrations, server jobs). */
@@ -1196,8 +1277,10 @@ export class SyncEngine {
       await new Promise((resolve) => setTimeout(resolve, 0));
       await Promise.all([...this.connections].map((c) => c.settled()));
       while (this.passRunning) await this.passRunning;
-      const pending = await this.pool.query(`SELECT count(*)::int AS n FROM baredb_outbox`);
-      if (pending.rows[0].n > 0 || (!this.leader && (await this.pool.query(`SELECT head FROM baredb_head WHERE id = 1`)).rows[0].head > this.lastPublished)) {
+      const pending = await this.pool.query(
+        this.tables.kind === "external" ? `SELECT (SELECT count(*) FROM baredb_outbox) + (SELECT count(*) FROM baredb_changes) AS n` : `SELECT count(*)::int AS n FROM baredb_outbox`,
+      );
+      if (Number(pending.rows[0].n) > 0 || (!this.leader && (await this.pool.query(`SELECT head FROM baredb_head WHERE id = 1`)).rows[0].head > this.lastPublished)) {
         this.wake();
         await this.passRunning;
         continue;
@@ -1230,6 +1313,6 @@ function filterVisible(groups: readonly string[], viewer: ReadonlySet<string>) {
   return visibleGroups(groups, viewer);
 }
 
-export function createEngine(options: EngineOptions): SyncEngine {
+export function createEngine<S extends AnySchema>(options: EngineOptions<S>): SyncEngine<S> {
   return new SyncEngine(options);
 }

@@ -1,5 +1,9 @@
-import { model, schema, t, type AnyField, type AnyModel, type Edge, type Field, type LoadStrategy, type ModelDef, type OnDelete, type Schema } from "@baredb/schema";
+import { model, schema, t, withStorage, type AnyField, type AnyModel, type Edge, type Field, type LoadStrategy, type ModelDef, type OnDelete, type Schema } from "@baredb/schema";
 import type { PrismaDatamodel, PrismaField, PrismaModel } from "./dmmf";
+import { idFromOf, isEngineModel, modelKey } from "./keys";
+import { prismaMapping } from "./mapping";
+
+export { idFromOf, modelKey };
 
 /* ------------------------------------------------------------------------------------------------
  * Types: the baredb schema inferred from the `as const` datamodel
@@ -93,9 +97,6 @@ export type PrismaSchema<D extends PrismaDatamodel, O = {}> = Schema<ModelsFor<D
  * Runtime
  * ---------------------------------------------------------------------------------------------- */
 
-export const modelKey = (name: string) => name.charAt(0).toLowerCase() + name.slice(1);
-
-const isEngineModel = (m: PrismaModel) => (m.dbName ?? m.name).startsWith("baredb_");
 
 type PrismaDefault = { readonly kind: "now" } | { readonly kind: "uuid" } | { readonly kind: "value"; readonly value: unknown };
 
@@ -156,17 +157,6 @@ function scalarField(dm: PrismaDatamodel, model: PrismaModel, f: PrismaField): A
   return field;
 }
 
-/** Fields the virtual `id` joins when the primary key is not a single `id` column. */
-export function idFromOf(m: PrismaModel): string[] | null {
-  const key = m.primaryKey?.fields ?? m.fields.filter((f) => f.isId).map((f) => f.name);
-  if (key.length === 0) throw new Error(`Model ${m.name} has no primary key`);
-  if (key.length === 1 && key[0] === "id") {
-    const id = m.fields.find((f) => f.name === "id")!;
-    if (id.type !== "String") throw new Error(`${m.name}.id: only String ids sync (clients generate ids offline)`);
-    return null;
-  }
-  return [...key];
-}
 
 /**
  * The baredb schema of a Prisma datamodel: models (camelCase keys, like Prisma Client), fields with their
@@ -205,7 +195,7 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
     } as never);
   }
 
-  return schema(models as never, (r) => {
+  const built = schema(models as never, (r) => {
     const edges: unknown[] = [];
     for (const m of kept) {
       for (const f of m.fields) {
@@ -231,5 +221,7 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
       }
     }
     return edges as never;
-  }) as never;
+  });
+  // Rows live in Prisma's tables: the engine reads this mapping (`createEngine({ schema })`).
+  return withStorage(built, prismaMapping(datamodel, built)) as never;
 }

@@ -1,9 +1,9 @@
 import { readFile } from "node:fs/promises";
 import { expectTypeOf } from "expect-type";
 import { describe, expect, it } from "vitest";
-import type { Insert, Row } from "@baredb/schema";
-import { baredbPrismaModels, fromPrisma, prismaMapping } from "@baredb/prisma";
-import { datamodel } from "./sharekit/generated/baredb";
+import { storageOf, type Insert, type Row } from "@baredb/schema";
+import { baredbPrismaModels, fromPrisma, prismaMapping, prismaTriggersSql } from "@baredb/prisma";
+import { prismaModels as datamodel } from "./sharekit/generated/baredb";
 import { sharekitSchema, type SharekitSchema } from "./sharekit/sharekit";
 
 describe("fromPrisma (ShareKit schema)", () => {
@@ -74,8 +74,10 @@ describe("fromPrisma (ShareKit schema)", () => {
     expect(meta.team.fields.plan).toMatchObject({ kind: "enum", values: ["FREE"], hasDefault: true, defaultValue: "FREE" });
   });
 
-  it("maps models onto Prisma's tables and native column types", () => {
+  it("maps models onto Prisma's tables and native column types, carried by the schema for createEngine", () => {
     const mapping = prismaMapping(datamodel, sharekitSchema);
+    expect(storageOf(sharekitSchema)).toEqual(mapping);
+    expect(JSON.stringify(sharekitSchema)).not.toContain("baredb_rev_id_seq");
     expect(mapping.models.team).toMatchObject({ table: "Team", key: ["id"], updatedAt: ["updatedAt"] });
     expect(mapping.models.team!.columns.id).toEqual({ column: "id", sqlType: "uuid", conversion: "plain" });
     expect(mapping.models.team!.columns.plan).toEqual({ column: "plan", sqlType: '"TeamPlan"', conversion: "plain" });
@@ -100,6 +102,14 @@ describe("fromPrisma (ShareKit schema)", () => {
   it("ships the engine tables as Prisma models (the fixture embeds the current snippet)", async () => {
     const fixture = await readFile(new URL("./sharekit/schema.prisma", import.meta.url), "utf8");
     expect(fixture.endsWith(baredbPrismaModels())).toBe(true);
-    expect(datamodel.models.filter((m) => m.dbName?.startsWith("baredb_")).length).toBe(10);
+    expect(datamodel.models.filter((m) => m.dbName?.startsWith("baredb_")).length).toBe(11);
+  });
+
+  it("generates capture triggers for every app table (composite keys joined with |), skipping engine tables", () => {
+    const sql = prismaTriggersSql(datamodel);
+    expect(sql).toContain(`CREATE TRIGGER baredb_capture_update AFTER UPDATE ON "UploadLink" REFERENCING NEW TABLE AS baredb_new`);
+    expect(sql).toContain(`SELECT 'uploadLinkSubscriber', "linkId"::text || '|' || "memberId"::text FROM baredb_new`);
+    expect(sql).toContain(`IF current_setting('baredb.writer', true) = 'engine' THEN RETURN NULL; END IF;`);
+    expect(sql).not.toContain("baredb_outbox");
   });
 });

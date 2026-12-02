@@ -5,9 +5,9 @@ import { promisify } from "node:util";
 import pg from "pg";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { prismaExecutor, prismaTables } from "@baredb/prisma";
+import { readFile } from "node:fs/promises";
+import { prismaExecutor } from "@baredb/prisma";
 import { baredbHandler, connectClient, createEngine, type ConnectedClient, type SyncEngine } from "@baredb/server";
-import { datamodel } from "./sharekit/generated/baredb";
 import { PrismaClient } from "./sharekit/generated/prisma/client";
 import { sharekitPermissions, sharekitSchema, type SharekitSchema } from "./sharekit/sharekit";
 
@@ -51,11 +51,10 @@ describePg("ShareKit on Prisma-managed tables", () => {
     clients.push(client);
     return client;
   };
-  /** An app write the way ShareKit's tRPC routers do it, with the sync log committed in the same transaction. */
-  const appWrite = async (write: (tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0]) => Promise<{ model: string; id: string }[]>) => {
+  /** An app write the way ShareKit's tRPC routers do it: plain Prisma Client, no baredb call (the triggers capture it). */
+  const appWrite = async (write: (tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0]) => Promise<unknown>) => {
     await prisma.$transaction(async (tx) => {
-      const changes = await write(tx);
-      await engine.track(prismaExecutor(tx), changes);
+      await write(tx);
     });
     await engine.idle();
   };
@@ -100,7 +99,8 @@ describePg("ShareKit on Prisma-managed tables", () => {
     await prisma.upload.create({ data: { teamId: team2, uploadTokenHash: "other", status: "PENDING" } });
     await prisma.notificationSettings.create({ data: { userId: ids.alice } });
 
-    engine = createEngine({ schema: sharekitSchema, permissions: sharekitPermissions, pool, tables: prismaTables(datamodel, sharekitSchema) });
+    // The mapping onto Prisma's tables comes with the schema (fromPrisma).
+    engine = createEngine({ schema: sharekitSchema, permissions: sharekitPermissions, pool });
     await engine.migrate();
     await engine.start();
   }, 60_000);
@@ -173,54 +173,10 @@ describePg("ShareKit on Prisma-managed tables", () => {
     expect((await prisma.teamMember.findUniqueOrThrow({ where: { id: bobMember } })).role).toBe("MEMBER");
   });
 
-  it("syncs writes the app makes with Prisma Client (engine.track in the same transaction)", async () => {
-    let fresh = "";
-    await appWrite(async (tx) => {
-      const u = await tx.upload.create({
-        data: { teamId: team1, linkId: link, uploadTokenHash: "t2", files: { create: [{ teamId: team1, objectKey: "k/2", filename: "a.pdf", mimeType: "application/pdf", sizeBytes: 10n }] } },
-        include: { files: true },
-      });
-      fresh = u.id;
-      return [{ model: "upload", id: u.id }, ...u.files.map((f) => ({ model: "uploadFile", id: f.id }))];
-    });
-    await vi_waitFor(() => alice.db.upload.get(fresh)?.files.all.length === 1 && bob.db.upload.get(fresh) !== undefined);
-
-    // Promotion through Prisma: bob now sees the admin-only invites.
-    await appWrite(async (tx) => {
-      await tx.teamMember.update({ where: { id: bobMember }, data: { role: "ADMIN" } });
-      return [{ model: "teamMember", id: bobMember }];
-    });
-    await vi_waitFor(() => bob.db.teamInvite.get(invite) !== undefined);
-
-    // Deleting a link: Postgres sets Upload.linkId to NULL (onDelete: SetNull) and cascades subscribers.
-    await appWrite(async (tx) => {
-      await tx.uploadLink.delete({ where: { id: link } });
-      return [{ model: "uploadLink", id: link }];
-    });
-    await vi_waitFor(() => alice.db.uploadLink.get(link) === undefined && alice.db.upload.get(upload)?.linkId === null && alice.db.uploadLinkSubscriber.all.length === 0);
-
-    // Deleting an upload: Postgres cascades its files; clients drop both.
-    const fileIds = alice.db.upload.get(fresh)!.files.all.map((f) => f.id);
-    await appWrite(async (tx) => {
-      await tx.upload.delete({ where: { id: fresh } });
-      return [{ model: "upload", id: fresh }];
-    });
-    await vi_waitFor(() => alice.db.upload.get(fresh) === undefined && fileIds.every((id) => alice.db.uploadFile.get(id) === undefined));
-
-    // Removing bob from the team revokes everything team-scoped.
-    await appWrite(async (tx) => {
-      await tx.teamMember.delete({ where: { id: bobMember } });
-      return [{ model: "teamMember", id: bobMember }];
-    });
-    await vi_waitFor(() => bob.db.team.all.length === 0 && bob.db.upload.all.length === 0 && bob.db.uploadFile.all.length === 0);
-    expect(bob.db.user.all.map((u) => u.id)).toEqual([ids.bob]);
-    expect(alice.db.user.all.map((u) => u.id)).toEqual([ids.alice]);
-  });
-
   it("adopts rows written outside baredb after migrate (seeds, admin tools) and warns about them in development", async () => {
     const seededLink = async (slug: string) =>
       (await prisma.uploadLink.create({ data: { teamId: team1, slug, title: slug, allowedMimeTypes: [], maxFileSizeBytes: BigInt(1), createdByUserId: ids.alice } })).id;
-    // A seed script writes with Prisma and never calls engine.track: nothing syncs, nothing says so.
+    // Before the capture triggers are installed, a seed script's Prisma writes don't sync.
     const first = await seededLink("seeded-1");
     const second = await seededLink("seeded-2");
     expect(await engine.untracked()).toEqual([{ model: "uploadLink", rows: 2 }]);
@@ -237,7 +193,10 @@ describePg("ShareKit on Prisma-managed tables", () => {
     } finally {
       console.warn = warn;
     }
-    expect(warnings).toEqual([expect.stringContaining("baredb: 2 uploadLink rows are not tracked (written outside baredb")]);
+    expect(warnings).toEqual([
+      expect.stringContaining("baredb: 2 uploadLink rows are not tracked (written outside baredb"),
+      expect.stringMatching(/writes to user, team, .* won't reach clients: their tables have no baredb capture triggers.*npx baredb-prisma triggers/),
+    ]);
     expect(warnings[0]).toContain("engine.migrate()");
 
     // engine.resync() without a model resyncs every synced model, adopting untracked rows on the way.
@@ -258,6 +217,77 @@ describePg("ShareKit on Prisma-managed tables", () => {
     await vi_waitFor(() => alice.db.uploadLink.get(third)?.title === "seeded-3" && alice.db.upload.get(upload3)?.linkId === third);
     expect(carol.db.uploadLink.get(third)).toBeUndefined();
     expect(await engine.untracked()).toEqual([]);
+  });
+
+  it("syncs plain Prisma Client writes once the capture triggers are installed (nested writes, cascades, SET NULL)", async () => {
+    // The app adds the output of `npx baredb-prisma triggers` as a migration.
+    await pool.query(await readFile(new URL("./sharekit/generated/baredb/triggers.sql", import.meta.url), "utf8"));
+    expect(await engine.uncaptured()).toEqual([]);
+
+    let fresh = "";
+    await appWrite(async (tx) => {
+      const u = await tx.upload.create({
+        data: { teamId: team1, linkId: link, uploadTokenHash: "t2", files: { create: [{ teamId: team1, objectKey: "k/2", filename: "a.pdf", mimeType: "application/pdf", sizeBytes: 10n }] } },
+      });
+      fresh = u.id;
+    });
+    await vi_waitFor(() => alice.db.upload.get(fresh)?.files.all.length === 1 && bob.db.upload.get(fresh) !== undefined);
+
+    // Promotion through Prisma, also passed to engine.changed() in the same transaction: logged once.
+    await prisma.$transaction(async (tx) => {
+      await tx.teamMember.update({ where: { id: bobMember }, data: { role: "ADMIN" } });
+      await engine.changed({ teamMember: [bobMember] }, { db: prismaExecutor(tx) });
+    });
+    await engine.idle();
+    const promotions = await pool.query(`SELECT count(*)::int AS n FROM baredb_log, jsonb_array_elements(actions) a WHERE a->>'model' = 'teamMember' AND a->>'id' = $1 AND a->'data'->>'role' = 'ADMIN'`, [bobMember]);
+    expect(promotions.rows[0].n).toBe(1);
+    await vi_waitFor(() => bob.db.teamInvite.get(invite) !== undefined);
+
+    // Deleting a link: Postgres sets Upload.linkId to NULL (onDelete: SetNull) and cascades subscribers.
+    await appWrite(async (tx) => {
+      await tx.uploadLink.delete({ where: { id: link } });
+    });
+    await vi_waitFor(() => alice.db.uploadLink.get(link) === undefined && alice.db.upload.get(upload)?.linkId === null && alice.db.uploadLinkSubscriber.all.length === 0);
+
+    // Deleting an upload: Postgres cascades its files; clients drop both.
+    const fileIds = alice.db.upload.get(fresh)!.files.all.map((f) => f.id);
+    await appWrite(async (tx) => {
+      await tx.upload.delete({ where: { id: fresh } });
+    });
+    await vi_waitFor(() => alice.db.upload.get(fresh) === undefined && fileIds.every((id) => alice.db.uploadFile.get(id) === undefined));
+
+    // Removing bob from the team revokes everything team-scoped.
+    await appWrite(async (tx) => {
+      await tx.teamMember.delete({ where: { id: bobMember } });
+    });
+    await vi_waitFor(() => bob.db.team.all.length === 0 && bob.db.upload.all.length === 0 && bob.db.uploadFile.all.length === 0);
+    expect(bob.db.user.all.map((u) => u.id)).toEqual([ids.bob]);
+    expect(alice.db.user.all.map((u) => u.id)).toEqual([ids.alice]);
+  });
+
+  it("captures raw SQL too, and engine.reconcile() repairs writes the triggers never saw", async () => {
+    await pool.query(`UPDATE "Team" SET name = 'Acme (raw SQL)' WHERE id = $1`, [team1]);
+    await engine.idle();
+    await vi_waitFor(() => alice.db.team.get(team1)?.name === "Acme (raw SQL)");
+
+    // Triggers disabled (e.g. a restore or a bulk load with session_replication_role = replica).
+    await pool.query(`ALTER TABLE "Team" DISABLE TRIGGER USER`);
+    try {
+      await pool.query(`UPDATE "Team" SET name = 'Acme (unseen)' WHERE id = $1`, [team1]);
+    } finally {
+      await pool.query(`ALTER TABLE "Team" ENABLE TRIGGER USER`);
+    }
+    await pool.query(`ALTER TABLE "TeamSlugRedirect" DISABLE TRIGGER USER`);
+    await pool.query(`INSERT INTO "TeamSlugRedirect" (slug, "teamId") VALUES ('acme-new', $1)`, [team1]);
+    await pool.query(`DELETE FROM "TeamSlugRedirect" WHERE slug = 'acme-old'`);
+    await pool.query(`ALTER TABLE "TeamSlugRedirect" ENABLE TRIGGER USER`);
+    await engine.idle();
+    expect(alice.db.team.get(team1)?.name).toBe("Acme (raw SQL)");
+
+    expect(await engine.reconcile()).toEqual({ team: 1, teamSlugRedirect: 2 });
+    await engine.idle();
+    await vi_waitFor(() => alice.db.team.get(team1)?.name === "Acme (unseen)" && !alice.db.teamSlugRedirect.get("acme-old") && !!alice.db.teamSlugRedirect.get("acme-new"));
+    expect(await engine.reconcile()).toEqual({});
   });
 
   it("leaves the database exactly as schema.prisma describes it (no drift) and re-runs migrate as a no-op", async () => {

@@ -6,14 +6,13 @@ import { performance } from "node:perf_hooks";
 import pg from "pg";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { generateId } from "@baredb/schema";
-import { prismaExecutor, prismaTables } from "@baredb/prisma";
-import { connectClient, createEngine, type SyncEngine } from "@baredb/server";
-import { datamodel } from "../packages/prisma/test/sharekit/generated/baredb";
+import { prismaExecutor } from "@baredb/prisma";
+import { connectClient, createEngine, NativeTables, type SyncEngine } from "@baredb/server";
 import { PrismaClient } from "../packages/prisma/test/sharekit/generated/prisma/client";
 import { sharekitPermissions, sharekitSchema } from "../packages/prisma/test/sharekit/sharekit";
 
 /**
- * ShareKit's schema on engine-owned tables vs Prisma-managed tables (`prismaTables`).
+ * ShareKit's schema on engine-owned tables vs Prisma-managed tables (the mapping `fromPrisma` attaches).
  * Requires BAREDB_TEST_PG and `yarn workspace @baredb/prisma generate`.
  */
 const PG_URL = process.env.BAREDB_TEST_PG;
@@ -88,7 +87,7 @@ async function main() {
   {
     const db = await database("baredb_bench_native");
     const pool = new pg.Pool({ connectionString: db.url, max: 20 });
-    const engine = createEngine({ schema: sharekitSchema, permissions: sharekitPermissions, pool });
+    const engine = createEngine({ schema: sharekitSchema, permissions: sharekitPermissions, pool, tables: new NativeTables(sharekitSchema) });
     await engine.migrate();
     await engine.start();
     const alice = "user_alice";
@@ -142,14 +141,14 @@ async function main() {
     }
     results["prisma.seedViaPrismaMs"] = +(performance.now() - s0).toFixed(0);
 
-    const engine = createEngine({ schema: sharekitSchema, permissions: sharekitPermissions, pool, tables: prismaTables(datamodel, sharekitSchema) });
+    const engine = createEngine({ schema: sharekitSchema, permissions: sharekitPermissions, pool });
     const a0 = performance.now();
     await engine.migrate();
     results["prisma.adoptMs"] = +(performance.now() - a0).toFixed(0);
     await engine.start();
     await measure("prisma", { engine, alice, team, link }, results);
 
-    // App writes through Prisma: plain transaction vs the same transaction + engine.track.
+    // App writes through Prisma: plain transaction vs the same transaction + engine.changed.
     const plain: number[] = [];
     const tracked: number[] = [];
     for (let i = 0; i < ROUNDS; i++) {
@@ -157,7 +156,7 @@ async function main() {
         const t0 = performance.now();
         await prisma.$transaction(async (tx) => {
           const u = await tx.upload.create({ data: { teamId: team, uploadTokenHash: `b${i}${track}`, files: { create: [{ teamId: team, objectKey: `b/${i}/${track}`, filename: "f", mimeType: "x", sizeBytes: 1n }] } }, include: { files: true } });
-          if (track) await engine.track(prismaExecutor(tx), [{ model: "upload", id: u.id }, { model: "uploadFile", id: u.files[0]!.id }]);
+          if (track) await engine.changed({ upload: [u.id], uploadFile: [u.files[0]!.id] }, { db: prismaExecutor(tx) });
         });
         (track ? tracked : plain).push(performance.now() - t0);
       }

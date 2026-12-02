@@ -23,7 +23,8 @@ export interface FetchHandlerOptions {
   readonly inlineSequencing?: boolean;
   /**
    * On the first request, warn (`console.warn`) about rows written outside baredb that clients never
-   * receive (see `engine.untracked()`). Default: on unless `NODE_ENV` is `production`.
+   * receive (`engine.untracked()`) and synced tables without capture triggers (`engine.uncaptured()`).
+   * Default: on unless `NODE_ENV` is `production`.
    */
   readonly warnUntracked?: boolean;
 }
@@ -36,7 +37,7 @@ function untrackedWarning(untracked: readonly { model: string; rows: number }[])
   const list = untracked.map(({ model, rows }) => `${rows} ${model} row${rows === 1 ? "" : "s"}`).join(", ");
   return (
     `baredb: ${list} ${untracked.length === 1 && untracked[0]!.rows === 1 ? "is" : "are"} not tracked (written outside baredb, e.g. by a seed script), so clients never receive them. ` +
-    `Run engine.migrate() to adopt them, and pass app writes to engine.track() in the same transaction.`
+    `Run engine.migrate() (or engine.reconcile()) to sync them, and capture future writes with the triggers from \`npx baredb-prisma triggers\`.`
   );
 }
 
@@ -99,10 +100,16 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
   };
   let untrackedCheck: Promise<void> | null = (options.warnUntracked ?? !isProduction()) ? null : Promise.resolve();
   return async (request) => {
-    untrackedCheck ??= engine.untracked().then(
-      (untracked) => {
+    untrackedCheck ??= Promise.all([engine.untracked(), engine.uncaptured()]).then(
+      ([untracked, uncaptured]) => {
         const warning = untrackedWarning(untracked);
         if (warning) console.warn(warning);
+        if (uncaptured.length) {
+          console.warn(
+            `baredb: writes to ${uncaptured.join(", ")} made outside baredb (Prisma Client, SQL) won't reach clients: their tables have no baredb capture triggers. ` +
+              `Save the output of \`npx baredb-prisma triggers\` as a migration, or call engine.changed() after such writes.`,
+          );
+        }
       },
       () => {},
     );
