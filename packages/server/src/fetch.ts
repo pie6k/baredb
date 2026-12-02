@@ -1,5 +1,5 @@
 import { PROTOCOL_VERSION, type WireTransaction } from "@clientdb/core";
-import { authContext, mintSyncToken, requestToken, verifyJwtToken, type AuthContext, type SyncTokenOptions, type ViewerFn } from "./auth";
+import { authContext, mintSyncToken, requestToken, verifySyncToken, type AuthContext, type SyncTokenOptions, type ViewerFn } from "./auth";
 import type { SyncEngine } from "./engine";
 
 export interface FetchHandlerOptions {
@@ -178,7 +178,7 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
   const resolveViewer = async (request: Request, route: string): Promise<AuthContext | null> => {
     const token = options.tokens && route !== "token" ? requestToken(request) : null;
     if (token && options.tokens) {
-      const claims = await verifyJwtToken(token, { secret: options.tokens.secret });
+      const claims = await verifySyncToken(token, options.tokens.secret);
       if (claims) return authContext({ viewer: typeof claims.sub === "string" ? claims.sub : null, tenant: typeof claims.tid === "string" ? claims.tid : null }, anonymous);
     }
     return authContext(await options.viewer(request), anonymous);
@@ -271,7 +271,8 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
       if (error instanceof BodyError) response = json({ error: error.message }, error.status);
       else {
         console.error("clientdb: request failed", error);
-        response = json({ error: (error as Error).message }, 500);
+        // Database errors name tables and constraints; outside development, clients only learn that it failed.
+        response = json({ error: isProduction() ? "internal error" : (error as Error).message }, 500);
       }
     }
     for (const [name, value] of Object.entries(cors)) response.headers.set(name, value);

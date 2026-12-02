@@ -55,6 +55,8 @@ export {
   signJwt,
   verifyJwt,
   verifyJwtToken,
+  verifySyncToken,
+  SYNC_TOKEN_AUDIENCE,
   type AuthContext,
   type JwtClaims,
   type SyncTokenOptions,

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { issuesSchema } from "@clientdb/fixtures";
 import { generateId } from "@clientdb/schema";
 import { createFetchHandler, signJwt, verifyJwt } from "@clientdb/server";
@@ -16,6 +16,8 @@ describe("verifyJwt", () => {
     expect(await viewer(request(await signJwt({ sub: "alice", iss: "app", aud: "sync", exp: now + 60 }, "other")))).toBeNull();
     expect(await viewer(request(await signJwt({ sub: "alice", iss: "app", aud: "sync", exp: now - 1 }, "s3cret")))).toBeNull();
     expect(await viewer(request(await signJwt({ sub: "alice", iss: "app", aud: "web", exp: now + 60 }, "s3cret")))).toBeNull();
+    // A token without an expiry never expires: refused.
+    expect(await viewer(request(await signJwt({ sub: "alice", iss: "app", aud: "sync" }, "s3cret")))).toBeNull();
     expect(await viewer(request("not.a.jwt"))).toBeNull();
     expect(await viewer(request(null))).toBeNull();
     // WebSockets carry the token in the query string.
@@ -33,15 +35,20 @@ describe("verifyJwt", () => {
       return `${head}.${body}.${b64(new Uint8Array(signature))}`;
     };
     let fetches = 0;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    verifyJwt({ jwks: "https://auth.example.com/.well-known/jwks.json" });
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/without `audience` accepts any token/));
+    warn.mockRestore();
     const viewer = verifyJwt({
       jwks: "https://auth.example.com/.well-known/jwks.json",
+      audience: "app",
       viewer: (claims) => ({ viewer: `user_${claims.sub}`, tenant: claims.org_id as string }),
       fetch: async () => {
         fetches++;
         return new Response(JSON.stringify({ keys: [jwk] }));
       },
     });
-    const token = await sign({ sub: "42", org_id: "acme", exp: Math.floor(Date.now() / 1000) + 60 });
+    const token = await sign({ sub: "42", org_id: "acme", aud: "app", exp: Math.floor(Date.now() / 1000) + 60 });
     expect(await viewer(request(token))).toEqual({ viewer: "user_42", tenant: "acme" });
     expect(await viewer(request(token))).toEqual({ viewer: "user_42", tenant: "acme" });
     expect(fetches).toBe(1);
@@ -76,6 +83,9 @@ describePg("identity on the sync endpoints", () => {
     expect(meta).toMatchObject({ t: "meta", viewer: { model: "user", id: alice } });
     const forged = await handler(request(await signJwt({ sub: alice, exp: Math.floor(Date.now() / 1000) + 60 }, "wrong")));
     expect(forged.status).toBe(401);
+    // Signed with the same secret but not a sync token (no clientdb-sync audience), e.g. another app's token.
+    const other = await handler(request(await signJwt({ sub: alice, exp: Math.floor(Date.now() / 1000) + 60 }, "s3cret")));
+    expect(other.status).toBe(401);
   });
 
   it("names the rule branches that failed in rejections", async () => {

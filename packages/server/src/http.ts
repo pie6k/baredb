@@ -4,7 +4,7 @@ import { Readable, type Duplex } from "node:stream";
 import { WebSocketServer, type WebSocket } from "ws";
 import { PROTOCOL_VERSION, type ClientMessage, type ServerMessage } from "@clientdb/core";
 import type { Connection, SyncEngine } from "./engine";
-import { authContext, requestToken, verifyJwtToken, type AuthContext, type SyncTokenOptions, type ViewerFn } from "./auth";
+import { authContext, requestToken, verifySyncToken, type AuthContext, type SyncTokenOptions, type ViewerFn } from "./auth";
 import { createFetchHandler, DEFAULT_BODY_LIMIT, originAllowed, type CorsOptions } from "./fetch";
 
 export interface AuthRequest {
@@ -143,7 +143,7 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
     const url = new URL(req.url ?? "/", "http://localhost");
     const request = { headers: req.headers, url, raw: req };
     const token = options.tokens ? requestToken(request) : null;
-    const claims = token && options.tokens ? await verifyJwtToken(token, { secret: options.tokens.secret }) : null;
+    const claims = token && options.tokens ? await verifySyncToken(token, options.tokens.secret) : null;
     const ctx = claims
       ? authContext({ viewer: typeof claims.sub === "string" ? claims.sub : null, tenant: typeof claims.tid === "string" ? claims.tid : null }, options.anonymous === true)
       : authContext(await options.viewer(request), options.anonymous === true);

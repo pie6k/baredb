@@ -122,7 +122,18 @@ export interface VerifyJwtOptions {
   readonly fetch?: typeof fetch;
 }
 
-/** Verifies a JWT and returns its claims, or null when it is malformed, badly signed, expired or for someone else. */
+/** The `aud` of sync tokens (`mintSyncToken`): other HS256 tokens signed with the same secret aren't sync tokens. */
+export const SYNC_TOKEN_AUDIENCE = "clientdb-sync";
+
+/** Verifies a sync token minted by `mintSyncToken` with `secret`. */
+export function verifySyncToken(token: string, secret: string): Promise<JwtClaims | null> {
+  return verifyJwtToken(token, { secret, audience: SYNC_TOKEN_AUDIENCE });
+}
+
+/**
+ * Verifies a JWT and returns its claims, or null when it is malformed, badly signed, expired, without an
+ * expiry (`exp`), or for someone else.
+ */
 export async function verifyJwtToken(token: string, options: VerifyJwtOptions, findKey?: (kid: string | undefined) => Promise<Jwk | undefined>): Promise<JwtClaims | null> {
   const parts = token.split(".");
   if (parts.length !== 3) return null;
@@ -148,7 +159,7 @@ export async function verifyJwtToken(token: string, options: VerifyJwtOptions, f
   }
   if (!valid) return null;
   const now = Date.now() / 1000;
-  if (typeof claims.exp === "number" && now >= claims.exp) return null;
+  if (typeof claims.exp !== "number" || now >= claims.exp) return null;
   if (typeof claims.nbf === "number" && now < claims.nbf) return null;
   if (options.issuer && claims.iss !== options.issuer) return null;
   if (options.audience && !(Array.isArray(claims.aud) ? claims.aud : [claims.aud]).includes(options.audience)) return null;
@@ -165,6 +176,12 @@ export async function verifyJwtToken(token: string, options: VerifyJwtOptions, f
  */
 export function verifyJwt(options: VerifyJwtOptions): (request: { readonly headers: HeadersLike | Headers; readonly url: URL | string }) => Promise<ViewerResult> {
   if (!options.secret && !options.jwks) throw new Error("verifyJwt needs a `secret` (HS256) or a `jwks` URL");
+  const production = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NODE_ENV === "production";
+  if (options.jwks && !options.audience && !production) {
+    console.warn(
+      "clientdb: verifyJwt({ jwks }) without `audience` accepts any token your auth provider issued, including ones meant for your other apps. Pass the audience your app's tokens carry.",
+    );
+  }
   const findKey = options.jwks ? jwksSource(options.jwks, options.fetch ?? globalThis.fetch.bind(globalThis)) : undefined;
   const map = options.viewer ?? ((claims: JwtClaims) => ({ viewer: typeof claims.sub === "string" ? claims.sub : null, tenant: typeof claims.tid === "string" ? claims.tid : null }));
   return async (request) => {
@@ -186,6 +203,6 @@ export interface SyncTokenOptions {
 export async function mintSyncToken(context: AuthContext, options: SyncTokenOptions): Promise<{ token: string; expiresAt: number }> {
   const now = Math.floor(Date.now() / 1000);
   const exp = now + (options.ttlSeconds ?? 300);
-  const token = await signJwt({ sub: context.viewerId ?? undefined, tid: context.tenantId, iat: now, exp }, options.secret);
+  const token = await signJwt({ sub: context.viewerId ?? undefined, tid: context.tenantId, aud: SYNC_TOKEN_AUDIENCE, iat: now, exp }, options.secret);
   return { token, expiresAt: exp * 1000 };
 }

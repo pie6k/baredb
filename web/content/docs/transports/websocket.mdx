@@ -20,6 +20,7 @@ const syncServer = createSyncServer(engine, {
   viewer: verifyJwt({
     jwks: "https://auth.example.com/.well-known/jwks.json",
     issuer: "https://auth.example.com",
+    audience: "https://app.example.com", // the audience your app's tokens carry
     viewer: (claims) => {
       return claims.sub; // or look up the user row by an external id
     },
