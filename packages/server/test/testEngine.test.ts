@@ -1,0 +1,70 @@
+import pg from "pg";
+import { afterEach, expect, it } from "vitest";
+import { issuesSchema } from "@baredb/fixtures";
+import { testEngine, type TestEngine } from "@baredb/server/testing";
+import { issuesPermissions } from "./issuesPermissions";
+import { describePg, PG_URL } from "./pg";
+
+const cleanups: (() => Promise<void>)[] = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+});
+
+async function freshDatabase(): Promise<string> {
+  const name = `baredb_te_${Math.random().toString(36).slice(2, 10)}`;
+  const admin = new pg.Client({ connectionString: PG_URL });
+  await admin.connect();
+  await admin.query(`CREATE DATABASE ${name}`);
+  await admin.end();
+  cleanups.push(async () => {
+    const cleanup = new pg.Client({ connectionString: PG_URL });
+    await cleanup.connect();
+    await cleanup.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+    await cleanup.end();
+  });
+  const url = new URL(PG_URL!);
+  url.pathname = `/${name}`;
+  return url.toString();
+}
+
+describePg("testEngine", () => {
+  it("migrates, starts, isolates a tenant, and resolves writes after clients received them", async () => {
+    const database = await freshDatabase();
+    const testing: TestEngine<typeof issuesSchema> = await testEngine({ schema: issuesSchema, permissions: issuesPermissions, database });
+    cleanups.push(() => testing.close());
+    const alice = await testing.system.user.create({ name: "Alice" });
+    const bob = await testing.system.user.create({ name: "Bob" });
+    const team = await testing.system.team.create({ name: "Core" });
+    await testing.system.teamMember.create({ id: "member-alice", userId: alice.id, teamId: team.id, role: "admin" });
+    await testing.system.teamMember.create({ id: "member-bob", userId: bob.id, teamId: team.id, role: "member" });
+    await testing.system.issue.create({ teamId: team.id, title: "Visible" });
+    await testing.system.issue.create({ teamId: team.id, title: "Hidden", hidden: true });
+
+    const bobClient = await testing.connect(bob.id);
+    expect(bobClient.db.issue.count).toBe(1);
+    await testing.system.teamMember.update("member-bob", { role: "admin" });
+    expect(bobClient.db.issue.count).toBe(2);
+    expect(testing.tenant).toMatch(/^test-/);
+
+    // Another test on the same database gets its own tenant.
+    const other = await testEngine({ schema: issuesSchema, permissions: issuesPermissions, database });
+    cleanups.push(() => other.close());
+    expect(other.tenant).not.toBe(testing.tenant);
+  });
+});
+
+it("in development, reuses one engine per database across hot reloads and replaces it when the rules change", async () => {
+  const { createEngine, createRules, definePermissions } = await import("@baredb/server");
+  const previous = process.env.NODE_ENV;
+  (process.env as Record<string, string | undefined>).NODE_ENV = "development";
+  try {
+    const database = "postgres://dev-cache.invalid/app";
+    const first = createEngine({ schema: issuesSchema, permissions: issuesPermissions, database });
+    expect(createEngine({ schema: issuesSchema, permissions: issuesPermissions, database })).toBe(first);
+    const { $, rules } = createRules(issuesSchema);
+    const changed = definePermissions([rules("user", { read: (user) => user.id.is($.viewer.id) })], { strict: false });
+    expect(createEngine({ schema: issuesSchema, permissions: changed, database })).not.toBe(first);
+  } finally {
+    (process.env as Record<string, string | undefined>).NODE_ENV = previous;
+  }
+});

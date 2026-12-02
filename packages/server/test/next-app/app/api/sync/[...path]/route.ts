@@ -1,5 +1,4 @@
 // The README quickstart's route handler, built with `cacheComponents` on (see the CI "Next.js quickstart" step).
-import pg from "pg";
 import { issuesSchema } from "@baredb/fixtures";
 import { baredbHandler } from "@baredb/server/next";
 import { createEngine, createRules, definePermissions } from "@baredb/server";
@@ -12,7 +11,7 @@ const permissions = definePermissions([
   rules("issue", { read: (issue) => issue.team.canRead() }),
   rules("comment", { read: (comment) => comment.issue.canRead() }),
 ]);
-const engine = createEngine({ schema: issuesSchema, permissions, pool: new pg.Pool({ connectionString: process.env.DATABASE_URL }) });
+const engine = createEngine({ schema: issuesSchema, permissions, database: process.env.DATABASE_URL });
 
 export const { GET, POST } = baredbHandler(engine, {
   viewer: (request) => {

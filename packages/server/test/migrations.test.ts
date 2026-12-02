@@ -54,9 +54,9 @@ describePg("migrations", () => {
     await env.engine.migrate();
     const changed = schema({ ...issuesSchema.models, user: model("user", { id: t.id(), name: t.string(), avatar: t.string().nullable() }) }, () => issuesSchema.edges as never) as unknown as typeof issuesSchema;
     const { createEngine } = await import("@baredb/server");
-    const next = createEngine({ schema: changed, permissions: issuesPermissions, pool: env.pool });
+    const next = createEngine({ schema: changed, permissions: issuesPermissions, database: env.pool });
     await expect(next.migrate()).rejects.toThrow(/Schema changed without a migration: addField user.avatar/);
-    const withMigration = createEngine({ schema: changed, permissions: issuesPermissions, pool: env.pool, migrations: [migration(1, { sql: `ALTER TABLE m_user ADD COLUMN IF NOT EXISTS avatar text` })] });
+    const withMigration = createEngine({ schema: changed, permissions: issuesPermissions, database: env.pool, migrations: [migration(1, { sql: `ALTER TABLE m_user ADD COLUMN IF NOT EXISTS avatar text` })] });
     await expect(withMigration.migrate()).resolves.toMatchObject({ applied: [1] });
   });
 

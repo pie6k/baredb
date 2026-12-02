@@ -12,7 +12,11 @@
   "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
-    "./next": "./src/next.ts"
+    "./next": "./src/next.ts",
+    "./testing": "./src/testingEngine.ts"
+  },
+  "bin": {
+    "baredb": "./bin/baredb.mjs"
   },
   "files": [
     "dist",
@@ -28,7 +32,14 @@
       "./next": {
         "types": "./dist/next.d.ts",
         "default": "./dist/next.js"
+      },
+      "./testing": {
+        "types": "./dist/testingEngine.d.ts",
+        "default": "./dist/testingEngine.js"
       }
+    },
+    "bin": {
+      "baredb": "./dist/cli.js"
     }
   },
   "scripts": {
