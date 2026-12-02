@@ -335,7 +335,7 @@ import { prismaModels } from "@/generated/baredb";
 
 export const schema = fromPrisma(prismaModels, {
   load: {
-    Comment: { partial: ["todoId"] }, // too many to load up front: fetched per todo, when needed
+    Comment: { partial: ["todoId"] }, // too many to load up front: fetched per todo, the first time they are read
   },
   // every other model loads all at once
 });`,
@@ -372,34 +372,40 @@ db.$undo();                               // undo is built in`,
     title: "src/app/Comments.tsx · live()",
     lang: "tsx",
     code: `
-import { useEffect } from "react";
 import { live } from "@baredb/react";
 import type { Todo } from "@/sync/db";
 import { Spinner } from "@/components/ui";
 
 export const Comments = live(({ todo }: { todo: Todo }) => {
-  useEffect(() => void todo.comments.load(), [todo]); // fetches this todo's comments, once
+  const comments = todo.comments.all; // the first read fetches this todo's comments
 
-  if (todo.comments.status !== "complete") return <Spinner />;
-  return todo.comments.all.map((comment) => <p key={comment.id}>{comment.body}</p>);
+  if (todo.comments.isLoading) {
+    return <Spinner />;
+  }
+  return comments.map((comment) => {
+    return <p key={comment.id}>{comment.body}</p>;
+  });
 });`,
   },
   localCommentsUseLive: {
     title: "src/app/Comments.tsx · useLive()",
     lang: "tsx",
     code: `
-import { useEffect } from "react";
 import { useLive } from "@baredb/react";
 import type { Todo } from "@/sync/db";
 import { Spinner } from "@/components/ui";
 
 export function Comments({ todo }: { todo: Todo }) {
-  useEffect(() => void todo.comments.load(), [todo]); // fetches this todo's comments, once
-  const status = useLive(() => todo.comments.status, [todo]);
+  // The first read fetches this todo's comments
   const bodies = useLive(() => todo.comments.all.map((comment) => comment.body), [todo]);
+  const isLoading = useLive(() => todo.comments.isLoading, [todo]);
 
-  if (status !== "complete") return <Spinner />;
-  return bodies.map((body, index) => <p key={index}>{body}</p>);
+  if (isLoading) {
+    return <Spinner />;
+  }
+  return bodies.map((body, index) => {
+    return <p key={index}>{body}</p>;
+  });
 }`,
   },
 

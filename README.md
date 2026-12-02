@@ -84,7 +84,7 @@ Access can change in two ways, and both produce precise deltas:
   - then the end marker.
   Rows are sent as compact arrays in schema field order.
 - **Catch-up** is used on reconnect or pull with `since`. It sends the group delta, a snapshot of newly granted groups, then the log range **compacted** to the latest action per row, so clients never see superseded intermediate states. It also confirms or rejects the client's own transactions found in that range.
-- **Partial loads** fetch rows of a `partial` model by index key (`todo.comments.load()`) or a whole `lazy` / `onDemand` model (`db.x.load()`), filtered by the viewer's groups. Collections report `status`: `"complete"`, `"loading"` or `"partial"`.
+- **Partial loads** fetch rows of a `partial` model by index key, or a whole `lazy` / `onDemand` model, filtered by the viewer's groups. Reading a collection (`todo.comments.all`, `.count`, …) fetches what's missing automatically; reads in the same tick are batched and each set is fetched once. Collections report `isLoading` and `status` (`"complete"`, `"loading"` or `"partial"`). `preload()` starts a fetch early, as an optimisation (e.g. on hover), and returns a promise.
 - **Invalidation**: after a bulk server-side change above the resync threshold, the server sends `invalidate`, and the client re-fetches that model.
 
 ### Revisions and tombstones
@@ -515,8 +515,8 @@ export const appSchema = schema({ user, project, member, todo, comment }, (relat
 - **Load strategies** (`load`):
   - `eager:critical`: in the first bootstrap phase.
   - `eager` (default): streamed after the critical models.
-  - `lazy` / `onDemand`: fetched by the collection's `.load()`.
-  - `{ partial: ["todoId"] }`: fetched per key.
+  - `lazy` / `onDemand`: fetched as a whole the first time the collection is read.
+  - `{ partial: ["todoId"] }`: fetched per key the first time it's read.
   - `local`: not synced.
 - **Other options:** `archivable: { retain }` adds `archivedAt`/`archivedBy` and enables archiving; `sync: false` makes a model server-only; `idFrom` and `updatedAt` are used by Prisma mappings.
 
@@ -744,7 +744,8 @@ db.todo.where((todo) => {                             // predicates: re-run on c
   return todo.title.includes("bug");
 });
 todo.project.name; project.todos.count; todo.assignee?.name;   // typed relations (indexed)
-todo.comments.status; await todo.comments.load();     // partial/lazy models
+todo.comments.all; todo.comments.isLoading;          // partial/lazy models fetch on first read
+await todo.comments.preload();                       // optional: fetch early, e.g. on hover
 db.todo.archived; db.todo.includeArchived();
 db.$viewer?.name;                                     // the signed-in viewer's own row, verified by the server
 

@@ -59,7 +59,8 @@ Every collection (`db.issue`, a `where(...)`, a relation like `team.issues`) has
 | `where`, `orderBy`, `limit` | a refined collection |
 | `includeArchived()` | include archived rows (hidden by default) |
 | `status` | `"complete"`, `"loading"` or `"partial"` |
-| `load()` | fetch the rows of a partial or lazy model |
+| `isLoading` | `true` while missing rows are being fetched |
+| `preload()` | start fetching missing rows early, as an optimisation; returns a promise |
 
 ## Relations
 
@@ -74,15 +75,40 @@ team.issues.where({ hidden: false }).orderBy("updatedAt", "desc").all;
 
 ## Partial and lazy models
 
-Models loaded `{ partial: ["issueId"] }` fetch per key; `lazy` and `onDemand` models fetch as a whole:
+Models loaded `{ partial: ["issueId"] }` fetch per key; `lazy` and `onDemand` models fetch as a whole. You don't fetch them yourself: reading a collection (`.all`, `.count`, `.first` and so on) fetches whatever it's missing. Reads made in the same tick are batched into one request, and each set of rows is fetched only once.
 
-```ts
-issue.comments.status;          // "partial" until loaded
-await issue.comments.load();    // GET …/partial?model=comment&field=issueId&key=<id>
-await db.auditEntry.load();     // a lazy model, all at once
+```tsx title="src/app/Comments.tsx"
+import { live } from "@baredb/react";
+import { Spinner } from "@/components/ui";
+import type { Issue } from "@/sync/db";
+
+export const Comments = live(({ issue }: { issue: Issue }) => {
+  const comments = issue.comments.all; // the first read fetches this issue's comments
+
+  if (issue.comments.isLoading) {
+    return <Spinner />;
+  }
+  return comments.map((comment) => {
+    return <p key={comment.id}>{comment.body}</p>;
+  });
+});
 ```
 
-Loaded keys are remembered as coverage, and deltas keep them current.
+While rows are on their way, the collection returns what it has (often nothing), `isLoading` is `true` and `status` is `"loading"`. When they arrive, everything that read the collection updates. Loaded keys are remembered, and deltas keep them current.
+
+### `preload()`: fetching early
+
+`preload()` starts the same fetch before anything reads the collection. It is only an optimisation, for example to fetch an issue's comments when the pointer hovers over its link, so they're there by the time the issue opens. It returns a promise that resolves when the rows have arrived.
+
+```tsx
+<a href={`/issues/${issue.id}`} onMouseEnter={() => issue.comments.preload()}>
+  {issue.title}
+</a>
+```
+
+```ts
+await db.auditEntry.preload(); // a lazy model, all at once, e.g. before exporting it
+```
 
 ## Archived rows
 

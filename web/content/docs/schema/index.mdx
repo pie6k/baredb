@@ -81,8 +81,8 @@ Owned children whose read rule is exactly `parent.canRead()` are re-tagged in bu
 |---|---|
 | `"eager:critical"` | in the first bootstrap phase; `db.$ready("critical")` waits for these |
 | `"eager"` (default) | streamed after the critical models |
-| `"lazy"` / `"onDemand"` | fetched by the collection's `.load()` |
-| `{ partial: ["issueId"] }` | fetched per key, e.g. `issue.comments.load()` |
+| `"lazy"` / `"onDemand"` | fetched as a whole the first time the collection is read |
+| `{ partial: ["issueId"] }` | fetched per key the first time it's read, e.g. `issue.comments.all` |
 | `"local"` | never synced |
 
 ## Other model options
