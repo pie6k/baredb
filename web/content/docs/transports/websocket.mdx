@@ -33,7 +33,7 @@ syncServer.attach(server);
 server.listen(4000);
 ```
 
-`createSyncServer` serves the same HTTP endpoints as the fetch handler (`/bootstrap`, `/pull`, `/push`, `/partial`) plus `WS /live`. You can also wire `syncServer.handleRequest` and `syncServer.handleUpgrade` into an existing server yourself.
+`createSyncServer` serves the same HTTP endpoints as the fetch handler (`/bootstrap`, `/pull`, `/push`, `/partial`) plus `WS /live`. For Express, Fastify, Hono, CORS and graceful shutdown, see [Node.js servers](/docs/transports/node).
 
 ## Client
 

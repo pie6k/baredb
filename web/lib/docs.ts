@@ -30,6 +30,7 @@ const NAV: readonly { title: string; slugs: readonly string[] }[] = [
       "schema/prisma",
       "server/engine",
       "transports/http",
+      "transports/node",
       "transports/websocket",
       "server/migrations",
       "server/archive-delete",

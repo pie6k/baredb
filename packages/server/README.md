@@ -76,6 +76,8 @@ export const { GET, POST } = clientdbHandler(engine, {
 });
 ```
 
+On a plain Node.js server, `createSyncServer` adds the realtime WebSocket and plugs into node:http (`attach`), Express (`middleware`), Fastify (`fastify`) or Hono (`fetch`). See [Node.js servers](https://clientdblib.vercel.app/docs/transports/node).
+
 In your deploy step, after your Prisma migrations, run `npx clientdb migrate <module that exports the engine>`. The endpoint refuses to serve until the current schema and rules are migrated.
 
 ## What's inside

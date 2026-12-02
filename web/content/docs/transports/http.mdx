@@ -31,7 +31,10 @@ Options:
 - `inlineSequencing` (default `true`): sequence after pushes and before pulls. Set `false` only if a background `engine.start()` runs elsewhere.
 - `warnUntracked` (default on unless `NODE_ENV` is `production`): on the first request, warn about rows written outside clientdb that clients never receive. With the [Prisma triggers](/docs/schema/prisma#syncing-writes-your-app-makes) installed there are none. See [Untracked rows](/docs/guides/untracked-rows).
 
-`createFetchHandler` takes the same options.
+- `cors: { origin, credentials? }` (default off): answer browser pages on other origins. See [Node.js servers](/docs/transports/node#clients-on-another-origin).
+- `bodyLimit` (default 16 MiB): larger request bodies get 413. A pull carries every write a device made offline, so keep it well above your largest backlog.
+
+`createFetchHandler` takes the same options. For a long-running Node.js server (node:http, Express, Fastify, Hono), see [Node.js servers](/docs/transports/node).
 
 ## Any fetch-standard runtime
 
@@ -59,7 +62,7 @@ export default { fetch: (request: Request) => handler(request) };
 |---|---|
 | `GET /bootstrap[?models=a,b]` | NDJSON: `meta`, then rows per model in priority order, then `end` |
 | `POST /pull` | NDJSON: `meta`, `actions`, `end` with `syncId`, `confirmed`, `rejected`; or `reset` if the client is ahead |
-| `POST /push` | `{ results: [{ clientTransactionId, ok, duplicate?, rejection? }] }` |
+| `POST /push` | `{ results: [{ clientTransactionId, status: "ok" \| "duplicate" \| "rejected", rejection? }] }` |
 | `GET /partial?model=&field=&key=` | JSON array of upserts for a partial model |
 
 The pull body is `{ protocol: 2, clientId, since, knownGroups, transactions? }`. Message shapes are in [the protocol](/docs/reference/protocol).
