@@ -111,10 +111,10 @@ function Explorer({ demo: { db, titles, loadMs } }: { demo: Demo }) {
     return { matching, sorted: SORTS[sort].apply(matching) };
   }, [db, titles, titlesVersion, status, assignee, sort, term]);
 
-  const issues = useLive(() => query.sorted.limit(12).all, [query]);
+  const issues = useLive(() => query.sorted.limit(12).all);
   // Counted once per change, unobserved and unsorted: a live count would keep every match sorted in memory.
   const total = useMemo(() => query.matching.count, [query]);
-  const all = useLive(() => db.issue.count, [db]);
+  const all = useLive(() => db.issue.count);
 
   // From the input event to the next painted frame: what the user actually waits for.
   const changedAt = useRef<number | null>(null);

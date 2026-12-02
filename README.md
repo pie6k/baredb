@@ -207,6 +207,8 @@ import { fromPrisma } from "@clientdb/prisma";
 import { prismaModels } from "@/generated/clientdb";
 
 export const schema = fromPrisma(prismaModels, {
+  omit: { User: ["passwordHash"] },
+  owned: ["Comment.todo"], // comments belong to their todo (onDelete: Cascade in schema.prisma)
   load: {
     Comment: "partial", // fetched per todo, the first time they are read
   },

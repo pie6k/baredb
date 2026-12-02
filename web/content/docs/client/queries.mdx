@@ -138,5 +138,5 @@ See [Archive vs delete](/docs/server/archive-delete).
 | `db.$viewer` | the signed-in viewer's own entity, as verified by the server (`db.$viewer?.name`), or `null` for anonymous read-only sessions |
 
 <Callout type="tip">
-In React, wrap reads in `useLive(() => …, deps)` so the component re-renders only when the result changes. With MobX, use `observer()` and read directly. See [Reactivity](/docs/client/reactivity).
+In React, wrap reads in `useLive(() => …)` (no dependency array) so the component re-renders only when the result changes. With MobX, use `observer()` and read directly. See [Reactivity](/docs/client/reactivity).
 </Callout>

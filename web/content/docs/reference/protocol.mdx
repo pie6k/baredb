@@ -32,8 +32,9 @@ JSON everywhere; streams are NDJSON (one JSON value per line). `PROTOCOL_VERSION
 |---|---|
 | `GET /bootstrap[?models=a,b]` | NDJSON: `meta`; per model in priority order, `rows`* and `done`; then `end` |
 | `POST /pull` | NDJSON: `meta`; `actions`*; `end` with `syncId`, `confirmed`, `rejected`. Or `reset` when the client is ahead of the server. Pushed `transactions` apply first. |
-| `POST /push`, `{ clientId, transactions }` | `{ results: [{ clientTransactionId, ok, duplicate?, rejection? }] }` |
-| `GET /partial?model=&field=&key=` | JSON array of `upsert` actions |
+| `POST /push`, `{ clientId, transactions }` | `{ results: [{ clientTransactionId, status: "ok" \| "duplicate" \| "rejected", rejection? }] }` |
+| `POST /partial`, `{ loads: [{ model, field, key }] }` (at most 1000) | JSON array of `upsert` actions for every load, rows deduplicated; what clients send for the reads of one tick |
+| `GET /partial?model=&field=&key=` | the same for one load |
 | `WS /live` | client sends `hello`, then `transactions`; server sends `packet` and `error` |
 
 ### Messages

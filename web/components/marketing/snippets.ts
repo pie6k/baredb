@@ -18,6 +18,7 @@ model User {
   passwordHash String
   memberships  Member[]
   todos        Todo[]
+  comments     Comment[]
 }
 
 model Project {
@@ -51,6 +52,16 @@ model Todo {
   projectId String
   author    User     @relation(fields: [authorId], references: [id])
   authorId  String
+  comments  Comment[]
+}
+
+model Comment {
+  id       String @id @default(uuid())
+  body     String
+  todo     Todo   @relation(fields: [todoId], references: [id], onDelete: Cascade)
+  todoId   String
+  author   User   @relation(fields: [authorId], references: [id])
+  authorId String
 }`,
   },
   schemaFromPrisma: {
@@ -63,6 +74,7 @@ import { prismaModels } from "@/generated/clientdb"; // written by the generator
 // Auth models (Session, Account, …) never sync. Columns that look secret need a decision:
 export const schema = fromPrisma(prismaModels, {
   omit: { User: ["passwordHash"] },  // stays on the server
+  owned: ["Comment.todo"],           // comments belong to their todo: deleted with it, readable when it is
 });
 export type Schema = typeof schema;`,
   },
@@ -89,12 +101,15 @@ const todo = model("todo", {
   isPrivate: t.boolean().default(false),
   createdAt: t.timestamp().defaultNow(),
 });
+const comment = model("comment", { id: t.id(), todoId: t.uuid(), authorId: t.uuid(), body: t.string() });
 
-export const schema = createSchema({ user, project, member, todo }, (relations) => [
+export const schema = createSchema({ user, project, member, todo, comment }, (relations) => [
   relations.belongsTo(member, "userId", user, { as: "user", inverse: "memberships" }),
   relations.belongsTo(member, "projectId", project, { as: "project", inverse: "members" }),
   relations.belongsTo(todo, "projectId", project, { as: "project", inverse: "todos" }),
   relations.belongsTo(todo, "authorId", user, { as: "author", inverse: "todos" }),
+  relations.belongsTo(comment, "todoId", todo, { as: "todo", inverse: "comments", owned: true }),
+  relations.belongsTo(comment, "authorId", user, { as: "author", inverse: "comments" }),
 ]);
 export type Schema = typeof schema;`,
   },
@@ -325,6 +340,8 @@ import { fromPrisma } from "@clientdb/prisma";
 import { prismaModels } from "@/generated/clientdb";
 
 export const schema = fromPrisma(prismaModels, {
+  omit: { User: ["passwordHash"] },
+  owned: ["Comment.todo"],
   load: {
     Comment: "partial", // too many to load up front: fetched per todo, the first time they are read
   },

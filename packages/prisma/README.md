@@ -45,6 +45,7 @@ import { prismaModels } from "@/generated/clientdb"; // written by the generator
 // Auth models (Session, Account, …) never sync. Columns that look secret need a decision:
 export const schema = fromPrisma(prismaModels, {
   omit: { User: ["passwordHash"] }, // stays on the server
+  owned: ["Comment.todo"], // comments belong to their todo (onDelete: Cascade in schema.prisma)
   load: { Comment: "partial" }, // fetched per todo, the first time they are read
 });
 export type Schema = typeof schema;
