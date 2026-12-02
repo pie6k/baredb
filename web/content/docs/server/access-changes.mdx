@@ -1,73 +1,84 @@
 ---
 title: "When access changes (move-in and move-out)"
 navTitle: "When access changes"
-description: "When someone gains or loses access, the engine sends exactly the rows to add and the ids to evict. No payload ever reaches a viewer who may not read it."
+description: "When someone gains or loses access, the engine sends exactly the rows to add and the ids to remove. No data ever reaches a device whose user may not read it."
 ---
 
 <Callout type="note" title="Under the hood">
 You don't need this page to use clientdb. It explains how things work inside, for when you're curious or debugging. The short version is [How it works, in 5 pictures](/docs/how-it-works).
 </Callout>
 
-Access changes in two ways. Both produce precise deltas, computed by the engine from your rules, with no extra code.
+In the todo app, Alice adds Bob to the "Launch" project, later makes him an admin, and one day removes him. Each time, Bob's devices must end up holding exactly what the [rules](/docs/server/permissions) now allow him: the project's todos arrive when he joins, private todos and the invite code arrive when he becomes an admin, and everything leaves when he is removed. You write no code for this; the engine works it out from your rules, using the [groups](/docs/server/groups) they compile to.
 
-## Membership changes
+Access changes in three ways.
 
-A promotion, removal or new member changes which groups a viewer belongs to. The viewer receives a `groups` action:
+## Someone joins or leaves a group
 
-- **Added groups:** the viewer receives the rows of those groups. Over WebSocket they come as a partial bootstrap; when pulling, they come in the same response.
-- **Removed groups:** the client evicts every row that no longer intersects its groups. Pending local transactions on evicted rows are rejected locally with `AccessLost`.
+Adding a member, promoting or demoting one, or removing one changes which groups that user belongs to. Their devices receive a `groups` action:
+
+- **Added groups:** the device receives the rows of those groups for eager models, with their [eager relations](/docs/schema#eager-relations), in the same response (when pulling) or packet (over WebSocket). Lazy models aren't sent; what the device loaded of them is checked again the next time it's read.
+- **Removed groups:** the device removes every row it can no longer reach through any of its groups. Unconfirmed local changes to removed rows are refused with `AccessLost`.
 
 ```text
-Alice promotes Bob to admin
-  everyone in team.member|core  ← upsert teamMember bob { role: "admin" }
-  Bob                           ← groups { add: ["team.admin|core"] }
-                                ← upsert issue I-2   (rows of the new group)
+Alice makes Bob an admin of Launch
+  everyone in project.members|launch  ← upsert member bob { role: "admin" }
+  Bob                                 ← groups { add: ["project.admin|launch"] }
+                                      ← upsert todo T-2          (private todos of the project)
+                                      ← upsert project launch    (again, now with inviteCode)
 
-Alice demotes Bob
-  Bob                           ← groups { remove: ["team.admin|core"] }
-                                  evicts I-2 locally (no longer in any of his groups)
+Alice makes Bob a plain member again
+  Bob                                 ← groups { remove: ["project.admin|launch"] }
+                                        removes T-2; keeps project launch, without inviteCode
 ```
 
-## Row moves
+[Restricted fields](/docs/server/permissions#restricted-fields) follow the same groups: a row Bob already holds arrives again when a new group reveals one of its restricted fields, and a removed group hides the field while the row stays.
 
-A write that changes a row's routing groups (hiding an issue, moving it to another team) re-tags the row. One action is logged with the old and new groups, then projected per recipient:
+The engine's `onAccessRemoved` hook is called with the session and the groups it lost (`reason: "rules"`), for audit logs. It receives group names, never row data.
+
+## A claim is granted or withdrawn
+
+[Claims](/docs/server/permissions#claims-facts-about-the-session) come from your session callback, which the server asks again on every request and, on a live WebSocket, every few minutes. When the answer changes, the device gets the same `groups` action for the claim's group: support staff who go off shift lose the projects they could read only as support. `onAccessRemoved` is called with `reason: "claim"`.
+
+## A row moves
+
+A write that changes which groups a row belongs to (making a todo private, moving it to another project) re-tags the row. One entry is logged with the old and new groups, and each device receives what its user is now allowed:
 
 | Recipient | Receives |
 |---|---|
-| in the new groups | the full row (an upsert; for a move-in the row is complete, never a patch) |
-| only in the old groups | an id-only `delete` marked `moved: true`, with no payload |
+| in the new groups | the full row (for a move-in the row is complete, never a patch) |
+| only in the old groups | an id-only `delete` marked `moved: true`, with no data |
 | in neither | nothing |
 
 ```text
-Alice hides I-1   (team.member|core → team.admin|core)
-  Alice  ← upsert issue I-1 { hidden: true }
-  Bob    ← delete issue I-1 { moved: true }
+Carol makes T-1 private   (project.members|launch → user|carol, project.admin|launch)
+  Carol, Alice  ← upsert todo T-1 { isPrivate: true }
+  Bob           ← delete todo T-1 { moved: true }
 ```
 
-A `moved` delete evicts only that row. A real delete also removes the row's owned children, and leaves a tombstone so a stale upsert can't resurrect it; an eviction leaves none, so if access comes back the row is delivered and applied again.
+A `moved` delete removes only that row from the device. A real delete also removes the row's owned children, and leaves a tombstone so a stale update can't bring it back; a move leaves none, so if access returns, the row is delivered and applied again.
 
-## Owned subtrees
+### Owned children follow their parent
 
-Children whose read rule is `parent.canRead()`, and owned children without a read rule, follow their parent. When an issue with 2,000 comments is hidden, the comments are re-tagged set-based, one `UPDATE … RETURNING` per level, and viewers who lose the issue lose its comments with it. In the benchmark this takes 50 ms instead of 358 ms for per-row re-routing.
+Owned children without a read rule, and children whose read rule is `parent.canRead()`, follow their parent. When a todo with 2,000 comments becomes private, the comments are re-tagged in bulk, one `UPDATE … RETURNING` per level, and users who lose the todo lose its comments with it. In the benchmark this takes 50 ms instead of 358 ms for re-routing row by row.
+
+### Bulk changes
+
+Rows written outside clientdb and picked up with `engine.resync()` are re-routed the same way. Above `resyncInvalidateThreshold` rows of one model (default 10,000), devices get one `invalidate` for the model and reload it, instead of thousands of individual changes.
 
 ## While offline
 
-A client that was removed from a group and re-added while offline receives, on reconnect, the group delta and a fresh snapshot of the re-granted group instead of a replay of history it had no access to.
+A device whose user was removed from a group and added back while it was offline receives, on reconnecting, the group change and the rows of the group as they are now, not a replay of history it had no access to.
 
 ## Speed
 
-From the server benchmark (20,000 visible and 5,000 hidden issues):
+From the server benchmark (a project with 20,000 todos everyone reads and 5,000 only admins read):
 
-| Change | Time until the member's client reflects it |
+| Change | Time until the user's device reflects it |
 |---|---|
-| Promote: 5,000 hidden issues usable | 31.5 ms |
-| Demote: hidden issues evicted | 12 ms |
-| Hide one issue: move-out | 3.6 ms |
+| Promote: 5,000 admin-only todos arrive | 31.5 ms |
+| Demote: admin-only todos removed | 12 ms |
+| Make one todo admin-only: move-out | 3.6 ms |
 
-## Verified by an oracle
+## Checked against a reference implementation
 
-Property-based tests run random sequences of writes, promotions, moves and reconnects against a reference interpreter of the rules. After every step, each simulated client must hold exactly the rows the rules allow, and the wire must never carry a payload its recipient may not read.
-
-<Callout type="tip">
-The interactive demo on the [home page](/#permissions) shows these deltas for the issues example.
-</Callout>
+Property-based tests run random sequences of writes, promotions, moves and reconnects against a reference implementation of the rules. After every step, each simulated device must hold exactly the rows the rules allow, and the wire must never carry data its recipient may not read.
