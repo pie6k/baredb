@@ -52,7 +52,7 @@ export const schema = fromPrisma(prismaModels, {
 export type Schema = typeof schema;
 ```
 
-`models` takes, per Prisma model: `load`, `id: { prefix }` for prefixed ids, `restricted` fields, and `relations` options (`owned`, `eager`, `onDelete`) on the relation fields that hold the foreign key. Unknown models, fields and relations, a list-side relation, an owned optional relation and a prefix on a non-string id are type errors on the offending key.
+`models` takes, per Prisma model: `load`, `id: { prefix }` for prefixed ids, `restricted` fields, `archivable` (with `archivedAt DateTime?` and `archivedBy String?` columns in the model), and `relations` options (`owned`, `eager`, `onDelete`) on the relation fields that hold the foreign key. Unknown models, fields and relations, a list-side relation, an owned optional relation, a prefix on a non-string id and `archivable` without its columns are type errors on the offending key.
 
 A lazy model loads by each of its foreign keys (`WHERE "todoId" = $1`), so give each one an index: `@@index([todoId])` in `schema.prisma`. Postgres doesn't index foreign keys on its own.
 
