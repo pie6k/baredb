@@ -54,7 +54,7 @@ The device learns the outcome: `db.$session.viewerId`, `db.$session.claims`, `db
 | `session` | | the session callback above |
 | `anonymous` | `false` | `true`: a `null` session gets an anonymous, read-only session that sees only `$.public` rows, instead of 401. In development the handler warns when this and the rules disagree |
 | `readOnly` | `false` | every session on this route is read-only (below) |
-| `tokens` | | `{ secret, ttlSeconds? }`: adds `GET …/token`, which hands out short-lived sync tokens carrying the session, for live updates on another host. See [WebSocket](/docs/transports/websocket) |
+| `tokens` | | `{ secret, ttlSeconds? }`: adds `GET …/token`, which hands out short-lived sync tokens carrying the session, for live updates on another host. The secret needs at least 32 characters (`openssl rand -base64 32`). See [WebSocket](/docs/transports/websocket) |
 | `inlineSequencing` | `true` | order writes inside requests. Set `false` only when a background `engine.start()` runs elsewhere |
 | `warnUntracked` | on unless `NODE_ENV` is `production` | on the first request, warn about rows written outside clientdb that devices never receive. With the [change triggers](/docs/schema/prisma#writes-your-app-makes-with-prisma) installed there are none |
 | `cors` | off | `{ origin, credentials? }`: answer browser pages on other origins. See [Node.js servers](/docs/transports/node#clients-on-another-origin) |

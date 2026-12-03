@@ -4,7 +4,7 @@ import { Readable, type Duplex } from "node:stream";
 import { WebSocketServer, type WebSocket } from "ws";
 import { PROTOCOL_VERSION, type ClientMessage, type ServerMessage } from "@clientdb/core";
 import { ResetRequired, type Connection, type SyncEngine } from "./engine";
-import { DEFAULT_TOKEN_TTL_SECONDS, requestToken, resolveSession, verifySyncToken, type Session } from "./auth";
+import { assertSecret, DEFAULT_TOKEN_TTL_SECONDS, requestToken, resolveSession, verifySyncToken, type Session } from "./auth";
 import { createFetchHandler, DEFAULT_BODY_LIMIT, originAllowed, type CorsOptions, type SessionOptions } from "./fetch";
 
 export interface AuthRequest {
@@ -152,6 +152,7 @@ async function sendFetchResponse(res: ServerResponse, response: Response) {
  * plugin) or `fetch` (Hono, Bun); `attachWebSocket(server)` adds the socket to a server you created.
  */
 export function createSyncServer(engine: SyncEngine, options: SyncServerOptions) {
+  if (options.tokens) assertSecret(options.tokens.secret, "createSyncServer({ tokens })");
   const base = (options.basePath ?? "/api/sync").replace(/\/$/, "");
   const bodyLimit = options.bodyLimit ?? DEFAULT_BODY_LIMIT;
   const startsEngine = options.start !== false;

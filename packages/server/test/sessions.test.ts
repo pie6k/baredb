@@ -321,7 +321,7 @@ describePg("live sessions", () => {
     return `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/sync`;
   };
   let engineFor: SyncEngine | null = null;
-  const secret = "test-secret";
+  const secret = "a-sync-token-secret-of-at-least-32-characters";
 
   it("a live server configured with tokens alone serves the session its tokens carry; renewal checks it again", async () => {
     engineFor = await work();

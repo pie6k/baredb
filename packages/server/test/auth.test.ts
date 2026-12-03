@@ -87,6 +87,15 @@ describe("verifyJwt", () => {
     expect(await session(request(`${head}.${body}.not*base64`))).toBeNull();
     expect(await verifyJwt({ secret: "a-sync-token-secret-of-at-least-32-characters" })(request(`${head}.${body}.%%%`))).toBeNull();
   });
+
+  it("refuses secrets too short to resist guessing", async () => {
+    const short = "s3cret";
+    expect(() => verifyJwt({ secret: short })).toThrow(/at least 32 characters/);
+    await expect(mintSyncToken(createSession("alice"), { secret: short })).rejects.toThrow(/at least 32 characters/);
+    const engine = {} as Parameters<typeof createFetchHandler>[0];
+    expect(() => createFetchHandler(engine, { tokens: { secret: short } })).toThrow(/at least 32 characters/);
+    expect(() => createSyncServer(engine, { tokens: { secret: short }, start: false })).toThrow(/at least 32 characters/);
+  });
 });
 
 describePg("identity on the sync endpoints", () => {

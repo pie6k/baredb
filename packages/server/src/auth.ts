@@ -122,6 +122,16 @@ const ALGORITHMS: Record<string, { kty: string; import: RsaHashedImportParams | 
   EdDSA: { kty: "OKP", import: { name: "Ed25519" }, verify: { name: "Ed25519" } },
 };
 
+/** Shorter HS256 secrets can be guessed offline from a single token. */
+export const MIN_SECRET_LENGTH = 32;
+
+/** Throws unless `secret` is long enough to sign tokens with. */
+export function assertSecret(secret: string, where: string): void {
+  if (typeof secret !== "string" || secret.length < MIN_SECRET_LENGTH) {
+    throw new Error(`${where}: the secret must be at least ${MIN_SECRET_LENGTH} characters, e.g. \`openssl rand -base64 32\``);
+  }
+}
+
 function hmacKey(secret: string, usage: "sign" | "verify") {
   return crypto.subtle.importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, [usage]);
 }
@@ -266,6 +276,7 @@ export async function verifyJwtToken(token: string, options: VerifyJwtOptions, f
  */
 export function verifyJwt(options: VerifyJwtOptions): (request: { readonly headers: HeadersLike | Headers; readonly url: URL | string }) => Promise<SyncSession | null> {
   if (!options.secret && !options.jwks) throw new Error("verifyJwt needs a `secret` (HS256) or a `jwks` URL");
+  if (options.secret !== undefined) assertSecret(options.secret, "verifyJwt");
   const production = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NODE_ENV === "production";
   if (options.jwks && !options.audience && !production) {
     console.warn(
@@ -296,6 +307,7 @@ export const DEFAULT_TOKEN_TTL_SECONDS = 300;
 
 /** Mints a short-lived sync token carrying a verified session: viewer, tenant, claims and read-only. */
 export async function mintSyncToken(session: Session, options: SyncTokenOptions): Promise<{ token: string; expiresAt: number }> {
+  assertSecret(options.secret, "mintSyncToken");
   const now = Math.floor(Date.now() / 1000);
   const exp = now + (options.ttlSeconds ?? DEFAULT_TOKEN_TTL_SECONDS);
   const token = await signJwt(

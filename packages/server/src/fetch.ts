@@ -1,5 +1,5 @@
 import { PROTOCOL_VERSION, type QueryRequest, type WireTransaction } from "@clientdb/core";
-import { mintSyncToken, requestToken, resolveSession, verifySyncToken, type Session, type SessionFn, type SyncTokenOptions } from "./auth";
+import { assertSecret, mintSyncToken, requestToken, resolveSession, verifySyncToken, type Session, type SessionFn, type SyncTokenOptions } from "./auth";
 import { QueryError, Unavailable, type SyncEngine } from "./engine";
 
 /**
@@ -192,6 +192,7 @@ function ndjson(iterator: AsyncIterator<unknown>): Response {
  * - `GET  …/token` (with `tokens`): a short-lived sync token carrying the signed-in session.
  */
 export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOptions): (request: Request) => Promise<Response> {
+  if (options.tokens) assertSecret(options.tokens.secret, "createFetchHandler({ tokens })");
   const inline = options.inlineSequencing !== false;
   const anonymous = options.anonymous === true;
   const mismatch = isProduction() ? null : anonymousMismatch(engine.plan.usesPublic, anonymous);
