@@ -21,7 +21,7 @@ const until = async (predicate: () => boolean, timeoutMs = 2000) => {
  * snapshot), then waits while `hold()` holds answers. Pull bodies are recorded.
  */
 function issueServer() {
-  const state = { title: "Old", revision: 1, syncId: 1, failingWith: null as number | null };
+  const state = { title: "Old", stamp: 1, syncId: 1, failingWith: null as number | null };
   const pulls: { transactions: readonly WireTransaction[] }[] = [];
   let gate: Promise<void> | null = null;
 
@@ -33,13 +33,13 @@ function issueServer() {
     if (path.endsWith("/pull")) pulls.push(JSON.parse(String(init?.body)) as { transactions: readonly WireTransaction[] });
     if (state.failingWith !== null) return new Response("down", { status: state.failingWith });
     const row = issueRow();
-    const revision = state.revision;
+    const stamp = state.stamp;
     const syncId = String(state.syncId);
-    const meta: StreamMessage = { t: "meta", protocol: PROTOCOL_VERSION, syncId, groups: [], schemaHash: issuesSchema.hash, viewer: { model: "user", id: "alice" }, claims: [], readOnly: false };
+    const meta: StreamMessage = { t: "meta", protocol: PROTOCOL_VERSION, syncId, tokens: [], planHash: "", schemaHash: issuesSchema.hash, viewer: { model: "user", id: "alice" }, claims: [], readOnly: false };
     if (gate) await gate;
     const lines: StreamMessage[] = path.endsWith("/bootstrap")
-      ? [meta, { t: "rows", model: "issue", rows: [[...row, revision, null]] }, { t: "end", syncId }]
-      : [meta, { t: "actions", actions: [{ type: "upsert", model: "issue", id: "i1", revision, row }] }, { t: "end", syncId, confirmed: [], rejected: [] }];
+      ? [meta, { t: "rows", model: "issue", rows: [[...row, stamp]] }, { t: "end", syncId }]
+      : [meta, { t: "actions", actions: [{ type: "upsert", model: "issue", id: "i1", stamp, row }] }, { t: "end", syncId, confirmed: [], rejected: [] }];
     return new Response(lines.map((line) => `${JSON.stringify(line)}\n`).join(""));
   };
 
@@ -50,7 +50,7 @@ function issueServer() {
     /** A write committed on the server (by another client, or by the app's backend). */
     write(title: string) {
       state.title = title;
-      state.revision++;
+      state.stamp++;
       state.syncId++;
     },
     hold() {

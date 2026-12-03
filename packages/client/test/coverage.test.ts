@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createDatabaseClient, type LoadKey } from "@clientdb/client";
+import type { RevalidateRequest } from "@clientdb/core";
 import { agencySchema, issuesSchema } from "@clientdb/fixtures";
 import { createSchema, model, t } from "@clientdb/schema";
 import { testReactivity } from "./helpers";
@@ -9,6 +10,7 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 /** Issues on the device; their comments (a lazy model) come from a fake loader. */
 function setup(options: { fail?: boolean } = {}) {
   const calls: LoadKey[][] = [];
+  const revalidations: RevalidateRequest[] = [];
   let fail = options.fail ?? false;
   const comments: Record<string, string[]> = { i1: ["first", "second"], i2: ["third"], i3: [] };
   const db = createDatabaseClient({
@@ -22,10 +24,14 @@ function setup(options: { fail?: boolean } = {}) {
       const actions = loads.flatMap((load) =>
         (comments[String(load.key)] ?? []).map((body, index) => {
           const id = `${String(load.key)}-c${index}`;
-          return { type: "upsert" as const, model: "comment", id, revision: 1, row: [id, load.key, body] };
+          return { type: "upsert" as const, model: "comment", id, stamp: 1, row: [id, load.key, body] };
         }),
       );
-      return { actions, covered: [] };
+      return { actions, covered: [], stamp: 1, tokens: [], planHash: "" };
+    },
+    revalidate: async (request) => {
+      revalidations.push(request);
+      return { stamp: 1, syncId: "1", tokens: [], planHash: "", items: request.items.map(() => ({ same: true as const })) };
     },
   });
   db.$ingest("team", [["t1", "Team"]]);
@@ -33,6 +39,7 @@ function setup(options: { fail?: boolean } = {}) {
   return {
     db,
     calls,
+    revalidations,
     setFail(next: boolean) {
       fail = next;
     },
@@ -121,9 +128,9 @@ describe("collections of lazy models load themselves when read", () => {
         calls.push([...loads]);
         const index = agencySchema.meta.comment.fieldIndex;
         const actions = loads.flatMap((load) =>
-          stored.filter((row) => row[index[load.field!]!] === load.key).map((row) => ({ type: "upsert" as const, model: "comment", id: row[0], revision: 1, row: [...row] })),
+          stored.filter((row) => row[index[load.field!]!] === load.key).map((row) => ({ type: "upsert" as const, model: "comment", id: row[0], stamp: 1, row: [...row] })),
         );
-        return { actions, covered: [] };
+        return { actions, covered: [], stamp: 1, tokens: [], planHash: "" };
       },
     });
     db.$ingest("member", [["m1", "Ann", "staff", "active", null]]);
@@ -144,15 +151,17 @@ describe("collections of lazy models load themselves when read", () => {
 });
 
 describe("invalidate", () => {
-  it("reloads a lazy model by the loads that were complete, and an eager one whole", async () => {
-    const { db, calls } = setup();
+  it("revalidates a lazy model by the loads that were complete and the rows it holds, and an eager one whole", async () => {
+    const { db, calls, revalidations } = setup();
     await db.issue.get("i1")!.comments.preload();
-    db.$receive({ syncId: null, actions: [{ type: "invalidate", model: "comment" }] });
+    db.$receive({ syncId: null, actions: [{ type: "invalidate", models: ["comment"] }] });
     await issue_settle();
-    expect(calls.at(-1)!.map((load) => [load.model, load.field, load.key])).toEqual([["comment", "issueId", "i1"]]);
-    db.$receive({ syncId: null, actions: [{ type: "invalidate", model: "issue" }] });
+    // The key's held rows are read by id too: one it no longer returns may have moved elsewhere.
+    expect(revalidations.at(-1)!.items).toEqual([{ key: { model: "comment", field: "issueId", key: "i1" } }, { ids: { model: "comment", ids: ["i1-c0", "i1-c1"] } }]);
+    db.$receive({ syncId: null, actions: [{ type: "invalidate", models: ["issue"] }] });
     await issue_settle();
-    expect(calls.at(-1)!.map((load) => [load.model, load.field, load.key])).toEqual([["issue", null, null]]);
+    expect(revalidations.at(-1)!.items).toEqual([{ key: { model: "issue", field: null, key: null } }]);
+    expect(calls).toHaveLength(1);
   });
 });
 
@@ -178,9 +187,9 @@ describe("lazy models", () => {
         const actions = loads.flatMap((load) => {
           const meta = lazySchema.meta[load.model as "account" | "post"];
           const rows = load.model === "account" ? accounts : posts;
-          return rows.filter((row) => load.field === null || row[meta.fieldIndex[load.field]!] === load.key).map((row) => ({ type: "upsert" as const, model: load.model, id: row[0]!, revision: 1, row: [...row] }));
+          return rows.filter((row) => load.field === null || row[meta.fieldIndex[load.field]!] === load.key).map((row) => ({ type: "upsert" as const, model: load.model, id: row[0]!, stamp: 1, row: [...row] }));
         });
-        return { actions, covered: [] };
+        return { actions, covered: [], stamp: 1, tokens: [], planHash: "" };
       },
     });
     return { db, calls };

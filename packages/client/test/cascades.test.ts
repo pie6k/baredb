@@ -40,11 +40,11 @@ function setup(options: { loaded?: boolean } = {}) {
       const actions = loads.flatMap((load): SyncAction[] => {
         if (load.model === "card") {
           const index = load.field === "boardId" ? 1 : load.field === "assigneeId" ? 2 : 0;
-          return cards.filter((card) => card[index] === load.key).map((card) => ({ type: "upsert" as const, model: "card", id: card[0], revision: 1, row: [...card] }));
+          return cards.filter((card) => card[index] === load.key).map((card) => ({ type: "upsert" as const, model: "card", id: card[0], stamp: 1, row: [...card] }));
         }
-        return comments.filter((comment) => comment[1] === load.key).map((comment) => ({ type: "upsert" as const, model: "cardComment", id: comment[0], revision: 1, row: [...comment] }));
+        return comments.filter((comment) => comment[1] === load.key).map((comment) => ({ type: "upsert" as const, model: "cardComment", id: comment[0], stamp: 1, row: [...comment] }));
       });
-      return { actions, covered: [] };
+      return { actions, covered: [], stamp: 1, tokens: [], planHash: "" };
     },
   });
   db.$ingest("board", [

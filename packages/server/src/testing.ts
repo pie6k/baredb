@@ -1,5 +1,5 @@
 import { createDatabaseClient, type ClientDb, type ModelsOption, type Reactivity, type SyncPacket } from "@clientdb/client";
-import type { LoadMode } from "@clientdb/core";
+import type { LoadMode, Replay, ReplayResult } from "@clientdb/core";
 import type { AnySchema, ClaimGrant } from "@clientdb/schema";
 import { createSession } from "./auth";
 import type { Connection, SyncEngine } from "./engine";
@@ -9,7 +9,10 @@ export interface ConnectedClient<S extends AnySchema> {
   readonly connection: Connection;
   /** Drops the connection (the client keeps its local state, like going offline). */
   disconnect(): void;
-  /** Reconnects with the client's last sync id and groups (catch-up), optionally to another engine (a deploy). */
+  /**
+   * Reconnects with the client's last sync id, tokens and interest (catch-up), optionally to another engine (a
+   * deploy). Rejects with the engine's `RevalidateRequired` or `ResetRequired` when it can't catch the client up.
+   */
   reconnect(to?: SyncEngine<any>): Promise<void>;
   /** Changes the session, as a live server does when it checks the session again. */
   setSession(changes: SessionChanges): Promise<void>;
@@ -29,7 +32,8 @@ interface SessionChanges {
 /**
  * Connects a real `@clientdb/client` database client to an in-process engine: the transport calls
  * `engine.mutate`, the loader calls `engine.partialMany`, server queries call `engine.query`, `forceSync` calls
- * `engine.forceSync`, and packets from the fanout go to `db.$receive`.
+ * `engine.forceSync`, revalidations call `engine.revalidate`, packets from the fanout go to `db.$receive`, interest
+ * goes to `connection.addInterest`, and answers wait for the stream through `connection.barrier`.
  */
 interface ConnectOptions<S extends AnySchema> extends SessionChanges {
   readonly viewer: string | null;
@@ -61,6 +65,8 @@ export async function connectClient<S extends AnySchema>(engine: SyncEngine<any>
   let connection: Connection | null = null;
   let online = true;
   const queued: Parameters<Connection["mutate"]>[0][] = [];
+  /** Replays not answered yet: asked again on the next connection. */
+  const replays = new Map<string, Replay>();
   const db = createDatabaseClient({
     schema,
     reactivity: options.reactivity,
@@ -76,6 +82,20 @@ export async function connectClient<S extends AnySchema>(engine: SyncEngine<any>
     loader: (loads) => current.partialMany(session, loads),
     query: (request) => current.query(session, request),
     forceSync: (request) => current.forceSync(session, request),
+    revalidate: (request) => current.revalidate(session, request),
+    interest: (delta) => {
+      for (const replay of delta.replays) replays.set(replay.id, replay);
+      if (!online || !connection) return;
+      if (delta.add.length) void connection.addInterest(delta.add, undefined);
+      for (const replay of delta.replays) void connection.addInterest([], replay);
+    },
+    reach: () => {
+      const open = connection;
+      if (!online || !open) return;
+      void open.barrier().then((syncId) => {
+        if (online && connection === open) db.$view.advance(syncId);
+      });
+    },
   } as Parameters<typeof createDatabaseClient<S>>[0]) as unknown as ClientDb<S>;
   // What the server would report in `meta` for this session.
   db.$view.setSession(engine.sessionState(session));
@@ -83,16 +103,24 @@ export async function connectClient<S extends AnySchema>(engine: SyncEngine<any>
   const receive = (packet: SyncPacket) => {
     if (online) db.$receive(JSON.parse(JSON.stringify(packet)) as SyncPacket);
   };
+  const receiveReplay = (result: ReplayResult) => {
+    if (!online || !replays.delete(result.id)) return;
+    db.$view.applyReplay(JSON.parse(JSON.stringify(result)) as ReplayResult);
+  };
   let current = engine;
   const open = async (resume: boolean) => {
     connection = await current.connect({
       session,
       clientId: db.$clientId,
       send: receive,
+      sendReplay: receiveReplay,
       since: resume ? db.$lastSyncId : null,
-      knownGroups: resume ? [...db.$groups] : undefined,
+      knownTokens: resume ? [...db.$tokens] : undefined,
+      planHash: db.$view.replica.planHash,
+      interest: db.$view.replica.interest(),
       load: options.load,
     });
+    for (const replay of replays.values()) void connection.addInterest([], replay);
   };
   await open(false);
   return {

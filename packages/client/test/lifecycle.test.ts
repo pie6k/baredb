@@ -1,4 +1,4 @@
-import { toRowArray } from "@clientdb/core";
+import { accessPlan, toRowArray } from "@clientdb/core";
 import { issuesSchema } from "@clientdb/fixtures";
 import { describe, expect, it } from "vitest";
 import { generateId } from "@clientdb/schema";
@@ -113,11 +113,11 @@ describe("hard delete", () => {
   it("tombstones stop stale upserts from resurrecting deleted rows", () => {
     const { db, seeded } = setup();
     const id = seeded.issueRows[0]!.id;
-    db.$receive({ syncId: "1", actions: [{ type: "delete", model: "issue", id, revision: 10 }] });
+    db.$receive({ syncId: "1", actions: [{ type: "delete", model: "issue", id, stamp: 10 }] });
     expect(db.issue.get(id)).toBeUndefined();
-    db.$receive({ syncId: "2", actions: [{ type: "upsert", model: "issue", id, revision: 5, row: issueRow(seeded.issueRows[0]!) }] });
+    db.$receive({ syncId: "2", actions: [{ type: "upsert", model: "issue", id, stamp: 5, row: issueRow(seeded.issueRows[0]!) }] });
     expect(db.issue.get(id)).toBeUndefined();
-    db.$receive({ syncId: "3", actions: [{ type: "upsert", model: "issue", id, revision: 11, row: issueRow(seeded.issueRows[0]!) }] });
+    db.$receive({ syncId: "3", actions: [{ type: "upsert", model: "issue", id, stamp: 11, row: issueRow(seeded.issueRows[0]!) }] });
     expect(db.issue.get(id)?.title).toBe("Issue 0");
   });
 });
@@ -169,17 +169,23 @@ describe("undo / redo", () => {
   });
 });
 
-describe("permission groups", () => {
-  it("evicts rows that leave every subscribed group, rejects their unsent writes and leaves sent ones to the server", async () => {
+describe("access", () => {
+  it("drops rows the viewer's tokens no longer read, rejects their unsent writes and leaves sent ones to the server", async () => {
     const { db, seeded, server } = setup({ loopback: { mode: "manual" } });
     const hidden = seeded.issueRows[0]!;
-    db.$receive({ syncId: "1", actions: [{ type: "groups", add: ["team.member:A", "team.admin:A"], remove: [] }] });
-    db.$receive({ syncId: "2", actions: [{ type: "upsert", model: "issue", id: hidden.id, revision: 100, row: issueRow({ ...hidden, hidden: true }), groups: ["team.admin:A"] }] });
+    const plan = accessPlan({
+      issue: {
+        read: [{ atoms: [{ t: "local", condition: { t: "eq", field: "hidden", value: false } }] }, { atoms: [{ t: "fkToken", kind: "team.admin", column: "teamId" }] }],
+        fields: {},
+      },
+    });
+    db.$view.setAccess({ tokens: [`team.admin|${hidden.teamId}`], planHash: plan.hash, plan });
+    db.$receive({ syncId: "2", actions: [{ type: "upsert", model: "issue", id: hidden.id, stamp: 2, row: issueRow({ ...hidden, hidden: true }) }] });
     const issue = db.issue.get(hidden.id)!;
     issue.update({ title: "sent" });
     await tick();
     const unsent = issue.update({ title: "unsent" });
-    db.$receive({ syncId: "3", actions: [{ type: "groups", add: [], remove: ["team.admin:A"] }] });
+    db.$receive({ syncId: "3", actions: [{ type: "tokens", add: [], remove: [`team.admin|${hidden.teamId}`] }] });
     expect(db.issue.get(hidden.id)).toBeUndefined();
     await expect(unsent.confirmed).rejects.toMatchObject({ rejection: { code: "AccessLost" } });
     expect(db.$pendingCount).toBe(1);

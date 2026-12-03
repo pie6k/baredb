@@ -148,8 +148,8 @@ describe("sync with a server", () => {
   it("ignores stale actions by revision", () => {
     const { db, seeded } = setup();
     const id = seeded.issueRows[0]!.id;
-    db.$receive({ syncId: "1", actions: [{ type: "upsert", model: "issue", id, revision: 100, row: issueRow({ ...seeded.issueRows[0]!, title: "new" }) }] });
-    db.$receive({ syncId: "2", actions: [{ type: "upsert", model: "issue", id, revision: 50, row: issueRow({ ...seeded.issueRows[0]!, title: "old" }) }] });
+    db.$receive({ syncId: "1", actions: [{ type: "upsert", model: "issue", id, stamp: 100, row: issueRow({ ...seeded.issueRows[0]!, title: "new" }) }] });
+    db.$receive({ syncId: "2", actions: [{ type: "upsert", model: "issue", id, stamp: 50, row: issueRow({ ...seeded.issueRows[0]!, title: "old" }) }] });
     expect(db.issue.get(id)!.title).toBe("new");
   });
 });

@@ -32,8 +32,8 @@ function heldQueries() {
     requests.push(request);
     await gate;
     const rows = [issueRow("q1", "Bug: login"), issueRow("q2", "Bug: logout")];
-    const actions: SyncAction[] = rows.map((row) => ({ type: "upsert", model: "issue", id: row[0] as string, revision: 1, row }));
-    return { actions, covered: [], ids: rows.map((row) => row[0] as string), cursor: null };
+    const actions: SyncAction[] = rows.map((row) => ({ type: "upsert", model: "issue", id: row[0] as string, stamp: 1, row }));
+    return { actions, covered: [], ids: rows.map((row) => row[0] as string), cursor: null, stamp: 1, tokens: [], planHash: "" };
   };
   return { query, requests, release };
 }
@@ -103,7 +103,7 @@ describe("observer() with mobxReactivity", () => {
   it("re-renders on $status changes", async () => {
     const fetch: typeof globalThis.fetch = async () => {
       const lines: StreamMessage[] = [
-        { t: "meta", protocol: PROTOCOL_VERSION, syncId: "1", groups: [], schemaHash: issuesSchema.hash, viewer: null, claims: [], readOnly: true },
+        { t: "meta", protocol: PROTOCOL_VERSION, syncId: "1", tokens: [], planHash: "", schemaHash: issuesSchema.hash, viewer: null, claims: [], readOnly: true },
         { t: "end", syncId: "1" },
       ];
       return new Response(lines.map((line) => `${JSON.stringify(line)}\n`).join(""));

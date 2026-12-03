@@ -18,7 +18,26 @@ export {
 export { onUntrackedRead, type ModelClass } from "./entity";
 export { computed, effect, signals, type AtomHooks, type ReactiveAtom, type ReactiveComputed, type ReactiveReaction, type Reactivity } from "./reactivity";
 export type { Operation, RowData, SyncAction, SyncPacket, Transport, TransactionRejection, WireTransaction } from "./protocol";
-export type { ForceSyncRequest, ForceSyncResult, LoadKey, LoadMode, LoadResult, QueryCondition, QueryCursor, QueryRequest, QueryResult, SessionPermission, SessionState, SessionViewer, WhereOperator } from "@clientdb/core";
+export type {
+  ForceSyncRequest,
+  ForceSyncResult,
+  InterestDelta,
+  LoadKey,
+  LoadMode,
+  LoadResult,
+  QueryCondition,
+  QueryCursor,
+  QueryRequest,
+  QueryResult,
+  Replay,
+  ReplayResult,
+  RevalidateRequest,
+  RevalidateResult,
+  SessionPermission,
+  SessionState,
+  SessionViewer,
+  WhereOperator,
+} from "@clientdb/core";
 export type {
   BaseEntity,
   Collection,

@@ -7,6 +7,9 @@ const tag = model({ label: t.string() }, { load: "eager" });
 export const shopSchema = createSchema({ customer, order, tag });
 const metaOf = (model: string) => (shopSchema.meta as Readonly<Partial<Record<string, ModelMeta>>>)[model]!;
 
+/** Every answer is read at stamp 1, with no access plan. */
+const readAt = { stamp: 1, tokens: [], planHash: "" };
+
 type ServerRow = { readonly id: string } & { readonly [field: string]: unknown };
 
 /** An in-memory server for lazy loads (with the eager-relation cascade) and server queries. */
@@ -18,7 +21,7 @@ export function fakeServer() {
   let gate: Promise<void> | null = null;
 
   const upsert = (model: string, record: ServerRow): SyncAction => {
-    return { type: "upsert", model, id: record.id, revision: 1, row: metaOf(model).fieldNames.map((field) => record[field] ?? null) };
+    return { type: "upsert", model, id: record.id, stamp: 1, row: metaOf(model).fieldNames.map((field) => record[field] ?? null) };
   };
   const withOrders = (customers: readonly ServerRow[]) => {
     const actions: SyncAction[] = [];
@@ -69,7 +72,7 @@ export function fakeServer() {
           for (const row of tables[load.model]!.filter((item) => load.field === null || item[load.field] === load.key)) actions.push(upsert(load.model, row));
         }
       }
-      return { actions, covered };
+      return { actions, covered, ...readAt };
     },
     async query(request: QueryRequest): Promise<QueryResult> {
       queries.push(request);
@@ -95,6 +98,7 @@ export function fakeServer() {
         covered: [...result.covered, ...page.map((row) => ({ model: request.model, field: "id", key: row.id }))],
         ids: page.map((row) => row.id),
         cursor: rest.length > request.limit && last ? { value: request.orderBy ? (last[field] ?? null) : last.id, id: last.id } : null,
+        ...readAt,
       };
     },
   };

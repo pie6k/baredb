@@ -13,7 +13,7 @@ const issueRow = (id: string, title: string) => [id, "t1", title, false, null, 1
 
 /** Answers bootstraps and pulls for Alice; `failures` makes the next requests fail with that status. */
 function fakeServer() {
-  const state = { failures: [] as number[], pullActions: [] as SyncAction[], partial: { actions: [], covered: [] } as LoadResult, syncId: 1 };
+  const state = { failures: [] as number[], pullActions: [] as SyncAction[], partial: { actions: [], covered: [], stamp: 1, tokens: [], planHash: "" } as LoadResult, syncId: 1 };
   const urls: string[] = [];
   const fetch: typeof globalThis.fetch = async (input) => {
     const requested = String(input);
@@ -21,9 +21,9 @@ function fakeServer() {
     const status = state.failures.shift();
     if (status !== undefined) return new Response("unavailable", { status });
     if (requested.endsWith("/partial")) return Response.json(state.partial);
-    const meta: StreamMessage = { t: "meta", protocol: PROTOCOL_VERSION, syncId: String(state.syncId), groups: ["user|alice"], schemaHash: issuesSchema.hash, viewer: { model: "user", id: "alice" }, claims: [], readOnly: false };
+    const meta: StreamMessage = { t: "meta", protocol: PROTOCOL_VERSION, syncId: String(state.syncId), tokens: ["user:alice"], planHash: "", schemaHash: issuesSchema.hash, viewer: { model: "user", id: "alice" }, claims: [], readOnly: false };
     const lines: StreamMessage[] = requested.includes("/bootstrap")
-      ? [meta, ...(requested.includes("load=lazy") ? [] : [{ t: "rows" as const, model: "user", rows: [["alice", "Alice", 1, ["user|alice"]]] }]), { t: "end", syncId: String(state.syncId) }]
+      ? [meta, ...(requested.includes("load=lazy") ? [] : [{ t: "rows" as const, model: "user", rows: [["alice", "Alice", 1]] }]), { t: "end", syncId: String(state.syncId) }]
       : [meta, { t: "actions", actions: state.pullActions.splice(0) }, { t: "end", syncId: String(++state.syncId), confirmed: [], rejected: [] }];
     return new Response(lines.map((line) => `${JSON.stringify(line)}\n`).join(""), { headers: { "content-type": "application/x-ndjson" } });
   };
@@ -98,22 +98,22 @@ it('load: "lazy" bootstraps no rows and keeps only what it loads: held rows upda
   expect(db.$session.viewerId).toBe("alice");
   expect(db.$view.replica.tables.user!.rows.size).toBe(0);
 
-  server.state.partial = { actions: [{ type: "upsert", model: "issue", id: "i1", revision: 1, row: issueRow("i1", "First") }], covered: [] };
+  server.state.partial = { actions: [{ type: "upsert", model: "issue", id: "i1", stamp: 1, row: issueRow("i1", "First") }], covered: [], stamp: 1, tokens: ["user:alice"], planHash: "" };
   expect(db.issue.get("i1")).toBeUndefined();
   await until(() => db.issue.get("i1") !== undefined);
   expect(server.urls.at(-1)).toBe(`${url}/partial`);
 
   server.state.pullActions = [
-    { type: "upsert", model: "issue", id: "i1", revision: 2, row: issueRow("i1", "Renamed") },
-    { type: "upsert", model: "issue", id: "i2", revision: 3, row: issueRow("i2", "Not loaded") },
-    { type: "upsert", model: "user", id: "bob", revision: 4, row: ["bob", "Bob"] },
+    { type: "upsert", model: "issue", id: "i1", stamp: 2, row: issueRow("i1", "Renamed") },
+    { type: "upsert", model: "issue", id: "i2", stamp: 3, row: issueRow("i2", "Not loaded") },
+    { type: "upsert", model: "user", id: "bob", stamp: 4, row: ["bob", "Bob"] },
   ];
   await db.$sync();
   expect(db.issue.get("i1")?.title).toBe("Renamed");
   expect(db.$view.replica.tables.issue!.rows.has("i2")).toBe(false);
   expect(db.$view.replica.tables.user!.rows.has("bob")).toBe(false);
 
-  server.state.pullActions = [{ type: "delete", model: "issue", id: "i1", revision: 5 }];
+  server.state.pullActions = [{ type: "delete", model: "issue", id: "i1", stamp: 5 }];
   await db.$sync();
   expect(db.$view.replica.tables.issue!.rows.get("i1")?.visible ?? false).toBe(false);
 });

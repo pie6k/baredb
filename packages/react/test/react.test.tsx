@@ -252,8 +252,8 @@ describe("server queries", () => {
         ["q1", teamId, "Bug: login", false, null, 100, null, null],
         ["q2", teamId, "Bug: logout", false, null, 101, null, null],
       ];
-      const actions: SyncAction[] = rows.map((row) => ({ type: "upsert", model: "issue", id: row[0] as string, revision: 1, row }));
-      return { actions, covered: [], ids: rows.map((row) => row[0] as string), cursor: null };
+      const actions: SyncAction[] = rows.map((row) => ({ type: "upsert", model: "issue", id: row[0] as string, stamp: 1, row }));
+      return { actions, covered: [], ids: rows.map((row) => row[0] as string), cursor: null, stamp: 1, tokens: [], planHash: "" };
     };
     return { query, requests, release };
   }
@@ -391,7 +391,7 @@ describe("relations to lazy models in a list", () => {
       loader: async (loads) => {
         calls.push(loads.length);
         await new Promise((resolve) => setTimeout(resolve, 0));
-        return { actions: loads.map((load) => ({ type: "upsert" as const, model: "comment", id: `c-${String(load.key)}`, revision: 1, row: [`c-${String(load.key)}`, load.key, "hi"] })), covered: [] };
+        return { actions: loads.map((load) => ({ type: "upsert" as const, model: "comment", id: `c-${String(load.key)}`, stamp: 1, row: [`c-${String(load.key)}`, load.key, "hi"] })), covered: [], stamp: 1, tokens: [], planHash: "" };
       },
     });
     const teamId = generateId();
