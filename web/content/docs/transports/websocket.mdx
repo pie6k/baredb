@@ -99,11 +99,11 @@ When the claims or the read-only flag changed, the device receives the new sessi
 
 ## What happens on the socket
 
-1. The client sends `hello` with its protocol version, client id and the last sync id it has.
-2. The server answers with its own `hello`, the verified session, then the catch-up: changes to the user's groups, the rows of newly granted groups, and the log since the device's sync id, compacted to the latest change per row, plus confirmations of transactions it already applied.
+1. The client sends `hello` with its protocol version, client id, the last sync id it has, its tokens and access plan hash, and, for a lazy client, the rows and collections it holds (its interest).
+2. The server answers with its own `hello`, the verified session, then the catch-up: the user's token changes and the log since the device's sync id that the user may read, compacted to the latest change per row, plus confirmations of transactions it already applied.
 3. From then on the server sends a `packet` per batch of writes, and the client sends `transactions` as the user writes. Writes made while disconnected are sent again after reconnecting and applied once.
 
-`db.$sync()` on a live client sends a barrier, `{ t: "sync", id }`, instead of a pull. The server answers `synced` once the transactions the socket sent before it are applied and everything committed before it has been delivered, so `$sync()` and [`$action`](/docs/client/mutations#server-logic-with-action) resolve with the server's changes on the device. If the socket closes first, the client pulls over HTTP instead.
+`db.$sync()` on a live client sends a barrier, `{ t: "sync", id }`, instead of a pull. The server answers `synced`, with the position the socket reached, once the transactions the socket sent before it are applied and everything committed before it has been delivered, so `$sync()` and [`$action`](/docs/client/mutations#server-logic-with-action) resolve with the server's changes on the device. If the socket closes first, the client pulls over HTTP instead.
 
 ## Reconnects
 

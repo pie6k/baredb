@@ -324,7 +324,7 @@ A whole-rule deny withholds the row from blocked users even when another branch 
 
 ## Rules that need data the router can't see
 
-Use an [explicit group](/docs/server/groups#explicit-groups) with your own membership function, or a `validate` function for write-side checks such as uniqueness or quotas:
+Use an [explicit group](/docs/server/access-plan#explicit-groups) with your own membership function, or a `validate` function for write-side checks such as uniqueness or quotas:
 
 ```ts title="src/sync/permissions/inviteLink.ts"
 import { defineModelRules } from "@clientdb/server";

@@ -282,29 +282,15 @@ model Payment {
 }
 ```
 
+clientdb keeps its bookkeeping in its own Postgres schema, `clientdb`, and installs one capture trigger per synced table (`serverOnly` ones included: rules read them) when the engine first starts. Nothing goes into `schema.prisma`. To ship that DDL as a migration of your own instead, print it and create the engine with `setup: "verify"`:
+
 ```bash
-npx clientdb-prisma models >> prisma/schema.prisma   # clientdb's bookkeeping tables, as Prisma models
-npx prisma migrate dev --name clientdb
-npx clientdb-prisma triggers src/sync/schema.ts > prisma/migrations/20261202_clientdb_triggers/migration.sql
-npx prisma migrate dev
+npx clientdb setup src/sync/engine.ts --print-sql > prisma/migrations/20261203_clientdb/migration.sql
 ```
 
-`triggers <module>` prints the capture triggers for every model the schema maps, `serverOnly` ones included (rules read them), and drops the triggers of tables that no longer sync. Run it again when you add or remove a model.
+So **there is nothing to call**. Every write to a synced table reaches the devices that may see it: Prisma Client in your tRPC routes, server actions, webhooks, raw SQL, other services. A statement that changes more than 1,000 rows of a table becomes one invalidation, and devices revalidate what they hold of it.
 
-With the triggers installed, **there is nothing to call**. Every write to a synced table reaches the devices that may see it: Prisma Client in your tRPC routes, server actions, webhooks, raw SQL, other services.
-
-Only if you can't or don't install the triggers, tell the engine which rows you wrote. Model names are typed:
-
-```ts title="src/server/afterWrite.ts"
-import { engine } from "@/sync/engine";
-
-// only without the triggers
-export async function afterRefund(paymentId: string, refundId: string) {
-  await engine.changed({ payment: [paymentId], refund: [refundId] });
-}
-```
-
-See [Writes from your server](/docs/guides/untracked-rows).
+See [Writes from your server](/docs/server/postgres#writes-from-your-server).
 
 ## Claims
 
@@ -534,14 +520,14 @@ export async function getSyncSession(request: Request, options: { asStaff: boole
     claims: [$staff(isStaff)], // granted only when the argument is true (the default)
     readOnly: session.user.suspendedAt !== null, // may read, may not write
     load: isStaff ? "lazy" : "all", // the most this session's client may download at once
-    forceSync: isStaff, // may repair rows a backend wrote wrong
+    forceSync: isStaff, // may read rows again straight from the database
   };
 }
 ```
 
 Only the admin route asks for `$staff` (see [Server setup](#nextjs)). A staff member opening the customer dashboard is an ordinary customer there, so its eager models don't load every customer they could read as staff.
 
-`load` guards downloads on the server, whatever a client asks for: a customer's dashboard may download everything its user reads (`"all"`), and a staff session only rows by id, unique field, relation or server query (`"lazy"`), never a whole model. The default, `"schema"`, allows the schema's eager models and whole-model reads. A client asking for more is refused with a `NotAllowedError` (see [Load modes](/docs/guides/load-modes)). `forceSync` is off unless the session allows it (see [Force sync](#force-sync-repairing-rows-a-backend-wrote-wrong)).
+`load` guards downloads on the server, whatever a client asks for: a customer's dashboard may download everything its user reads (`"all"`), and a staff session only rows by id, unique field, relation or server query (`"lazy"`), never a whole model. The default, `"schema"`, allows the schema's eager models and whole-model reads. A client asking for more is refused with a `NotAllowedError` (see [Load modes](/docs/guides/load-modes)). `forceSync` is off unless the session allows it (see [Force sync](#force-sync-reading-rows-again-from-the-database)).
 
 clientdb calls the session callback on every HTTP request, and on a live WebSocket each time its sync token renews (every 5 minutes by default, `tokens.ttlSeconds`). So when the two-day staff login ends, the next check finds no `$staff`, and the server removes from that device every row it could read only as staff. Nothing else to set up: a claim lasts as long as your callback keeps granting it.
 
@@ -849,9 +835,9 @@ export const CustomerPage = observer(function CustomerPage({ email }: { email: s
 });
 ```
 
-## Force sync: repairing rows a backend wrote wrong
+## Force sync: reading rows again from the database
 
-When some endpoint changed rows without clientdb noticing (a table missing its triggers, raw SQL with triggers off), staff can force a sync from the customer page. The server re-reads the customer and every row under them through `eager: true` relations from Postgres, records what differs from what clientdb last synced, and every device that can see those rows receives the fix:
+When staff doubt what the admin panel shows, they can force a sync from the customer page. The server reads the customer and every row under them through `eager: true` relations straight from Postgres, as this viewer may read them now, and the device replaces what it holds of them (rows the answer doesn't return are dropped):
 
 ```tsx title="src/app/admin/customers/[email]/ForceSyncButton.tsx"
 "use client";
@@ -863,8 +849,8 @@ export const ForceSyncButton = observer(function ForceSyncButton({ customer }: {
   return (
     <button
       onClick={async () => {
-        const { repaired } = await customer.forceSync();
-        toast.success(repaired.length ? `Fixed ${repaired.length} out-of-date rows` : "Everything was up to date");
+        const { missing } = await customer.forceSync();
+        toast.success(missing.length ? "This customer no longer exists" : "Read again from the database");
       }}
     >
       Force sync
@@ -1083,14 +1069,14 @@ export const hooks: EngineHooks = {
   onWriteRejected: ({ session, code, model, operation, failedBranches }) => {
     logger.warn("write rejected", { viewer: session.viewer, code, model, operation, failedBranches });
   },
-  onAccessRemoved: ({ session, groups, reason }) => {
+  onAccessRemoved: ({ session, tokens, reason }) => {
     // reason: "claim" (the session callback stopped granting one) or "rules" (a write changed what the viewer may read)
-    logger.info("access removed", { viewer: session.viewer, groups, reason });
+    logger.info("access removed", { viewer: session.viewer, tokens, reason });
   },
 };
 ```
 
-`retention` on the engine (see [Server setup](#nextjs)) prunes the sync log after 30 days; the shortest allowed is `"1h"`. A client last synced before the oldest kept entry loads afresh, keeping its unsent changes. The ids of applied transactions are kept for `retention.transactions` (by default the longer of `log` and 90 days), so a resend never applies twice: after that, a resend the server may have applied is rejected with `Stale`. `archived: "90d"` deletes teams archived for more than 90 days, with their members, and the deletes reach every device (see [Archive and delete](/docs/server/archive-delete)). Pruning runs on every `clientdb migrate`, hourly in a process that called `engine.start()`, and whenever you call `engine.prune()`.
+`retention` on the engine (see [Server setup](#nextjs)) prunes the sync log after 30 days; the shortest allowed is `"1h"`. A client last synced before the oldest kept entry revalidates what it holds and resumes, keeping its unsent changes. The ids of applied transactions are kept for `retention.transactions` (by default the longer of `log` and 90 days), so a resend never applies twice: after that, a resend the server may have applied is rejected with `Stale`. `archived: "90d"` deletes teams archived for more than 90 days, with their members, and the deletes reach every device (see [Archive and delete](/docs/server/archive-delete)). Pruning runs on every `clientdb migrate`, hourly in a process that called `engine.start()`, and whenever you call `engine.prune()`.
 
 ```bash
 # deploy step, after Prisma's own migrations
@@ -1099,4 +1085,4 @@ npx clientdb migrate src/sync/engine.ts --dry-run   # prints what it would chang
 npx clientdb migrate src/sync/engine.ts
 ```
 
-Until `clientdb migrate` has run for the current schema and rules, the sync routes answer `503 NotMigrated`. Clients on an older schema see `$status === "outdated"` and reload. See [Migrations](/docs/server/migrations).
+With `setup: "verify"`, until `clientdb setup` has run for the current schema the sync routes answer `503 NotMigrated`. A deploy with changed rules announces the new access plan, and clients revalidate under it. Clients on an older schema see `$status === "outdated"` and reload. See [Migrations](/docs/server/migrations).

@@ -77,7 +77,7 @@ export function TodoList({ projectId }: { projectId: string }) {
 }
 ```
 
-`Todo` and `Project` are the entity types, exported from `src/sync/db.ts` as in the [quick start](/docs/quick-start#7-the-client): `type DB = EntitiesOf<Schema>; export type Todo = DB["Todo"];`.
+`Todo` and `Project` are the entity types, exported from `src/sync/db.ts` as in the [quick start](/docs/quick-start#6-the-client): `type DB = EntitiesOf<Schema>; export type Todo = DB["Todo"];`.
 
 `live(Component)` tracks every entity field, relation and collection read while rendering (like MobX `observer`) and memoizes the component on its props (shallow comparison, as `memo`). Only the row whose data changed re-renders. It is safe under StrictMode, supports hooks inside, and works with the MobX adapter too (through `DatabaseProvider`).
 

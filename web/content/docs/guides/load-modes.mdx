@@ -115,7 +115,7 @@ export async function startDashboard(): Promise<"ready" | "staff"> {
 clientdb: a load: "all" bootstrap for viewer u_42 sent 48,210 rows (payment: 47,996). Return a smaller load from session() for viewers this large, or raise bootstrapRowWarning.
 ```
 
-- Rows stream in batches, and with a [snapshot store](/docs/server/engine) per-group chunks are shared between users.
+- Rows stream in batches, and with a [snapshot store](/docs/server/engine) chunks per token are shared between users.
 - Since `load` is decided per session, a user with an unusually large account (a reseller, say) can get `"schema"` while everyone else gets `"all"`.
 - Changing a client's `load` between releases refetches the models it now holds differently: IndexedDB stores each model under its hash and how it's held.
 

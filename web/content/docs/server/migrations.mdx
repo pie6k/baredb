@@ -1,9 +1,9 @@
 ---
 title: "Migrations"
-description: "Schema and permission changes roll out with clientdb migrate: a dry run first, then versioned migrations, online re-routing, recomputed memberships and pruning. Old clients reload."
+description: "Schema and permission changes roll out with clientdb migrate: a dry run first, then versioned data migrations, the capture triggers brought up to date, a new access plan announced to clients, and pruning. Old clients reload."
 ---
 
-Every deploy runs one command after your database migrations. It brings clientdb's stored state in line with the new code: rows routed by changed rules move to the right devices, rows written outside clientdb are picked up, and old log entries are pruned.
+clientdb needs no migration of its own to start: the engine creates schema `clientdb` and installs the capture triggers when it first runs (see [Postgres](/docs/server/postgres#schema-clientdb-and-the-capture-triggers)). `clientdb migrate` is for the rest: your versioned data migrations, the schema and triggers brought up to date from a deploy step, and pruning old log entries.
 
 ```bash
 npx prisma migrate deploy
@@ -11,7 +11,7 @@ npx clientdb migrate src/sync/engine.ts
 ```
 
 ```text
-clientdb: migrated (applied nothing · rerouted todo · reconciled 3 todo · recomputed viewer groups)
+clientdb: migrated (applied 3 (backfill due dates) · access plan changed (clients revalidate))
 clientdb: pruned (1204 log entries · 380 transaction ids · archived 2 project)
 ```
 
@@ -26,10 +26,10 @@ npx clientdb migrate src/sync/engine.ts --dry-run
 ```
 
 ```text
-clientdb: dry run, nothing applied (would apply nothing · schema changes addField todo.dueAt · would reroute todo · would adopt nothing · no capture triggers on Tag (run npx clientdb-prisma triggers) · would prune 1204 log entries, 380 transaction ids, archived 2 project)
+clientdb: dry run, nothing applied (would apply nothing · schema changes addField todo.dueAt · would install capture triggers on tag · access plan would change (clients revalidate) · would prune 1204 log entries, 380 transaction ids, archived 2 project)
 ```
 
-From code, `engine.migrationPlan()` returns the same as an object: pending migrations, schema changes, models to re-route, rows to adopt, missing capture triggers, and what pruning would delete. Its `refusal` says why `migrate()` would stop, or is null.
+From code, `engine.migrationPlan()` returns the same as an object: pending migrations, schema changes, the tables whose triggers setup would install or replace, whether the access plan changes, and what pruning would delete. Its `refusal` says why `migrate()` would stop, or is null.
 
 ## Old clients reload, by design
 
@@ -41,41 +41,53 @@ With [storage](/docs/storage) on, only the models whose shape changed are droppe
 
 ## What `engine.migrate()` does
 
-It takes a session lock, so concurrent deploys run it one at a time, and compares the stored schema and compiled rules with the current ones:
+It takes a session lock, so concurrent deploys run it one at a time:
 
-- applies versioned migrations (engine-owned tables), once each, each in its own transaction;
-- re-routes models whose rules or shape changed, online, in batches. Changing only `load`, `eager` or `onDelete` needs no migration: it changes the hash clients compare, not the stored data;
-- recomputes everyone's groups when group kinds change;
-- on Prisma tables, syncs rows written outside clientdb that devices haven't received (seed scripts, tools that ran before the change triggers existed), as `engine.reconcile()` does.
+- brings schema `clientdb` and the capture triggers up to date (as `engine.setup()` does), so a model added since the last run is captured;
+- applies versioned migrations, once each, each in its own transaction;
+- stores the current access plan. When your rules changed, connected clients get a `plan` action and revalidate what they hold under the new plan; the engine never re-routes stored rows.
 
 ```ts title="scripts/migrate.ts"
 import { engine } from "../src/sync/engine";
 
-const { applied, rerouted, reconciled, viewersRecomputed } = await engine.migrate();
-console.log({ applied, rerouted, reconciled, viewersRecomputed }); // reconciled: { todo: 3 }, rows per model
+const { applied, planChanged } = await engine.migrate();
+console.log({ applied, planChanged });
 await engine.close();
 ```
 
-Because every run reconciles, run it again after seeding a database without triggers. See [Writes made outside clientdb](/docs/guides/untracked-rows).
+## Versioned migrations
+
+Data migrations run in the deploy step, once each:
+
+```ts title="src/sync/engine.ts"
+import { createEngine, migration } from "@clientdb/server";
+import { permissions } from "./permissions";
+
+export const engine = createEngine({
+  permissions,
+  migrations: [
+    migration(3, {
+      name: "backfill due dates",
+      sql: `UPDATE "Todo" SET "dueAt" = "createdAt" + 604800000 WHERE "dueAt" IS NULL`,
+    }),
+  ],
+});
+```
+
+- `sql` runs in the migration's transaction; `run: async ({ client, engine }) => { … }` changes data in code instead.
+- The capture triggers see a migration's writes like any other. A statement that changes more than `bulkRows` rows of a table (default 1,000) is logged as one invalidation of the model, and devices revalidate what they hold of it instead of receiving every row.
 
 ## Prisma tables
 
-`prisma migrate` owns all DDL. clientdb's part, per deploy, is the command above.
+`prisma migrate` owns your tables' DDL. clientdb's own schema is the engine's (or, with `setup: "verify"`, the migration `clientdb setup --print-sql` printed):
 
-- **New or removed models:** regenerate the [change triggers](/docs/schema/prisma#writes-your-app-makes-with-prisma) so every model's table has them, as a Prisma migration. The dry run lists tables without triggers.
-
-```bash
-mkdir -p prisma/migrations/20261202_clientdb_triggers
-npx clientdb-prisma triggers src/sync/schema.ts > prisma/migrations/20261202_clientdb_triggers/migration.sql
-npx prisma migrate dev
-```
-
-- **Upgrading clientdb:** run `npx clientdb-prisma models` again and migrate, so clientdb's tables have every column the new version uses. `clientdb migrate` stops with an error naming any missing column.
-- **Data-only migrations** (`migrations` below, without `sql` DDL) also work on Prisma tables.
+- **New or removed models:** nothing to do with `setup: "auto"`; the engine installs or drops their triggers. With `setup: "verify"`, print the setup SQL again into a new Prisma migration. The dry run lists tables whose triggers are missing.
+- **Upgrading clientdb:** the same. A version that needs a newer schema or trigger function brings it up to date on start (or, with `verify`, says what to run).
+- **Data-only migrations** (`migrations` above) also work on Prisma tables.
 
 ## Engine-owned tables
 
-With a TypeScript schema, clientdb owns the tables, and a schema change needs a versioned migration: `migrate()` refuses one without it, naming the changes.
+With a TypeScript schema, clientdb owns the model tables too, and a schema change needs a versioned migration: `migrate()` refuses one without it, naming the changes.
 
 ```ts title="src/sync/engine.ts"
 import { createEngine, migration } from "@clientdb/server";
@@ -87,17 +99,13 @@ export const engine = createEngine({
     migration(1, {
       name: "todo due date",
       sql: `ALTER TABLE m_todo ADD COLUMN "dueAt" bigint`, // with dueAt: t.timestamp().nullable() in the schema
-      resync: ["todo"],
     }),
   ],
 });
 ```
 
-- `sql` runs in the migration's transaction; `run: async ({ client, engine }) => { … }` changes data in code instead.
-- `resync` lists models whose rows the migration changed in bulk: devices get the changed rows, or one reload of the model above `resyncInvalidateThreshold` rows. Outside migrations, `engine.resync(model)` does the same, and `engine.resync()` covers every synced model.
-
 ## Changing permissions
 
-Changing a read rule changes where rows go. `engine.migrate()` detects the new rules and re-routes the affected models online; devices receive the rows they gained and lose the ones they lost, like any [access change](/docs/server/access-changes).
+Changing a read rule changes the access plan. The engine stores the plan it serves; when a deploy brings a different one, every connected client receives a `plan` action, stops applying the stream, revalidates what it holds under the new plan (unchanged items come back `same`) and resumes. Rows the viewer gained arrive and rows it lost leave, like any [access change](/docs/server/access-changes).
 
-Renaming a rule's `name`, or changing the shape of a condition without one, creates a new group kind: `engine.migrate()` recomputes everyone's groups and re-routes the affected models. See [Group ids and names](/docs/server/groups#group-ids-and-names).
+Renaming a rule's `name`, or changing the shape of a condition without one, renames a token kind, which changes the plan too. See [Viewer-side kind names](/docs/server/access-plan#viewer-side-kind-names).

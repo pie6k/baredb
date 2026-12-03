@@ -1,6 +1,7 @@
 ---
-title: "Outbox and sequencer"
-description: "How writes get a gap-free, commit-ordered sync id without replication slots: a transactional outbox drained by one sequencer."
+title: "Capture queue and drain"
+navTitle: "Capture and drain"
+description: "How every write gets a gap-free position in the sync log without replication slots: a trigger-filled queue, drained in one serialized step that routes each change once."
 ---
 
 <Callout type="note" title="Under the hood">
@@ -13,39 +14,31 @@ If a client has applied sync id N, no action with an id below N may become visib
 
 ## The design
 
-1. **Write side.** Each write transaction appends its actions to `clientdb_outbox`, tagged with its transaction id. The outbox row takes effect only if the transaction commits.
-2. **Per-row revisions.** Every synced row gets a revision from one database sequence on each write. Concurrent writers of a row are serialized by the row lock, so a row's revisions strictly increase.
-3. **Sequencer.** It drains only *committed* outbox entries, assigns sync ids in commit order, and writes them to `clientdb_log`, one log row per transaction, in one database transaction. A transaction that commits later is sequenced later, so a hole can never appear behind a reader.
-4. **Clients apply a row only if its revision is newer**, so the order of actions inside a pass doesn't matter for correctness, and re-deliveries are no-operations.
+1. **Capture.** One statement-level trigger per synced table (installed by the engine, see [Postgres](/docs/server/postgres#schema-clientdb-and-the-capture-triggers)) appends each changed row's old and new routing values to `clientdb.changes`, in the writing transaction. The entry exists only if the transaction commits. Engine writes, Prisma writes, raw SQL and cascades inside Postgres all go through it. A statement over `bulkRows` rows writes one bulk marker instead.
+2. **Drain.** One step at a time takes the committed queue entries in order, against one `REPEATABLE READ` snapshot, and appends their log actions to `clientdb.log`, numbering them from `clientdb.head`. Steps from any number of processes serialize on the head row's lock; a step whose snapshot predates another's commit fails to serialize and retries. So positions follow the order in which changes became visible, and a hole can never appear behind a reader.
+3. **Routing, once.** The drain step computes, per change, the tokens its old and new values name, its parents' readers, exactly who reads it (token alternatives), and the interest addresses it touches, and stores them in the log entry. It also recomputes the tokens of viewers whose memberships the batch changed, and logs `tokens` actions for them. Sending then only intersects sets: no database read per recipient.
+4. **Stamps.** Every action carries its position as the row's stamp, and clients keep the newest copy of a row by stamp, so re-deliveries are no-operations and the order of actions inside a step doesn't matter for correctness.
 
 ## Two ways to run it
 
-**Inline, inside requests** (the default for the HTTP and Next.js handlers). Each push sequences right after it commits, and each pull sequences before it reads. Passes from any number of serverless instances are serialized by a transaction-scoped advisory lock, so they are safe to run concurrently and work through a transaction-mode pooler. A quiet deployment needs no background process at all.
+**Inline, inside requests** (the default for the HTTP and Next.js handlers). Each push drains right after it commits, and each pull, load and revalidation drains before it reads. A quiet deployment needs no background process at all, and the steps from many serverless instances are safe to run concurrently, through a transaction-mode pooler too.
 
-**In the background** with `engine.start()`, woken by a Postgres notification when a write commits (from any process, and from the change triggers), with a 250 ms poll as the fallback. Use this with the [WebSocket server](/docs/transports/websocket). Other engine instances tail the log. You may then set `inlineSequencing: false` on HTTP handlers, though leaving it on is safe.
+**In the background** with `engine.start()`, woken by a Postgres notification. A write sends one `pg_notify` only when it finds the queue empty, so a burst of writes costs one notification; a 250 ms poll is the fallback. Use this with the [WebSocket server](/docs/transports/websocket). One process leads the drain (it holds a lease); other engine instances tail the log. You may then set `inlineSequencing: false` on HTTP handlers, though leaving it on is safe.
 
-| | Background sequencer | Inline (serverless) |
-|---|---|---|
-| Throughput (benchmark) | 1,965 tx/s, 16 writers | 1,184 tx/s, 8 instances |
-| Push p50 | 1.17 ms | 2.21 ms incl. sequencing |
-| Process needed | yes | no |
-
-Inline passes are serialized by the advisory lock, which caps throughput below the background sequencer's batching.
+Measured numbers are on the [benchmarks](/docs/reference/benchmarks) page.
 
 ## Cost
 
-Per write transaction: your rows, plus one small outbox row (sharing the commit, so no extra fsync), moved to the log by the sequencer. On Prisma tables there is also one `clientdb_row` upsert per synced row. The outbox insert also sends a `pg_notify`, delivered on commit, which wakes the background sequencer. No logical replication, no extensions.
-
-Writes made outside clientdb take a similar path: the [change triggers](/docs/guides/untracked-rows) record the changed ids in a queue in the same transaction, and the engine drains that queue on the next pull or push (or right away with `engine.start()`), just like the outbox.
+Per write transaction: your rows, plus one queue row per changed row, written by the trigger in the same commit (no extra fsync), and later one log row per change. No logical replication, no extensions.
 
 ## Bootstrap splicing
 
-A bootstrap first reads the current head sync id, then opens a `REPEATABLE READ` snapshot. Everything sequenced at or before the head committed before the snapshot began, so it is in the snapshot; everything after gets a larger id and arrives as a delta. Actions seen twice are no-operations because of revisions.
+A bootstrap reads the current head, then opens a `REPEATABLE READ` snapshot. Everything at or before the head committed before the snapshot began, so it is in the snapshot; everything after gets a larger position and arrives as a delta. Every row the bootstrap sends carries the head as its stamp, so an action seen twice is a no-operation.
 
-## Snapshot cache validity
+## Answers and the stream
 
-With a `snapshotStore`, the sequencer records in `clientdb_group_touch`, in the same transaction as the log, which groups each batch touched. A cached per-group chunk is valid exactly until any action touches its group, so a cached snapshot is never stale.
+Every load, revalidation, server query page and force sync answers at one position (its `stamp`). The client applies it only once its stream reached that position, asking with a barrier on a socket or a pull over HTTP. A barrier's answer carries the position the socket reached, past entries that weren't for it.
 
 ## Log retention
 
-The log grows with every write until `engine.prune()` deletes entries older than `retention.log` (see [The engine](/docs/server/engine#retention)). A device that was offline longer than that can't be caught up from the log: the server answers with `reset` before applying anything the device sent, and the device bootstraps again, keeping its unsent changes, and sends them again (see [Wire protocol](/docs/reference/protocol#starting-over)). The ids of applied transactions, which keep a resend from applying twice, are kept longer: `retention.transactions`, 90 days by default (see [At most once](/docs/server/conflicts#at-most-once)).
+The log grows with every write until `engine.prune()` deletes entries older than `retention.log` (see [The engine](/docs/server/engine#retention)). A device that was offline longer than that can't be caught up from the log: the server answers with `revalidate` before applying anything the device sent; the device revalidates what it holds (unchanged collections come back as `same`), resumes from the answer's position, and sends its unsent changes again (see [Wire protocol](/docs/reference/protocol#starting-over)). The ids of applied transactions, which keep a resend from applying twice, are kept longer: `retention.transactions`, 90 days by default (see [At most once](/docs/server/conflicts#at-most-once)).

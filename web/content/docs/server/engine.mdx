@@ -23,11 +23,12 @@ export const engine = createEngine({
 - Creating the engine costs nothing: it opens its connection pool on first use (5 connections on serverless hosts such as Vercel), so a module-level engine is fine during `next build`.
 - Without `database`, it connects to `DATABASE_URL` and logs once that it did.
 - In development, one engine per database survives hot reloads of the route module, so edits don't leak connections. When the schema or rules change, the old engine is closed and replaced.
-- Rules are compiled when the engine is created; a rule the engine can't route to devices throws `AccessCompileError` right there. See [Groups and routing](/docs/server/groups#what-the-compiler-rejects).
+- Rules are compiled into the [access plan](/docs/server/access-plan) when the engine is created; a rule that can't be compiled throws `AccessCompileError` right there. A required relation the rules don't prove readable logs a warning naming it (see [`.mayBeUnreadable()`](/docs/schema#parents-a-viewer-may-not-read)).
+- On first use the engine creates schema `clientdb` and installs the capture triggers (`setup: "auto"`); see [Postgres](/docs/server/postgres#schema-clientdb-and-the-capture-triggers).
 
 ## Where rows live
 
-- **Prisma's tables**, when the schema comes from [`fromPrisma`](/docs/schema/prisma): the schema carries the table and column mapping, and the engine reads and writes your tables. Its own bookkeeping lives in `clientdb_*` tables that you add to `schema.prisma`; your tables are never altered.
+- **Prisma's tables**, when the schema comes from [`fromPrisma`](/docs/schema/prisma): the schema carries the table and column mapping, and the engine reads and writes your tables. Its own bookkeeping lives in schema `clientdb`; your tables only get the capture triggers.
 - **Engine-owned tables** otherwise: one `m_<model>` table per model, created by `engine.migrate()`. Schema changes then go through [migrations](/docs/server/migrations).
 
 ## Options
@@ -37,11 +38,12 @@ export const engine = createEngine({
 | `permissions` | required: the rules from `definePermissions` |
 | `database` | a Postgres URL, or a `pg.Pool` you manage yourself (default: `DATABASE_URL`) |
 | `directUrl` | the direct, non-pooled connection `migrate()` needs for its lock (default: `DIRECT_URL`) |
+| `setup` | `"auto"` (default): create schema `clientdb` and the capture triggers on first use, and bring them up to date. `"verify"`: only check them, and refuse to serve until `clientdb setup` ran |
+| `bulkRows` | a statement changing more rows of one table than this is logged as one invalidation of the model (default 1,000) |
 | `hooks` | `onWriteRejected` and `onAccessRemoved`, for logs and metrics ([below](#hooks)) |
 | `retention` | how long the sync log and archived rows are kept ([below](#retention)) |
 | `bootstrapRowWarning` | warn when one first load sends more rows than this (default 20,000; `false` turns it off) |
 | `cascadeRowLimit` | the most rows one load brings through [eager relations](/docs/schema#eager-relations) (default 5,000) |
-| `resyncInvalidateThreshold` | above this many rows, `engine.resync(model)` tells clients to reload the model instead of sending each row (default 10,000) |
 | `migrations` | versioned migrations for engine-owned tables, applied by `migrate()` |
 | `snapshotStore` | a cache for first loads, shared by everyone who reads the same rows: `MemorySnapshotStore`, `FsSnapshotStore` or your own |
 | `rowLevelSecurity` | adds Postgres row-level security per tenant on engine-owned tables, as defense in depth |
@@ -58,14 +60,14 @@ export const hooks: EngineHooks = {
   onWriteRejected: ({ session, code, model, operation, failedBranches }) => {
     logger.warn("write rejected", { viewer: session.viewer, code, model, operation, failedBranches });
   },
-  onAccessRemoved: ({ session, groups, reason }) => {
-    logger.info("access removed", { viewer: session.viewer, groups, reason });
+  onAccessRemoved: ({ session, tokens, reason }) => {
+    logger.info("access removed", { viewer: session.viewer, tokens, reason });
   },
 };
 ```
 
 - `onWriteRejected` runs when the server refuses a transaction. `code` is the [rejection code](/docs/reference/errors#rejection-codes) (`Forbidden`, `Validation`, `ReadOnly`, …), and `failedBranches` lists the labels of the rule's `$.anyOf` branches, none of which held.
-- `onAccessRemoved` runs when a session loses [groups](/docs/server/groups), so rows leave its devices. `reason` is `"claim"` when your session callback stopped granting a claim, and `"rules"` when a write changed what the rules give the viewer.
+- `onAccessRemoved` runs when a session loses [tokens](/docs/server/access-plan#tokens), so rows leave its devices. `reason` is `"claim"` when your session callback stopped granting a claim, and `"rules"` when a write changed what the rules give the viewer.
 
 A hook that throws is logged and never breaks sync.
 
@@ -73,7 +75,7 @@ A hook that throws is logged and never breaks sync.
 
 Without `retention`, the sync log, the ids of applied transactions and archived rows are kept forever. With it:
 
-- `log: "30d"` deletes sync-log entries older than 30 days (at least `"1h"`). A device last synced before the oldest kept entry loads afresh, and keeps its unsent changes.
+- `log: "30d"` deletes sync-log entries older than 30 days (at least `"1h"`). A device last synced before the oldest kept entry revalidates what it holds (unchanged data comes back as `same`, nothing is downloaded afresh), and keeps its unsent changes.
 - `transactions: "180d"` deletes the ids of applied device transactions older than that (at least `log`; default the longer of `log` and `"90d"`). While an id is kept, a resend of its transaction is confirmed without applying it again. After that, a resend the server may have applied is refused with [`Stale`](/docs/server/conflicts#at-most-once) instead.
 - `archived: "90d"` deletes rows of [archivable](/docs/server/archive-delete) models archived more than 90 days ago, with the rows that cascade from them, and the deletes reach every device. A row that a `restrict` relation still points at stays.
 
@@ -94,20 +96,21 @@ export async function GET() {
 |---|---|
 | `npx clientdb migrate src/sync/engine.ts` | the deploy step: runs `engine.migrate()`, then `engine.prune()` when the engine sets `retention`, prints what they did and closes the pool |
 | `npx clientdb migrate src/sync/engine.ts --dry-run` | prints what that would do, and changes nothing |
-| `engine.migrate()` | creates or checks clientdb's tables, applies pending migrations, adopts and reconciles rows written outside clientdb (Prisma), and re-routes models whose rules changed. It needs a direct connection: a pooler URL is refused |
+| `npx clientdb setup src/sync/engine.ts [--print-sql]` | creates schema `clientdb` and the capture triggers (`engine.setup()`); with `--print-sql`, prints the SQL for a migration of your own |
+| `engine.migrate()` | brings schema `clientdb` and the triggers up to date, applies pending migrations and stores the access plan (a new plan makes clients revalidate). It needs a direct connection: a pooler URL is refused |
 | `engine.migrationPlan()` | what `migrate()` and `prune()` would do, read without writing (what `--dry-run` prints) |
 | `engine.prune()` | applies `retention` now |
 | `engine.start()` / `engine.stop()` | the background sequencer, which live connections need (`createSyncServer` starts it for you) |
 | `engine.idle()` | resolves when every committed write has reached every connection (useful in tests) |
 | `engine.close()` | stops the engine and closes the pool it opened; `await using engine = createEngine(…)` does it for you |
 
-Until `migrate()` has run for the current schema and rules, the routes answer `503 NotMigrated` and log why. With the HTTP and Next.js handlers you don't call `start()`: each request does the sequencing it needs. See [Outbox and sequencer](/docs/server/outbox).
+With `setup: "verify"`, until `clientdb setup` has run for the current schema, the routes answer `503 NotMigrated` and log what is missing. With the HTTP and Next.js handlers you don't call `start()`: each request does the sequencing it needs. See [Outbox and sequencer](/docs/server/outbox).
 
 ## Writing from the server
 
 clientdb doesn't run your business logic. Logic that must run on the server (charging a card, sending an email, checks across many rows) stays in your own server actions, tRPC procedures and API routes, which write to the database as they do today. The browser calls them through [`db.$action`](/docs/client/mutations#server-logic-with-action), which waits until the rows they wrote are on the device.
 
-**With Prisma**, write with Prisma Client. The [triggers](/docs/guides/untracked-rows) bring every write to the devices that may see it, with no clientdb calls:
+**With Prisma** (or raw SQL, or another service), just write. The [capture triggers](/docs/server/postgres#writes-from-your-server) bring every write to the devices that may see it, with no clientdb calls:
 
 ```ts title="src/app/projects/actions.ts"
 "use server";
@@ -132,26 +135,19 @@ await engine.systemWrite([
 
 Operations are `create`, `update`, `delete`, `archive` and `unarchive`. On engine-owned tables with several tenants, pass `{ tenant }` as the second argument.
 
-Three more calls cover writes clientdb didn't see:
-
-| Call | When |
-|---|---|
-| `engine.reconcile()` | compares Prisma's tables with what clientdb last sent and syncs every difference. `migrate()` runs it; you can also run it from a cron job |
-| `engine.changed({ todo: [todoId] })` | apps that can't install the triggers: say which rows you wrote, inside your transaction for atomicity |
-| `engine.resync("todo")` | after a bulk change in SQL: sends the whole model again (`engine.resync()` for every model) |
-
-See [Writes from your server](/docs/guides/untracked-rows).
+Writes that bypass the triggers (`session_replication_role = replica`, a dump restore) don't sync; see [Writes from your server](/docs/server/postgres#writes-from-your-server).
 
 ## Inspecting the compiled rules
 
-```ts title="scripts/explain-rules.ts"
-import { compileAccess } from "@clientdb/server";
+```ts title="scripts/plan.ts"
+import { compilePlan } from "@clientdb/server";
+import { schema } from "@/sync/schema";
 import { permissions } from "@/sync/permissions";
 
-console.log(compileAccess(permissions).explain());
+console.log(JSON.stringify(compilePlan(schema, permissions).plan, null, 2));
 ```
 
-This prints every group kind, how each model's rows are routed, and which rows decide who belongs to which group. See [Groups and routing](/docs/server/groups).
+This prints the access plan: each model's read terms and their atoms, as clients receive it. See [Tokens and the access plan](/docs/server/access-plan).
 
 ## Serving it
 

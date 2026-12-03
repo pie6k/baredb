@@ -6,7 +6,13 @@ import { expect, it } from "vitest";
 const root = fileURLToPath(new URL("../../..", import.meta.url));
 
 /** Options the types now refuse, as they would appear in a snippet. */
-const REMOVED = [{ pattern: /\bowned:\s*(true|false|\{)/, instead: 'onDelete: "cascade" on the relation' }];
+const REMOVED = [
+  { pattern: /\bowned:\s*(true|false|\{)/, instead: 'onDelete: "cascade" on the relation' },
+  { pattern: /clientdb-prisma (models|triggers)/, instead: "nothing: the engine sets up schema clientdb and the capture triggers (clientdb setup --print-sql for a migration)" },
+  { pattern: /engine\.(changed|reconcile|resync|uncaptured)\(/, instead: "nothing: the capture triggers see every write" },
+  { pattern: /\bclientdb_(row|outbox|log|head|viewer_groups|group_touch|changes|transactions)\b/, instead: "the tables of schema clientdb (clientdb.changes, clientdb.log, …)" },
+  { pattern: /\bwarnUntracked\b|untracked-rows|knownGroups|\$groups\b|fieldGroups/, instead: "the v3 equivalents (tokens, hidden fields)" },
+];
 
 function* files(directory: string): Generator<string> {
   for (const entry of readdirSync(directory)) {

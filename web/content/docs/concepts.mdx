@@ -1,7 +1,7 @@
 ---
 title: "The sync model"
 navTitle: "The sync model"
-description: "How clientdb keeps every device's copy correct: one ordered log of changes, access groups, versions per row, and pending local changes."
+description: "How clientdb keeps every device's copy correct: one ordered log of changes, tokens and an access plan the device evaluates itself, stamps per row, and pending local changes."
 ---
 
 <Callout type="note" title="Under the hood">
@@ -13,60 +13,59 @@ You don't need this page to use clientdb. It explains how things work inside, fo
 ```text
  browser tab(s)                          server (Node / Next.js route handlers)       Postgres
 ┌───────────────────────────┐  pull/push  ┌─────────────────────────────────────┐  ┌──────────────────────────┐
-│ db.issue.where(…)  (live) │ ──────────▶ │ permissions → compiled access plan  │  │ app tables (yours/Prisma)│
-│ optimistic tx, undo       │  or WS live │ write: check rules, route rows to   │─▶│ routing metadata         │
-│ IndexedDB, multi-tab      │ ◀────────── │   groups, append to outbox          │  │ clientdb_outbox → _log   │
-└───────────────────────────┘  per-viewer │ sequencer: outbox → ordered log     │  │ clientdb_viewer_groups … │
-                                 deltas    │ fanout: project log onto viewers    │  └──────────────────────────┘
-                                           └─────────────────────────────────────┘
+│ db.issue.where(…)  (live) │ ──────────▶ │ permissions → access plan           │  │ app tables (yours/Prisma)│
+│ optimistic tx, undo       │  or WS live │ write: check rules, write rows      │─▶│  + capture triggers      │
+│ access plan, evaluated    │ ◀────────── │ drain: queue → ordered log          │  │ clientdb.changes → .log  │
+│ IndexedDB, multi-tab      │  per-viewer │ fanout: route by tokens, decide     │  │ clientdb.viewer_tokens … │
+└───────────────────────────┘   actions   └─────────────────────────────────────┘  └──────────────────────────┘
 ```
 
 A write travels like this:
 
 1. A client applies a transaction optimistically and sends it.
-2. The server checks the write rules, writes the rows, computes their routing groups and any viewer membership changes, and appends the resulting actions to the outbox, all in one Postgres transaction.
-3. The sequencer moves committed outbox entries into the ordered sync log.
-4. Each connected or pulling client receives the log entries projected for its viewer. Its own transaction comes back as confirmed, or as rejected with a reason.
+2. The server checks the write rules and writes the rows in one Postgres transaction. The capture trigger on each table records the changed rows' old and new values in `clientdb.changes`, in the same transaction; any other write to those tables (Prisma, SQL, another service) is captured the same way.
+3. The drain step turns committed changes into log entries, each with the tokens its old and new values name, and recomputes the tokens of viewers whose memberships changed.
+4. Each connected or pulling client receives the entries its tokens can read, decided from each entry's own values. Its own transaction comes back as confirmed, or as rejected with a reason.
 
 ## Sync log and sync ids
 
-Every change becomes part of one append-only, gap-free log (`clientdb_log`). Entries are numbered by a monotonically increasing **sync id**, one entry per write transaction. Sync ids follow commit order, so "everything after sync id N" is always well defined. A client stores the last sync id it applied (`db.$lastSyncId`), and resuming means asking for everything after it.
+Every change becomes part of one append-only, gap-free log (`clientdb.log`). Entries are numbered by a monotonically increasing **sync id** in commit order, so "everything after sync id N" is always well defined. A client stores the last sync id it applied (`db.$lastSyncId`), and resuming means asking for everything after it.
 
-## Groups and routing
+## Tokens and the access plan
 
-Read rules compile into **group kinds**, such as `team.member(teamId)` or `team.admin(teamId)`. A **group** is a kind applied to one id, written as a key like `team.member|<teamId>`.
+Read rules compile into an **access plan**: per model, alternatives (terms) of conditions (atoms). Viewers hold **tokens** such as `user|<id>`, `team.member|<teamId>` or `claim:staff|*`.
 
-- Every synced row is tagged with the groups whose members may read it: its routing groups.
-- Every viewer has a set of groups they belong to.
-- A row reaches a viewer exactly when the two intersect.
+- A change is routed to the viewers whose tokens its old or new values name (an issue with `teamId = t1` names `team.member|t1`), and the server decides per recipient from the change itself, without reading other rows.
+- Viewer-side tokens come from rows: a `teamMember` row with `userId = viewer` gives the viewer `team.member|<teamId>`. The server keeps them in `clientdb.viewer_tokens` and updates them in the drain step of the change that grants or revokes them.
+- A [claim](/docs/guides/permission-recipes#staff-and-other-facts-about-the-session) is a token too (`claim:staff|*`): the session callback grants it, with no rows involved.
+- The device receives the plan and evaluates it over what it holds. Rows readable through a parent (`$.canRead(comment.issue)`) follow that parent on the device: when the issue goes, its comments go with it.
 
-Membership comes from rows: a `teamMember` row with `userId = viewer` puts the viewer in `team.member|<teamId>`. So the server knows which viewers a write affects without evaluating rules per viewer. A [claim](/docs/guides/permission-recipes#staff-and-other-facts-about-the-session) is a group too (`claim:staff`): the session callback grants it to a session, with no rows involved. Details in [Groups and routing](/docs/server/groups).
-
-A restricted field has its own read rule, so the server also records which groups may read it. A viewer in the row's groups but in none of the field's receives the row with that field left out (`undefined` on the client).
+A restricted field has its own terms. A viewer who reads the row but not the field receives the row with that field left out (`undefined` on the client). Details in [Tokens and the access plan](/docs/server/access-plan).
 
 ## Move-in and move-out
 
-Access changes in two ways, and both produce precise deltas:
+- **A token change** (promotion, removal, new member, a claim granted or withdrawn) sends the viewer a `tokens` action. For lost tokens the device drops every row the plan no longer grants; for gained ones it revalidates what the token may grant.
+- **A row move** (a hidden issue, a changed team): viewers who can read the new row receive it in full; viewers who could read only the old one receive an id-only delete.
+- **A rule change** serves a new plan: devices revalidate everything they hold under it.
 
-- **A membership change** (promotion, removal, new member) sends the viewer a `groups` action. For added groups the viewer receives their rows; for removed groups the client evicts every row that no longer intersects its groups. A claim the session callback stops granting works the same way.
-- **A row move** (a hidden issue, a changed team) re-tags the row. Viewers who gain it receive the full row; viewers who lose it receive an id-only delete marked `moved`.
-
-See [Move-in and move-out](/docs/server/access-changes).
+See [When access changes](/docs/server/access-changes).
 
 ## Bootstrap, catch-up and lazy loads
 
-- **Bootstrap** is a streamed NDJSON response: `meta` (sync id, groups, schema hash, and the session: viewer, claims, read-only), then the rows of every `eager` model, then the end marker. `db.$ready()` resolves once they are usable.
-- **Catch-up** happens on reconnect or pull. It sends the group delta, a snapshot of newly granted groups, then the log range **compacted** to the latest action per row, so clients never see superseded intermediate states.
-- **Lazy loads** fetch rows of a `lazy` model by a **load key** the first time a read needs them: an id (`get(id)`), a foreign key (`issue.comments`), a unique field (`where({ email })`), or the whole model (`db.comment.all`). Reads in the same tick share one request (`POST …/partial`). `preload()` starts a fetch early, as an optimisation. The client remembers which load keys it holds completely, and deltas keep them current.
+- **Bootstrap** is a streamed NDJSON response: `meta` (sync id, tokens, the access plan, schema hash, and the session: viewer, claims, read-only), then the rows of every `eager` model, then the end marker. `db.$ready()` resolves once they are usable.
+- **Catch-up** happens on reconnect or pull: the token changes and the log range **compacted** to the latest action per row, so clients never see superseded intermediate states.
+- **Lazy loads** fetch rows of a `lazy` model by a **load key** the first time a read needs them: an id (`get(id)`), a foreign key (`issue.comments`), a unique field (`where({ email })`), or the whole model (`db.comment.all`). Reads in the same tick share one request (`POST …/partial`). `preload()` starts a fetch early, as an optimisation. Every answer ships the parents its rows need to be readable on the device.
+- **Interest**: a lazy client tells the server which rows and collections it holds (by hash and changes on pulls, incrementally on a socket), and receives changes of those only, so a staff console holding 50 customers isn't sent every customer's writes.
+- **Answers wait for the stream**: every answer carries the log position it was read at, and the device applies it only once its stream reached that position, so an answer and the stream never disagree about a row.
 - **Eager-relation cascades**: when a load brings a parent row, the children of its `eager: true` relations come in the same response, and the load keys they complete (`issue.comments` of each issue) are marked as held. A cascade stops at 5,000 rows; what it didn't deliver loads when it's read.
 - **Server queries** (`db.issue.query({ where, orderBy, limit })`) ask `POST …/query` for one page of matching rows the viewer may read. The rows become ordinary rows on the device; the query keeps the page boundaries.
 - **Eviction**: with `eviction: { maxRows }`, the client drops the loads used longest ago as units once it holds more rows, and forgets that it held their load keys. Loads holding anything observed (a collection on screen, a row whose fields a component reads), eager models and rows with unsent writes stay.
-- **Invalidation**: after a bulk server-side change above a threshold, the server sends `invalidate` and the client re-fetches that model.
-- **Retention**: with `retention.log`, the server deletes old log entries. A client that last synced before the oldest kept entry gets a reset and loads afresh, keeping its unsent writes. Applied transaction ids are kept for `retention.transactions` (90 days by default): a write is applied at most once, and one resent after its id is gone that the server may have applied is rejected with `Stale`.
+- **Revalidation**: after a bulk change (an `invalidate`), a token gain or a plan change, the device sends `POST …/revalidate` with a digest of what it holds per collection; collections that didn't change come back as `same`, the others with their rows.
+- **Retention**: with `retention.log`, the server deletes old log entries. A client that last synced before the oldest kept entry revalidates what it holds and resumes, keeping its unsent writes. Applied transaction ids are kept for `retention.transactions` (90 days by default): a write is applied at most once, and one resent after its id is gone that the server may have applied is rejected with `Stale`.
 
-## Revisions and tombstones
+## Stamps and tombstones
 
-Every row has a **revision** drawn from one database sequence, bumped on each write and each routing change. The client applies a server row only if its revision is newer than the one it holds, so a row that arrives through two groups, or twice, is never applied twice or out of order. Hard deletes leave a client-side **tombstone**, so a stale upsert can't resurrect the row. Evictions caused by access changes are not tombstones: if access comes back, the row is delivered again.
+Every server copy of a row carries a **stamp**: the log position of the change that carried it, or the position a read answered it at. The client keeps the newest copy by stamp, so a row that arrives from the stream and from an answer, or twice, is never applied out of order. Removals leave a client-side **tombstone** at their stamp, so an older copy can't resurrect the row; a newer one (access came back) can.
 
 ## Optimistic writes and rebase
 

@@ -12,10 +12,10 @@ const QUESTIONS: { question: string; answer: ReactNode }[] = [
     question: "Can I directly update data in my database?",
     answer: (
       <>
-        Yes. Your tables stay normal Postgres tables. clientdb installs small Postgres triggers that note which rows
-        changed, so a write from a SQL console, a script, another service or your own server code reaches devices on
-        its own, with no extra code. <code>engine.reconcile()</code> is there as a safety net.{" "}
-        <Link href="/docs/guides/untracked-rows">Writes made outside clientdb</Link>
+        Yes. Your tables stay normal Postgres tables. clientdb installs small Postgres triggers that record which rows
+        changed, in the same transaction, so a write from a SQL console, a script, another service or your own server
+        code reaches devices on its own, with no extra code.{" "}
+        <Link href="/docs/server/postgres#writes-from-your-server">Writes from your server</Link>
       </>
     ),
   },

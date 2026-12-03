@@ -24,7 +24,7 @@ const POINTS = [
   {
     icon: DoorOpenIcon,
     title: "Easy to leave",
-    text: "Remove the route, the triggers and the small bookkeeping tables clientdb adds, and your app's data is exactly where it always was.",
+    text: "Remove the route, the triggers and the clientdb schema, and your app's data is exactly where it always was.",
   },
 ];
 
@@ -60,10 +60,10 @@ export function NoLockIn() {
         <Note>
           <InfoIcon aria-hidden />
           <p>
-            <strong>A note on bookkeeping tables.</strong> clientdb adds a few tables of its own to your database. They
-            record what each device has already received and power realtime updates. It also adds small triggers to
-            your synced tables that note which rows changed. Only the sync engine reads and writes its tables; your own
-            tables, rows and columns are never changed.
+            <strong>A note on bookkeeping tables.</strong> clientdb adds a few tables of its own to your database, in
+            their own schema, <code>clientdb</code>: the ordered log of changes and who may read what. It also adds
+            small triggers to your synced tables that record which rows changed. Only the sync engine reads and writes
+            its tables; your own tables, rows and columns are never changed.
           </p>
         </Note>
       </Container>

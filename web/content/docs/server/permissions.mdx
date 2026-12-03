@@ -86,7 +86,7 @@ export const projectRules = defineModelRules(schema, "project", {
 });
 ```
 
-A named condition may reach the viewer in several ways, such as the project's owner column or a membership: `$.or(project.ownerId.is($.viewer.id), isMember(project))` under `{ name: "project.access" }`. Each way gets its own group, `project.access#1` and `project.access#2`, numbered by the shape of the path, not by the order of your rules.
+A named condition may reach the viewer in several ways, such as the project's owner column or a membership: `$.or(project.ownerId.is($.viewer.id), isMember(project))` under `{ name: "project.access" }`. Each way gets its own token kind, `project.access#1` and `project.access#2`, numbered by the shape of the path, not by the order of your rules.
 
 Other models import the conditions they need:
 
@@ -282,7 +282,7 @@ Fully typed through your relations:
 | `defineRule(schema, "project", (project, $) => { … }, { name })` | a reusable condition, called as `isMember(todo.project)` |
 | `$.named("project.member", condition)` | gives a condition a stable, readable id, as `defineRule`'s `name` does |
 | `$.viewer.row.field` | the viewer's own fields: `$.viewer.row.email.is("…")` |
-| `$.group("auditors")`, `$.group("guests", todo.projectId)` | an [explicit group](/docs/server/groups#explicit-groups) |
+| `$.group("auditors")`, `$.group("guests", todo.projectId)` | an [explicit group](/docs/server/access-plan#explicit-groups) |
 | `$.not(condition)` | only for [deny rules](#deny-rules) |
 
 The labels in `$.anyOf` show up in `explain()` and in errors, so a refused write says which branches failed:
@@ -313,7 +313,7 @@ clientdb has to know, for every change, which users should receive it, without r
 
 Write rules have no such limit: they run on the server for each write, so they can check anything.
 
-The full list of rejected shapes, and how clientdb turns rules into deliveries, is in [Under the hood: groups and routing](/docs/server/groups).
+The full list of rejected shapes, and how clientdb turns rules into an access plan that the server routes with and the client evaluates, is in [Under the hood: tokens and the access plan](/docs/server/access-plan).
 
 ## Every signed-in user, and anonymous visitors
 

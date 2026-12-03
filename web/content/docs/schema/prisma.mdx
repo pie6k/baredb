@@ -61,7 +61,7 @@ Everything is typed against your Prisma models: a misspelled model (in `models`,
 | Option | Meaning |
 |---|---|
 | `load: "eager"` | every row of the model the user may read arrives when the client starts. Default `"lazy"`: rows load when something reads them. See [load modes](/docs/schema#load-modes) |
-| `relations` | options of the relations that hold a foreign key, by relation field name. The one option is `eager: true`, as on [`t.belongsTo`](/docs/schema#eager-relations); `onDelete` comes from `schema.prisma` |
+| `relations` | options of the relations that hold a foreign key, by relation field name: `eager: true`, as on [`t.belongsTo`](/docs/schema#eager-relations), and `mayBeUnreadable: true`, as on [`.mayBeUnreadable()`](/docs/schema#parents-a-viewer-may-not-read); `onDelete` comes from `schema.prisma` |
 | `restricted: ["inviteCode"]` | fields only some viewers receive, each with its own [field read rule](/docs/server/permissions#restricted-fields) |
 | `archivable: true` | enables `archive()` and `unarchive()`. Needs nullable `archivedAt DateTime?` and `archivedBy String?` columns |
 | `id: { prefix: "todo" }` | ids created on devices are `todo_<UUIDv7>`. Needs a single `String` id column (not `@db.Uuid`) |
@@ -120,31 +120,22 @@ notSecret: { Attachment: ["storageKey"] }, // an object storage path, fine to se
 
 Give every foreign key of a lazy model an index (`@@index([todoId])`): lazy reads load by foreign key, and Postgres doesn't index them on its own.
 
-## clientdb's tables as Prisma models
+## clientdb's own tables
 
-clientdb keeps its bookkeeping (the sync log, row metadata, the triggers' queue) in a few tables. Add them to `schema.prisma`, so Prisma creates and migrates every table:
+clientdb keeps its bookkeeping (the capture queue, the sync log, viewers' tokens, the access plan) in its own Postgres schema, `clientdb`, outside Prisma's. Nothing goes into `schema.prisma`, and `prisma migrate diff` reports no drift. The engine creates the schema and installs one capture trigger per synced table the first time it starts (`setup: "auto"`, the default), and brings both up to date when a later version or a schema change needs it.
 
-```bash
-npx clientdb-prisma models >> prisma/schema.prisma   # or a separate file in a multi-file schema
-npx prisma migrate dev --name clientdb
-```
-
-The engine runs no DDL, and `prisma migrate diff` reports no drift after it has run.
-
-**When you upgrade clientdb**, replace that block with the current `npx clientdb-prisma models` and run `prisma migrate dev`: newer versions add columns (such as `clientdb_row.field_readers` and `clientdb_log.created_at`). Until then, `clientdb migrate` stops with an error that names the missing column.
-
-## Writes your app makes with Prisma
-
-The engine writes clients' changes straight into your tables. Writes your own code makes, with Prisma Client, raw SQL, scripts or other services, are picked up by Postgres triggers, which ship as a Prisma migration:
+To keep DDL out of the running app, print the SQL and ship it as a migration of your own:
 
 ```bash
-npx clientdb-prisma triggers src/sync/schema.ts > prisma/migrations/20261202_clientdb_triggers/migration.sql
+npx clientdb setup src/sync/engine.ts --print-sql > prisma/migrations/20261203_clientdb/migration.sql
 npx prisma migrate dev
 ```
 
-`triggers <module>` imports your schema module (`--export name` when the schema isn't exported as `schema`) and prints the triggers for every model it maps, `serverOnly` ones included, since rules read them. It also drops the triggers of tables that no longer sync. Run it again, into a new migration, when you add or remove a model.
+and create the engine with `setup: "verify"`: it checks the schema and triggers when it starts and refuses to serve (`503 NotMigrated`, naming what is missing) until they match. Run `--print-sql` again into a new migration when you add a model.
 
-Your write code then needs no clientdb calls:
+## Writes your app makes with Prisma
+
+The engine writes clients' changes straight into your tables. Writes your own code makes, with Prisma Client, raw SQL, scripts or other services, are captured by the trigger on each synced table, in the same transaction as your write. Your write code needs no clientdb calls:
 
 ```ts title="src/app/projects/actions.ts"
 "use server";
@@ -155,22 +146,17 @@ export async function promote(memberId: string) {
 }
 ```
 
-The triggers record each changed row in the same transaction as your write, and catch nested writes, `createMany` / `updateMany` / `deleteMany`, raw SQL and rows Postgres changed by cascade. See [Writes from your server](/docs/guides/untracked-rows) for the details, the safety net `engine.reconcile()`, and `engine.changed()` for apps that can't install triggers.
+The triggers catch nested writes, `createMany` / `updateMany` / `deleteMany`, raw SQL and rows Postgres changed by cascade. A statement that changes more than 1,000 rows of one table (`createEngine({ bulkRows })`) is logged as one invalidation of the model instead of row by row, and clients revalidate what they hold of it; a `TRUNCATE` is one too. See [Writes from your server](/docs/server/postgres#writes-from-your-server).
 
 ## Deploying
 
-Run `clientdb migrate` after Prisma's own migrations:
+There is nothing to adopt: rows that existed before clientdb are read from your tables like any other.
 
-```bash
-npx prisma migrate deploy
-npx clientdb migrate src/sync/engine.ts
-```
+- With the default `setup: "auto"`, deploy as usual; the first engine to start installs schema `clientdb` and the triggers.
+- With `setup: "verify"`, run your migrations (including the one `clientdb setup --print-sql` printed) before the new version starts.
+- `npx clientdb migrate src/sync/engine.ts` runs your [data migrations](/docs/server/migrations) and prunes old log entries; run it in your deploy step when you use them.
 
-- The first run adopts every row that existed before clientdb (about 2 seconds for 20,000 rows). Later runs sync rows written outside clientdb that no trigger caught, such as seeds run before the triggers existed.
-- When a `prisma migrate` changed a model's fields, or your rules changed, it re-routes that model's rows to the right devices.
-- Until it has run for the current schema and rules, the sync routes answer `503 NotMigrated`.
-
-See [Migrations](/docs/server/migrations).
+When your rules change, the new access plan is announced to connected clients, which revalidate what they hold under it.
 
 ## Limits
 

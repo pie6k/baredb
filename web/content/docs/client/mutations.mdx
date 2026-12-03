@@ -96,7 +96,7 @@ Writes are batched per microtask; `db.$flush()` sends them now. To send several 
 
 ## Server logic with `$action`
 
-clientdb doesn't run business logic on the server for you. Logic that must run there (charging a card, sending an email, checks across many rows) stays in your own server actions, tRPC procedures or API routes, writing with Prisma. The [triggers](/docs/guides/untracked-rows) bring those writes to every device.
+clientdb doesn't run business logic on the server for you. Logic that must run there (charging a card, sending an email, checks across many rows) stays in your own server actions, tRPC procedures or API routes, writing with Prisma. The engine's [capture triggers](/docs/server/postgres#writes-from-your-server) bring those writes to every device.
 
 Wrap the call in `db.$action`. It runs your function, then waits for a sync that started after the function returned, so the rows it wrote are on this device when the promise resolves:
 

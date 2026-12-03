@@ -1,0 +1,149 @@
+---
+title: "Tokens and the access plan"
+navTitle: "Access plan"
+description: "How read rules compile into an access plan, which tokens a viewer holds, how clients evaluate the plan, and which rules the compiler rejects (and why)."
+---
+
+<Callout type="note" title="Under the hood">
+You don't need this page to use clientdb. It explains how things work inside, for when you're curious or debugging. The short version is [How it works, in 5 pictures](/docs/how-it-works).
+</Callout>
+
+The engine never evaluates read rules once per user. When it is created, it compiles every read rule from [Permissions](/docs/server/permissions) into an **access plan**: per model, a list of alternatives (terms), each a list of conditions (atoms) that must all hold. The server sends the plan to every client, and both sides use it:
+
+- the server decides who receives each change from the change's own columns, without reading other rows at send time;
+- the client evaluates the plan over the rows it holds, so when access changes it drops exactly what the viewer can no longer read, without asking the server.
+
+## Tokens
+
+A viewer holds **tokens**, strings of the form `kind|value`:
+
+| Token | Who holds it |
+|---|---|
+| `public\|*` | every session, signed-out ones too |
+| `authenticated\|*` | every signed-in session |
+| `user\|<id>` | the viewer itself |
+| `claim:<name>\|*` | sessions your session callback grants the claim |
+| `<kind>\|<id>` | viewers a membership row puts there: `project.members\|<projectId>` |
+| `<kind>\|*` | viewers whose own row passes a condition, or an explicit group without an anchor |
+
+Session tokens come from the session alone. The others are **viewer-side tokens**: the engine computes them from your data (for example, a `member` row with `userId = X` gives X the token `project.members|<projectId>`) and keeps them in `clientdb.viewer_tokens`, updating them in the same drain step as the change that grants or revokes them.
+
+## How rules become atoms
+
+```ts title="src/sync/permissions/todo.ts"
+read: (todo, $) => {
+  return $.anyOf({
+    shared: $.and(isMember(todo.project), todo.isPrivate.is(false)),
+    author: todo.authorId.is($.viewer.id),
+    admin: isAdmin(todo.project),
+  });
+},
+```
+
+compiles to three terms:
+
+```text
+todo
+  [shared]  fkToken project.members(projectId) ∧ local isPrivate = false
+  [author]  token user(authorId)
+  [admin]   fkToken project.admin(projectId)
+```
+
+- `row.authorId.is($.viewer.id)` names the token `user|<authorId>`.
+- A membership (`project.members.some((member) => member.userId.is($.viewer.id))`) becomes a viewer-side kind, named by the row's id (`id` atom) or a foreign key (`fkToken` atom). A filter on the membership row, such as `member.role.is("admin")`, makes a separate kind, so promotion and demotion are just a token gained or lost.
+- Conditions on the row's own columns stay **local** atoms; the client checks them itself.
+- `$.canRead(todo.project)` is an **edge**: the row is readable when its parent is. A condition on the parent's columns (`todo.project.archived.is(false)` next to `$.canRead(todo.project)`) is a **parent** atom.
+- `$.public`, `$.authenticated` and claims name their session tokens.
+- A whole-rule `$.not(…)` of a membership becomes a **deny** atom: the viewer must not hold the token.
+- A [restricted field](/docs/server/permissions#restricted-fields) gets its own terms: the field is readable when the row is and one of them holds.
+
+Print the plan with:
+
+```ts title="scripts/plan.ts"
+import { compilePlan } from "@clientdb/server";
+import { schema } from "../src/schema";
+import { permissions } from "../src/sync/permissions";
+
+console.log(JSON.stringify(compilePlan(schema, permissions).plan, null, 2));
+```
+
+## On the server: routing a change
+
+Each captured change is drained into the log once, with the tokens its old and new values name (`user|carol`, `project.members|launch`), and for edge terms its parents' readers. A connection receives the change when its tokens intersect those, and the server decides per recipient from the change itself: an upsert when the new row passes a term for that viewer, a delete when the viewer read the old row but not the new one. Nothing is read per viewer at send time, so a write costs the same whether one person or ten thousand can see it.
+
+## On the client: evaluating the plan
+
+The client evaluates the plan over what it holds, as a least fixpoint: rows passing a term without edges are roots, and rows passing through edges must be reachable from a root. So when a project leaves the device, its todos and their comments go with it, and when the viewer loses `project.admin|launch`, the private todos it granted go, while the ones the viewer authored stay.
+
+Because edges are evaluated on the device, every answer ships the parents its rows need. A required relation whose target the rules don't prove readable wherever the row is (a team's owner, for its members) gets a warning when the engine starts; mark it [`.mayBeUnreadable()`](/docs/schema#parents-a-viewer-may-not-read) to make clients type it optional.
+
+## Viewer-side kind names
+
+Every viewer-side kind has an id, and tokens are built from it, such as `project.members|<projectId>`.
+
+- **Without a name**, the id comes from the condition's shape, for example `project.members{role∈["admin"]}`. Identical conditions get the same id wherever you wrote them.
+- **With a name**, `defineRule(schema, "project", (project, $) => { … }, { name: "project.admin" })` uses `project.admin`. It is readable in the plan, in errors and in the client's `db.$tokens`, and it doesn't reveal rule details such as role names to the client.
+- **The plan's hash changes** when a rule changes. The engine stores the plan it serves and announces a new one to connected clients with a `plan` action; they revalidate what they hold under it. That is online, but every client reads its data again, so a fixed name avoids it when you only refactor how a rule is written.
+
+## Explicit groups
+
+For membership the rule language can't express, declare a group with your own membership function, in the `groups` option of `definePermissions`:
+
+```ts title="src/sync/permissions/index.ts"
+import { definePermissions } from "@clientdb/server";
+import { schema } from "../schema";
+import { memberRules } from "./member";
+import { projectRules } from "./project";
+import { todoRules } from "./todo";
+import { userRules } from "./user";
+
+const AUDITOR_EMAILS = (process.env.AUDITOR_EMAILS ?? "").split(",");
+
+export const permissions = definePermissions(schema, [userRules, projectRules, memberRules, todoRules], {
+  groups: {
+    auditors: {
+      // the anchors this user belongs to: "*" for a group without one
+      members: async (viewer, db) => {
+        const user = await db.get("user", viewer);
+        return user && AUDITOR_EMAILS.includes(user.email as string) ? ["*"] : [];
+      },
+      // which writes change whose membership ("*" = every user)
+      affects: {
+        user: (row) => {
+          return row.id as string;
+        },
+      },
+    },
+  },
+});
+```
+
+Rules refer to a group by name with `$.group`, alone or anchored at a column of the row; `definePermissions` fails on a name it doesn't define:
+
+```ts
+read: (todo, $) => {
+  return $.anyOf({ member: isMember(todo.project), auditor: $.group("auditors") });
+},
+// anchored: members() returns project ids, and the rule says which one the row needs
+read: (project, $) => {
+  return $.anyOf({ member: isMember(project), guest: $.group("guests", project.id) });
+},
+```
+
+## What the compiler rejects
+
+Every read rule must compile to the plan. Rules are rejected with `AccessCompileError` when the engine is created if:
+
+- **A comparison with the viewer is anything but equality with `$.viewer.id`**: no ordering. Filters on the viewer's own row must compare its fields with literals.
+- **A membership reaches the viewer through more than one relation**, or filters membership rows by anything but their own fields.
+- **A condition reads past the row's parent** (`todo.project.team.name`): a condition may read the row's own columns, or its parent's next to `$.canRead` of that parent. Give the parent a rule for the rest.
+- **`$.canRead` reads through more than one relation** (`$.canRead(comment.todo.project)`): an edge is one hop; give the parent a rule that reads the next one.
+- **A rule reads a restricted field**: clients that can't read it couldn't check the rule.
+- **A `$.not` is anything but a whole-rule deny** of single membership conditions.
+- **A read branch has no condition on the viewer**, for example `todo.isPrivate.is(false)` alone. That would let every signed-in user read the row. Write `$.and($.authenticated, todo.isPrivate.is(false))` if that is what you mean, or `$.public` to include signed-out sessions.
+- **One `name` is used for two different conditions**, or names a token kind the plan reserves (`user`, `public`, `authenticated`).
+- **`canRead()` references form a cycle through the row itself**, or a relation is unknown.
+
+<Callout type="tip">
+Write rules have none of these limits: they are evaluated in the write's transaction, not compiled to the plan.
+</Callout>

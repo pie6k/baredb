@@ -1,6 +1,6 @@
 {
   "name": "@clientdb/prisma",
-  "description": "Prisma integration for clientdb: builds the schema from your Prisma models, plus the generator and triggers",
+  "description": "Prisma integration for clientdb: builds the schema from your Prisma models, and the generator that writes it",
   "version": "0.5.0",
   "license": "FSL-1.1-ALv2",
   "repository": {

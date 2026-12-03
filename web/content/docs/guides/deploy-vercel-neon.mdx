@@ -59,13 +59,11 @@ Run migrations before the new build starts serving:
 }
 ```
 
-`clientdb migrate` imports your engine module, runs `engine.migrate()` on `DIRECT_URL`, prints what it did (for example `clientdb: migrated (applied nothing · rerouted todo · reconciled 3 todo)`), prunes what `retention` no longer keeps, and closes the connection. `clientdb migrate src/sync/engine.ts --dry-run` prints what it would do without changing anything.
-
-`prisma migrate deploy` also installs clientdb's [change triggers](/docs/guides/untracked-rows), since they ship as a Prisma migration (`npx clientdb-prisma triggers src/sync/schema.ts`). `migrate()` adopts and reconciles rows written outside clientdb, re-routes models whose shape or rules changed, and is safe to run on every deploy.
+`clientdb migrate` imports your engine module, runs `engine.migrate()` on `DIRECT_URL` (it brings schema `clientdb` and the capture triggers up to date, applies your data migrations and stores the access plan), prints what it did (for example `clientdb: migrated (applied nothing · access plan changed (clients revalidate))`), prunes what `retention` no longer keeps, and closes the connection. `clientdb migrate src/sync/engine.ts --dry-run` prints what it would do without changing anything. It is safe to run on every deploy, and optional with the default `setup: "auto"`: the first engine to start sets up the database itself.
 
 ## Preview branches
 
-Each Neon branch has its own outbox and log, so preview deployments are isolated. Clients built for another schema get `SchemaOutdated` and reload, so a preview and production never mix state.
+Each Neon branch has its own schema `clientdb` and log, so preview deployments are isolated. Clients built for another schema get `SchemaOutdated` and reload, so a preview and production never mix state.
 
 ## What to watch
 

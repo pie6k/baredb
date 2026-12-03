@@ -21,11 +21,11 @@ For every row, the device keeps:
 The row your components read is the base with the pending changes replayed on top (and the draft, if any).
 
 ```text
-base (revision 7)   { title: "Ship login", assigneeId: null }
+base (stamp 7)      { title: "Ship login", assigneeId: null }
 pending tx A        set title = "Ship login page"
 visible             { title: "Ship login page", assigneeId: null }
 
-server sends revision 8 { title: "Ship login", assigneeId: "alice" }   ← Alice assigned it
+server sends stamp 8    { title: "Ship login", assigneeId: "alice" }   ← Alice assigned it
 visible             { title: "Ship login page", assigneeId: "alice" }  ← A replayed on top
 ```
 
@@ -69,7 +69,7 @@ Each transaction runs in one Postgres transaction:
 1. A read-only session is refused before anything is read.
 2. Every operation is checked against the schema. Fields are sent by name, so a device built for another schema version can't write the wrong column.
 3. The [write rules](/docs/server/permissions) run against the row before and after: `when` must hold for both; each changed field must belong to an `update` group whose `when` holds; a changed restricted field must be readable by the viewer; `enforce` checks that fields hold their required value; `validate` runs last.
-4. Rows are written, their groups and any membership changes worked out, and one outbox entry appended (see [Outbox and sequencer](/docs/server/outbox)).
+4. Rows are written; the capture triggers record them in the same transaction, and the drain step routes them to devices (see [Capture queue and drain](/docs/server/outbox)).
 
 Serialization failures and deadlocks are retried automatically.
 

@@ -16,7 +16,6 @@ const NAV: readonly { title: string; slugs: readonly string[] }[] = [
       "client/reactivity",
       "server/permissions",
       "guides/permission-recipes",
-      "guides/untracked-rows",
       "guides/load-modes",
       "guides/force-sync",
       "storage",
@@ -44,7 +43,7 @@ const NAV: readonly { title: string; slugs: readonly string[] }[] = [
   },
   {
     title: "Under the hood",
-    slugs: ["concepts", "server/groups", "server/access-changes", "server/conflicts", "server/outbox", "server/postgres", "reference/protocol"],
+    slugs: ["concepts", "server/access-plan", "server/access-changes", "server/conflicts", "server/outbox", "server/postgres", "reference/protocol"],
   },
 ];
 

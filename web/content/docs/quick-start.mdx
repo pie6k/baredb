@@ -12,13 +12,12 @@ Here's what you'll add, and why:
 
 | Step | What | Why |
 |---|---|---|
-| 1 | A Prisma generator and a few bookkeeping tables | clientdb reads your models from `schema.prisma` and needs a place to track what it has synced |
+| 1 | A Prisma generator | clientdb reads your models from `schema.prisma` |
 | 2 | `schema.ts` | picks which models and columns go to browsers, and which load up front |
 | 3 | a `permissions/` folder, one file per model | says who may read and write what (this replaces your API checks) |
 | 4 | the engine and a route handler | the one endpoint browsers talk to |
-| 5 | a triggers migration | so changes your server makes with Prisma (or SQL) reach browsers too, without changing that code |
-| 6 | a deploy step | lets clientdb pick up rows that existed before it |
-| 7 | the client | reads and writes from React |
+| 5 | nothing, or one migration | changes your server makes with Prisma (or SQL) reach browsers too, without changing that code |
+| 6 | the client | reads and writes from React |
 
 New to the idea? Read [How it works, in 5 pictures](/docs/how-it-works) first; it takes two minutes.
 
@@ -26,7 +25,7 @@ New to the idea? Read [How it works, in 5 pictures](/docs/how-it-works) first; i
 Install the packages first; see [Installation](/docs/installation).
 </Callout>
 
-## 1. Add the generator and clientdb's tables
+## 1. Add the generator
 
 Add the generator to `prisma/schema.prisma`:
 
@@ -37,15 +36,11 @@ generator clientdb {
 }
 ```
 
-Append the engine's own tables as Prisma models. Prisma then owns every table, and clientdb never runs DDL:
-
 ```bash
-npx clientdb-prisma models >> prisma/schema.prisma   # or a separate file in a multi-file schema
-npx prisma migrate dev --name clientdb
-npx prisma generate                                    # writes src/generated/clientdb/index.ts
+npx prisma generate   # writes src/generated/clientdb/index.ts
 ```
 
-The generator fails with a clear message when the engine models are missing.
+clientdb's bookkeeping lives in its own Postgres schema, `clientdb`, which the engine creates when it first starts. Nothing goes into `schema.prisma`, and your tables' DDL stays Prisma's.
 
 ## 2. The schema, shared by server and browser
 
@@ -262,16 +257,9 @@ The handler serves every endpoint the client uses: `…/bootstrap` (the first lo
 
 No route segment config is needed: route handlers run on Node.js by default (Postgres needs TCP), and a handler that reads the request is always dynamic. Don't add `export const runtime` or `export const dynamic`: Next 16 rejects both when `cacheComponents` is on, which `create-next-app` enables by default.
 
-## 5. Install the change triggers
+## 5. Writes from your server
 
-Your app keeps writing with Prisma in tRPC routers, server actions and webhooks. For browsers to see those changes, clientdb ships Postgres triggers that note which rows changed. They come as a regular Prisma migration:
-
-```bash
-npx clientdb-prisma triggers src/sync/schema.ts > prisma/migrations/20261202_clientdb_triggers/migration.sql
-npx prisma migrate dev
-```
-
-`triggers` reads your schema module and covers every model it syncs. After that, your write code needs no clientdb calls at all:
+Your app keeps writing with Prisma in tRPC routers, server actions and webhooks. The engine installs one Postgres trigger per synced table when it first starts, and the triggers record each changed row in the same transaction as the write, so your write code needs no clientdb calls at all:
 
 ```ts title="src/app/projects/actions.ts"
 "use server";
@@ -282,7 +270,7 @@ export async function addTodo(projectId: string, authorId: string, title: string
 }
 ```
 
-The triggers catch nested writes, `createMany` / `updateMany` / `deleteMany`, raw SQL, other services and rows removed by `ON DELETE CASCADE`. They are part of the same transaction as the write, so nothing is lost if it rolls back. The engine picks the changes up on the next pull or push. Run the command again, into a new migration, when you add or remove a synced model.
+The triggers catch nested writes, `createMany` / `updateMany` / `deleteMany`, raw SQL, other services and rows removed by `ON DELETE CASCADE`. Nothing is lost if the write rolls back. Rows that existed before clientdb need nothing either: they are read from your tables like any other.
 
 Other browsers see the change on their next sync: on focus, every 30 seconds while the tab is visible, or at once with live updates. The tab that called the action can wait for it with `db.$action`, which runs the function and then syncs:
 
@@ -306,24 +294,18 @@ export function AddTodo({ projectId, userId }: { projectId: string; userId: stri
 }
 ```
 
-As a safety net, `await engine.reconcile()` compares your tables with what clientdb last synced and sends any differences. `engine.migrate()` runs it too (next step), and you can also run it from a cron job. See [Writes from your server](/docs/guides/untracked-rows).
-
-## 6. Adopt existing rows, once per deploy
+<Callout type="tip">
+Rather keep DDL out of the running app? Print the setup SQL into a Prisma migration, and create the engine with `setup: "verify"`, which checks it and refuses to serve until it matches:
 
 ```bash
-# after `prisma migrate deploy`, e.g. in your release step
-npx clientdb migrate src/sync/engine.ts
+npx clientdb setup src/sync/engine.ts --print-sql > prisma/migrations/20261203_clientdb/migration.sql
+npx prisma migrate dev
 ```
-
-It runs `engine.migrate()` on your engine, prints what it did and exits. Until it has run for the current schema and rules, the route handler refuses to serve (`503 NotMigrated`) and logs why.
-
-<Callout type="warning">
-Migrations take a session-level advisory lock, so they need a direct (non-pooled) connection: set `DIRECT_URL` when `DATABASE_URL` goes through a pooler (a pooler URL is refused).
-
-The first run adopts every row that existed before clientdb. Every later run also reconciles your tables with clientdb's copies, so anything written before the triggers were installed is picked up. See [Untracked rows](/docs/guides/untracked-rows).
 </Callout>
 
-## 7. The client
+See [Postgres: writes from your server](/docs/server/postgres#writes-from-your-server).
+
+## 6. The client
 
 ```ts title="src/sync/db.ts"
 "use client";
@@ -414,7 +396,7 @@ On sign-out, call `await db.$clear()` to delete the local data and unsent change
 - When someone opens your app, their browser downloads the data they may see and saves it. The next visit starts from that copy, even offline, and fetches only what changed.
 - Reads come from that copy, so your components render immediately.
 - Writes show up at once and are checked against your permissions on your server before they're saved.
-- Changes your server makes with Prisma or SQL reach browsers too, with no extra code, thanks to the triggers.
+- Changes your server makes with Prisma or SQL reach browsers too, with no extra code: the engine's triggers capture them.
 - When someone's access changes (promoted, removed from a project), the right data appears on or disappears from their devices.
 
 ## Check it works: the two-browser test

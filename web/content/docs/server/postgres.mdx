@@ -1,12 +1,12 @@
 ---
 title: "Postgres, Neon and serverless"
 navTitle: "Postgres and Neon"
-description: "Runs on any Postgres 14+, including Neon with scale-to-zero and branch restores. Pooling, the tables clientdb adds, tenancy, row-level security and the snapshot cache."
+description: "Runs on any Postgres 14+, including Neon with scale-to-zero and branch restores. Pooling, schema clientdb and the capture triggers, writes from your server, tenancy, row-level security and the snapshot cache."
 ---
 
 ## Any Postgres, Neon included
 
-The engine needs no logical replication and no extensions: an outbox table, sequences and advisory locks are enough. Writes send a `pg_notify` on commit that wakes `engine.start()`, which listens on its own connection; inline sequencing doesn't need it. It works on Neon, including scale-to-zero and branch restores, and on any managed Postgres.
+The engine needs no logical replication and no extensions: one trigger per synced table, a queue table and advisory locks are enough. A write that finds the queue empty sends one `pg_notify` on commit, which wakes `engine.start()` (it listens on its own connection); while the queue holds changes, writes send none, so a burst of writes costs one notification. Inline sequencing doesn't need it. It works on Neon, including scale-to-zero and branch restores, and on any managed Postgres.
 
 ## Serverless (Vercel and similar)
 
@@ -26,26 +26,41 @@ export const engine = createEngine({ permissions });
 DIRECT_URL=postgres://…direct… npx clientdb migrate src/sync/engine.ts
 ```
 
-## The tables clientdb adds
+## Schema `clientdb` and the capture triggers
 
-With [Prisma](/docs/schema/prisma), your rows stay in your tables, and `npx clientdb-prisma models` adds these models to `schema.prisma`, so your migrations create them. With a TypeScript schema, `engine.migrate()` creates them, plus one table per model.
+clientdb keeps its bookkeeping in its own Postgres schema, `clientdb`, so it never touches your tables' DDL or your Prisma schema. The engine creates it, and installs one capture trigger per synced table, when it first starts (`setup: "auto"`, the default); `npx clientdb setup <module>` does the same from a deploy step, and `--print-sql` prints the SQL for a migration of your own (then create the engine with `setup: "verify"`, which checks and refuses to serve until it matches).
 
 | Table | Holds |
 |---|---|
-| `clientdb_outbox`, `clientdb_log`, `clientdb_head` | each write's changes, then the sync log in commit order (see [Outbox and sequencer](/docs/server/outbox)). `clientdb_log.created_at` lets `retention.log` prune it, and each entry's random `nonce` lets a server restored from a backup (or a Neon branch restore) tell positions from before the restore: devices past it load afresh, keeping their unsent writes |
-| `clientdb_transactions` | the ids of applied device transactions and the head each was applied at, so a resend applies once; pruned after `retention.transactions`, which moves `clientdb_head.transactions_horizon` (see [At most once](/docs/server/conflicts#at-most-once)) |
-| `clientdb_row` | for Prisma tables: each row's revision, groups, `field_readers` (who reads its [restricted fields](/docs/server/permissions#restricted-fields)) and a snapshot of its last synced values |
-| `clientdb_viewer_groups` | each user's groups |
-| `clientdb_group_touch` | the last write to each group, for the snapshot cache |
-| `clientdb_changes` | ids of rows changed outside clientdb, filled by the [change triggers](/docs/guides/untracked-rows) |
+| `clientdb.changes` | the capture queue: each changed row's old and new values, written by the trigger in your write's transaction |
+| `clientdb.log`, `clientdb.head` | the sync log in commit order, drained from the queue, with each action's routing tokens and interest addresses. `created_at` lets `retention.log` prune it, and each entry's random `nonce` lets a server restored from a backup (or a Neon branch restore) tell positions from before the restore: devices past it load afresh, keeping their unsent writes |
+| `clientdb.transactions` | the ids of applied device transactions and the head each was applied at, so a resend applies once; pruned after `retention.transactions`, which moves `head.transactions_horizon` (see [At most once](/docs/server/conflicts#at-most-once)) |
+| `clientdb.viewer_tokens` | each viewer's viewer-side [tokens](/docs/server/access-plan#tokens) (memberships, explicit groups), updated in the drain step of the change that grants or revokes them |
+| `clientdb.plan` | the [access plan](/docs/server/access-plan) the engine serves; a different plan at startup is announced to clients, which revalidate |
+| `clientdb.version`, `clientdb.migrations` | the storage version, and the [data migrations](/docs/server/migrations) applied |
 
-The snapshot in `clientdb_row` is the "before" of the next write made outside clientdb: when Prisma changes a member's role, the engine compares it with the snapshot to work out who gained or lost access. Rows of `serverOnly` models keep a snapshot too, without ever being sent to a device, because rules read them: a membership in a `serverOnly` table still moves rows when it changes.
+The trigger function is versioned: an engine that needs a newer one reinstalls it (or, with `setup: "verify"`, says so). A trigger dropped by hand is reinstalled by the next setup and reported by `verify`.
 
-After upgrading clientdb, run `npx clientdb-prisma models` again and migrate: `clientdb migrate` stops with an error naming any column the tables are missing.
+With a TypeScript schema (no Prisma), `engine.migrate()` also creates one table per model.
+
+## Writes from your server
+
+Every write to a synced table syncs, whoever makes it: Prisma Client, raw SQL, a script, another service, a cascade inside Postgres. The capture trigger records the row's old and new values in `clientdb.changes` in the same transaction, and the drain step turns them into log entries. So your server code makes no clientdb calls:
+
+```ts
+await prisma.member.update({ where: { id }, data: { role: "admin" } }); // syncs on its own
+```
+
+- A statement that changes more than `bulkRows` rows of one table (default 1,000) is captured as one bulk marker: the log gets one `invalidate` of the model, and clients revalidate what they hold of it instead of receiving every row. A `TRUNCATE` is one too.
+- A membership change (a `member` row, a role) recomputes the affected viewer's tokens in the same drain step, so rows arrive on or leave that viewer's devices.
+- `serverOnly` models are captured too, because rules read them.
+- `engine.systemWrite(operations)` writes through the engine instead, with validation, `updatedAt` stamping and archive handling, for code that has no Prisma client.
+
+Writes the triggers can't see (a session that disables triggers with `session_replication_role = replica`, a restore of a table dump) don't sync. For a few known rows, a client with the `forceSync` session permission can read them again ([Force sync](/docs/guides/force-sync)); for anything larger, run a bulk update through Postgres (which logs an invalidation), or let the client revalidate.
 
 ## Tenancy
 
-Engine-owned tables are multi-tenant: every row, log entry and membership carries a tenant. Your session callback sets it, `session: async (request) => { return { viewer: user.id, tenant: user.orgId }; }`, and bootstraps, pulls, groups and the log are all scoped by it. Server writes name it: `engine.systemWrite(operations, { tenant })`.
+Engine-owned tables are multi-tenant: every row, log entry and viewer's tokens carry a tenant. Your session callback sets it, `session: async (request) => { return { viewer: user.id, tenant: user.orgId }; }`, and bootstraps, pulls, tokens and the log are all scoped by it. Server writes name it: `engine.systemWrite(operations, { tenant })`.
 
 Prisma tables use a single tenant, and you never pass one: the engine refuses a session or write naming another tenant, loudly, rather than serve the one set of rows to both. Teams or workspaces inside your app are separated by your permission rules.
 
@@ -68,7 +83,7 @@ Run the engine as a non-superuser role: superusers bypass row-level security. It
 
 ## Snapshot cache
 
-Bootstraps can be served from an optional `snapshotStore`: `MemorySnapshotStore`, `FsSnapshotStore`, or your own (for example object storage). It holds the rows per (tenant, model, group), shared by every member of the group, and each entry is valid until any write touches the group.
+Bootstraps can be served from an optional `snapshotStore`: `MemorySnapshotStore`, `FsSnapshotStore`, or your own (for example object storage). It holds the rows in chunks per (tenant, model, token), shared by every viewer holding the token, and read again once a write touches them.
 
 ```ts
 import { createEngine, FsSnapshotStore } from "@clientdb/server";
@@ -80,4 +95,4 @@ In the benchmark, an admin's 25,000-row bootstrap over HTTP took 196 ms cold and
 
 ## What each write costs
 
-Your rows, plus one outbox row, moved to the log by the sequencer. On Prisma tables there is also one `clientdb_row` upsert per synced row, about 0.5 to 1 ms per write. Writes made outside clientdb add one small row per changed row to `clientdb_changes`, inserted by the change triggers once per statement, so bulk updates stay set-based.
+Your rows, plus one queue row per changed row in `clientdb.changes`, inserted by the capture trigger once per statement (so bulk updates stay set-based, and a statement over `bulkRows` rows inserts one marker), and later one log row per change, written by the drain step outside your transaction. Measured costs are on the [benchmarks](/docs/reference/benchmarks) page.

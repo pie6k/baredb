@@ -143,6 +143,7 @@ That one line adds three things:
 | `foreignKey` | the key column's name, when it isn't the relation name plus `Id`: `t.belongsTo("user", { inverse: "todos", foreignKey: "createdBy" })` |
 | `onDelete` | what deleting the target does to this row: `"setNull"` (the default for nullable relations), `"restrict"` (the default for required ones: the delete is refused while rows point at it) or `"cascade"`; see below |
 | `eager: true` | the rows come along whenever their target arrives on a device; see below |
+| `.mayBeUnreadable()` | the target may be unreadable where the row is readable: clients type the relation as optional; see below |
 
 ### Cascading relations
 
@@ -169,6 +170,17 @@ The cascade has fixed limits, so loading one row can't pull in a whole database:
 - It only goes down, from a target to the rows marked `eager: true` that point at it, and on from those.
 - The rows those point at (a comment's author) come along as single rows, and nothing cascades from them.
 - It stops at a model it already passed through, and at 5,000 rows per load (`createEngine({ cascadeRowLimit })`). What a cut cascade didn't deliver loads when it's read.
+
+### Parents a viewer may not read
+
+A required relation always points at a row, but the viewer may not be allowed to read that row: a team's members can read the team, not necessarily its owner's user row. The engine checks every required relation when it starts and warns when the read rules don't prove the target readable wherever the row is. Either fix the rules (add `$.canRead(team.owner)` to the row's rule, or give the target a rule that covers the row's readers), or mark the relation:
+
+```ts
+// in `team`:
+owner: t.belongsTo("user", { inverse: "ownedTeams" }).mayBeUnreadable(),
+```
+
+`team.owner` is then typed `User | null` on clients (the key column `ownerId` stays a `string`), and reads as `null` for viewers who can't read the owner. With Prisma: `models: { Team: { relations: { owner: { mayBeUnreadable: true } } } }`.
 
 ## Load modes
 
