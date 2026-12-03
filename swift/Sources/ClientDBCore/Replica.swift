@@ -1442,8 +1442,9 @@ public final class Replica {
         persistMeta = true
         // What depended on a lost token goes now: if it comes back in the same batch, actions routed while it was gone never reached this replica.
         if !remove.isEmpty { removeUnreadable() }
-      case .invalidate(let models, _):
-        for model in models { events.invalidated.insert(model) }
+      case .invalidate(let models, let lazyOnly):
+        // `lazyOnly`: rows that may have become readable through a parent; held whole, a model gets them with the parent.
+        for model in models where !lazyOnly || tableByName[model].map({ isLazy($0.meta) }) == true { events.invalidated.insert(model) }
       case .plan(let hash):
         adoptPlan(hash)
         events.plan = true
@@ -1990,6 +1991,22 @@ public final class Replica {
       requestFullRevalidation(blocking: false)
       return
     }
+    var appeared: [String] = []
+    // Past the replica's position the stream delivers them (the addresses are in its interest now). Rows the replay
+    // brings are the answer's too: a token change or a bulk invalidation in the replay covers them.
+    for action in actions {
+      switch action {
+      case .upsert(let model, let id, let stamp, let row, let hidden):
+        if stamp > cursor { continue }
+        guard let table = tableByName[model], table.rows[id]?.base != nil || wanted(table, row) else { continue }
+        if applyUpsert(model, id, row, hidden, stamp: stamp, authoritative: false, fromStream: false) { appeared.append(rowKey(model, id)) }
+        if !(ids[model] ?? []).contains(id) { ids[model] = (ids[model] ?? []) + [id] }
+      case .delete(let model, let id, let stamp):
+        if stamp > cursor { continue }
+        applyServerDelete(model, id, stamp)
+      default: break
+      }
+    }
     // The tokens changed since the answer was read (even lost and regained): what it covers may have been routed elsewhere meanwhile.
     if actions.contains(where: { if case .tokens = $0 { true } else { false } }) { sendRevalidation(Scope(keys: record.keys, ids: ids), full: false) }
     var invalidated = Set<String>()
@@ -1998,20 +2015,6 @@ public final class Replica {
       var invalidatedIds = OrderedDictionary<String, [String]>()
       for (model, list) in ids where invalidated.contains(model) { invalidatedIds[model] = list }
       sendRevalidation(Scope(keys: record.keys.filter { invalidated.contains(covered[$0]?.model ?? "") }, ids: invalidatedIds), full: false)
-    }
-    var appeared: [String] = []
-    // Past the replica's position the stream delivers them (the addresses are in its interest now).
-    for action in actions {
-      switch action {
-      case .upsert(let model, let id, let stamp, let row, let hidden):
-        if stamp > cursor { continue }
-        guard let table = tableByName[model], table.rows[id]?.base != nil || wanted(table, row) else { continue }
-        if applyUpsert(model, id, row, hidden, stamp: stamp, authoritative: false, fromStream: false) { appeared.append(rowKey(model, id)) }
-      case .delete(let model, let id, let stamp):
-        if stamp > cursor { continue }
-        applyServerDelete(model, id, stamp)
-      default: break
-      }
     }
     settleAccess(AccessEvents(appeared: appeared))
   }

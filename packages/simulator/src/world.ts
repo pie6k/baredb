@@ -419,7 +419,7 @@ export class World {
       // An access change of a row with edge children: lazy clients revalidate covered keys of the models below it,
       // whose rows may have become visible or hidden through this row without changing themselves.
       const below = descendants(c.model);
-      if (below.length && !this.flag("noLazyAccessInvalidation") && this.signature(c.model, c.old) !== this.signature(c.model, next)) {
+      if (below.length && !this.flag("noLazyAccessInvalidation") && olds.length && next !== null && this.signature(c.model, c.old) !== this.signature(c.model, next)) {
         this.append({ type: "invalidate", models: below, tokens: [...tokens, ...edgeKeys], lazyOnly: true });
       }
       if (c.model === "membership" || c.model === "share") {

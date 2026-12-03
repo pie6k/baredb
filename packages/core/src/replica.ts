@@ -1499,7 +1499,8 @@ export class Replica {
           if (action.remove.length) this.removeUnreadable();
           break;
         case "invalidate":
-          for (const model of action.models) invalidated.add(model);
+          // `lazyOnly`: rows that may have become readable through a parent; held whole, a model gets them with the parent.
+          for (const model of action.models) if (!action.lazyOnly || (this.tables[model] && this.isLazy(this.tables[model]!.meta))) invalidated.add(model);
           break;
         case "plan":
           this.adoptPlan(action.hash);
@@ -2046,6 +2047,19 @@ export class Replica {
       this.requestFullRevalidation(false);
       return;
     }
+    const appeared: string[] = [];
+    // Past the replica's position the stream delivers them (the addresses are in its interest now). Rows the replay
+    // brings are the answer's too: a token change or a bulk invalidation in the replay covers them.
+    for (const action of result.actions) {
+      if ((action.type === "upsert" || action.type === "delete") && action.stamp > this.cursor) continue;
+      if (action.type === "upsert") {
+        const table = this.tables[action.model];
+        if (!table || (!table.rows.get(action.id)?.base && !this.wanted(table, action.row))) continue;
+        if (this.applyUpsert(action, action.stamp, false, false)) appeared.push(rowKey(action.model, action.id));
+        const list = ids.get(action.model) ?? [];
+        if (!list.includes(action.id)) ids.set(action.model, [...list, action.id]);
+      } else if (action.type === "delete") this.applyServerDelete(action.model, action.id, action.stamp);
+    }
     // The tokens changed since the answer was read (even lost and regained): what it covers may have been routed elsewhere meanwhile.
     if (result.actions.some((action) => action.type === "tokens")) this.sendRevalidation({ models: [], keys: record.keys, ids }, false);
     const invalidated = new Set(result.actions.flatMap((action) => (action.type === "invalidate" ? action.models : [])));
@@ -2058,16 +2072,6 @@ export class Replica {
         },
         false,
       );
-    }
-    const appeared: string[] = [];
-    // Past the replica's position the stream delivers them (the addresses are in its interest now).
-    for (const action of result.actions) {
-      if ((action.type === "upsert" || action.type === "delete") && action.stamp > this.cursor) continue;
-      if (action.type === "upsert") {
-        const table = this.tables[action.model];
-        if (!table || (!table.rows.get(action.id)?.base && !this.wanted(table, action.row))) continue;
-        if (this.applyUpsert(action, action.stamp, false, false)) appeared.push(rowKey(action.model, action.id));
-      } else if (action.type === "delete") this.applyServerDelete(action.model, action.id, action.stamp);
     }
     this.settleAccess({ ...NO_EVENTS, appeared });
   }

@@ -398,25 +398,27 @@ export class Client {
       return appeared;
     }
     this.onLog?.(`${this.name} replay ${result.stamp}→${this.cursor} [${[...addresses]}]: ${replay.messages.map((m) => (m.t === "upsert" ? `+${m.model}:${m.id}@${m.stamp}` : m.t === "delete" ? `-${m.model}:${m.id}@${m.stamp}` : m.t)).join(" ")}`);
-    // The viewer's tokens changed since the answer was read (even lost and regained): what it covers may have been
-    // routed elsewhere meanwhile. Ask again.
-    if (replay.messages.some((message) => message.t === "tokens") && !this.flag("noReplaySince")) {
-      const ids = new Map<ModelName, string[]>();
-      for (const { model, row } of [...result.rows, ...extraRows]) ids.set(model, [...(ids.get(model) ?? []), row.id]);
-      this.sendRevalidation({ models: [], keys: [...keys], ids }, false);
-    }
-    // A bulk invalidation since the answer was read: the answer itself is stale for those models.
-    const invalidated = new Set(replay.messages.flatMap((message) => (message.t === "invalidate" ? message.models : [])));
-    if (invalidated.size && !this.flag("noReplaySince")) {
-      const ids = new Map<ModelName, string[]>();
-      for (const { model, row } of [...result.rows, ...extraRows]) if (invalidated.has(model)) ids.set(model, [...(ids.get(model) ?? []), row.id]);
-      this.sendRevalidation({ models: [], keys: keys.filter((key) => invalidated.has(key.split("|")[0] as ModelName)), ids }, false);
-    }
+    // Rows the replay brought are the answer's too: what follows (a token change, a bulk invalidation) covers them.
+    const rows = [...result.rows, ...extraRows].map(({ model, row }) => ({ model, id: row.id }));
     for (const message of replay.messages) {
       if (message.t === "upsert" && message.stamp <= this.cursor) {
         if (!this.data[message.model].has(message.id) && !this.wanted(message.model, message.row)) continue;
         if (this.applyRow(message.model, message.row, message.stamp, false, false)) appeared.push(k(message.model, message.id));
+        rows.push({ model: message.model, id: message.id });
       } else if (message.t === "delete" && message.stamp <= this.cursor) this.applyDelete(message.model, message.id, message.stamp);
+    }
+    const idsOf = (models: Set<ModelName> | null) => {
+      const ids = new Map<ModelName, string[]>();
+      for (const { model, id } of rows) if (!models || models.has(model)) ids.set(model, [...new Set([...(ids.get(model) ?? []), id])]);
+      return ids;
+    };
+    // The viewer's tokens changed since the answer was read (even lost and regained): what it covers may have been
+    // routed elsewhere meanwhile. Ask again.
+    if (replay.messages.some((message) => message.t === "tokens") && !this.flag("noReplaySince")) this.sendRevalidation({ models: [], keys: [...keys], ids: idsOf(null) }, false);
+    // A bulk invalidation since the answer was read: the answer itself is stale for those models.
+    const invalidated = new Set(replay.messages.flatMap((message) => (message.t === "invalidate" ? message.models : [])));
+    if (invalidated.size && !this.flag("noReplaySince")) {
+      this.sendRevalidation({ models: [], keys: keys.filter((key) => invalidated.has(key.split("|")[0] as ModelName)), ids: idsOf(invalidated) }, false);
     }
     return appeared;
   }

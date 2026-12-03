@@ -321,7 +321,9 @@ export async function drain(context: DrainContext, client: PoolClient, batchSize
     // An access change of a row with edge children: lazy clients revalidate covered keys of the models below it,
     // whose rows may have become readable or unreadable through this row without changing themselves.
     const below = (context.descendants.get(change.model) ?? []).filter((model) => plan.models[model]);
-    if (below.length && signature(spec, change.old) !== signature(spec, change.next)) {
+    // Not for a row that had no committed state (no children could point at it) or is gone (its children change through
+    // their own actions).
+    if (below.length && olds.length && change.next !== null && signature(spec, change.old) !== signature(spec, change.next)) {
       out.push({ tenantId: change.tenantId, action: { kind: "invalidate", models: below, tokens: [...tokens, ...edgeKeys], lazyOnly: true } });
     }
   }

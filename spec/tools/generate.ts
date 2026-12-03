@@ -466,6 +466,20 @@ const scenarios: { name: string; description: string; schema?: string; load?: "l
     ],
   },
   {
+    name: "replay-invalidated",
+    description:
+      "A replay that saw a bulk invalidation revalidates the answer's key and rows, and the rows the replay itself brought (one that moved out of the key stays covered by its id).",
+    steps: [
+      ...withComments,
+      { do: "receive", packet: { syncId: "5", actions: [] } },
+      { do: "finishLoad", result: loaded([full("comment", comment("c4", "i3"), 3)], [{ model: "comment", field: "issueId", key: "i3" }], 3) },
+      {
+        do: "replay",
+        result: { id: "1", through: 6, actions: [full("comment", comment("c9", "i3", "new behind the stream"), 4), full("comment", comment("c9", "i1", "moved"), 5), { type: "invalidate", models: ["comment"] }] },
+      },
+    ],
+  },
+  {
     name: "replay-pruned",
     description: "A replay the server can't answer (its log was pruned past the answer's stamp) revalidates everything held.",
     steps: [
