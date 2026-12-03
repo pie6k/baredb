@@ -293,6 +293,8 @@ const DRAIN_BATCH = 500;
 const SEQUENCE_STEPS = 20;
 /** How often the background loop of `start()` prunes (see `retention`). */
 const PRUNE_INTERVAL = 3_600_000;
+/** How often a process that doesn't drain tries to take over draining (the drainer stopped, or serves old rules). */
+const LEASE_INTERVAL = 5_000;
 /** Log entries one follow pass reads. */
 const FOLLOW_BATCH = 1000;
 
@@ -806,6 +808,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   private sequencingNext: Promise<void> | null = null;
   private leaseClient: PoolClient | null = null;
   private leader = false;
+  private lastLeaseAttempt = 0;
   private running = false;
   private passRunning: Promise<unknown> | null = null;
   private wakeRequested = false;
@@ -939,24 +942,33 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }
 
   private servingCheck: Promise<string | null> | null = null;
+  /** The database served this engine once: a later difference means another release ran setup since. */
+  private served = false;
   private readonly reportedProblems = new Set<string>();
 
   /** Called by `setup()` and `migrate()`: the database now serves this engine. */
   markSetUp() {
     this.servingCheck = Promise.resolve(null);
+    this.served = true;
   }
 
   /**
-   * Null when this engine may serve clients; otherwise why not. With `setup: "auto"` the first check runs setup. A
-   * passing check is cached; a failing one is re-checked on the next call, so a setup run by another process takes
-   * effect without a restart.
+   * Null when this engine may serve clients; otherwise why not. With `setup: "auto"` the first check runs setup;
+   * once the database served this engine, it never runs setup again (a process of the previous release must not
+   * bring its rules back during a rolling deploy). A passing check is cached; a failing one is re-checked on the next
+   * call, so a setup run by another process takes effect without a restart.
    */
   async servingProblem(): Promise<string | null> {
     this.servingCheck ??= (async () => {
       const { migrationProblem, setupDatabase } = await import("./migrations");
       const problem = await migrationProblem(this as unknown as SyncEngine);
-      if (problem === null || this.options.setup === "verify") return problem;
+      if (problem === null) {
+        this.served = true;
+        return null;
+      }
+      if (this.options.setup === "verify" || this.served) return problem;
       await setupDatabase(this as unknown as SyncEngine);
+      this.served = true;
       return null;
     })();
     const check = this.servingCheck;
@@ -1049,6 +1061,24 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
 
   private readonly notified = () => this.wake();
 
+  private async takeLease() {
+    if (!this.leaseClient || Date.now() - this.lastLeaseAttempt < LEASE_INTERVAL) return;
+    this.lastLeaseAttempt = Date.now();
+    if (await this.servingProblem()) return;
+    const lease = await this.leaseClient.query(`SELECT pg_try_advisory_lock(hashtext('clientdb_sequencer')) AS ok`);
+    if (lease.rows[0].ok !== true) return;
+    this.leader = true;
+    await this.leaseClient.query("LISTEN clientdb_changes");
+  }
+
+  private async releaseLease() {
+    if (!this.leaseClient) return;
+    this.leader = false;
+    this.lastLeaseAttempt = Date.now();
+    await this.leaseClient.query("UNLISTEN clientdb_changes");
+    await this.leaseClient.query(`SELECT pg_advisory_unlock(hashtext('clientdb_sequencer'))`);
+  }
+
   async stop() {
     this.running = false;
     if (this.timer) clearInterval(this.timer);
@@ -1079,9 +1109,13 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     }
     // Publishing always tails the log, so entries drained by other processes (inline/serverless) reach this
     // process's WebSocket connections too.
-    this.passRunning = (this.leader ? this.sequenceNow() : this.followAll())
+    this.passRunning = (this.leader ? this.sequenceNow() : this.takeLease().then(() => (this.leader ? this.sequenceNow() : this.followAll())))
       // The timer wakes it again: a failed pass (a deadlock, a dropped connection) is retried, not fatal.
-      .catch((error: Error) => console.warn("clientdb: background pass failed", error.message))
+      .catch(async (error: Error) => {
+        // Another release ran setup: its processes drain with the rules the database serves.
+        if (error instanceof Unavailable && this.leader) await this.releaseLease();
+        console.warn("clientdb: background pass failed", error.message);
+      })
       .finally(() => {
         this.passRunning = null;
         if (this.wakeRequested) {
@@ -1134,6 +1168,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       try {
         await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
         await client.query(`SELECT set_config('clientdb.tenant', '*', true)`);
+        await this.assertServingPlan(client);
         result = await drain(this.drainContext, client, batchSize);
         await client.query("COMMIT");
       } catch (error) {
