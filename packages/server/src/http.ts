@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Http2ServerRequest, Http2ServerResponse } from "node:http2";
 import { Readable, type Duplex } from "node:stream";
 import { WebSocketServer, type WebSocket } from "ws";
-import { InterestError, PROTOCOL_VERSION, type ClientMessage, type ServerMessage, type SyncPacket } from "@clientdb/core";
+import { PROTOCOL_VERSION, type ClientMessage, type ServerMessage, type SyncPacket } from "@clientdb/core";
 import { loadRefusal, NotAllowedError, ResetRequired, type Connection, type SyncEngine } from "./engine";
 import { assertSecret, DEFAULT_TOKEN_TTL_SECONDS, isLoadMode, requestToken, resolveSession, verifySyncToken, type Session } from "./auth";
 import { createFetchHandler, DEFAULT_BODY_LIMIT, originAllowed, type CorsOptions, type SessionOptions } from "./fetch";
@@ -78,7 +78,7 @@ function sameOrigin(origin: string, host: string | undefined): boolean {
 
 export type { ClientMessage, ServerMessage };
 
-type QueuedMessage = Extract<ClientMessage, { readonly t: "transactions" | "sync" | "interest" }>;
+type QueuedMessage = Extract<ClientMessage, { readonly t: "transactions" | "sync" }>;
 
 /** A Node request as Express and Connect hand it over: mounted paths keep the full path in `originalUrl`. */
 export type NodeRequest = IncomingMessage & { readonly originalUrl?: string; readonly body?: unknown };
@@ -352,20 +352,6 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
         void open.mutate(message.transactions);
         return;
       }
-      if (message.t === "interest") {
-        let applied: Promise<void>;
-        try {
-          applied = open.setInterest(message.interest);
-        } catch (error) {
-          if (!(error instanceof InterestError)) throw error;
-          send({ t: "error", code: "BadMessage", message: error.message });
-          return;
-        }
-        void applied.then(() => {
-          if (!open.closed) send({ t: "interest", id: message.id });
-        });
-        return;
-      }
       open.barrier().then(
         () => send({ t: "synced", id: message.id }),
         (error: Error) => console.error("clientdb: sync barrier failed", error),
@@ -432,7 +418,6 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
             since: message.since,
             knownGroups: message.knownGroups,
             clientIds: message.clientIds,
-            interest: message.interest,
             send: (packet) => {
               if (ws.readyState === ws.OPEN) ws.send(packetMessage(packet));
             },
@@ -445,11 +430,6 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
             return;
           }
           if (error instanceof NotAllowedError) return refuse(error);
-          if (error instanceof InterestError) {
-            send({ t: "error", code: "BadMessage", message: error.message });
-            ws.close();
-            return;
-          }
           console.error("clientdb: connecting a socket failed", error);
           ws.close(1011, "server error, reconnect");
           return;
@@ -472,9 +452,9 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
         });
         return;
       }
-      if (message.t === "transactions" || message.t === "sync" || message.t === "interest") {
-        if ((message.t === "sync" || message.t === "interest") && typeof message.id !== "string") {
-          send({ t: "error", code: "BadMessage", message: `${message.t} needs an id` });
+      if (message.t === "transactions" || message.t === "sync") {
+        if (message.t === "sync" && typeof message.id !== "string") {
+          send({ t: "error", code: "BadMessage", message: "sync needs an id" });
           return;
         }
         if (!connection) pending.push(message);

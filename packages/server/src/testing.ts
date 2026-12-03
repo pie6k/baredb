@@ -85,29 +85,15 @@ export async function connectClient<S extends AnySchema>(engine: SyncEngine<any>
   };
   let current = engine;
   const open = async (resume: boolean) => {
-    const interest = db.$view.takeInterest();
-    try {
-      connection = await current.connect({
-        session,
-        clientId: db.$clientId,
-        send: receive,
-        since: resume ? db.$lastSyncId : null,
-        knownGroups: resume ? [...db.$groups] : undefined,
-        load: options.load,
-        ...(interest ? { interest } : {}),
-      });
-    } catch (error) {
-      db.$view.restoreInterest(interest);
-      throw error;
-    }
+    connection = await current.connect({
+      session,
+      clientId: db.$clientId,
+      send: receive,
+      since: resume ? db.$lastSyncId : null,
+      knownGroups: resume ? [...db.$groups] : undefined,
+      load: options.load,
+    });
   };
-  // Like the WebSocket `interest` message: the connection follows the rows the client keeps.
-  db.$view.onInterestChange(() => {
-    const open = connection;
-    if (!online || !open || open.closed) return;
-    const interest = db.$view.takeInterest();
-    if (interest) open.setInterest(interest).catch(() => db.$view.restoreInterest(interest));
-  });
   await open(false);
   return {
     db,

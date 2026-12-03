@@ -1,7 +1,6 @@
 import type { AnySchema, ModelMeta } from "@clientdb/schema";
 import type { FieldGroups, LoadKey, LoadMode, LoadResult, Operation, RowData, SyncAction, SyncPacket, TransactionRejection, WireRow, WireTransaction } from "./protocol";
 import { CoreError, assertNotGenerated, toRowArray, toRowObject, withoutGenerated } from "./rows";
-import { earlierPosition, loadInterestKey, wholeModelKey } from "./interest";
 
 /* ------------------------------------------------------------------------------------------------
  * State
@@ -272,10 +271,6 @@ export class Replica {
   private persistRows = new Set<RowState>();
   private persistDeleted: PersistRow[] = [];
   private persistMeta = false;
-  /** Bumped whenever the interest (`interest()`) may have changed: rows of lazy models came or went, or coverage did. */
-  interestVersion = 0;
-  /** The earliest position a load answered at since the interest was last taken (`takeInterestFrom`). */
-  private interestFrom: string | null = null;
 
   constructor(
     readonly schema: AnySchema,
@@ -468,7 +463,6 @@ export class Replica {
     if (row.visible) this.setVisible(row, row.data, false);
     else this.touch(row);
     const table = row.table;
-    if (this.isLazy(table.meta)) this.interestVersion++;
     for (const [field, index] of table.indexes) removeFromBucket(index, row, row.data[field]);
     table.rows.delete(row.id);
   }
@@ -476,7 +470,6 @@ export class Replica {
   private newRow(table: Table, id: string, data: unknown[], base: unknown[] | null, revision: number): RowState {
     const row = new RowState(table, id, data, base, revision, false);
     table.rows.set(id, row);
-    if (this.isLazy(table.meta)) this.interestVersion++;
     for (const [field, index] of table.indexes) addToBucket(index, row, data[field]);
     return row;
   }
@@ -961,7 +954,6 @@ export class Replica {
     if (!this.covered.has(coverageId)) {
       this.covered.set(coverageId, { model, field, key: field === null ? null : key });
       this.coverageChanged.add(coverageId);
-      this.interestVersion++;
     }
     if (!this.trackLoads) return;
     if (!holder) {
@@ -992,57 +984,10 @@ export class Replica {
   }
 
   private dropCoverage() {
-    if (this.covered.size) this.interestVersion++;
     for (const coverageId of this.covered.keys()) this.coverageChanged.add(coverageId);
     this.covered.clear();
     this.permanent.clear();
     this.keyHolders.clear();
-  }
-
-  /* --------------------------------------------------------------------------------------------
-   * Interest (`spec/protocol.md`, "Interest")
-   * ------------------------------------------------------------------------------------------ */
-
-  /**
-   * The rows of lazy models this replica keeps, as interest keys: every held row by id, and every complete load (the
-   * model's name for a whole model). `models` are the lazy models the keys describe; a model with a complete load
-   * whose value has no interest key (`interestValue`) is left out, so the server sends all of its changes. Null when
-   * no model is lazy.
-   */
-  interest(): { models: string[]; keys: string[] } | null {
-    const models: string[] = [];
-    const keys: string[] = [];
-    const unexpressible = new Set<string>();
-    for (const load of this.covered.values()) {
-      if (load.field === null) keys.push(wholeModelKey(load.model));
-      else {
-        const key = loadInterestKey(load.model, load.field, load.key);
-        if (key === null) unexpressible.add(load.model);
-        else keys.push(key);
-      }
-    }
-    for (const table of Object.values(this.tables)) {
-      if (table.meta.serverOnly || !this.isLazy(table.meta) || unexpressible.has(table.name)) continue;
-      models.push(table.name);
-      for (const id of table.rows.keys()) keys.push(loadInterestKey(table.name, "id", id)!);
-    }
-    if (!models.length && !unexpressible.size) return null;
-    const listed = new Set(models);
-    return { models, keys: [...new Set(keys.filter((key) => listed.has(key.split("\u0000", 1)[0]!)))].sort() };
-  }
-
-  /**
-   * Takes the earliest position a load answered at since the last call: the interest sent next carries it as `from`.
-   * Give it back with `restoreInterestFrom` when that interest never reached the server.
-   */
-  takeInterestFrom(): string | null {
-    const from = this.interestFrom;
-    this.interestFrom = null;
-    return from;
-  }
-
-  restoreInterestFrom(from: string | null) {
-    this.interestFrom = earlierPosition(this.interestFrom, from);
   }
 
   /* --------------------------------------------------------------------------------------------
@@ -1130,7 +1075,6 @@ export class Replica {
       if (!coverage || this.permanent.has(coverageId)) continue;
       this.covered.delete(coverageId);
       this.coverageChanged.add(coverageId);
-      this.interestVersion++;
       const table = this.tables[coverage.model]!;
       if (coverage.field === null) for (const row of table.rows.values()) candidates.add(row);
       else if (coverage.field === "id") {
@@ -1191,7 +1135,6 @@ export class Replica {
     let tracked: LoadRecord | null = null;
     if (result) {
       this.serverClock++;
-      if (result.syncId !== undefined) this.interestFrom = earlierPosition(this.interestFrom, result.syncId);
       const record = this.trackLoads ? this.recordLoad(options.into) : null;
       for (const load of result.covered) this.cover(load.model, load.field, load.key, record);
       const answered = new Set<RowState>();
@@ -1596,8 +1539,6 @@ export class Replica {
     this.persistRows.clear();
     this.persistDeleted = [];
     this.persistMeta = false;
-    this.interestFrom = null;
-    this.interestVersion++;
   }
 
   /** Every server-confirmed row (a full storage dump). */
