@@ -29,6 +29,7 @@ import { PgAccess } from "./pg/access";
 import { ExternalTables, NativeTables, type MetaItem, type Queryable, type StoredRecord, type Tables } from "./pg/tables";
 import { isPool, looksPooled, openDatabase } from "./database";
 import { BatchProjection, FanoutIndex } from "./fanout";
+import { RecentLog } from "./recentLog";
 import pg from "pg";
 import { randomBytes } from "node:crypto";
 import { parseRetention, pruneLog, pruneTransactions, purgeArchived, type PruneResult, type Retention, type RetentionOptions } from "./retention";
@@ -238,6 +239,11 @@ export interface EngineOptions<S extends AnySchema = AnySchema> {
    * `engine.prune()` applies it; `start()` runs it hourly and `clientdb migrate` on every deploy.
    */
   readonly retention?: RetentionOptions;
+  /**
+   * Log batches kept in memory after publishing (default 10,000), so catch-ups of recent positions (polls,
+   * reconnects) don't read the log table. 0 turns it off.
+   */
+  readonly recentLogSize?: number;
   /** Test hook: observe every packet delivered to every connection. */
   readonly onDeliver?: (connection: Connection, packet: SyncPacket) => void;
 }
@@ -930,6 +936,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   readonly tables: Tables;
   private readonly connections = new Set<Connection>();
   readonly fanout = new FanoutIndex();
+  private readonly recentLog: RecentLog;
   /** Names this engine in its notifications, so it isn't woken by its own. */
   private readonly instance = randomBytes(6).toString("base64url");
   /** Ends an outbox insert: wakes the sequencing engine, in whichever process, when the transaction commits. */
@@ -960,6 +967,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     this.plan = compileAccess(options.permissions);
     const storage = storageOf(this.schema);
     this.tables = options.tables ?? (storage ? new ExternalTables(this.schema, storage) : new NativeTables(this.schema));
+    this.recentLog = new RecentLog(options.recentLogSize ?? 10_000);
     for (const meta of Object.values(this.schema.meta)) {
       if (!this.syncs(meta.name)) continue;
       for (const relation of Object.values(meta.forward)) {
@@ -1310,6 +1318,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     for (const batch of batches) {
       if (batch.syncId <= this.lastPublished) continue;
       this.lastPublished = batch.syncId;
+      this.recentLog.append(batch);
       for (const action of batch.actions) {
         if (action.kind === "groups") for (const connection of this.fanout.viewerConnections(batch.tenantId, action.viewerId)) connection.expectGroups(action.add);
       }
@@ -1690,9 +1699,9 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     if (rulesLost.length) this.accessRemoved(input.session, rulesLost, "rules");
     const covered = granted ? [...granted.covered] : [];
     if (input.since === null) return { actions, confirmed: [], covered };
-    const log = await client.query(`SELECT sync_id, client_id, client_transaction_id, actions FROM clientdb_log WHERE tenant_id = $1 AND sync_id > $2 AND sync_id <= $3 ORDER BY sync_id`, [tenantId, input.since, input.head]);
+    const log = await this.logRange(client, tenantId, input.since, input.head);
     const confirmed = new Set<string>();
-    for (const row of log.rows) if (input.clientIds.has(row.client_id) && row.client_transaction_id) confirmed.add(row.client_transaction_id);
+    for (const batch of log) if (batch.clientId !== null && input.clientIds.has(batch.clientId) && batch.clientTransactionId) confirmed.add(batch.clientTransactionId);
     if (input.pending.length) {
       // Committed and already sequenced (no longer in the outbox): its effects are at or below head.
       const done = await client.query(
@@ -1706,8 +1715,8 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     // client never receives superseded historical states; the compacted action keeps the range-start
     // groups (first action's oldGroups) so a row that left the viewer's groups mid-range still moves out.
     const latest = new Map<string, LogAction>();
-    for (const row of log.rows) {
-      for (const action of row.actions as LogAction[]) {
+    for (const batch of log) {
+      for (const action of batch.actions) {
         if (action.kind === "invalidate") {
           latest.set(`invalidate:${action.model}`, action);
           continue;
@@ -1724,6 +1733,14 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       if (projected) actions.push(projected);
     }
     return { actions, confirmed: [...confirmed], covered };
+  }
+
+  /** The tenant's log batches with `since < syncId <= head`, from memory when this process published them all. */
+  private async logRange(client: PoolClient, tenantId: string, since: number, head: number): Promise<readonly Omit<LogBatch, "nonce">[]> {
+    const recent = this.recentLog.range(since, head);
+    if (recent) return recent.filter((batch) => batch.tenantId === tenantId);
+    const log = await client.query(`SELECT sync_id, client_id, client_transaction_id, actions FROM clientdb_log WHERE tenant_id = $1 AND sync_id > $2 AND sync_id <= $3 ORDER BY sync_id`, [tenantId, since, head]);
+    return log.rows.map((row) => ({ syncId: Number(row.sync_id), tenantId, clientId: row.client_id, clientTransactionId: row.client_transaction_id, actions: row.actions as LogAction[] }));
   }
 
   /**
