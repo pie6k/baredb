@@ -172,7 +172,7 @@ While a full revalidation is pending, the packet waits (it is applied, in order,
 - **upsert(model, id, stamp, row, hidden?):** `applyServerRow(…, authoritative: false, fromStream: true)`.
 - **delete(model, id, stamp):** unless the held copy is newer: tombstone = max(existing, `stamp`), the row is unstaged and its `base` goes (persisted as deleted when there was none). When held rows point at it, evaluation runs now (§7.3), so a parent's removal cascades before later actions could make its dependents look supported again.
 - **tokens(add, remove):** update the tokens. When any were removed, evaluation runs now: rows that depended on a lost token go even if a later action of the same batch brings it back (actions routed while it was gone never reached the replica).
-- **invalidate(models):** those models are revalidated (§7.4).
+- **invalidate(models, lazyOnly?):** those models are revalidated (§7.4); with `lazyOnly` (rows that may have become readable through a parent) only the lazy ones, since a model held whole gets those rows with the parent.
 - **plan(hash):** adopt it (§7.5); everything is revalidated before anything else applies.
 
 Then `confirmed`, then `rejected` settle transactions, and `syncId` moves when the packet carries a position at or past the cursor. A token change records its position in `tokensChangedAt`: the packet's position, or, for a packet without one (a pull's `actions` line), the next position the stream reaches. Until then every answer counts as stale. Finally the replica evaluates and asks for what the batch calls for (§7.3, §7.4).
@@ -203,13 +203,13 @@ What triggers a revalidation, after evaluation:
 - a **plan change**: a *full* revalidation, which blocks the stream (packets wait) and covers the eager models whole, every lazy coverage key and every held lazy row by id;
 - an **invalidation**, or lost tokens that a deny atom names (rows it kept out may be readable now): those models, eager ones whole, lazy ones by coverage key and held id (each key's held rows are read by id too: a row a key no longer returns may have moved);
 - **gained tokens**: for each, the rows of the eager models it grants (`token` item), and every lazy model's coverage keys and held rows;
-- an **appeared** row: the eager models below it (`subtree` item), and its held subtree and the coverage keys of collections under it (by id and key).
+- **appeared** rows: the eager models below them (`subtree` items, one request per batch), and their held subtrees and the coverage keys of collections under them (by id and key, one request per batch). Rows a full revalidation brought are exempt: it read everything held.
 
 **answer(id, result)** applies an answer read at `result.stamp`, once the shell saw the stream reach that stamp:
 
 - while a full revalidation is pending, other answers are deferred and asked again after it;
 - a **stale** answer (read before `tokensChangedAt` or `baseline`, under a plan the replica moved away from, or while a token change waits for its position) is asked again;
-- otherwise each item's rows apply authoritatively. For lazy models an answer keeps only rows still held, covered, asked for by id, or wanted, plus the ancestors they need (the answer ships every readable ancestor). Held rows of a key item that the answer doesn't return, and requested ids it doesn't return, are removed: tombstoned at the answer's stamp, unless a newer copy arrived since; an id never held gets an absent mark. A `same` item keeps its rows. The answer's `covered` keys of lazy models are marked covered;
+- otherwise each item's rows apply authoritatively. For lazy models an answer keeps only rows still held, covered, asked for by id, or wanted, plus the ancestors they need (the answer ships every readable ancestor). Held rows of a key item that the answer doesn't return, and requested ids it doesn't return, are removed: tombstoned at the answer's stamp, unless a newer copy arrived since; an id never held gets an absent mark. A `same` item keeps its rows. The answer's `covered` keys of lazy models are marked covered before its rows apply, so the rows of those cascades are kept;
 - when `stamp` ≥ the cursor, the answer's tokens replace the viewer's (gained and lost tokens act as in §7.2);
 - a full revalidation sets `baseline`, adopts the answer's plan and moves `syncId` to the answer's position; then the deferred requests are asked again and the waiting packets apply.
 
@@ -227,7 +227,7 @@ A request that failed is sent again with `retry(id)` (with fresh digests).
 
 **Interest** (lazy models): the stream sends a lazy client only changes of the **addresses** it wants: `model:id` for held and locally created rows, coverage keys (`model:*`, `model.field=value`), and for a collection under a parent, the parent row. The replica reports addresses it adds in the change set; `interest()` returns the whole set (or undefined when no model is lazy).
 
-**Replays:** an answer read behind the stream (`stamp` < cursor) missed the changes its rows received in between, which the stream filtered out while the replica had no interest in them. For its lazy rows and keys the replica asks for a **replay**: `{ id, addresses, since: stamp, tokens }`. **applyReplay(result)** applies the actions at or before the cursor (later ones the stream delivers): upserts of held or wanted rows, and deletes. A replay whose log was pruned (`actions` null) starts a non-blocking full revalidation; one that saw the tokens change revalidates the answer's keys and rows, and one that saw an invalidation revalidates those models' keys and rows.
+**Replays:** an answer read behind the stream (`stamp` < cursor) missed the changes its rows received in between, which the stream filtered out while the replica had no interest in them. For its lazy rows and keys the replica asks for a **replay**: `{ id, addresses, since: stamp, tokens }`. **applyReplay(result)** applies the actions at or before the cursor (later ones the stream delivers): upserts of held or wanted rows, and deletes. A replay whose log was pruned (`actions` null) starts a non-blocking full revalidation; one that saw the tokens change revalidates the answer's keys and rows, and one that saw an invalidation revalidates those models' keys and rows. The rows the replay itself brought count as the answer's rows (a row it brought and moved out of the answer's key is revalidated by id).
 
 An answer read before the viewer gained tokens it holds now misses what they grant: its lazy keys are revalidated.
 

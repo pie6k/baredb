@@ -91,7 +91,7 @@ import { createEngine, FsSnapshotStore } from "@clientdb/server";
 const engine = createEngine({ permissions, snapshotStore: new FsSnapshotStore("/var/cache/clientdb") });
 ```
 
-In the benchmark, an admin's 25,000-row bootstrap over HTTP took 196 ms cold and 92 ms from a warm cache.
+In the benchmark, an admin's 25,000-row bootstrap over HTTP took 187 ms cold and 126 ms from a warm cache.
 
 ## What each write costs
 
