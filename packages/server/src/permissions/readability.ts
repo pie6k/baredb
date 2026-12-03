@@ -40,10 +40,17 @@ function implied(targetAtom: Atom, atoms: readonly Atom[], fk: string): boolean 
     case "global":
       return atoms.some((atom) => atom.t === targetAtom.t && sameJson(atom, targetAtom));
     case "id":
-      return atoms.some((atom) => atom.t === "fkToken" && atom.kind === targetAtom.kind && atom.column === fk);
+      return atoms.some((atom) => namesTarget(atom, targetAtom.kind, fk));
+    case "token":
+      return targetAtom.column === "id" && atoms.some((atom) => namesTarget(atom, targetAtom.kind, fk));
     default:
       return false;
   }
+}
+
+/** The row's atom is the token `kind|<target id>`, read through the relation's foreign key. */
+function namesTarget(atom: Atom, kind: string, fk: string): boolean {
+  return (atom.t === "token" || atom.t === "fkToken") && atom.kind === kind && atom.column === fk;
 }
 
 function sameJson(left: unknown, right: unknown): boolean {

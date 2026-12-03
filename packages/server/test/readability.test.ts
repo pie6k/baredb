@@ -38,6 +38,17 @@ describe("required relations readable wherever their row is", () => {
     ).toEqual(["team.owner", "member.user"]);
   });
 
+  it("proves a parent the row's readers own: the team's owner read as the viewer's own row", () => {
+    expect(
+      unproven([
+        ...base,
+        defineModelRules(schema, "team", { read: (team, $) => $.or(team.ownerId.is($.viewer.id), $staff) }),
+        defineModelRules(schema, "issue", { read: (_issue, $) => $staff }),
+        defineModelRules(schema, "note", { read: (note, $) => $.canRead(note.issue) }),
+      ]),
+    ).toEqual(["member.team", "member.user"]);
+  });
+
   it("reports a parent the row's readers may not read: the team's owner for its members", () => {
     expect(unproven([...base, defineModelRules(schema, "team", { read: (team) => isMember(team) }), defineModelRules(schema, "issue", { read: (issue) => isMember(issue.team) }), defineModelRules(schema, "note", { read: (note, $) => $.canRead(note.issue) })])).toContain("team.owner");
     expect(unproven([...base, defineModelRules(schema, "team", { read: (team) => isMember(team) }), defineModelRules(schema, "issue", { read: (_issue, $) => $staff }), defineModelRules(schema, "note", { read: (note, $) => $.canRead(note.issue) })])).toContain("issue.team");
