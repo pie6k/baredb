@@ -369,6 +369,14 @@ export class ExternalTables implements Tables {
     return `r.id = ${this.idExpr(model)} AND ${toData}`;
   }
 
+  /**
+   * The side table's row of each `t` row, looked up by key. A plain LEFT JOIN under `ORDER BY key LIMIT` is planned
+   * as a merge join that reads the side table's whole index from its start on every page.
+   */
+  private metaLookup(model: string) {
+    return `LEFT JOIN LATERAL (SELECT * FROM ${META} r WHERE r.tenant_id = $1 AND r.model = $2 AND ${this.metaJoin(model)} LIMIT 1) r ON TRUE`;
+  }
+
   private selectList(model: string) {
     const mapped = this.model(model);
     // pg reads `timestamp without time zone` in the process time zone; Prisma stores UTC wall time there.
@@ -638,7 +646,7 @@ export class ExternalTables implements Tables {
     }
     const result = await q.query(
       `SELECT ${this.selectList(model)}, ${this.metaList()} FROM ${quote(mapped.table)} t
-       LEFT JOIN ${META} r ON r.tenant_id = $1 AND r.model = $2 AND ${this.metaJoin(model)}
+       ${this.metaLookup(model)}
        WHERE ${where}${options.untracked ? " AND r.id IS NULL" : ""} ORDER BY ${mapped.key.map((k) => this.col(model, k)).join(", ")} LIMIT $3${options.forUpdate ? " FOR UPDATE OF t" : ""}`,
       params,
     );
@@ -656,7 +664,7 @@ export class ExternalTables implements Tables {
     }
     const result = await q.query(
       `SELECT ${this.selectList(model)}, ${this.metaList()}, r.data AS _data FROM ${quote(mapped.table)} t
-       LEFT JOIN ${META} r ON r.tenant_id = $1 AND r.model = $2 AND ${this.metaJoin(model)}
+       ${this.metaLookup(model)}
        WHERE ${where} ORDER BY ${mapped.key.map((k) => this.col(model, k)).join(", ")} LIMIT $3`,
       params,
     );

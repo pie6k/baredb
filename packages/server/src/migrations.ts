@@ -271,7 +271,9 @@ export async function reroute(engine: SyncEngine, model: string, batchSize = 500
     const client = await engine.pool.connect();
     try {
       await client.query("BEGIN");
-      await client.query(`SELECT set_config('clientdb.tenant', '*', true)`);
+      // The planner expects few untracked rows and costs the page as a whole-table scan, which turns on JIT
+      // compilation that takes longer than the page itself.
+      await client.query(`SELECT set_config('clientdb.tenant', '*', true), set_config('jit', 'off', true)`);
       const page = await engine.tables.page(client, model, after, batchSize, { forUpdate: true, untracked: options.untracked });
       if (page.length === 0) {
         await client.query("COMMIT");
