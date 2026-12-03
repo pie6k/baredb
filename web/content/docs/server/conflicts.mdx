@@ -59,7 +59,7 @@ If the server refuses a transaction, the whole transaction is dropped from the p
 | `Conflict` | a create with an existing id, or a delete of a row that `restrict` relations still point at |
 | `NotFound` | an update or delete of a row that doesn't exist, or that the viewer can't read (refused alike) |
 | `Stale` | a resend the server may have applied already, after it deleted the transaction's id ([above](#at-most-once)); it is not applied again |
-| `AccessLost` | the device lost read access to a row it had pending changes on (issued on the device when the row is removed) |
+| `AccessLost` | the device lost read access to a row it had unsent changes on (issued on the device when the row is removed; the whole transaction is refused) |
 | `SchemaOutdated` | the device's schema differs from the server's |
 
 ## Write checks on the server

@@ -333,6 +333,37 @@ const scenarios: { name: string; description: string; schema?: string; load?: "l
     ],
   },
   {
+    name: "moved-delete-in-flight",
+    description: "A moved delete of a row not held keeps a load answer computed before the move from bringing the row back; the row comes back at the revision it moved with.",
+    steps: [
+      ...seed,
+      { do: "beginLoad" },
+      { do: "receive", packet: { syncId: "2", actions: [{ type: "delete", model: "comment", id: "c4", revision: 6, moved: true }] } },
+      { do: "finishLoad", result: { actions: [full("comment", comment("c4", "i3"), 5)], covered: [{ model: "comment", field: "issueId", key: "i3" }] } },
+      { do: "receive", packet: { syncId: "3", actions: [full("comment", comment("c4", "i3", "back"), 6)] } },
+    ],
+  },
+  {
+    name: "load-drops-missing",
+    description: "A load answer drops held rows of the keys it completes that it no longer holds, unless the server sent them after the load was asked.",
+    steps: [
+      ...withComments,
+      { do: "beginLoad" },
+      { do: "receive", packet: { syncId: "2", actions: [full("comment", comment("c5", "i1"), 5)] } },
+      { do: "finishLoad", result: { actions: [full("comment", comment("c1", "i1"), 1)], covered: [{ model: "comment", field: "issueId", key: "i1" }] } },
+    ],
+  },
+  {
+    name: "replace-reload",
+    description: "A replacing reload (the server can't catch the replica up, e.g. after a restore) takes the first copy of each row whatever its revision and forgets the model's deletes.",
+    steps: [
+      ...seed,
+      { do: "receive", packet: { syncId: "2", actions: [full("issue", issue("i1", { title: "after the backup" }), 9), { type: "delete", model: "issue", id: "i3", revision: 9 }] } },
+      { do: "reload", model: "issue", replace: true, packet: { syncId: null, actions: [full("issue", issue("i1", { title: "restored" }), 4), full("issue", issue("i3", { teamId: "t2", title: "restored" }), 3), full("issue", issue("i1", { title: "older copy" }), 2)] } },
+      { do: "receive", packet: { syncId: "3", actions: [full("issue", issue("i1", { title: "edited after the restore" }), 5)] } },
+    ],
+  },
+  {
     name: "lazy-replica",
     description: "With load: lazy every model is lazy: rows come in only through loads and the coverage they mark.",
     load: "lazy",

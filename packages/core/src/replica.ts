@@ -23,6 +23,8 @@ export class RowState {
   archived = false;
   /** Generation of the last model reload that saw this row. */
   seen = 0;
+  /** The replica's server clock when the server last sent this row. */
+  stamp = 0;
 
   constructor(
     readonly table: Table,
@@ -45,6 +47,8 @@ export class Table {
   readonly archivedAt: number;
   visibleCount = 0;
   generation = 0;
+  /** The generation of a reload that replaces the server's rows whatever their revisions (0: none). */
+  replacing = 0;
 
   constructor(readonly meta: ModelMeta) {
     for (const index of meta.indexes) this.ensureIndex(meta.fieldIndex[index[0]!]!);
@@ -224,6 +228,10 @@ export class Replica {
   private open: LocalTransaction | null = null;
   /** model → id → revision of the server delete. */
   private readonly tombstones = new Map<string, Map<string, number>>();
+  /** model → id → revision of a moved delete: older copies of the row may still be on their way. */
+  private readonly moves = new Map<string, Map<string, number>>();
+  /** Counts server inputs; a load answer drops only rows the server sent before the load was asked. */
+  private serverClock = 0;
   /** Coverage key → the load it stands for. */
   private readonly covered = new Map<string, LoadKey>();
   /** Loads requested and not answered yet. */
@@ -299,6 +307,20 @@ export class Replica {
   private setTombstone(model: string, id: string, revision: number) {
     let byId = this.tombstones.get(model);
     if (!byId) this.tombstones.set(model, (byId = new Map()));
+    byId.set(id, Math.max(revision, byId.get(id) ?? 0));
+  }
+
+  /** Whether a server delete or move of an unknown row supersedes this copy of it. */
+  private superseded(model: string, id: string, revision: number): boolean {
+    const tomb = this.tombstone(model, id);
+    if (tomb !== undefined && tomb >= revision) return true;
+    const moved = this.moves.size ? this.moves.get(model)?.get(id) : undefined;
+    return moved !== undefined && moved > revision;
+  }
+
+  private setMoved(model: string, id: string, revision: number) {
+    let byId = this.moves.get(model);
+    if (!byId) this.moves.set(model, (byId = new Map()));
     byId.set(id, Math.max(revision, byId.get(id) ?? 0));
   }
 
@@ -942,6 +964,16 @@ export class Replica {
     return [...this.covered.values()].filter((load) => load.model === model);
   }
 
+  /** What reloading a lazy model asks for: its coverage, and by id every held row no coverage includes. */
+  reloadLoads(model: string): LoadKey[] {
+    const loads = this.coveredLoads(model);
+    const table = this.table(model);
+    for (const row of table.rows.values()) {
+      if (row.base !== null && !this.coversRow(table, row.base)) loads.push({ model, field: "id", key: row.id });
+    }
+    return loads;
+  }
+
   private dropCoverage() {
     for (const coverageId of this.covered.keys()) this.coverageChanged.add(coverageId);
     this.covered.clear();
@@ -1074,25 +1106,36 @@ export class Replica {
     return this.covered.size > 0 && includesRow(this.covered, table, data);
   }
 
-  /** A load was requested; upserts of rows it may cover are kept aside until `finishLoad`. */
-  beginLoad() {
+  /**
+   * A load was requested; upserts of rows it may cover are kept aside until `finishLoad`. Returns the ticket to
+   * finish it with.
+   */
+  beginLoad(): number {
     this.loadsInFlight++;
+    return this.serverClock;
   }
 
   /**
    * The answer to a load (`result`), or null when it failed. Marks its load keys covered, applies its rows (a
    * load's rows are always kept), then re-applies the upserts ignored meanwhile that the new coverage includes.
+   * Held rows of a key it completes that it doesn't hold, and that the server last sent before the load was asked
+   * (`ticket`), left that key or the viewer's reach: they are dropped.
    * With `trackLoads`, returns the id of the tracked load it recorded (`into`: add to that one while it exists).
    */
-  finishLoad(result: LoadResult | null, options: { into?: number } = {}): number | null {
+  finishLoad(ticket: number, result: LoadResult | null, options: { into?: number } = {}): number | null {
     let tracked: LoadRecord | null = null;
     if (result) {
+      this.serverClock++;
       const record = this.trackLoads ? this.recordLoad(options.into) : null;
       for (const load of result.covered) this.cover(load.model, load.field, load.key, record);
+      const answered = new Set<RowState>();
       for (const action of result.actions) {
         this.receiveAction(action, false);
-        if (record && action.type === "upsert") this.holdRow(record, this.tables[action.model]?.rows.get(action.id));
+        const row = action.type === "upsert" ? this.tables[action.model]?.rows.get(action.id) : undefined;
+        if (row) answered.add(row);
+        if (record) this.holdRow(record, row);
       }
+      for (const load of result.covered) this.dropMissing(load, answered, ticket);
       const ignored = this.ignoredUpserts;
       this.ignoredUpserts = [];
       for (const action of ignored) this.receiveAction(action, true);
@@ -1102,6 +1145,25 @@ export class Replica {
     this.loadsInFlight = Math.max(0, this.loadsInFlight - 1);
     if (this.loadsInFlight === 0) this.ignoredUpserts = [];
     return tracked && this.loads.has(tracked.id) ? tracked.id : null;
+  }
+
+  private dropMissing(load: LoadKey, answered: ReadonlySet<RowState>, ticket: number) {
+    const table = this.tables[load.model];
+    if (!table) return;
+    const field = load.field === null ? -1 : table.meta.fieldIndex[load.field];
+    if (field === undefined) return;
+    let candidates: Iterable<RowState>;
+    if (field === -1) candidates = [...table.rows.values()];
+    else if (field === 0) candidates = [table.rows.get(String(load.key))].filter((row) => row !== undefined);
+    else candidates = [...table.bucket(field, load.key), ...[...table.rows.values()].filter((row) => row.transactions)];
+    for (const row of candidates) {
+      if (row.base === null || row.stamp > ticket || answered.has(row)) continue;
+      if (field !== -1 && row.base[field] !== load.key) continue;
+      row.base = null;
+      row.revision = 0;
+      this.persist(row);
+      this.recompute(row);
+    }
   }
 
   /* --------------------------------------------------------------------------------------------
@@ -1119,6 +1181,7 @@ export class Replica {
     if (!table) return;
     const width = table.meta.fieldNames.length;
     const persist = options.persist !== false;
+    this.serverClock++;
     let added = false;
     for (const wire of rows) {
       const data = wire as unknown[];
@@ -1130,7 +1193,6 @@ export class Replica {
       const id = data[0] as string;
       const existing = table.rows.get(id);
       if (existing) {
-        existing.seen = table.generation;
         if (this.applyServer(existing, data, revision)) {
           existing.groups = groups;
           existing.fieldGroups = fieldGroups;
@@ -1143,12 +1205,11 @@ export class Replica {
         }
         continue;
       }
-      const tomb = this.tombstone(model, id);
-      if (tomb !== undefined && tomb >= revision) continue;
+      if (this.superseded(model, id, revision)) continue;
       const row = this.newRow(table, id, data, data, revision);
       row.groups = groups;
       row.fieldGroups = fieldGroups;
-      row.seen = table.generation;
+      this.sighted(row);
       row.visible = true;
       table.visibleCount++;
       added = true;
@@ -1185,14 +1246,28 @@ export class Replica {
     this.recompute(row);
   }
 
+  /**
+   * Marks a row the server sent; returns whether a replacing reload sees it for the first time (its copy wins
+   * whatever the revisions).
+   */
+  private sighted(row: RowState): boolean {
+    const table = row.table;
+    const replace = table.replacing !== 0 && table.replacing === table.generation && row.seen !== table.generation;
+    row.seen = table.generation;
+    row.stamp = this.serverClock;
+    return replace;
+  }
+
   private applyServer(row: RowState, data: unknown[] | null, revision: number): boolean {
-    if (revision <= row.revision) return false;
+    const replace = this.sighted(row);
+    if (!replace && revision <= row.revision) return false;
     row.revision = revision;
     row.base = data;
     return true;
   }
 
   receive(packet: SyncPacket) {
+    this.serverClock++;
     let covered = !packet.covered?.length;
     for (const action of packet.actions) {
       if (!covered && action.type !== "groups") {
@@ -1241,6 +1316,7 @@ export class Replica {
       const fieldGroups = action.fieldGroups ?? null;
       hideRestricted(table.meta, data, fieldGroups);
       if (!row) {
+        if (this.superseded(action.model, action.id, action.revision)) return;
         if (filter && this.isLazy(table.meta) && !this.coversRow(table, data)) {
           if (this.loadsInFlight > 0) this.ignoredUpserts.push(action);
           return;
@@ -1248,13 +1324,12 @@ export class Replica {
         const created = this.newRow(table, action.id, data, data, action.revision);
         created.groups = action.groups ?? null;
         created.fieldGroups = fieldGroups;
-        created.seen = table.generation;
+        this.sighted(created);
         this.persist(created);
         this.setVisible(created, data, true);
         this.archiveChildren(created);
         return;
       }
-      row.seen = table.generation;
       if (this.applyServer(row, data, action.revision)) {
         if (action.groups) row.groups = action.groups;
         row.fieldGroups = fieldGroups;
@@ -1269,6 +1344,7 @@ export class Replica {
       return;
     }
     if (action.moved) {
+      this.setMoved(action.model, action.id, action.revision);
       if (row && action.revision > row.revision) {
         row.base = null;
         row.revision = action.revision;
@@ -1306,8 +1382,9 @@ export class Replica {
         row.base = null;
         row.revision = 0;
         this.persist(row);
+        // A sent transaction may already be applied: the server's answer settles it.
         for (const tx of [...(row.transactions ?? [])]) {
-          if (tx.sealed && tx.mode !== "preview") this.settle(tx.id, { clientTransactionId: tx.id, code: "AccessLost", message: `Lost access to ${table.name} ${row.id}` });
+          if (tx.sealed && tx.base === null && tx.mode !== "preview") this.settle(tx.id, { clientTransactionId: tx.id, code: "AccessLost", message: `Lost access to ${table.name} ${row.id}` });
         }
         this.recompute(row);
       }
@@ -1346,14 +1423,27 @@ export class Replica {
     this.settled.push({ transactionId: transactionId, rejection });
   }
 
-  /** Starts re-fetching a model after `invalidate`; rows the reload doesn't see are dropped by `finishReload`. */
-  startReload(model: string): number {
-    return ++this.table(model).generation;
+  /**
+   * Starts re-fetching a model after `invalidate`; rows the reload doesn't see are dropped by `finishReload`. With
+   * `replace` (the server can't catch this replica up, and may have been restored from a backup), the first copy of
+   * each row the reload sees replaces the held one whatever their revisions, and the model's deletes and moves are
+   * forgotten.
+   */
+  startReload(model: string, options: { replace?: boolean } = {}): number {
+    const table = this.table(model);
+    table.generation++;
+    if (options.replace) {
+      table.replacing = table.generation;
+      this.tombstones.delete(model);
+      this.moves.delete(model);
+    }
+    return table.generation;
   }
 
   finishReload(model: string, generation: number) {
     const table = this.table(model);
     if (table.generation !== generation) return;
+    table.replacing = 0;
     for (const row of [...table.rows.values()]) {
       if (!row.base || row.seen === generation) continue;
       row.base = null;
@@ -1412,6 +1502,7 @@ export class Replica {
     this.groups.clear();
     this.syncId = null;
     this.tombstones.clear();
+    this.moves.clear();
     this.dropCoverage();
     this.loads.clear();
     this.rowHolders.clear();

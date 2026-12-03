@@ -35,10 +35,10 @@ export type StepInput =
   | { readonly do: "undoGroup"; readonly steps: readonly StepInput[] }
   | { readonly do: "markCovered"; readonly model: string; readonly field: string | null; readonly key: unknown }
   | { readonly do: "beginLoad" }
-  /** The answer to a load in flight; null when it failed. */
+  /** The answer to the oldest load in flight (with its `beginLoad` ticket); null when it failed. */
   | { readonly do: "finishLoad"; readonly result: LoadResult | null }
-  /** `startReload`, the load's answer (`finishLoad` without coverage), `finishReload`. */
-  | { readonly do: "reload"; readonly model: string; readonly packet: SyncPacket }
+  /** `startReload` (with `replace`), the load's answer (`finishLoad` without coverage), `finishReload`. */
+  | { readonly do: "reload"; readonly model: string; readonly packet: SyncPacket; readonly replace?: boolean }
   | { readonly do: "load"; readonly rows: Readonly<Record<string, readonly WireRow[]>>; readonly groups: readonly string[]; readonly syncId: string | null; readonly outbox: readonly WireTransaction[] };
 
 export interface Observation {
@@ -68,6 +68,9 @@ export interface Observation {
 export function createReplica(schema: AnySchema, vector: Pick<Vector, "clientId" | "undoLimit" | "load">): Replica {
   return new Replica(schema, { clientId: vector.clientId, ...(vector.undoLimit ? { undoLimit: vector.undoLimit } : {}), ...(vector.load ? { load: vector.load } : {}) });
 }
+
+/** `beginLoad` tickets of the loads in flight, oldest first. */
+const tickets = new WeakMap<Replica, number[]>();
 
 /** Runs one step and returns what an implementation must observe afterwards. */
 export function runStep(replica: Replica, input: StepInput): Observation {
@@ -132,14 +135,21 @@ function perform(replica: Replica, step: StepInput, extra: { skipped?: Observati
     }
     case "markCovered":
       return replica.markCovered(step.model, step.field, step.key);
-    case "beginLoad":
-      return replica.beginLoad();
-    case "finishLoad":
-      return replica.finishLoad(step.result);
+    case "beginLoad": {
+      const inFlight = tickets.get(replica) ?? [];
+      inFlight.push(replica.beginLoad());
+      tickets.set(replica, inFlight);
+      return;
+    }
+    case "finishLoad": {
+      const ticket = tickets.get(replica)?.shift();
+      if (ticket === undefined) throw new Error("finishLoad without a load in flight");
+      replica.finishLoad(ticket, step.result);
+      return;
+    }
     case "reload": {
-      const generation = replica.startReload(step.model);
-      replica.beginLoad();
-      replica.finishLoad({ actions: step.packet.actions, covered: [] });
+      const generation = replica.startReload(step.model, { replace: step.replace === true });
+      replica.finishLoad(replica.beginLoad(), { actions: step.packet.actions, covered: [] });
       replica.finishReload(step.model, generation);
       return;
     }

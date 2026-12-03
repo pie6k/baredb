@@ -30,7 +30,7 @@ Each known row has:
 
 A row is *known* while it has a `base`, a pending transaction or a draft. Otherwise it is forgotten: removed from its table and its index buckets.
 
-The replica also holds the viewer's `groups`, the last applied `syncId`, tombstones (`model:id` → revision), coverage keys (§7), the pending transactions in commit order, and the undo and redo stacks (§6).
+The replica also holds the viewer's `groups`, the last applied `syncId`, tombstones (`model:id` → revision), moved marks (`model:id` → revision), a server clock (counts `receive`, `ingest`, `load` and answered loads; each row records the clock when the server last sent it), coverage keys (§7), the pending transactions in commit order, and the undo and redo stacks (§6).
 
 ## 3. Visible state
 
@@ -145,23 +145,24 @@ The operations are then committed as transaction `transactionId` in mode `undo`,
 **ingest(model, rows)** takes wire rows `[...fields, revision, groups, fieldGroups]`; `revision` defaults to 1, `groups` and `fieldGroups` to null. When `fieldGroups` is given, every restricted field it doesn't list is *hidden*: stored as undefined, whatever the slot held. For each row:
 
 - **Known row:** if `revision` > the row's `revision` → set `base`, `revision`, `groups`, `fieldGroups`, then recompute. If `revision` equals the row's `revision` and groups are given → update groups; when `fieldGroups` is given too, set it, and if the set of fields it lists changed, set `base` to the row and recompute (a re-delivery that reveals or hides restricted fields).
-- **Unknown row:** skip it if a tombstone ≥ `revision` exists. Otherwise create it visible with `base` = row. New rows are reported as a model *reset*, not per row.
+- **Unknown row:** skip it if a tombstone ≥ `revision` or a moved mark > `revision` exists. Otherwise create it visible with `base` = row. New rows are reported as a model *reset*, not per row.
 
 **receive(packet)** handles the actions in order, then `confirmed`, then `rejected`, then sets `syncId` if the packet carries one. A packet's `covered` load keys (rows of newly granted groups and their eager-relation cascade) are marked covered after its leading `groups` actions and before the rest, so the upserts that follow are kept and the coverage survives the groups change.
 
 - **groups(add, remove):** update the viewer's groups.
-  - If any were removed, *evict*: every row with non-null `groups` and a `base` whose groups no longer intersect the viewer's gets `base = null` and `revision = 0`, and each of its sealed pending transactions is settled with rejection `AccessLost`.
+  - If any were removed, *evict*: every row with non-null `groups` and a `base` whose groups no longer intersect the viewer's gets `base = null` and `revision = 0`, and each of its sealed pending transactions not sent yet (`base` null) is settled with rejection `AccessLost`: the whole transaction is refused, including its operations on rows the viewer still reads. A sent transaction may already be applied; it stays pending until the server settles it.
   - Then *hide*: in every remaining row with non-null `fieldGroups` and a `base`, each restricted field none of whose groups the viewer still holds is dropped from `fieldGroups` and hidden in `base` (undefined); the row is recomputed and persisted. The row stays.
   - If any were added or removed, drop all coverage.
-- **invalidate(model):** report `reload: [model]`. The shell then calls `startReload` (bumps the model's generation), fetches the rows (each received row is stamped with the generation) as a load (below), and calls `finishReload`, which sets `base = null, revision = 0` on rows not seen. An eager model is fetched whole; a lazy one by the coverage it has (`coveredLoads(model)`), and not at all without any.
+- **invalidate(model):** report `reload: [model]`. The shell then calls `startReload` (bumps the model's generation), fetches the rows (each received row is stamped with the generation) as a load (below), and calls `finishReload`, which sets `base = null, revision = 0` on rows not seen. An eager model is fetched whole; a lazy one by `reloadLoads(model)`: the coverage it has, plus `(model, "id", id)` for every row with a `base` no coverage includes. When it lists nothing there is nothing to fetch.
+- **Replacing reload:** when the server can't catch the replica up (it pruned its log past the replica's `syncId`, or was restored from a backup, so its revisions may be lower than the held ones) the shell reloads every model with `startReload(model, replace)`. It also forgets the model's tombstones and moved marks, and until `finishReload` the first copy of each row the reload sees replaces the held `base` and `revision` whatever the revisions; later copies in the same reload follow the usual rules.
 - **upsert(model, id, revision, row, groups?):**
-  - skip if a tombstone ≥ `revision` exists;
+  - skip if a tombstone ≥ `revision` exists, or the row is unknown and a moved mark > `revision` exists;
   - skip an unknown row of a lazy model (§1) unless a coverage matches it: the whole-model coverage, or `(model, field, row[field])` for one of its `loadKeys`. While a load is in flight, a skipped upsert is kept and applied again (with the same rule) when the load finishes, as the load's coverage may now match it;
   - unknown row → create it visible;
   - known row with `revision` > its `revision` → set `base`, `revision` and `groups` (if given);
   - known row with equal `revision` and groups given → update groups, and `fieldGroups` as for **ingest**.
   - `fieldGroups` (when given) hides the restricted fields it doesn't list, as for **ingest**.
-- **delete(model, id, revision, moved: true):** if the row is known and `revision` > its `revision`: `base = null, revision = revision`. No tombstone, no cascade.
+- **delete(model, id, revision, moved: true):** moved mark = max(existing, `revision`); if the row is known and `revision` > its `revision`: `base = null, revision = revision`. No tombstone, no cascade. The mark keeps out older copies still on their way (a load answer computed before the move); a later grant delivers the row at the moved revision or later, so equal revisions pass.
 - **delete(model, id, revision):** tombstone = max(existing, `revision`). The row gets `base = null` and `revision = max(revision, row.revision)`, and the same applies recursively to its owned children (each also tombstoned).
 - **confirmed / rejected:** settle the transaction: remove it and its effects, and recompute the touched rows. On rejection, also drop its undo entries. Settlements are reported in order.
 
@@ -169,7 +170,7 @@ The operations are then committed as transaction `transactionId` in mode `undo`,
 
 **Coverage:** `markCovered(model, field, key)` records that every visible row of `(model, field = key)` is present (`field` null means the whole model). Which coverage a read needs is in §1.
 
-**Loads:** a fetch of lazy rows is bracketed by `beginLoad()` and `finishLoad(result)`. `result` is the server's `{ actions, covered }` with the requested load keys added to `covered`, or null when the fetch failed. `finishLoad` marks every `covered` load key, applies `actions` like `receive` but without the upsert skip above (the rows were asked for), then applies the upserts skipped during the load again. Several loads may be in flight; the skipped upserts are dropped when the last one finishes.
+**Loads:** a fetch of lazy rows is bracketed by `beginLoad()`, which returns a ticket (the server clock), and `finishLoad(ticket, result)`. `result` is the server's `{ actions, covered }` with the requested load keys added to `covered`, or null when the fetch failed. `finishLoad` marks every `covered` load key, applies `actions` like `receive` but without the upsert skip above (the rows were asked for), then drops (`base = null, revision = 0`) every row with a `base` that matches a `covered` key by its `base`, isn't among the answer's upserts, and that the server last sent at or before `ticket`: the answer is newer, so the row left that key or the viewer's reach. Then it applies the upserts skipped during the load again. Several loads may be in flight; the skipped upserts are dropped when the last one finishes.
 
 ## 8. Change sets and conformance
 

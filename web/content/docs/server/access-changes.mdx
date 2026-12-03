@@ -17,7 +17,7 @@ Access changes in three ways.
 Adding a member, promoting or demoting one, or removing one changes which groups that user belongs to. Their devices receive a `groups` action:
 
 - **Added groups:** the device receives the rows of those groups for eager models, with their [eager relations](/docs/schema#eager-relations), in the same response (when pulling) or packet (over WebSocket). Lazy models aren't sent: what the device loaded of them reads as `"partial"` again, collections and server queries that something observes (a component on screen) load again at once, and the rest the next time they're read.
-- **Removed groups:** the device removes every row it can no longer reach through any of its groups. Unconfirmed local changes to removed rows are refused with `AccessLost`. Lazy collections and server queries load again as for added groups, so a collection on screen settles as complete with the rows that remain.
+- **Removed groups:** the device removes every row it can no longer reach through any of its groups. A transaction not yet sent that changes a removed row is refused whole with `AccessLost` (never sent, so its changes to rows the device still reads are undone too, and the rejection is reported); a transaction already sent waits for the server's answer. Lazy collections and server queries load again as for added groups, so a collection on screen settles as complete with the rows that remain.
 
 A load or server query page that was in flight when the groups changed is asked again, so rows the viewer just lost never land from an answer computed before.
 

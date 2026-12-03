@@ -55,4 +55,4 @@ How it works:
 - Reads of rows on the device always work: they come from memory. A lazy model's rows that were never loaded stay `loading` until the network is back.
 - Writes always work: they apply locally and wait until the network is back. (On a [read-only client](/docs/client/mutations#read-only-clients) they throw, online or not.)
 - `db.$status` is `offline` while the network is down; the client retries with backoff and reports errors through `onError`.
-- When access is lost while offline, pending writes on rows that are evicted on reconnect are rejected with `AccessLost`.
+- When access is lost while offline, transactions not yet sent that write rows evicted on reconnect are rejected whole with `AccessLost`.

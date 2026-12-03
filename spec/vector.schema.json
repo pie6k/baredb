@@ -25,6 +25,7 @@
         "operations": { "type": "array", "items": { "$ref": "protocol.schema.json#/$defs/Operation" } },
         "outbox": { "type": "array", "items": { "$ref": "protocol.schema.json#/$defs/WireTransaction" } },
         "steps": { "type": "array", "items": { "$ref": "#/$defs/Step" } },
+        "replace": { "type": "boolean", "description": "reload: startReload with replace (the first copy of each row wins whatever its revision)." },
         "result": { "oneOf": [{ "type": "null" }, { "$ref": "protocol.schema.json#/$defs/LoadResult" }], "description": "finishLoad: the load's answer with the requested load keys in covered, or null when it failed." }
       }
     },

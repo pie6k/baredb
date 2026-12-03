@@ -343,15 +343,16 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
 
   /**
    * Rejections are never silent: with no `onTransactionError` handler or listener, and nobody awaiting
-   * `confirmed`, they are logged (always in development; `Forbidden`/`Validation`/`Stale` in production too).
+   * `confirmed`, they are logged (always in development; `Forbidden`/`Validation`/`Stale`/`AccessLost` in production too).
    */
   private reportRejection(rejection: TransactionRejection, handle: Handle | undefined) {
     this.options.onTransactionError?.(rejection);
     for (const listener of this.rejectionListeners) listener(rejection);
     if (this.options.onTransactionError || this.rejectionListeners.size || handle?.observed) return;
     const production = typeof process !== "undefined" && process.env?.NODE_ENV === "production";
-    if (production && rejection.code !== "Forbidden" && rejection.code !== "Validation" && rejection.code !== "Stale") return;
-    console.warn(`clientdb: the server rejected a transaction (${rejection.code}: ${rejection.message}); its optimistic changes were undone.`);
+    if (production && rejection.code !== "Forbidden" && rejection.code !== "Validation" && rejection.code !== "Stale" && rejection.code !== "AccessLost") return;
+    const by = rejection.code === "AccessLost" ? "this device" : "the server";
+    console.warn(`clientdb: ${by} rejected a transaction (${rejection.code}: ${rejection.message}); its optimistic changes were undone.`);
   }
 
   private atomFor(row: RowState, index: number, label: string): ReactiveAtom {
@@ -605,21 +606,20 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
   private async fetchLoads(loads: readonly LoadKey[]): Promise<void> {
     const clears = this.clears;
     const accessChanges = this.accessChanges;
-    this.replica.beginLoad();
+    const ticket = this.replica.beginLoad();
     let result: LoadResult;
     try {
       result = await this.options.loader!(loads);
     } catch (error) {
-      this.replica.finishLoad(null);
-      this.flushChanges();
+      this.discardLoad(ticket);
       throw error;
     }
-    if (clears !== this.clears) return this.discardLoad();
+    if (clears !== this.clears) return this.discardLoad(ticket);
     if (accessChanges !== this.accessChanges) {
-      this.discardLoad();
+      this.discardLoad(ticket);
       return this.fetchLoads(loads);
     }
-    const load = this.replica.finishLoad({ actions: result.actions, covered: [...loads, ...result.covered] });
+    const load = this.replica.finishLoad(ticket, { actions: result.actions, covered: [...loads, ...result.covered] });
     this.evict(load);
     this.flushChanges();
   }
@@ -663,32 +663,31 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
   async runQuery(request: QueryRequest, into: number | null): Promise<{ result: QueryResult; load: number | null }> {
     const clears = this.clears;
     const accessChanges = this.accessChanges;
-    this.replica.beginLoad();
+    const ticket = this.replica.beginLoad();
     let result: QueryResult;
     try {
       result = await this.options.query!(request);
     } catch (error) {
-      this.replica.finishLoad(null);
-      this.flushChanges();
+      this.discardLoad(ticket);
       throw error;
     }
     if (clears !== this.clears) {
-      this.discardLoad();
+      this.discardLoad(ticket);
       return { result, load: null };
     }
     if (accessChanges !== this.accessChanges) {
-      this.discardLoad();
+      this.discardLoad(ticket);
       return this.runQuery(request, into);
     }
-    const load = this.replica.finishLoad(result, into === null ? {} : { into });
+    const load = this.replica.finishLoad(ticket, result, into === null ? {} : { into });
     this.evict(load);
     this.flushChanges();
     return { result, load };
   }
 
-  /** An answer to a request made before `clear()`: it may hold another viewer's rows. */
-  private discardLoad() {
-    this.replica.finishLoad(null);
+  /** A failed request, or an answer to one made before `clear()` (it may hold another viewer's rows). */
+  private discardLoad(ticket: number) {
+    this.replica.finishLoad(ticket, null);
     this.flushChanges();
   }
 
@@ -1046,33 +1045,35 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
 
   /**
    * After an `invalidate`: fetches the model again and drops rows the server no longer returns. An eager
-   * model reloads whole; a lazy one reloads only the loads that were complete.
+   * model reloads whole; a lazy one reloads the loads that were complete, and by id the rows it holds outside them.
+   * `replace`: see `Replica.startReload`.
    */
-  async reloadModel(model: string): Promise<void> {
+  async reloadModel(model: string, options: { replace?: boolean } = {}): Promise<void> {
     const meta = this.schema.meta[model];
     if (!this.options.loader || !meta) return;
-    const loads = this.replica.isLazy(meta) ? this.replica.coveredLoads(model) : [{ model, field: null, key: null }];
-    if (loads.length === 0) return;
-    const generation = this.replica.startReload(model);
-    await this.fetchLoads(loads);
+    const loads = this.replica.isLazy(meta) ? this.replica.reloadLoads(model) : [{ model, field: null, key: null }];
+    if (loads.length === 0 && !options.replace) return;
+    const generation = this.replica.startReload(model, options);
+    if (loads.length) await this.fetchLoads(loads);
     this.replica.finishReload(model, generation);
     this.flushChanges();
   }
 
   /**
    * Replaces what the server sent before with what `bootstrap` delivers (the server can't catch this client up:
-   * it pruned its log past the client's position, or was restored from a backup). Rows of the models it delivers
-   * that it doesn't deliver again are dropped, the other models reload their complete loads, and pending
-   * transactions stay.
+   * it pruned its log past the client's position, or was restored from a backup, so its revisions may be lower
+   * than the held ones). Rows of the models it delivers that it doesn't deliver again are dropped, the other
+   * models reload, loads in flight are asked again, and pending transactions stay.
    */
   async replaceServerState(bootstrap: () => Promise<void>, delivers: (meta: ModelMeta) => boolean): Promise<void> {
     const metas = Object.values(this.schema.meta).filter((meta) => !meta.serverOnly);
     const delivered = metas.filter(delivers);
-    const generations = new Map(delivered.map((meta) => [meta.name, this.replica.startReload(meta.name)]));
+    this.accessChanges++;
+    const generations = new Map(delivered.map((meta) => [meta.name, this.replica.startReload(meta.name, { replace: true })]));
     await bootstrap();
     for (const [model, generation] of generations) this.replica.finishReload(model, generation);
     this.flushChanges();
-    await Promise.all(metas.filter((meta) => !generations.has(meta.name)).map((meta) => this.reloadModel(meta.name)));
+    await Promise.all(metas.filter((meta) => !generations.has(meta.name)).map((meta) => this.reloadModel(meta.name, { replace: true })));
   }
 
   /** Restores persisted state (rows, groups, sync id, outbox) and resends the outbox. */

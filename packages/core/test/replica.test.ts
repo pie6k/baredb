@@ -113,12 +113,9 @@ describe("Replica load tracking (eviction)", () => {
 
   it("drops a load's rows unless another load, a permanent coverage or a pending write holds them", () => {
     const r = new Replica(schema, { clientId: "c", trackLoads: true });
-    r.beginLoad();
-    const first = r.finishLoad({ actions: [upsert("n1"), upsert("n2")], covered: [{ model: "note", field: "id", key: "n1" }] })!;
-    r.beginLoad();
-    const second = r.finishLoad({ actions: [upsert("n2"), upsert("n3")], covered: [] })!;
-    r.beginLoad();
-    r.finishLoad({ actions: [upsert("n4")], covered: [] });
+    const first = r.finishLoad(r.beginLoad(), { actions: [upsert("n1"), upsert("n2")], covered: [{ model: "note", field: "id", key: "n1" }] })!;
+    const second = r.finishLoad(r.beginLoad(), { actions: [upsert("n2"), upsert("n3")], covered: [] })!;
+    r.finishLoad(r.beginLoad(), { actions: [upsert("n4")], covered: [] });
     r.markCovered("note", "id", "n4");
     expect(r.rowCount).toBe(4);
     expect(r.trackedLoad(first)!.keys).toEqual(new Set(["note.id=n1"]));

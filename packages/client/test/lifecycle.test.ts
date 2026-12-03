@@ -170,17 +170,19 @@ describe("undo / redo", () => {
 });
 
 describe("permission groups", () => {
-  it("evicts rows that leave every subscribed group and rejects their pending writes", async () => {
+  it("evicts rows that leave every subscribed group, rejects their unsent writes and leaves sent ones to the server", async () => {
     const { db, seeded, server } = setup({ loopback: { mode: "manual" } });
     const hidden = seeded.issueRows[0]!;
     db.$receive({ syncId: "1", actions: [{ type: "groups", add: ["team.member:A", "team.admin:A"], remove: [] }] });
     db.$receive({ syncId: "2", actions: [{ type: "upsert", model: "issue", id: hidden.id, revision: 100, row: issueRow({ ...hidden, hidden: true }), groups: ["team.admin:A"] }] });
     const issue = db.issue.get(hidden.id)!;
-    const handle = issue.update({ title: "editing" });
+    issue.update({ title: "sent" });
     await tick();
+    const unsent = issue.update({ title: "unsent" });
     db.$receive({ syncId: "3", actions: [{ type: "groups", add: [], remove: ["team.admin:A"] }] });
     expect(db.issue.get(hidden.id)).toBeUndefined();
-    await expect(handle.confirmed).rejects.toMatchObject({ rejection: { code: "AccessLost" } });
+    await expect(unsent.confirmed).rejects.toMatchObject({ rejection: { code: "AccessLost" } });
+    expect(db.$pendingCount).toBe(1);
     expect(db.issue.count).toBe(2);
     server.deliver();
   });
