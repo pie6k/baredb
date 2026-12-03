@@ -6,7 +6,7 @@ description: "Runs on any Postgres 14+, including Neon with scale-to-zero and br
 
 ## Any Postgres, Neon included
 
-The engine needs no logical replication, no `LISTEN/NOTIFY` and no extensions: an outbox table, sequences and advisory locks are enough. It works on Neon, including scale-to-zero and branch restores, and on any managed Postgres.
+The engine needs no logical replication and no extensions: an outbox table, sequences and advisory locks are enough. Writes send a `pg_notify` on commit that wakes `engine.start()`, which listens on its own connection; inline sequencing doesn't need it. It works on Neon, including scale-to-zero and branch restores, and on any managed Postgres.
 
 ## Serverless (Vercel and similar)
 

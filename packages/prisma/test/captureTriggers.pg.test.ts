@@ -139,4 +139,26 @@ describePg("capture triggers", () => {
     expect(await logged("order")).toContainEqual([order, "delete"]);
     expect((await tracked("line")).filter((id) => id.startsWith(order))).toEqual([]);
   });
+
+  it("wakes the running engine when captured writes and other processes' outbox rows commit", async () => {
+    await engine.start();
+    // Only notifications can wake it now.
+    clearInterval((engine as unknown as { timer: ReturnType<typeof setInterval> }).timer);
+    const until = async (predicate: () => Promise<boolean>) => {
+      const deadline = Date.now() + 5000;
+      while (!(await predicate())) {
+        if (Date.now() > deadline) throw new Error("the engine wasn't woken");
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    };
+    await pool.query(`UPDATE "Line" SET item = 'quill' WHERE id = $1 || '-1'`, [order]);
+    await until(async () => (await pool.query(`SELECT count(*)::int AS n FROM clientdb_outbox`)).rows[0].n === 0 && (await pool.query(`SELECT count(*)::int AS n FROM clientdb_changes`)).rows[0].n === 0);
+    expect((await logged("line")).get(`${order}-1`)).toBe("upsert");
+
+    const other = createEngine({ permissions, database: pool });
+    const head = Number((await pool.query(`SELECT head FROM clientdb_head`)).rows[0].head);
+    await other.systemWrite([{ type: "create", model: "user", id: `user-${order}`, data: { id: `user-${order}` } }]);
+    await until(async () => Number((await pool.query(`SELECT head FROM clientdb_head`)).rows[0].head) > head);
+    await engine.stop();
+  });
 });

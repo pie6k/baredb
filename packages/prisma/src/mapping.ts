@@ -183,6 +183,8 @@ function captureTriggersSql(targets: readonly CaptureTarget[], source: string): 
       // TRUNCATE has no transition table: every row clientdb tracked is gone.
       `    INSERT INTO clientdb_changes (model, row_id) SELECT model, id FROM clientdb_row WHERE model = '${model}';`,
       `  END IF;`,
+      // Wakes the engine's sequencer on commit (repeated notifications in one transaction collapse into one).
+      `  PERFORM pg_notify('clientdb_sequence', '');`,
       `  RETURN NULL;`,
       `END $$;`,
       `DROP TRIGGER IF EXISTS clientdb_capture_insert ON ${quote(table)};`,

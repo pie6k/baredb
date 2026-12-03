@@ -252,6 +252,8 @@ class Rejection extends Error {
 }
 
 const RETRYABLE = new Set(["40P01", "40001"]);
+/** Ends an outbox insert: wakes the sequencing engine, in whichever process, when the transaction commits. */
+const WAKE_SEQUENCER = `RETURNING pg_notify('clientdb_sequence', '')::text AS woken`;
 /** Captured writes turned into outbox rows per transaction. */
 const CHANGES_BATCH = 500;
 /** How often the background loop of `start()` prunes (see `retention`). */
@@ -1045,10 +1047,16 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     this.leaseClient = await this.pool.connect();
     const lease = await this.leaseClient.query(`SELECT pg_try_advisory_lock(hashtext('clientdb_sequencer')) AS ok`);
     this.leader = lease.rows[0].ok === true;
+    // Outbox inserts and captured writes notify the sequencer on commit, sequencing passes the followers; the
+    // timer stays as the fallback for notifications lost with a dropped connection.
+    this.leaseClient.on("notification", this.notified);
+    await this.leaseClient.query(this.leader ? "LISTEN clientdb_sequence; LISTEN clientdb_log" : "LISTEN clientdb_log");
     const head = await this.pool.query(`SELECT head FROM clientdb_head WHERE id = 1`);
     this.lastPublished = Number(head.rows[0].head);
     this.timer = setInterval(() => this.wake(), 250);
   }
+
+  private readonly notified = () => this.wake();
 
   async stop() {
     this.running = false;
@@ -1057,6 +1065,8 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     await this.pruning;
     await this.fanoutQueue;
     if (this.leaseClient) {
+      this.leaseClient.off("notification", this.notified);
+      await this.leaseClient.query("UNLISTEN *");
       if (this.leader) await this.leaseClient.query(`SELECT pg_advisory_unlock(hashtext('clientdb_sequencer'))`);
       this.leaseClient.release();
     }
@@ -1134,7 +1144,8 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         return 0;
       }
       const rows = taken.rows.sort((a, b) => Number(a.id) - Number(b.id));
-      const head = await client.query(`UPDATE clientdb_head SET head = head + $1 WHERE id = 1 RETURNING head`, [rows.length]);
+      // Wakes the engines that publish the log to their connections, on commit.
+      const head = await client.query(`UPDATE clientdb_head SET head = head + $1 WHERE id = 1 RETURNING head, pg_notify('clientdb_log', '')::text AS notified`, [rows.length]);
       const start = Number(head.rows[0].head) - rows.length + 1;
       batches = rows.map((row, i) => ({ syncId: start + i, nonce: randomBytes(6).toString("base64url"), tenantId: row.tenant_id, clientId: row.client_id, clientTransactionId: row.client_transaction_id, actions: row.actions }));
       const values: unknown[] = [];
@@ -1166,7 +1177,6 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     } finally {
       client.release();
     }
-    if (batches.length) this.wakeRequested = true;
     return batches.length;
   }
 
@@ -1815,7 +1825,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         for (const op of tx.operations) await writer.apply(op);
         const actions = await writer.finish();
         if (actions.length || clientId) {
-          await client.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, $2, $3, $4)`, [session.tenant, clientId, tx.clientTransactionId, JSON.stringify(actions)]);
+          await client.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, $2, $3, $4) ${WAKE_SEQUENCER}`, [session.tenant, clientId, tx.clientTransactionId, JSON.stringify(actions)]);
         }
         await client.query("COMMIT");
         this.wake();
@@ -1858,7 +1868,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     for (const change of changes) if (!this.schema.meta[change.model]) throw new Error(`Unknown model "${change.model}"`);
     await writer.recordExternal(changes);
     const actions = await writer.finish();
-    if (actions.length) await q.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, NULL, NULL, $2::jsonb)`, [tenantId, JSON.stringify(actions)]);
+    if (actions.length) await q.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, NULL, NULL, $2::jsonb) ${WAKE_SEQUENCER}`, [tenantId, JSON.stringify(actions)]);
     this.wake();
     return actions.length;
   }
@@ -2029,7 +2039,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
           await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [this.tenantScope(tenantId)]);
           const page = await this.tables.page(client, model, after, 1000, { tenantId, forUpdate: true });
           if (page.length === 0) {
-            if (invalidate) await client.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, NULL, NULL, $2)`, [tenantId, JSON.stringify([{ kind: "invalidate", model, groups: [...seenGroups] }])]);
+            if (invalidate) await client.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, NULL, NULL, $2) ${WAKE_SEQUENCER}`, [tenantId, JSON.stringify([{ kind: "invalidate", model, groups: [...seenGroups] }])]);
             await client.query("COMMIT");
             break;
           }
@@ -2044,7 +2054,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
             await access.setRouting(model, record.id, routing, revision!, row);
             if (!invalidate && this.syncs(model)) actions.push(upsertAction(model, record.id, revision!, row, routing, record.groups));
           }
-          if (actions.length) await client.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, NULL, NULL, $2)`, [tenantId, JSON.stringify(actions)]);
+          if (actions.length) await client.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, NULL, NULL, $2) ${WAKE_SEQUENCER}`, [tenantId, JSON.stringify(actions)]);
           await client.query("COMMIT");
           const last = page[page.length - 1]!;
           after = { tenantId: last.tenantId, id: last.id };

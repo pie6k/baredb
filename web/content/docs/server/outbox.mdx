@@ -22,7 +22,7 @@ If a client has applied sync id N, no action with an id below N may become visib
 
 **Inline, inside requests** (the default for the HTTP and Next.js handlers). Each push sequences right after it commits, and each pull sequences before it reads. Passes from any number of serverless instances are serialized by a transaction-scoped advisory lock, so they are safe to run concurrently and work through a transaction-mode pooler. A quiet deployment needs no background process at all.
 
-**In the background** with `engine.start()`, woken in-process after each write and polling every 250 ms. Use this with the [WebSocket server](/docs/transports/websocket). Other engine instances tail the log. You may then set `inlineSequencing: false` on HTTP handlers, though leaving it on is safe.
+**In the background** with `engine.start()`, woken by a Postgres notification when a write commits (from any process, and from the change triggers), with a 250 ms poll as the fallback. Use this with the [WebSocket server](/docs/transports/websocket). Other engine instances tail the log. You may then set `inlineSequencing: false` on HTTP handlers, though leaving it on is safe.
 
 | | Background sequencer | Inline (serverless) |
 |---|---|---|
@@ -34,7 +34,7 @@ Inline passes are serialized by the advisory lock, which caps throughput below t
 
 ## Cost
 
-Per write transaction: your rows, plus one small outbox row (sharing the commit, so no extra fsync), moved to the log by the sequencer. On Prisma tables there is also one `clientdb_row` upsert per synced row. No logical replication, no `LISTEN/NOTIFY`, no extensions.
+Per write transaction: your rows, plus one small outbox row (sharing the commit, so no extra fsync), moved to the log by the sequencer. On Prisma tables there is also one `clientdb_row` upsert per synced row. The outbox insert also sends a `pg_notify`, delivered on commit, which wakes the background sequencer. No logical replication, no extensions.
 
 Writes made outside clientdb take a similar path: the [change triggers](/docs/guides/untracked-rows) record the changed ids in a queue in the same transaction, and the engine drains that queue on the next pull or push (or right away with `engine.start()`), just like the outbox.
 
