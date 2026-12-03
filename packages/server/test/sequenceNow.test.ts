@@ -50,6 +50,30 @@ describePg("sequenceNow", () => {
     await first;
   });
 
+  it("keeps the background loop running when a pass fails", async () => {
+    const env = await freshEngine(schema, permissions);
+    cleanups.push(env.close);
+    const engine = env.engine;
+    const target = engine as unknown as { sequenceStep: () => Promise<boolean> };
+    const original = target.sequenceStep.bind(engine);
+    let failures = 1;
+    target.sequenceStep = () => (failures-- > 0 ? Promise.reject(new Error("deadlock detected")) : original());
+    const warn = console.warn;
+    const warnings: unknown[][] = [];
+    console.warn = (...args: unknown[]) => warnings.push(args);
+    try {
+      await engine.systemWrite([{ type: "create", model: "note", id: "a", data: { id: "a", title: "A" } }]);
+      const deadline = Date.now() + 5000;
+      while ((await env.pool.query(`SELECT count(*)::int AS n FROM clientdb_log`)).rows[0].n === 0) {
+        if (Date.now() > deadline) throw new Error("the write was never sequenced");
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    } finally {
+      console.warn = warn;
+    }
+    expect(warnings).toContainEqual(["clientdb: background pass failed", "deadlock detected"]);
+  });
+
   it("lets a failed run reject only its own callers", async () => {
     const { engine, logged } = await stoppedEngine();
     const target = engine as unknown as { sequenceAll: () => Promise<void> };

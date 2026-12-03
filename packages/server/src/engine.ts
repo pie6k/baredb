@@ -257,6 +257,8 @@ const RETRYABLE = new Set(["40P01", "40001"]);
 const WAKE_SEQUENCER = `RETURNING pg_notify('clientdb_sequence', '')::text AS woken`;
 /** Captured writes turned into outbox rows per transaction. */
 const CHANGES_BATCH = 500;
+/** Drain-and-sequence steps one `sequenceNow` run takes at most. */
+const SEQUENCE_STEPS = 20;
 /** How often the background loop of `start()` prunes (see `retention`). */
 const PRUNE_INTERVAL = 3_600_000;
 
@@ -1158,18 +1160,16 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     }
     // Publishing always tails the log, so batches sequenced by other processes (inline/serverless) reach
     // this process's WebSocket connections too.
-    this.passRunning = (this.leader ? this.leaderPass() : this.followPass()).finally(() => {
-      this.passRunning = null;
-      if (this.wakeRequested) {
-        this.wakeRequested = false;
-        this.wake();
-      }
-    });
-  }
-
-  private async leaderPass() {
-    if (await this.sequenceStep()) this.wakeRequested = true;
-    await this.followAll();
+    this.passRunning = (this.leader ? this.sequenceNow() : this.followPass())
+      // The timer wakes it again: a failed pass (a deadlock, a dropped connection) is retried, not fatal.
+      .catch((error: Error) => console.warn("clientdb: background pass failed", error.message))
+      .finally(() => {
+        this.passRunning = null;
+        if (this.wakeRequested) {
+          this.wakeRequested = false;
+          this.wake();
+        }
+      });
   }
 
   /**
@@ -1182,8 +1182,9 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }
 
   /**
-   * Sequences until the outbox is empty (inline mode: after a push, before a pull). Calls while a run is in
-   * progress share the one run that starts after it: it sequences everything committed before they were made.
+   * Sequences what was committed before the call (inline mode: after a push, before a pull), up to
+   * `SEQUENCE_STEPS` batches; a longer backlog continues in the background loop. Calls while a run is in progress
+   * share the one run that starts after it.
    */
   sequenceNow(): Promise<void> {
     if (!this.sequencing) {
@@ -1202,8 +1203,13 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }
 
   private async sequenceAll() {
-    while (await this.sequenceStep());
-    if (this.connections.size) await this.followAll();
+    for (let step = 0; step < SEQUENCE_STEPS; step++) {
+      const more = await this.sequenceStep();
+      if (this.connections.size) await this.followAll();
+      if (!more) return;
+    }
+    // A backlog: the background loop continues with it, and callers aren't held up for longer.
+    this.wake();
   }
 
   /**
@@ -1987,6 +1993,8 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   private async drainChangesOnce(batchSize: number): Promise<number> {
     if (this.tables.kind !== "external") return 0;
     return this.withTenant("default", async (client) => {
+      // One drain at a time: concurrent ones would lock the same rows in different orders (deadlocks).
+      await client.query(`SELECT pg_advisory_xact_lock(hashtext('clientdb_drain_changes'))`);
       const taken = await client.query(`DELETE FROM clientdb_changes WHERE id IN (SELECT id FROM clientdb_changes ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED) RETURNING model, row_id`, [batchSize]);
       const changes = taken.rows.filter((change) => this.schema.meta[change.model]).map((change) => ({ model: change.model as string, id: change.row_id as string }));
       if (changes.length) await this.recordChanges(client, "default", changes);

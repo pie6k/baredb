@@ -140,6 +140,23 @@ describePg("capture triggers", () => {
     expect((await tracked("line")).filter((id) => id.startsWith(order))).toEqual([]);
   });
 
+  it("drains concurrently from several engines without deadlocking", async () => {
+    const others = Array.from({ length: 4 }, () => createEngine({ permissions, database: pool }));
+    const rounds = 15;
+    for (let round = 0; round < rounds; round++) {
+      // Changes to the same rows queued in opposite orders, then drained by every engine at once, a few at a time.
+      await pool.query(`UPDATE "Order" SET code = code || 'a' WHERE id = $1`, [order]);
+      await pool.query(`UPDATE "Line" SET item = item || 'a' WHERE "orderId" = $1`, [order]);
+      await pool.query(`UPDATE "Line" SET item = item || 'b' WHERE "orderId" = $1`, [order]);
+      await pool.query(`UPDATE "Order" SET code = code || 'b' WHERE id = $1`, [order]);
+      await Promise.all([engine, ...others].map((each) => each.drainChanges(2)));
+    }
+    await engine.sequenceNow();
+    expect((await pool.query(`SELECT count(*)::int AS n FROM clientdb_changes`)).rows[0].n).toBe(0);
+    const latest = (await pool.query(`SELECT data FROM clientdb_row WHERE model = 'order' AND id = $1`, [order])).rows[0].data as { code: string };
+    expect(latest.code).toHaveLength(1 + 2 * rounds);
+  });
+
   it("wakes the running engine when captured writes and other processes' outbox rows commit", async () => {
     await engine.start();
     // Only notifications can wake it now.
