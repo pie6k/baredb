@@ -1,5 +1,6 @@
 import {
   PROTOCOL_VERSION,
+  interestHash,
   persistedWireRow,
   type AccessPlan,
   type ForceSyncRequest,
@@ -581,6 +582,8 @@ function createDriver(host: DriverHost): Driver {
    * keep, so multi-tab clients ask for every change.
    */
   const scoped = !multiTab;
+  /** The interest set the server has from this client's last answered pull: later pulls name it by hash or change it. */
+  let sentInterest: { readonly hash: string; readonly addresses: ReadonlySet<string> } | null = null;
   const tabName = multiTab?.name ?? "";
   const tabId = randomId();
   const ready = new Deferred();
@@ -871,11 +874,27 @@ function createDriver(host: DriverHost): Driver {
     });
   }
 
+  /** A pull's interest: the whole set the first time, then its hash with what changed since the last answered pull. */
+  function pullInterest(): { fields: object; sent: typeof sentInterest } {
+    const list = scoped ? view.replica.interest() : undefined;
+    if (!list) return { fields: {}, sent: null };
+    const addresses = new Set(list);
+    const sent = { hash: interestHash(addresses), addresses };
+    const last = sentInterest;
+    if (!last) return { fields: { interest: list, interestHash: sent.hash }, sent };
+    if (last.hash === sent.hash) return { fields: { interestHash: sent.hash }, sent };
+    const add = list.filter((address) => !last.addresses.has(address));
+    const remove = [...last.addresses].filter((address) => !addresses.has(address));
+    if (add.length + remove.length >= addresses.size) return { fields: { interest: list, interestHash: sent.hash }, sent };
+    return { fields: { interestHash: sent.hash, interestChange: { base: last.hash, add, remove } }, sent };
+  }
+
   async function pullOnce() {
     if (view.replica.syncId === null) return freshLoad();
     if (staleModels.length) await refetchStale();
     const { transactions, firstSent } = await outgoing();
     const own = view.clientId;
+    const interest = pullInterest();
     try {
       for await (const message of await http.pull({
         ...(load === "schema" ? {} : { load }),
@@ -883,12 +902,17 @@ function createDriver(host: DriverHost): Driver {
         since: view.replica.syncId,
         knownTokens: [...view.replica.tokens],
         planHash: view.replica.planHash,
-        ...(scoped ? { interest: view.replica.interest() } : {}),
+        ...interest.fields,
         ...(replays.size ? { replays: [...replays.values()] } : {}),
         clientIds: [...new Set(transactions.map((tx) => tx.clientId).filter((id) => id !== own))],
         pending: transactions.map((tx) => tx.clientTransactionId),
         transactions,
       })) {
+        if (message.t === "interestUnknown") {
+          sentInterest = null;
+          return pullOnce();
+        }
+        sentInterest = interest.sent;
         if (message.t === "meta") await verifiedSession(sessionOf(message), true);
         else if (message.t === "actions") onServerPacket({ syncId: null, actions: message.actions });
         else if (message.t === "replay") onReplay(message);

@@ -1,5 +1,6 @@
 export * from "./protocol";
 export { Digest, EMPTY_DIGEST, canonicalRow, rowHash } from "./digest";
+export { interestHash } from "./interest";
 export {
   AUTHENTICATED_TOKEN,
   PUBLIC_TOKEN,

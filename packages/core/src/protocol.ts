@@ -126,6 +126,13 @@ export interface Replay {
   readonly tokens: readonly string[];
 }
 
+/** An interest set as a change of the set whose hash is `base`. */
+export interface InterestChange {
+  readonly base: string;
+  readonly add: readonly string[];
+  readonly remove: readonly string[];
+}
+
 /** A replay's answer, through the stream position `through`; `actions` null: the log was pruned past `since` (revalidate). */
 export interface ReplayResult {
   readonly id: string;
@@ -135,6 +142,13 @@ export interface ReplayResult {
 
 export interface PullRequest extends Hello {
   readonly since: string;
+  /**
+   * `interestHash` of the interest the pull asks with. With it, `interest` may be left out (the server has the set
+   * from an earlier pull of this client) or sent as `interestChange` against an earlier set's hash. A server that
+   * doesn't have that set answers only `interestUnknown`, and the client sends the whole set.
+   */
+  readonly interestHash?: string;
+  readonly interestChange?: InterestChange;
   /** Replays to answer through the pull's position. */
   readonly replays?: readonly Replay[];
   /** Pushed before pulling, in one round trip. */
@@ -304,6 +318,8 @@ export type StreamMessage =
   | { readonly t: "revalidate"; readonly reason: string }
   /** The server never issued `since` (restored from a backup): load afresh. */
   | { readonly t: "reset"; readonly reason: string }
+  /** The pull named its interest by a hash the server doesn't have: nothing was applied; pull again with the whole set. */
+  | { readonly t: "interestUnknown" }
   /** `permission` names what a `NotAllowed` error refused. */
   | { readonly t: "error"; readonly code: string; readonly message: string; readonly permission?: SessionPermission };
 

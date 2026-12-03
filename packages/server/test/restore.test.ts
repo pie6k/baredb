@@ -172,7 +172,8 @@ describePg("a server restored from a backup", () => {
     pulls.length = 0;
     await bob.$sync();
     await until(() => bob.$pendingCount === 0);
-    expect(pulls[0]).toEqual(["reset"]);
+    // A new server instance asks for the client's interest set first.
+    expect(pulls.filter((lines) => lines[0] !== "interestUnknown")[0]).toEqual(["reset"]);
     expect(bob.issue.get(ids.first)?.title).toBe("Backed up");
     expect(bob.issue.get(ids.second)?.title).toBe("After the restore 3");
     expect(bob.issue.get(offline.id)?.title).toBe("Written offline");

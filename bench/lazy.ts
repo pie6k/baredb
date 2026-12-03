@@ -7,7 +7,8 @@ import { createEngine, createFetchHandler, defineModelRules, definePermissions }
  * What a lazy staff client downloads while the database churns (`yarn bench:lazy`). A staff session reads every row
  * through a claim, so without interest-scoped delivery every change in the database reaches its pulls. Measures the
  * bytes of one pull after `WRITES` writes to customers the client never loaded, and to one it holds, and the size of
- * the pull request itself as the client holds more rows. Requires CLIENTDB_TEST_PG.
+ * the pull request itself as the client holds more rows: the pull right after loading (it sends the new addresses)
+ * and the next one (the interest by hash). Requires CLIENTDB_TEST_PG.
  */
 const PG_URL = process.env.CLIENTDB_TEST_PG;
 if (!PG_URL) throw new Error("Set CLIENTDB_TEST_PG");
@@ -72,8 +73,8 @@ async function main() {
     const traffic = { requests: 0, sent: 0, received: 0 };
     const fetch: typeof globalThis.fetch = async (input, init) => {
       let body = typeof init?.body === "string" ? init.body : "";
-      if (!INTEREST && body.includes('"interest"')) {
-        const { interest: _interest, ...rest } = JSON.parse(body) as Record<string, unknown>;
+      if (!INTEREST && body.includes('"interest')) {
+        const { interest: _interest, interestHash: _hash, interestChange: _change, ...rest } = JSON.parse(body) as Record<string, unknown>;
         body = JSON.stringify(rest);
         init = { ...init, body };
       }
@@ -115,12 +116,13 @@ async function main() {
 
     results.idlePull = await pull();
 
-    const sizes: Record<string, number> = {};
+    const sizes: Record<string, { afterLoading: number; idle: number }> = {};
     for (const target of [100, 1_000, 10_000]) {
       const step = Math.max(0, Math.ceil((target - db.$view.replica.rowCount) / 5));
       const batch = customers.slice(2, 2 + step);
       if (batch.length) await Promise.all(batch.map((customer) => db.subscription.where({ customerId: customer.user }).preload()));
-      sizes[String(db.$view.replica.rowCount)] = (await pull()).requestBytes;
+      const afterLoading = (await pull()).requestBytes;
+      sizes[String(db.$view.replica.rowCount)] = { afterLoading, idle: (await pull()).requestBytes };
     }
     results.requestBytesByHeldRows = sizes;
     db.$close();

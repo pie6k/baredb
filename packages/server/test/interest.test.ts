@@ -36,14 +36,17 @@ describePg("interest-scoped delivery", () => {
 
   /** A lazy, read-only staff client over HTTP; `hold` keeps the answer of a matching request until released. */
   function httpClient(engine: SyncEngine, viewer: string) {
-    const handler = createFetchHandler(engine, { session: async () => ({ viewer, claims: [$staff()] }), readOnly: true });
+    const newHandler = () => createFetchHandler(engine, { session: async () => ({ viewer, claims: [$staff()] }), readOnly: true });
+    let handler = newHandler();
     const pulled: SyncAction[] = [];
+    const pulls: { body: Record<string, unknown>; first: string }[] = [];
     const gates: { match: string; release: Promise<void> }[] = [];
     const fetch: typeof globalThis.fetch = async (input, init) => {
       const url = String(input);
       const response = await handler(new Request(url, init));
       const text = await response.text();
       if (url.includes("/pull")) {
+        pulls.push({ body: JSON.parse(String(init?.body)), first: JSON.parse(text.split("\n")[0]!).t });
         for (const line of text.split("\n").filter(Boolean)) {
           const message = JSON.parse(line);
           if (Array.isArray(message.actions)) pulled.push(...message.actions);
@@ -61,6 +64,11 @@ describePg("interest-scoped delivery", () => {
     return {
       db,
       pulled,
+      pulls,
+      /** Another server instance answers from now on (an empty interest cache). */
+      restartServer() {
+        handler = newHandler();
+      },
       hold(match: string) {
         let release!: () => void;
         gates.push({ match, release: new Promise<void>((resolve) => (release = resolve)) });
@@ -94,6 +102,34 @@ describePg("interest-scoped delivery", () => {
     await engine.systemWrite([{ type: "delete", model: "payment", id: march }]);
     await db.$sync();
     expect(db.payment.get(march)).toBeUndefined();
+  });
+
+  it("an HTTP pull names an unchanged interest by its hash and sends only what changed; another server asks once for the set", async () => {
+    const { engine, ids } = await setup();
+    const { db, pulls, restartServer } = httpClient(engine, ids.sam);
+    await db.$ready();
+    await db.subscription.where({ id: ids.personal }).preload();
+    await db.$sync();
+    pulls.length = 0;
+
+    await db.$sync();
+    expect(pulls[0]!.body.interest).toBeUndefined();
+    expect(pulls[0]!.body.interestChange).toBeUndefined();
+    expect(pulls[0]!.body.interestHash).toEqual(expect.any(String));
+
+    await db.subscription.where({ id: ids.adaPlan }).preload();
+    pulls.length = 0;
+    await db.$sync();
+    expect(pulls[0]!.body.interest).toBeUndefined();
+    expect((pulls[0]!.body.interestChange as { add: string[] }).add).toContain(`subscription:${ids.adaPlan}`);
+
+    restartServer();
+    pulls.length = 0;
+    await seats(engine, ids.adaPlan, 77);
+    await db.$sync();
+    expect(pulls.map((pull) => pull.first)).toEqual(["interestUnknown", "meta"]);
+    expect(pulls[1]!.body.interest).toEqual(expect.arrayContaining([`subscription:${ids.personal}`, `subscription:${ids.adaPlan}`]));
+    expect(db.subscription.get(ids.adaPlan)?.seats).toBe(77);
   });
 
   it("changes made between a load's snapshot and the pull that first carries its rows still arrive", async () => {

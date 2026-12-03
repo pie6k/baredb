@@ -1,6 +1,7 @@
 import { PROTOCOL_VERSION, type ForceSyncRequest, type LoadMode, type PullRequest, type QueryRequest, type RevalidateRequest, type WireTransaction } from "@clientdb/core";
 import { assertSecret, isLoadMode, mintSyncToken, requestToken, resolveSession, verifySyncToken, type Session, type SessionFn, type SyncTokenOptions } from "./auth";
 import { assertLoadAllowed, NotAllowedError, RequestError, Unavailable, type SyncEngine } from "./engine";
+import { InterestCache } from "./interestCache";
 
 /**
  * Who is making requests. `session(request)` says who is signed in (from your auth library's cookie or a verified
@@ -142,7 +143,7 @@ function loadParameter(value: unknown): LoadMode | null {
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
 
-function ndjson(iterator: AsyncIterator<unknown>): Response {
+function ndjson(iterator: AsyncIterator<unknown> | Iterator<unknown>): Response {
   const encoder = new TextEncoder();
   const stream = new ReadableStream<Uint8Array>({
     async pull(controller) {
@@ -201,6 +202,8 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
   const bodyLimit = options.bodyLimit ?? DEFAULT_BODY_LIMIT;
   if (options.cors?.origin === "*" && options.cors.credentials) throw new Error('clientdb: cors.credentials needs explicit origins, not origin: "*"');
 
+  const interests = new InterestCache();
+
   const handle = async (request: Request): Promise<Response> => {
     const problem = await engine.servingProblem();
     if (problem) return json({ t: "error", code: "NotMigrated", message: problem }, 503);
@@ -229,6 +232,8 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
       const load = loadParameter(body.load ?? null);
       if (!load) return json({ t: "error", code: "Validation", message: 'load must be "lazy", "schema" or "all"' }, 400);
       assertLoadAllowed(session, load);
+      const interest = interests.resolve(`${session.tenant}\0${session.viewer ?? ""}\0${body.clientId}`, body);
+      if (interest === "unknown") return ndjson([{ t: "interestUnknown" }].values());
       return ndjson(
         engine
           .pull({
@@ -239,7 +244,7 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
             knownTokens: Array.isArray(body.knownTokens) ? body.knownTokens : [],
             planHash: typeof body.planHash === "string" ? body.planHash : null,
             clientIds: body.clientIds,
-            interest: Array.isArray(body.interest) ? body.interest : undefined,
+            interest,
             replays: Array.isArray(body.replays) ? body.replays : undefined,
             pending: body.pending,
             transactions: body.transactions,
