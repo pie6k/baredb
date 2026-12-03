@@ -159,6 +159,15 @@ function signature(spec: CaptureSpec, routing: RowObject | null): string {
 }
 
 /**
+ * Tells other processes the log grew. Not in the drain's transaction: a transaction that notifies holds Postgres's
+ * notification lock until its commit is flushed, so drains that notified serialized on each other's fsync. This one
+ * writes nothing durable and commits without waiting for the flush.
+ */
+export async function notifyFollowers(client: Pick<PoolClient, "query">) {
+  await client.query(`BEGIN; SET LOCAL synchronous_commit TO OFF; SELECT pg_notify('clientdb_log', ''); COMMIT`);
+}
+
+/**
  * Drains up to `batchSize` committed queue entries, in queue order, against one snapshot of the database, and appends
  * their log actions (`World.drain` of the simulator). Consecutive changes of a row merge when they come from one
  * transaction or leave its readers as they were (quiet); merged committed states stay recipients (`olds`). Drains are
@@ -166,13 +175,16 @@ function signature(spec: CaptureSpec, routing: RowObject | null): string {
  * is retried. Returns how many entries it took and the entries it appended.
  */
 export async function drain(context: DrainContext, client: PoolClient, batchSize: number): Promise<{ taken: number; entries: LogEntry[] }> {
-  const head = Number((await client.query(`SELECT head FROM clientdb.head WHERE id = 1 FOR UPDATE`)).rows[0].head);
-  const taken = await client.query(
-    `SELECT id, xid::text AS xid, tenant_id, model, row_id, old, new, bulk, client_id, client_transaction_id FROM clientdb.changes ORDER BY id LIMIT $1`,
+  // The head row lock, then the batch taken off the queue, in one statement.
+  const locked = await client.query(
+    `WITH h AS (SELECT head FROM clientdb.head WHERE id = 1 FOR UPDATE),
+      taken AS (DELETE FROM clientdb.changes WHERE id IN (SELECT id FROM clientdb.changes ORDER BY id LIMIT $1) RETURNING id, xid::text AS xid, tenant_id, model, row_id, old, new, bulk, client_id, client_transaction_id)
+    SELECT h.head, taken.* FROM h LEFT JOIN taken ON TRUE ORDER BY taken.id`,
     [batchSize],
   );
+  const head = Number(locked.rows[0].head);
+  const taken = { rows: locked.rows.filter((row) => row.id !== null) };
   if (taken.rows.length === 0) return { taken: 0, entries: [] };
-  await client.query(`DELETE FROM clientdb.changes WHERE id = ANY($1::bigint[])`, [taken.rows.map((row) => row.id)]);
 
   const queue: QueueEntry[] = [];
   for (const row of taken.rows) {
@@ -351,18 +363,21 @@ export async function drain(context: DrainContext, client: PoolClient, batchSize
 
   const nonce = randomBytes(6).toString("base64url");
   const entries = out.map((entry, index) => ({ position: head + index + 1, nonce, tenantId: entry.tenantId, action: entry.action }));
-  if (entries.length) {
-    await client.query(`INSERT INTO clientdb.log (position, nonce, tenant_id, action) SELECT * FROM unnest($1::bigint[], $2::text[], $3::text[], $4::jsonb[])`, [
+  // The entries and the head (also without entries: a concurrent drain's snapshot must not see the taken changes as
+  // still queued; `drained` bounds the capture trigger's emptiness check to entries no drain deleted yet), in one
+  // statement. Followers are notified after the commit (`notifyFollowers`).
+  await client.query(
+    `WITH logged AS (INSERT INTO clientdb.log (position, nonce, tenant_id, action) SELECT * FROM unnest($1::bigint[], $2::text[], $3::text[], $4::jsonb[]) RETURNING 1)
+    UPDATE clientdb.head SET head = head + $5, drained = GREATEST(drained, $6) WHERE id = 1`,
+    [
       entries.map((entry) => entry.position),
       entries.map((entry) => entry.nonce),
       entries.map((entry) => entry.tenantId),
       entries.map((entry) => JSON.stringify(entry.action)),
-    ]);
-  }
-  // Also without entries: a concurrent drain's snapshot must not see the taken changes as still queued.
-  // `drained` bounds the capture trigger's emptiness check to entries no drain deleted yet (no dead tuples to scan).
-  await client.query(`UPDATE clientdb.head SET head = head + $1, drained = GREATEST(drained, $2) WHERE id = 1`, [entries.length, Math.max(...taken.rows.map((row) => Number(row.id)))]);
-  if (entries.length) await client.query(`SELECT pg_notify('clientdb_log', '')`);
+      entries.length,
+      Math.max(...taken.rows.map((row) => Number(row.id))),
+    ],
+  );
   return { taken: taken.rows.length, entries };
 }
 

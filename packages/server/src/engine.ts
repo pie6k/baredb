@@ -56,7 +56,7 @@ import { isPool, looksPooled, openDatabase } from "./database";
 import { FanoutIndex } from "./fanout";
 import { RecentLog } from "./recentLog";
 import { deliver, type Delivered, type StreamState } from "./delivery";
-import { drain, formatPosition, parsePosition, type DrainContext, type LogAction, type LogEntry } from "./drain";
+import { drain, formatPosition, notifyFollowers, parsePosition, type DrainContext, type LogAction, type LogEntry } from "./drain";
 import pg from "pg";
 import { parseRetention, pruneLog, pruneTransactions, purgeArchived, type PruneResult, type Retention, type RetentionOptions } from "./retention";
 
@@ -294,6 +294,7 @@ class Rejection extends Error {
   }
 }
 
+const DRAIN_LOCK = "hashtext('clientdb_drain')";
 const RETRYABLE = new Set(["40P01", "40001"]);
 /** Captured changes one drain step takes. */
 const DRAIN_BATCH = 500;
@@ -304,7 +305,6 @@ const PRUNE_INTERVAL = 3_600_000;
 /** How often a process that doesn't drain tries to take over draining (the drainer stopped, or serves old rules). */
 const LEASE_INTERVAL = 5_000;
 /** The advisory lock drain steps hold for their transaction. */
-const DRAIN_LOCK = "hashtext('clientdb_drain')";
 /**
  * The queue is checked again this long after the last drain that took changes (each such drain re-arms the checks, so
  * under load they never fire). A write sends its notification only when it finds the queue empty, so one that inserted
@@ -1028,8 +1028,16 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
    * deciding with this process's own would send the wrong rows.
    */
   async assertServingPlan(client: Queryable): Promise<void> {
+    await this.loadServedVersion();
+    this.assertServedVersion((await client.query(`SELECT version FROM clientdb.plan WHERE id = 1`)).rows[0]?.version ?? null);
+  }
+
+  private async loadServedVersion() {
     this.servedVersion ??= (await import("./migrations")).servingVersion(this as unknown as SyncEngine);
-    const served = (await client.query(`SELECT version FROM clientdb.plan WHERE id = 1`)).rows[0]?.version ?? null;
+  }
+
+  /** Throws `Unavailable` unless the database serves this process's rules and schema (`served`: the stored version). */
+  private assertServedVersion(served: string | null) {
     if (served === this.servedVersion) return;
     this.servingCheck = null;
     throw new Unavailable(
@@ -1214,25 +1222,35 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   /**
    * One drain step (`drain`): a batch of captured changes turned into log entries in one REPEATABLE READ transaction.
    * Safe from any number of processes: a step runs under a transaction-scoped advisory lock (it works through
-   * transaction poolers); one that finds it taken waits for the holder in a transaction of its own, then starts again
-   * with a snapshot that includes the holder's commit. The head row lock stays the guarantee; a step that still lost
-   * the race retries.
+   * transaction poolers); one that finds it taken waits for the holder in a transaction of its own and returns if the
+   * holder left nothing queued, else starts again with a snapshot that includes the holder's commit. The head row lock
+   * stays the guarantee; a step that still lost the race retries.
    */
   private async drainStep(batchSize: number): Promise<number> {
     for (let attempt = 0; ; attempt++) {
       const client = await this.pool.connect();
       let result: { taken: number; entries: LogEntry[] } | null = null;
       try {
-        await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
-        const locked = (await client.query(`SELECT pg_try_advisory_xact_lock(${DRAIN_LOCK}) AS ok`)).rows[0].ok === true;
+        await this.loadServedVersion();
+        // One round trip: the transaction, the lock, the tenant scope and the plan the database serves.
+        const started = (await client.query(
+          `BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT pg_try_advisory_xact_lock(${DRAIN_LOCK}) AS ok, set_config('clientdb.tenant', '*', true), (SELECT version FROM clientdb.plan WHERE id = 1) AS version`,
+        )) as unknown as { rows: { ok: boolean; version: string | null }[] }[];
+        const { ok: locked, version } = started[1]!.rows[0]!;
         if (locked) {
-          await client.query(`SELECT set_config('clientdb.tenant', '*', true)`);
-          await this.assertServingPlan(client);
+          this.assertServedVersion(version);
           result = await drain(this.drainContext, client, batchSize);
           await client.query("COMMIT");
+          if (result.entries.length) await notifyFollowers(client).catch(() => {});
         } else {
           await client.query("ROLLBACK");
-          await client.query(`BEGIN; SELECT pg_advisory_xact_lock(${DRAIN_LOCK}); COMMIT`);
+          // Waits for the holder, then sees whether anything is still queued: the holder drained what was committed
+          // before its snapshot, usually this caller's changes too, and with nothing queued there is nothing left to wait
+          // for (every waiter would otherwise race for the lock again).
+          const waited = (await client.query(
+            `BEGIN; SELECT pg_advisory_xact_lock(${DRAIN_LOCK}); COMMIT; SELECT EXISTS (SELECT 1 FROM clientdb.changes WHERE id > (SELECT drained FROM clientdb.head WHERE id = 1)) AS queued`,
+          )) as unknown as { rows: { queued?: boolean }[] }[];
+          if (!waited[3]!.rows[0]?.queued) return 0;
         }
       } catch (error) {
         await client.query("ROLLBACK").catch(() => {});
@@ -2192,9 +2210,10 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       let writer: TxWriter | null = null;
       try {
         client = await this.pool.connect();
+        await this.loadServedVersion();
         await client.query("BEGIN");
-        await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [session.tenant]);
-        await this.assertServingPlan(client);
+        const scoped = await client.query(`SELECT set_config('clientdb.tenant', $1, true), (SELECT version FROM clientdb.plan WHERE id = 1) AS version`, [session.tenant]);
+        this.assertServedVersion(scoped.rows[0]!.version);
         if (clientId && !system) {
           // Idempotency: a client resending after a reconnect must not apply a transaction twice.
           const fresh = await client.query(

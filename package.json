@@ -24,6 +24,7 @@
     "bench": "node --expose-gc --max-old-space-size=8192 --import tsx bench/run.ts",
     "bench:server": "node --max-old-space-size=8192 --import tsx bench/server.ts",
     "bench:access": "node --max-old-space-size=8192 --import tsx bench/accessChange.ts",
+    "bench:serverless": "node --max-old-space-size=8192 --import tsx bench/serverless.ts",
     "bench:prisma": "node --max-old-space-size=8192 --import tsx bench/prisma.ts",
     "bench:lazy": "node --max-old-space-size=4096 --import tsx bench/lazy.ts",
     "bench:triggers": "node --import tsx bench/triggerCost.ts",
