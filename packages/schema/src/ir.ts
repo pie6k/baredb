@@ -56,7 +56,6 @@ export interface RelationIR {
   readonly as: string;
   readonly inverse: string;
   readonly nullable: boolean;
-  readonly owned: boolean;
   readonly onDelete: OnDelete;
   /** Children come along whenever their parent row arrives on a device. */
   readonly eager: boolean;
@@ -104,7 +103,6 @@ export function exportSchema(s: AnySchema): SchemaIR {
     as: e.as,
     inverse: e.inverse,
     nullable: e.nullable,
-    owned: e.owned,
     onDelete: e.onDelete,
     eager: e.eager,
   }));
@@ -170,7 +168,7 @@ export function schemaFromIR(ir: SchemaIR): AnySchema {
       const belongsTo = t.belongsTo(relation.parent, {
         inverse: relation.inverse,
         foreignKey: relation.fk,
-        ...(relation.owned ? { owned: true } : { onDelete: relation.onDelete }),
+        onDelete: relation.onDelete,
         ...(relation.eager ? { eager: true } : {}),
       } as never);
       declared[relation.as] = relation.nullable ? belongsTo.nullable() : belongsTo;

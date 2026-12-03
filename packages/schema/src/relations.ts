@@ -4,24 +4,22 @@ export interface RelationConfig {
   readonly target: string;
   readonly inverse: string;
   readonly foreignKey?: string;
-  readonly owned: boolean;
   readonly onDelete?: OnDelete;
   readonly eager: boolean;
   readonly nullable: boolean;
 }
 
-export interface BelongsToOptions<Inverse extends string, Key extends string, Owned extends boolean, Delete extends OnDelete | undefined> {
+export interface BelongsToOptions<Inverse extends string, Key extends string, Delete extends OnDelete | undefined> {
   /** The collection this relation adds to the target model: `inverse: "todos"` gives `user.todos`. */
   readonly inverse: Inverse;
   /** The key column. Defaults to the relation name plus `Id`: `author` → `authorId`. */
   readonly foreignKey?: Key;
   /**
-   * The row lives and dies with its target: deleting the target deletes it, archive state is inherited, and
-   * without a read rule of its own it is readable exactly when the target is. Needs a non-null relation.
+   * What deleting the target does: `setNull` (the default of nullable relations), `restrict` (of required ones)
+   * or `cascade`. A `cascade` row lives and dies with its target: deleting the target deletes it (and undo
+   * restores it), and it counts as archived while the target is.
    */
-  readonly owned?: Owned;
-  /** What deleting the target does: `setNull` (the default of nullable relations), `restrict` (of required ones) or `cascade`. Owned relations always cascade. */
-  readonly onDelete?: Owned extends true ? never : Delete;
+  readonly onDelete?: Delete;
   /** Whenever a target row arrives on a device, the rows that point at it through this relation come with it. */
   readonly eager?: boolean;
 }
@@ -35,33 +33,30 @@ export class BelongsTo<
   Inverse extends string,
   Key extends string,
   Nullable extends boolean,
-  Owned extends boolean,
   Delete extends OnDelete | undefined,
 > {
-  declare readonly __relation: { target: Target; inverse: Inverse; key: Key; nullable: Nullable; owned: Owned; onDelete: Delete };
+  declare readonly __relation: { target: Target; inverse: Inverse; key: Key; nullable: Nullable; onDelete: Delete };
 
   constructor(readonly config: RelationConfig) {}
 
   /** The relation is optional: its key column is nullable. */
-  nullable(): BelongsTo<Target, Inverse, Key, true, Owned, Delete> {
+  nullable(): BelongsTo<Target, Inverse, Key, true, Delete> {
     return new BelongsTo({ ...this.config, nullable: true });
   }
 }
 
-export type AnyBelongsTo = BelongsTo<string, string, string, boolean, boolean, OnDelete | undefined>;
+export type AnyBelongsTo = BelongsTo<string, string, string, boolean, OnDelete | undefined>;
 
 export function belongsTo<
   const Target extends string,
   const Inverse extends string,
   const Key extends string = "",
-  const Owned extends boolean = false,
   const Delete extends OnDelete | undefined = undefined,
->(target: Target, options: BelongsToOptions<Inverse, Key, Owned, Delete>): BelongsTo<Target, Inverse, Key, false, Owned, Delete> {
+>(target: Target, options: BelongsToOptions<Inverse, Key, Delete>): BelongsTo<Target, Inverse, Key, false, Delete> {
   return new BelongsTo({
     target,
     inverse: options.inverse,
     ...(options.foreignKey !== undefined ? { foreignKey: options.foreignKey } : {}),
-    owned: options.owned === true,
     ...(options.onDelete !== undefined ? { onDelete: options.onDelete } : {}),
     eager: options.eager === true,
     nullable: false,
@@ -82,7 +77,6 @@ export interface Edge<
   As extends string = string,
   Inverse extends string = string,
   Nullable extends boolean = boolean,
-  Owned extends boolean = boolean,
 > {
   readonly kind: "belongsTo";
   readonly child: Child;
@@ -91,9 +85,8 @@ export interface Edge<
   readonly as: As;
   readonly inverse: Inverse;
   readonly nullable: Nullable;
-  readonly owned: Owned;
   readonly onDelete: OnDelete;
   readonly eager: boolean;
 }
 
-export type AnyEdge = Edge<string, string, string, string, string, boolean, boolean>;
+export type AnyEdge = Edge<string, string, string, string, string, boolean>;

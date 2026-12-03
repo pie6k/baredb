@@ -37,24 +37,20 @@ export type ModelShape = Record<string, AnyField | { readonly __relation: unknow
 
 /** The stored columns of a model as written: its fields, with each relation replaced by its key column, in place. */
 export type Columns<D> = {
-  [K in keyof D & string as ColumnName<K, D[K]>]: D[K] extends BelongsTo<any, any, any, infer Nullable, any, any> ? Field<string, Nullable, false> : D[K];
+  [K in keyof D & string as ColumnName<K, D[K]>]: D[K] extends BelongsTo<any, any, any, infer Nullable, any> ? Field<string, Nullable, false> : D[K];
 };
 
 /** A separate alias: written inline in `as`, the conditional makes `keyof Columns<{}>` a string index. */
-type ColumnName<K extends string, V> = V extends BelongsTo<any, any, infer Key, any, any, any> ? KeyColumn<K, Key> : K;
+type ColumnName<K extends string, V> = V extends BelongsTo<any, any, infer Key, any, any> ? KeyColumn<K, Key> : K;
 
 /** Mistakes visible in one model, reported on the offending property. */
 type ModelCheck<D> = {
-  [K in keyof D & string]: D[K] extends BelongsTo<any, any, infer Key, infer Nullable, infer Owned, infer Delete>
+  [K in keyof D & string]: D[K] extends BelongsTo<any, any, infer Key, infer Nullable, infer Delete>
     ? KeyColumn<K, Key> extends keyof D
       ? `"${KeyColumn<K, Key>}" is the key column of "${K}": remove it, or pass another foreignKey`
-      : [Owned, Nullable] extends [true, true]
-        ? "an owned relation can't be nullable: remove .nullable() or owned"
-        : [Owned, Delete] extends [true, never]
-          ? "owned relations always cascade: remove onDelete"
-          : [Delete, Nullable] extends ["setNull", false]
-            ? `onDelete "setNull" needs .nullable()`
-            : unknown
+      : [Delete, Nullable] extends ["setNull", false]
+        ? `onDelete "setNull" needs .nullable()`
+        : unknown
     : K extends "id"
       ? D[K] extends { readonly __id: true }
         ? unknown
@@ -145,8 +141,9 @@ export function model<D extends ModelShape, const O extends ModelOptions<FieldsW
     const { config } = value;
     const key = config.foreignKey ?? `${name}Id`;
     if (key in declared || key in columns) throw new Error(`model(): "${key}" is the key column of "${name}": remove it, or pass another foreignKey`);
-    if (config.owned && config.nullable) throw new Error(`model(): "${name}" is owned, so it can't be nullable`);
-    if (config.owned && config.onDelete !== undefined) throw new Error(`model(): "${name}" is owned, so it always cascades; remove onDelete: "${config.onDelete}"`);
+    if (config.onDelete !== undefined && config.onDelete !== "restrict" && config.onDelete !== "setNull" && config.onDelete !== "cascade") {
+      throw new Error(`model(): "${name}" takes onDelete "restrict", "setNull" or "cascade"`);
+    }
     if (config.onDelete === "setNull" && !config.nullable) throw new Error(`model(): "${name}" has onDelete: "setNull" but isn't nullable`);
     columns[key] = config.nullable ? t.uuid().nullable() : t.uuid();
     relations.push({ name, key, config });

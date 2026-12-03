@@ -19,7 +19,7 @@ export class RowState {
   groups: readonly string[] | null = null;
   /** The restricted fields the viewer reads, with their groups (rows of models with restricted fields, from the server). */
   fieldGroups: FieldGroups | null = null;
-  /** Effectively archived: its own `archivedAt` is set, or its owner (transitively) is archived. */
+  /** Effectively archived: its own `archivedAt` is set, or a parent it cascades from (transitively) is archived. */
   archived = false;
   /** Generation of the last model reload that saw this row. */
   seen = 0;
@@ -433,10 +433,12 @@ export class Replica {
     if (!row.visible) return false;
     const table = row.table;
     if (table.archivedAt >= 0 && row.data[table.archivedAt] != null) return true;
-    const owner = table.meta.owner;
-    if (!owner) return false;
-    const parent = this.tables[owner.target]!.rows.get(row.data[table.meta.fieldIndex[owner.fk]!] as string);
-    return parent?.visible ? parent.archived : false;
+    return table.meta.cascadingParents.some((relation) => {
+      const parentId = row.data[table.meta.fieldIndex[relation.fk]!];
+      if (parentId == null) return false;
+      const parent = this.tables[relation.target]!.rows.get(parentId as string);
+      return parent?.visible === true && parent.archived;
+    });
   }
 
   private updateArchived(row: RowState) {
@@ -444,7 +446,7 @@ export class Replica {
     if (next === row.archived) return;
     this.touch(row);
     row.archived = next;
-    for (const child of row.table.meta.ownedChildren) {
+    for (const child of row.table.meta.cascadingChildren) {
       const childTable = this.tables[child.source]!;
       for (const c of childTable.bucket(childTable.meta.fieldIndex[child.fk]!, row.id)) this.updateArchived(c);
     }
@@ -644,7 +646,7 @@ export class Replica {
     const visit = (target: RowState) => {
       deleted.push(target);
       seen.add(target);
-      for (const child of target.table.meta.ownedChildren) {
+      for (const child of target.table.meta.cascadingChildren) {
         const childTable = this.table(child.source);
         if (!this.isCovered(childTable.name, child.fk, target.id)) unloaded++;
       }
@@ -654,7 +656,7 @@ export class Replica {
           const field = childTable.meta.fieldIndex[relation.fk]!;
           for (const ref of childTable.bucket(field, target.id)) {
             if (!ref.visible || seen.has(ref)) continue;
-            if (relation.owned || relation.onDelete === "cascade") visit(ref);
+            if (relation.onDelete === "cascade") visit(ref);
             else if (relation.onDelete === "setNull") nulled.push({ row: ref, field, value: target.id });
             else throw new CoreError("Restrict", `Cannot delete ${target.table.name} ${target.id}: referenced by ${childTable.name}.${relation.fk} (onDelete: restrict)`);
           }
@@ -1214,7 +1216,7 @@ export class Replica {
       table.visibleCount++;
       added = true;
       if (persist) this.persist(row);
-      if (table.archivedAt >= 0 || table.meta.owner) {
+      if (table.archivedAt >= 0 || table.meta.cascadingParents.length > 0) {
         const archived = this.computeArchived(row);
         if (archived) {
           row.archived = false;
@@ -1229,7 +1231,7 @@ export class Replica {
   /** A newly arrived parent may archive children that arrived before it. */
   private archiveChildren(row: RowState) {
     if (!row.archived) return;
-    for (const child of row.table.meta.ownedChildren) {
+    for (const child of row.table.meta.cascadingChildren) {
       const childTable = this.tables[child.source]!;
       for (const c of childTable.bucket(childTable.meta.fieldIndex[child.fk]!, row.id)) this.updateArchived(c);
     }
@@ -1362,7 +1364,7 @@ export class Replica {
     row.base = null;
     row.revision = Math.max(row.revision, revision);
     this.persist(row);
-    for (const child of row.table.meta.ownedChildren) {
+    for (const child of row.table.meta.cascadingChildren) {
       const childTable = this.tables[child.source]!;
       for (const c of [...childTable.bucket(childTable.meta.fieldIndex[child.fk]!, row.id)]) {
         this.setTombstone(child.source, c.id, Math.max(revision, c.revision));

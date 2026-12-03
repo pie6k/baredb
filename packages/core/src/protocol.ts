@@ -56,7 +56,7 @@ export type SyncAction =
     }
   /**
    * `moved`: the row still exists but left the viewer's groups (move-out); only that row is evicted.
-   * Otherwise it was deleted on the server and owned children cascade.
+   * Otherwise it was deleted on the server, and rows that reference it with `onDelete: "cascade"` go with it.
    */
   | { readonly type: "delete"; readonly model: string; readonly id: string; readonly revision: number; readonly moved?: boolean }
   /** Bulk change on the server: re-fetch every visible row of the model and drop rows no longer present. */

@@ -30,12 +30,31 @@ describe("schema runtime metadata", () => {
     expect(issuesSchema.meta.comment.archivable).toBe(false);
   });
 
-  it("records forward, inverse and ownership relations", () => {
-    expect(issuesSchema.meta.issue.forward.team).toMatchObject({ fk: "teamId", target: "team", nullable: false, owned: false, onDelete: "restrict", eager: false });
+  it("records forward and inverse relations, and the cascading ones from onDelete", () => {
+    expect(issuesSchema.meta.issue.forward.team).toMatchObject({ fk: "teamId", target: "team", nullable: false, onDelete: "restrict", eager: false });
     expect(issuesSchema.meta.issue.forward.assignee).toMatchObject({ nullable: true, onDelete: "setNull" });
-    expect(issuesSchema.meta.team.inverse.issues).toMatchObject({ source: "issue", fk: "teamId" });
-    expect(issuesSchema.meta.comment.owner).toMatchObject({ target: "issue", owned: true, onDelete: "cascade" });
-    expect(issuesSchema.meta.issue.ownedChildren.map((c) => c.source)).toEqual(["comment"]);
+    expect(issuesSchema.meta.team.inverse.issues).toMatchObject({ source: "issue", fk: "teamId", onDelete: "restrict" });
+    expect(issuesSchema.meta.comment.cascadingParents.map((relation) => relation.name)).toEqual(["issue"]);
+    expect(issuesSchema.meta.issue.cascadingChildren.map((relation) => relation.source)).toEqual(["comment"]);
+    expect(issuesSchema.meta.issue.cascadingParents).toEqual([]);
+  });
+
+  it("allows several cascading parents, nullable ones included", () => {
+    const team = model({ name: t.string() });
+    const user = model({ name: t.string() });
+    const membership = model({
+      team: t.belongsTo("team", { inverse: "members", onDelete: "cascade" }),
+      user: t.belongsTo("user", { inverse: "memberships", onDelete: "cascade" }),
+      invitedBy: t.belongsTo("user", { inverse: "invites", onDelete: "cascade" }).nullable(),
+    });
+    const built = createSchema({ team, user, membership });
+    expect(built.meta.membership.cascadingParents.map((relation) => relation.name)).toEqual(["team", "user", "invitedBy"]);
+    expect(built.meta.user.cascadingChildren.map((relation) => relation.name)).toEqual(["memberships", "invites"]);
+    // Defaults: setNull when nullable, restrict otherwise.
+    const plain = createSchema({ team, user, membership: model({ team: t.belongsTo("team", { inverse: "members" }), user: t.belongsTo("user", { inverse: "memberships" }).nullable() }) });
+    expect(plain.meta.membership.forward.team!.onDelete).toBe("restrict");
+    expect(plain.meta.membership.forward.user!.onDelete).toBe("setNull");
+    expect(plain.meta.membership.cascadingParents).toEqual([]);
   });
 
   it("loads lazily by default, by id, unique fields and foreign keys", () => {
@@ -122,8 +141,8 @@ describe("t.belongsTo", () => {
   it("refuses mistakes visible in one model, on the property and at runtime", () => {
     const typeOnly = () => {
       model({
-        // @ts-expect-error an owned relation can't be nullable
-        team: t.belongsTo("team", { inverse: "issues", owned: true }).nullable(),
+        // @ts-expect-error owned is gone: cascades come from onDelete
+        team: t.belongsTo("team", { inverse: "issues", owned: true }),
       });
       model({
         // @ts-expect-error setNull needs a nullable relation
@@ -135,15 +154,14 @@ describe("t.belongsTo", () => {
         team: t.belongsTo("team", { inverse: "issues" }),
       });
       model({
-        // @ts-expect-error owned relations always cascade
-        team: t.belongsTo("team", { inverse: "issues", owned: true, onDelete: "restrict" }),
+        // @ts-expect-error onDelete takes restrict, setNull or cascade
+        team: t.belongsTo("team", { inverse: "issues", onDelete: "delete" }),
       });
     };
     expect(typeof typeOnly).toBe("function");
-    expect(() => model({ team: t.belongsTo("team", { inverse: "issues", owned: true }).nullable() } as never)).toThrow(/owned, so it can't be nullable/);
     expect(() => model({ team: t.belongsTo("team", { inverse: "issues", onDelete: "setNull" }) } as never)).toThrow(/"setNull" but isn't nullable/);
     expect(() => model({ teamId: t.uuid(), team: t.belongsTo("team", { inverse: "issues" }) } as never)).toThrow(/"teamId" is the key column of "team"/);
-    expect(() => model({ team: t.belongsTo("team", { inverse: "issues", owned: true, onDelete: "restrict" as never }) } as never)).toThrow(/always cascades/);
+    expect(() => model({ team: t.belongsTo("team", { inverse: "issues", onDelete: "delete" as never }) } as never)).toThrow(/takes onDelete "restrict", "setNull" or "cascade"/);
   });
 
   it("refuses mistakes across models in createSchema, on the model's key and at runtime", () => {
@@ -151,7 +169,6 @@ describe("t.belongsTo", () => {
     const typo = model({ team: t.belongsTo("teem", { inverse: "issues" }) });
     const collides = model({ team: t.belongsTo("team", { inverse: "name" }) });
     const twice = model({ team: t.belongsTo("team", { inverse: "issues" }), other: t.belongsTo("team", { inverse: "issues", foreignKey: "otherTeam" }) });
-    const owners = model({ team: t.belongsTo("team", { inverse: "a", owned: true }), other: t.belongsTo("team", { inverse: "b", owned: true, foreignKey: "otherTeam" }) });
     createSchema({ team, issue });
     const typeOnly = () => {
       // @ts-expect-error unknown target model
@@ -167,7 +184,6 @@ describe("t.belongsTo", () => {
     expect(() => createSchema({ team, typo } as never)).toThrow(/typo.team belongs to "teem", which is not a model of this schema/);
     expect(() => createSchema({ team, collides } as never)).toThrow(/inverse "name" on "team" collides/);
     expect(() => createSchema({ team, twice } as never)).toThrow(/inverse "issues" on "team" collides/);
-    expect(() => createSchema({ team, owners })).toThrow(/more than one owner relation/);
     expect(() => createSchema({ team, user: { name: "user" } } as never)).toThrow(/"user" is not a model/);
   });
 

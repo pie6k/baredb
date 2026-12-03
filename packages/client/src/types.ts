@@ -91,17 +91,17 @@ export interface EntityMethods<S extends AnySchema, N extends ModelNames<S>> {
   archive(): TransactionHandle;
   unarchive(): TransactionHandle;
   /**
-   * Hard delete, applied at once and sent in the background; owned children go with it. `undoable` is false
-   * when owned descendants of lazy models weren't on the device, so undo can't restore them.
+   * Hard delete, applied at once and sent in the background; rows that reference it with `onDelete: "cascade"` go
+   * with it. `undoable` is false when such descendants of lazy models weren't on the device, so undo can't restore them.
    */
   delete(): DeleteResult;
   /**
-   * `ensureUndoable: true` first fetches the owned descendants that aren't on the device (one request), then
+   * `ensureUndoable: true` first fetches the cascading descendants that aren't on the device (one request), then
    * deletes, so undo restores the whole subtree. The row disappears once they arrived.
    */
   delete(options: { readonly ensureUndoable: true }): Promise<DeleteResult>;
   delete(options?: { readonly ensureUndoable?: false }): DeleteResult;
-  /** Loads all owned descendants of lazy models (makes a following `delete()` undoable). */
+  /** Loads all cascading descendants of lazy models (makes a following `delete()` undoable). */
   loadSubtree(): Promise<void>;
   toJSON(): ClientRow<S, N>;
 }

@@ -14,7 +14,7 @@ function withComments(setupResult: ReturnType<typeof setup>, issueId: string, co
 }
 
 describe("archive", () => {
-  it("hides archived rows and their owned descendants from default queries", async () => {
+  it("hides archived rows and their cascading descendants from default queries", async () => {
     const s = setup();
     const { db, seeded } = s;
     const issue = db.issue.get(seeded.issueRows[0]!.id)!;
@@ -47,7 +47,7 @@ describe("archive", () => {
 });
 
 describe("hard delete", () => {
-  it("cascades to owned children and nulls nullable references", async () => {
+  it('cascades along onDelete: "cascade" and nulls setNull references', async () => {
     const s = setup();
     const { db, seeded, server } = s;
     const issue = db.issue.get(seeded.issueRows[0]!.id)!;

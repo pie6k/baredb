@@ -15,7 +15,7 @@ export interface LoopbackOptions {
 
 /**
  * An in-memory authoritative server without permissions: applies transactions in arrival order,
- * assigns revisions, cascades owned deletes and broadcasts full-row actions to every connection.
+ * assigns revisions, cascades deletes along `onDelete` and broadcasts full-row actions to every connection.
  */
 export class LoopbackServer {
   readonly rows: Record<string, Map<string, RowData>> = {};
@@ -143,7 +143,8 @@ export class LoopbackServer {
         return;
       }
       case "delete":
-        this.deleteCascade(op.model, op.id, actions, true);
+        if (!this.rows[op.model]!.has(op.id)) throw new Error(`${op.model} ${op.id} not found`);
+        this.deleteCascade(op.model, op.id, actions);
         return;
       case "restore":
         for (const entry of op.rows) {
@@ -155,21 +156,15 @@ export class LoopbackServer {
     }
   }
 
-  private deleteCascade(model: string, id: string, actions: SyncAction[], root: boolean) {
-    const table = this.rows[model]!;
-    if (!table.has(id)) {
-      if (root) throw new Error(`${model} ${id} not found`);
-      return;
-    }
-    table.delete(id);
-    const revision = ++this.revision;
-    if (root) actions.push({ type: "delete", model, id, revision });
+  private deleteCascade(model: string, id: string, actions: SyncAction[]) {
+    if (!this.rows[model]!.delete(id)) return;
+    actions.push({ type: "delete", model, id, revision: ++this.revision });
     for (const meta of Object.values(this.schema.meta)) {
       for (const relation of Object.values(meta.forward)) {
         if (relation.target !== model) continue;
         for (const [childId, child] of [...this.rows[meta.name]!]) {
           if (child[relation.fk] !== id) continue;
-          if (relation.owned || relation.onDelete === "cascade") this.deleteCascade(meta.name, childId, actions, !relation.owned);
+          if (relation.onDelete === "cascade") this.deleteCascade(meta.name, childId, actions);
           else if (relation.onDelete === "setNull") {
             const row = { ...child, [relation.fk]: null, _revision: ++this.revision };
             this.rows[meta.name]!.set(childId, row);

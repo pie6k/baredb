@@ -10,7 +10,17 @@ import { createReplica, runStep, toRowArray, type Operation, type Step, type Ste
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const licenseSchema = createSchema({ license: model({ teamId: t.string(), plan: t.string(), key: t.string().restricted() }, { load: "eager" }) });
-const schemas: Record<string, AnySchema> = { "issues.json": issuesSchema, "agency.json": agencySchema, "license.json": licenseSchema };
+/** A card cascades from its board and from its (optional) assignee: deletes and archive state come from either. */
+const cascadesSchema = createSchema({
+  board: model({ name: t.string() }, { load: "eager", archivable: true }),
+  person: model({ name: t.string() }, { load: "eager", archivable: true }),
+  card: model({
+    board: t.belongsTo("board", { inverse: "cards", onDelete: "cascade" }),
+    assignee: t.belongsTo("person", { inverse: "cards", onDelete: "cascade" }).nullable(),
+    title: t.string(),
+  }),
+});
+const schemas: Record<string, AnySchema> = { "issues.json": issuesSchema, "agency.json": agencySchema, "license.json": licenseSchema, "cascades.json": cascadesSchema };
 
 mkdirSync(`${root}/schemas`, { recursive: true });
 for (const [file, s] of Object.entries(schemas)) writeFileSync(`${root}/schemas/${file}`, `${JSON.stringify(exportSchema(s), null, 2)}\n`);
@@ -25,6 +35,20 @@ const user = (id: string, name: string) => ({ id, name });
 const team = (id: string, name: string) => ({ id, name });
 const issue = (id: string, extra: Record<string, unknown> = {}) => ({ id, teamId: "t1", title: `Issue ${id}`, hidden: false, assigneeId: null, updatedAt: 1000, archivedAt: null, archivedBy: null, ...extra });
 const comment = (id: string, issueId: string, body = `c ${id}`) => ({ id, issueId, body });
+const cascadesRow = (model: keyof typeof cascadesSchema.meta, data: Record<string, unknown>) => [...toRowArray(cascadesSchema.meta[model]!, data), 1, null];
+const cascadesSeed: StepInput[] = [
+  { do: "ingest", model: "board", rows: ["b1", "b2"].map((id) => cascadesRow("board", { id, name: id, archivedAt: null, archivedBy: null })) },
+  { do: "ingest", model: "person", rows: ["p1", "p2"].map((id) => cascadesRow("person", { id, name: id, archivedAt: null, archivedBy: null })) },
+  {
+    do: "ingest",
+    model: "card",
+    rows: [
+      cascadesRow("card", { id: "k1", boardId: "b1", assigneeId: "p1", title: "both" }),
+      cascadesRow("card", { id: "k2", boardId: "b2", assigneeId: "p1", title: "other board" }),
+      cascadesRow("card", { id: "k3", boardId: "b1", assigneeId: null, title: "unassigned" }),
+    ],
+  },
+];
 const agencyRow = (model: keyof typeof agencySchema.meta, data: Record<string, unknown>) => [...toRowArray(agencySchema.meta[model]!, data), 1, null];
 const full = (model: keyof typeof meta, data: Record<string, unknown>, revision: number, groups?: string[]): SyncAction => ({
   type: "upsert",
@@ -114,12 +138,12 @@ const scenarios: { name: string; description: string; schema?: string; load?: "l
   },
   {
     name: "server-delete-cascade",
-    description: "A server delete removes owned children locally and tombstones them.",
+    description: "A server delete removes the rows that cascade from it locally and tombstones them.",
     steps: [...withComments, { do: "receive", packet: { syncId: "2", actions: [{ type: "delete", model: "issue", id: "i1", revision: 9 }] } }, { do: "receive", packet: { syncId: "3", actions: [full("comment", comment("c1", "i1"), 2)] } }],
   },
   {
     name: "delete-cascade",
-    description: "Local deletes cascade to owned children, null nullable references, and refuse restricted ones.",
+    description: "Local deletes cascade along onDelete: cascade, null setNull references, and refuse restricted ones.",
     steps: [
       ...withComments,
       { do: "commit", transactionId: "tx1", operations: [del("user", "u1")] },
@@ -132,8 +156,35 @@ const scenarios: { name: string; description: string; schema?: string; load?: "l
   },
   {
     name: "delete-unloaded",
-    description: "Deleting a row whose lazy owned children are not on the device is not undoable.",
+    description: "Deleting a row whose lazy cascading children are not on the device is not undoable.",
     steps: [...seed, { do: "commit", transactionId: "tx1", operations: [del("issue", "i2")] }, { do: "markCovered", model: "comment", field: "issueId", key: "i1" }, { do: "commit", transactionId: "tx2", operations: [del("issue", "i1")] }],
+  },
+  {
+    name: "two-cascading-parents-archive",
+    description: "A row with two cascading parents is archived while either is; unarchiving one parent keeps it archived through the other.",
+    schema: "cascades.json",
+    steps: [
+      ...cascadesSeed,
+      { do: "commit", transactionId: "tx1", operations: [{ type: "archive", model: "board", id: "b1", archivedAt: 1000, archivedBy: null }] },
+      { do: "commit", transactionId: "tx2", operations: [{ type: "archive", model: "person", id: "p1", archivedAt: 2000, archivedBy: null }] },
+      { do: "commit", transactionId: "tx3", operations: [{ type: "unarchive", model: "board", id: "b1" }] },
+      { do: "commit", transactionId: "tx4", operations: [{ type: "unarchive", model: "person", id: "p1" }] },
+    ],
+  },
+  {
+    name: "two-cascading-parents-delete",
+    description: "Deleting either cascading parent deletes the row; undo restores it when the parent's rows were loaded by that key, and isn't possible when they weren't.",
+    schema: "cascades.json",
+    steps: [
+      ...cascadesSeed,
+      { do: "markCovered", model: "card", field: "assigneeId", key: "p1" },
+      { do: "commit", transactionId: "tx1", operations: [del("person", "p1")] },
+      { do: "undo", transactionId: "tx2" },
+      { do: "markCovered", model: "card", field: "boardId", key: "b1" },
+      { do: "commit", transactionId: "tx3", operations: [del("board", "b1")] },
+      { do: "undo", transactionId: "tx4" },
+      { do: "commit", transactionId: "tx5", operations: [del("board", "b2")] },
+    ],
   },
   {
     name: "delete-unloaded-load-keys",
@@ -177,7 +228,7 @@ const scenarios: { name: string; description: string; schema?: string; load?: "l
   },
   {
     name: "archive",
-    description: "Archiving sets the archived flag on the row and its owned descendants; undo unarchives.",
+    description: "Archiving sets the archived flag on the row and its cascading descendants; undo unarchives.",
     steps: [
       ...withComments,
       { do: "commit", transactionId: "tx1", operations: [{ type: "archive", model: "issue", id: "i1", archivedAt: 5000, archivedBy: "u1" }] },
@@ -376,7 +427,7 @@ const scenarios: { name: string; description: string; schema?: string; load?: "l
   },
   {
     name: "load-replays-outbox",
-    description: "Loading persisted state re-expands the outbox: a pending delete hides owned children and nulls references again.",
+    description: "Loading persisted state re-expands the outbox: a pending delete hides cascading children and nulls references again.",
     steps: [
       {
         do: "load",

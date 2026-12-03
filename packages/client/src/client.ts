@@ -920,7 +920,7 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
   }
 
   async loadSubtree(row: RowState): Promise<void> {
-    for (const child of row.table.meta.ownedChildren) {
+    for (const child of row.table.meta.cascadingChildren) {
       await this.loadCoverage(child.source, child.fk, row.id);
       const table = this.replica.table(child.source);
       for (const c of [...table.bucket(table.meta.fieldIndex[child.fk]!, row.id)]) if (c.visible) await this.loadSubtree(c);

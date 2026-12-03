@@ -66,7 +66,7 @@
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["child", "fk", "parent", "as", "inverse", "nullable", "owned", "onDelete", "eager"],
+        "required": ["child", "fk", "parent", "as", "inverse", "nullable", "onDelete", "eager"],
         "properties": {
           "child": { "type": "string" },
           "fk": { "type": "string" },
@@ -74,8 +74,7 @@
           "as": { "type": "string" },
           "inverse": { "type": "string" },
           "nullable": { "type": "boolean" },
-          "owned": { "type": "boolean", "description": "Deletes cascade, archive state is inherited, and a child without a read rule is readable when its parent is." },
-          "onDelete": { "enum": ["restrict", "setNull", "cascade"] },
+          "onDelete": { "enum": ["restrict", "setNull", "cascade"], "description": "What deleting the parent does. `cascade`: the child is deleted with it (and restored by undo), and it is archived while the parent is. A child may cascade from several parents." },
           "eager": { "type": "boolean", "description": "Children come along whenever their parent row arrives on a device." }
         },
         "additionalProperties": false

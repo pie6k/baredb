@@ -16,7 +16,7 @@ export const member = model(
 
 export const memberPrivate = model(
   {
-    member: t.belongsTo("member", { inverse: "private", owned: true }),
+    member: t.belongsTo("member", { inverse: "private", onDelete: "cascade" }),
     email: t.string(),
   },
   { load: "eager" },
@@ -34,7 +34,7 @@ export const team = model(
 
 export const teamMembership = model(
   {
-    team: t.belongsTo("team", { inverse: "memberships", owned: true }),
+    team: t.belongsTo("team", { inverse: "memberships", onDelete: "cascade" }),
     member: t.belongsTo("member", { inverse: "teamMemberships", onDelete: "cascade" }),
     role: t.enum(["lead", "member"]).default("member"),
   },
@@ -52,7 +52,7 @@ export const project = model(
 
 export const projectShare = model(
   {
-    project: t.belongsTo("project", { inverse: "shares", owned: true }),
+    project: t.belongsTo("project", { inverse: "shares", onDelete: "cascade" }),
     org: t.belongsTo("clientOrg", { inverse: "shares", onDelete: "cascade" }),
   },
   { load: "eager" },
@@ -60,7 +60,7 @@ export const projectShare = model(
 
 export const task = model(
   {
-    project: t.belongsTo("project", { inverse: "tasks", owned: true }),
+    project: t.belongsTo("project", { inverse: "tasks", onDelete: "cascade" }),
     title: t.string(),
     sensitivity: t.enum(["normal", "restricted", "confidential"]).default("normal"),
     clientVisible: t.boolean().default(false),
@@ -72,27 +72,27 @@ export const task = model(
 
 export const taskWatcher = model(
   {
-    task: t.belongsTo("task", { inverse: "watchers", owned: true }),
+    task: t.belongsTo("task", { inverse: "watchers", onDelete: "cascade" }),
     member: t.belongsTo("member", { inverse: "watching", onDelete: "cascade" }),
   },
   { load: "eager" },
 );
 
 export const comment = model({
-  task: t.belongsTo("task", { inverse: "comments", owned: true }),
+  task: t.belongsTo("task", { inverse: "comments", onDelete: "cascade" }),
   author: t.belongsTo("member", { inverse: "comments" }),
   body: t.string(),
   internal: t.boolean().default(false),
 });
 
 export const attachment = model({
-  comment: t.belongsTo("comment", { inverse: "attachments", owned: true }),
+  comment: t.belongsTo("comment", { inverse: "attachments", onDelete: "cascade" }),
   url: t.string(),
 });
 
 export const timeEntry = model(
   {
-    task: t.belongsTo("task", { inverse: "timeEntries", owned: true }),
+    task: t.belongsTo("task", { inverse: "timeEntries", onDelete: "cascade" }),
     member: t.belongsTo("member", { inverse: "timeEntries" }),
     minutes: t.number(),
   },
@@ -101,7 +101,7 @@ export const timeEntry = model(
 
 export const timeRate = model(
   {
-    timeEntry: t.belongsTo("timeEntry", { inverse: "rate", owned: true }),
+    timeEntry: t.belongsTo("timeEntry", { inverse: "rate", onDelete: "cascade" }),
     rate: t.number(),
   },
   { load: "eager" },

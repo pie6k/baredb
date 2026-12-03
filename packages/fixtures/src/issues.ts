@@ -22,7 +22,7 @@ export const issue = model(
   { load: "eager", archivable: true, indexes: [["teamId", "updatedAt"]] },
 );
 export const comment = model({
-  issue: t.belongsTo("issue", { inverse: "comments", owned: true }),
+  issue: t.belongsTo("issue", { inverse: "comments", onDelete: "cascade" }),
   body: t.string(),
 });
 

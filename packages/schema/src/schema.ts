@@ -8,7 +8,6 @@ export interface ForwardRelationMeta {
   readonly fk: string;
   readonly target: string;
   readonly nullable: boolean;
-  readonly owned: boolean;
   readonly onDelete: OnDelete;
   /** Rows of this model come along whenever their target row arrives on a device. */
   readonly eager: boolean;
@@ -18,7 +17,7 @@ export interface InverseRelationMeta {
   readonly name: string;
   readonly source: string;
   readonly fk: string;
-  readonly owned: boolean;
+  readonly onDelete: OnDelete;
 }
 
 export interface ModelMeta {
@@ -29,9 +28,10 @@ export interface ModelMeta {
   readonly fields: Readonly<Record<string, FieldConfig>>;
   readonly forward: Readonly<Record<string, ForwardRelationMeta>>;
   readonly inverse: Readonly<Record<string, InverseRelationMeta>>;
-  /** The owning relation, if this model is owned by a parent. */
-  readonly owner: ForwardRelationMeta | null;
-  readonly ownedChildren: readonly InverseRelationMeta[];
+  /** Relations whose target's delete deletes this row (`onDelete: "cascade"`); it is archived while any of their targets is. */
+  readonly cascadingParents: readonly ForwardRelationMeta[];
+  /** Relations to this model whose rows go with it on delete and archive (the `cascadingParents` of other models). */
+  readonly cascadingChildren: readonly InverseRelationMeta[];
   /** Index key lists; every FK and every unique field is indexed automatically. */
   readonly indexes: readonly (readonly string[])[];
   readonly load: LoadMode;
@@ -103,8 +103,8 @@ export type NamedModels<M extends Record<string, AnyModelInput>> = {
 };
 
 type EdgesOfModel<Name extends string, D> = {
-  [R in keyof D & string]: D[R] extends BelongsTo<infer Target, infer Inverse, infer Key, infer Nullable, infer Owned, any>
-    ? Edge<Name, KeyColumn<R, Key>, Target, R, Inverse, Nullable, Owned>
+  [R in keyof D & string]: D[R] extends BelongsTo<infer Target, infer Inverse, infer Key, infer Nullable, any>
+    ? Edge<Name, KeyColumn<R, Key>, Target, R, Inverse, Nullable>
     : never;
 }[keyof D & string];
 
@@ -118,7 +118,7 @@ type IsUnion<T, U = T> = T extends unknown ? ([U] extends [T] ? false : true) : 
 type SchemaCheck<M extends Record<string, AnyModelInput>, E = EdgesOf<M>> = {
   [K in keyof M]: {
     declared: {
-      [R in keyof M[K]["declared"]]: M[K]["declared"][R] extends BelongsTo<infer Target, infer Inverse, any, any, any, any>
+      [R in keyof M[K]["declared"]]: M[K]["declared"][R] extends BelongsTo<infer Target, infer Inverse, any, any, any>
         ? Target extends keyof M
           ? Inverse extends PropertiesOf<M[Target]>
             ? `inverse "${Inverse}" collides with the property ${Target}.${Inverse}`
@@ -155,8 +155,7 @@ export function createSchema<const M extends Record<string, AnyModelInput>, cons
         as: relation.name,
         inverse: config.inverse,
         nullable,
-        owned: config.owned,
-        onDelete: config.owned ? "cascade" : (config.onDelete ?? (nullable ? "setNull" : "restrict")),
+        onDelete: config.onDelete ?? (nullable ? "setNull" : "restrict"),
         eager: config.eager,
       });
     }
@@ -201,11 +200,10 @@ function buildMeta(models: Record<string, AnyModel>, edges: readonly AnyEdge[]):
       fk: edge.fk,
       target: edge.parent,
       nullable: edge.nullable,
-      owned: edge.owned,
       onDelete: edge.onDelete,
       eager: edge.eager,
     };
-    (inverse[edge.parent] ??= {})[edge.inverse] = { name: edge.inverse, source: edge.child, fk: edge.fk, owned: edge.owned };
+    (inverse[edge.parent] ??= {})[edge.inverse] = { name: edge.inverse, source: edge.child, fk: edge.fk, onDelete: edge.onDelete };
   }
 
   for (const [name, def] of Object.entries(models)) {
@@ -213,14 +211,12 @@ function buildMeta(models: Record<string, AnyModel>, edges: readonly AnyEdge[]):
     const fieldIndex = Object.fromEntries(fieldNames.map((f, i) => [f, i]));
     const fields = Object.fromEntries(fieldNames.map((f) => [f, def.fields[f]!.config]));
     const modelForward = forward[name] ?? {};
-    const owners = Object.values(modelForward).filter((r) => r.owned);
-    if (owners.length > 1) throw new Error(`Model "${name}" has more than one owner relation`);
     const fkIndexes = Object.values(modelForward).map((r) => [r.fk]);
     const declared = (def.options.indexes ?? []).map((i) => [...i]);
     const indexed = fieldNames.filter((f) => (fields[f]!.indexed || fields[f]!.unique) && f !== "id").map((f) => [f]);
     const indexes = dedupeIndexes([...fkIndexes, ...declared, ...indexed]);
     const fieldHashes = Object.fromEntries(fieldNames.map((f) => [f, hashString(stableStringify(fieldSignature(fields[f]!)))]));
-    const relationsSignature = Object.values(modelForward).map((r) => [r.name, r.fk, r.target, r.owned]);
+    const relationsSignature = Object.values(modelForward).map((r) => [r.name, r.fk, r.target]);
     const shapeHash = hashString(stableStringify({ fieldNames, fieldHashes, relationsSignature }));
     const load = def.options.load ?? "lazy";
     const generatedFields = fieldNames.filter((f) => fields[f]!.generated === true);
@@ -247,8 +243,8 @@ function buildMeta(models: Record<string, AnyModel>, edges: readonly AnyEdge[]):
       fields,
       forward: modelForward,
       inverse: inverse[name] ?? {},
-      owner: owners[0] ?? null,
-      ownedChildren: Object.values(inverse[name] ?? {}).filter((r) => r.owned),
+      cascadingParents: Object.values(modelForward).filter((r) => r.onDelete === "cascade"),
+      cascadingChildren: Object.values(inverse[name] ?? {}).filter((r) => r.onDelete === "cascade"),
       indexes,
       load,
       loadKeys,
@@ -321,7 +317,6 @@ export type ForwardRelations<S extends AnySchema, N extends string> = {
     any,
     infer Key,
     infer Nullable,
-    any,
     any
   >
     ? { target: Target; nullable: Nullable; fk: KeyColumn<K & string, Key> }
@@ -330,7 +325,7 @@ export type ForwardRelations<S extends AnySchema, N extends string> = {
 
 /** `parent[inverse]` collections of model N: name → source model. */
 export type InverseRelations<S extends AnySchema, N extends string> = {
-  [E in Extract<SchemaEdges<S>, Edge<any, any, N, any, any, any, any>> as E["inverse"]]: {
+  [E in Extract<SchemaEdges<S>, Edge<any, any, N, any, any, any>> as E["inverse"]]: {
     source: E["child"];
     fk: E["fk"];
   };

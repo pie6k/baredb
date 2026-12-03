@@ -96,7 +96,7 @@ export abstract class EntityBase {
   delete(options?: { readonly ensureUndoable?: boolean }): DeleteResult | Promise<DeleteResult> {
     if (!options?.ensureUndoable) return this.$host.delete(this.$row);
     const row = this.$row;
-    // Fetch the owned descendants not on the device first, so undo can restore the whole subtree.
+    // Fetch the cascading descendants not on the device first, so undo can restore the whole subtree.
     return this.$host.loadSubtree(row).then(() => this.$host.delete(row));
   }
   loadSubtree(): Promise<void> {

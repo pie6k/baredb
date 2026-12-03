@@ -1,0 +1,208 @@
+{
+  "format": "clientdb.schema",
+  "version": 2,
+  "hash": "8dfa0dbe",
+  "models": [
+    {
+      "name": "board",
+      "hash": "1d1163ba",
+      "load": "eager",
+      "loadKeys": [
+        "id"
+      ],
+      "serverOnly": false,
+      "archivable": true,
+      "idFrom": null,
+      "updatedAt": [],
+      "indexes": [],
+      "fields": [
+        {
+          "name": "id",
+          "kind": "id",
+          "nullable": false,
+          "default": null,
+          "indexed": false,
+          "unique": false,
+          "generated": false,
+          "hash": "1286b274"
+        },
+        {
+          "name": "name",
+          "kind": "string",
+          "nullable": false,
+          "default": null,
+          "indexed": false,
+          "unique": false,
+          "generated": false,
+          "hash": "157896c0"
+        },
+        {
+          "name": "archivedAt",
+          "kind": "timestamp",
+          "nullable": true,
+          "default": {
+            "kind": "value",
+            "value": null
+          },
+          "indexed": false,
+          "unique": false,
+          "generated": false,
+          "hash": "94ac1128"
+        },
+        {
+          "name": "archivedBy",
+          "kind": "uuid",
+          "nullable": true,
+          "default": {
+            "kind": "value",
+            "value": null
+          },
+          "indexed": false,
+          "unique": false,
+          "generated": false,
+          "hash": "f2b4ef53"
+        }
+      ]
+    },
+    {
+      "name": "person",
+      "hash": "1d1163ba",
+      "load": "eager",
+      "loadKeys": [
+        "id"
+      ],
+      "serverOnly": false,
+      "archivable": true,
+      "idFrom": null,
+      "updatedAt": [],
+      "indexes": [],
+      "fields": [
+        {
+          "name": "id",
+          "kind": "id",
+          "nullable": false,
+          "default": null,
+          "indexed": false,
+          "unique": false,
+          "generated": false,
+          "hash": "1286b274"
+        },
+        {
+          "name": "name",
+          "kind": "string",
+          "nullable": false,
+          "default": null,
+          "indexed": false,
+          "unique": false,
+          "generated": false,
+          "hash": "157896c0"
+        },
+        {
+          "name": "archivedAt",
+          "kind": "timestamp",
+          "nullable": true,
+          "default": {
+            "kind": "value",
+            "value": null
+          },
+          "indexed": false,
+          "unique": false,
+          "generated": false,
+          "hash": "94ac1128"
+        },
+        {
+          "name": "archivedBy",
+          "kind": "uuid",
+          "nullable": true,
+          "default": {
+            "kind": "value",
+            "value": null
+          },
+          "indexed": false,
+          "unique": false,
+          "generated": false,
+          "hash": "f2b4ef53"
+        }
+      ]
+    },
+    {
+      "name": "card",
+      "hash": "d0b9f225",
+      "load": "lazy",
+      "loadKeys": [
+        "id",
+        "boardId",
+        "assigneeId"
+      ],
+      "serverOnly": false,
+      "archivable": false,
+      "idFrom": null,
+      "updatedAt": [],
+      "indexes": [],
+      "fields": [
+        {
+          "name": "id",
+          "kind": "id",
+          "nullable": false,
+          "default": null,
+          "indexed": false,
+          "unique": false,
+          "generated": false,
+          "hash": "1286b274"
+        },
+        {
+          "name": "boardId",
+          "kind": "uuid",
+          "nullable": false,
+          "default": null,
+          "indexed": false,
+          "unique": false,
+          "generated": false,
+          "hash": "36854e36"
+        },
+        {
+          "name": "assigneeId",
+          "kind": "uuid",
+          "nullable": true,
+          "default": null,
+          "indexed": false,
+          "unique": false,
+          "generated": false,
+          "hash": "f2b4ef53"
+        },
+        {
+          "name": "title",
+          "kind": "string",
+          "nullable": false,
+          "default": null,
+          "indexed": false,
+          "unique": false,
+          "generated": false,
+          "hash": "157896c0"
+        }
+      ]
+    }
+  ],
+  "relations": [
+    {
+      "child": "card",
+      "fk": "boardId",
+      "parent": "board",
+      "as": "board",
+      "inverse": "cards",
+      "nullable": false,
+      "onDelete": "cascade",
+      "eager": false
+    },
+    {
+      "child": "card",
+      "fk": "assigneeId",
+      "parent": "person",
+      "as": "assignee",
+      "inverse": "cards",
+      "nullable": true,
+      "onDelete": "cascade",
+      "eager": false
+    }
+  ]
+}

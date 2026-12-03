@@ -225,7 +225,7 @@ describe("lazy models", () => {
 });
 
 describe("delete({ ensureUndoable: true })", () => {
-  it("fetches the owned descendants not on the device, then deletes, so undo restores the whole subtree", async () => {
+  it("fetches the cascading descendants not on the device, then deletes, so undo restores the whole subtree", async () => {
     const { db, calls } = setup();
     const result = await db.issue.get("i1")!.delete({ ensureUndoable: true });
     expect(result).toMatchObject({ undoable: true, unloadedDescendants: 0 });

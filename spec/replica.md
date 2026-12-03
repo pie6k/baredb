@@ -9,7 +9,7 @@ Conformance means passing every vector in `spec/vectors/` (§8).
 The replica is built from the schema IR (`clientdb.schema.json`, `spec/schema-ir.schema.json`):
 
 - **Rows** are arrays in model field order; `id` is always field 0.
-- **Owned children** of a model are the relations with `owned: true` whose `parent` is that model.
+- **Cascading children** of a model are the relations with `onDelete: "cascade"` whose `parent` is that model; a model's **cascading parents** are its own relations with `onDelete: "cascade"`. A model may have several.
 - **Indexes:** a model is indexed on every foreign key, every unique field and every declared index's first field. Buckets hold every *known* row (visible or not), keyed by its current `data` (§2).
 - **Coverage:** an `eager` model is always covered. For a `lazy` model, a read of `(field = key)` needs the coverage `(model, field, key)` when `field` is one of the model's `loadKeys` (`id`, the unique fields, then the `fk` of every relation whose `child` is the model), and the whole-model coverage `(model, null)` otherwise. The whole-model coverage covers every read of the model. A replica created with `load: "lazy"` (a client that bootstraps no rows) treats every model as lazy.
 
@@ -65,11 +65,11 @@ A transaction is `{ id, clientId, operations }` (the creating client; transactio
   - else, for archive: `unarchive`;
   - else (unarchiving a row that wasn't archived): none.
 - **delete(model, id):** the row must be visible. Visit it, then, for every relation pointing at the visited row's model, each *visible* referencing row in the bucket of that foreign key:
-  - owned or `onDelete: cascade` → visit it (recursively);
+  - `cascade` → visit it (recursively);
   - `setNull` → effect `set(fk = null)` on it;
   - `restrict` → error `Restrict`.
 
-  For each visited row, an owned child model that is not covered on that foreign key for the row's id counts as one *unloaded descendant*. Effects: `delete` on every visited row (dropping its draft), then the `setNull` effects.
+  For each visited row, a cascading child model that is not covered on that foreign key for the row's id counts as one *unloaded descendant*. Effects: `delete` on every visited row (dropping its draft), then the `setNull` effects.
 
   Undo steps, only when there are no unloaded descendants: one silent `update(fk: parent id, expect fk: null)` per nulled row, then `restore(all visited rows as they were, with generated fields null)`: the database fills those in again. Otherwise the transaction is marked not undoable.
 
@@ -116,7 +116,7 @@ A shell runs a preview's writes without the read-only check (nothing is sent) an
 
 ## 5. Archived
 
-`archived(row)` = `visible` and (own `archivedAt` ≠ null, or the owner row, via the owned relation, is visible and archived). It is recomputed when the row changes, and propagated to owned children (through the bucket on their foreign key) whenever it flips. A row ingested or received before its owner is updated when the owner arrives.
+`archived(row)` = `visible` and (own `archivedAt` ≠ null, or any cascading parent row, through a non-null foreign key, is visible and archived). It is recomputed when the row changes, and propagated to cascading children (through the bucket on their foreign key) whenever it flips. A row ingested or received before a cascading parent is updated when the parent arrives.
 
 ## 6. Undo and redo
 
@@ -163,7 +163,7 @@ The operations are then committed as transaction `transactionId` in mode `undo`,
   - known row with equal `revision` and groups given → update groups, and `fieldGroups` as for **ingest**.
   - `fieldGroups` (when given) hides the restricted fields it doesn't list, as for **ingest**.
 - **delete(model, id, revision, moved: true):** moved mark = max(existing, `revision`); if the row is known and `revision` > its `revision`: `base = null, revision = revision`. No tombstone, no cascade. The mark keeps out older copies still on their way (a load answer computed before the move); a later grant delivers the row at the moved revision or later, so equal revisions pass.
-- **delete(model, id, revision):** tombstone = max(existing, `revision`). The row gets `base = null` and `revision = max(revision, row.revision)`, and the same applies recursively to its owned children (each also tombstoned).
+- **delete(model, id, revision):** tombstone = max(existing, `revision`). The row gets `base = null` and `revision = max(revision, row.revision)`, and the same applies recursively to its cascading children (each also tombstoned).
 - **confirmed / rejected:** settle the transaction: remove it and its effects, and recompute the touched rows. On rejection, also drop its undo entries. Settlements are reported in order.
 
 **load(state)** ingests the persisted rows (in schema model order, without reporting persistence), sets `groups` and `syncId`, then commits each outbox transaction again in mode `replay` with its original `clientId`, **re-expanding its operations against the loaded rows**. An operation that no longer applies locally is kept in the transaction without local effects; the server decides.
