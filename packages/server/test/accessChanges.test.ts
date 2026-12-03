@@ -115,9 +115,9 @@ describePg.each(backends)("access changes (%s)", (_name, reactivity) => {
     expect(db.$view.replica.tables.user!.rows.has(ids.ada)).toBe(false);
 
     await client.setSession({ claims: [$staff()] });
-    await until(() => seen.at(-1)?.length === 4);
+    // Rows can return through the token gain's revalidation before the query's own refetch settles.
+    await until(() => seen.at(-1)?.length === 4 && search.status === "complete");
     expect(seen.at(-1)).toEqual(["Ada", "Max", "Olga", "Sam"]);
-    expect(search.status).toBe("complete");
   });
 
   it("a query page or load in flight while the claim is lost is asked again: rows only the claim allowed never land", async () => {

@@ -130,7 +130,7 @@ describePg("oracle property: every client sees exactly what the rules allow, and
             await env.close();
           }
         }),
-        { numRuns: Number(process.env.ORACLE_RUNS ?? 12), ...(process.env.ORACLE_SEED ? { seed: Number(process.env.ORACLE_SEED), path: process.env.ORACLE_PATH, endOnFailure: true } : {}) },
+        { timeout: 30_000, numRuns: Number(process.env.ORACLE_RUNS ?? 12), ...(process.env.ORACLE_SEED ? { seed: Number(process.env.ORACLE_SEED), path: process.env.ORACLE_PATH, endOnFailure: true } : {}) },
       );
     },
     600_000,
