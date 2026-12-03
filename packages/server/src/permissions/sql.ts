@@ -49,10 +49,11 @@ export class PredicateCompiler {
 
   /**
    * Readable rows whose effective tokens include `token` (`effectiveTokens`): reached through a term naming it, or
-   * through edges from such a row. What a gained token newly grants.
+   * through edges from such a row, or whose restricted field it may reveal. What a gained token newly grants.
    */
   tokenScope(model: string, alias: string, token: string, context: PredicateContext): string {
-    return `(${this.readable(model, alias, context)}) AND (${this.modelPredicate(model, alias, context, [model], token)})`;
+    const fields = Object.values(this.plan.models[model]?.fields ?? {}).map((terms) => this.terms(model, terms, alias, context, [model], token));
+    return `(${this.readable(model, alias, context)}) AND (${[this.modelPredicate(model, alias, context, [model], token), ...fields].join(" OR ")})`;
   }
 
   private tokenValues(tokens: ReadonlySet<string>, kind: string): string[] {
@@ -245,6 +246,6 @@ export class PredicateCompiler {
   }
 }
 
-function isTokenAtom(atom: Atom): boolean {
+export function isTokenAtom(atom: Atom): boolean {
   return atom.t === "token" || atom.t === "id" || atom.t === "fkToken" || atom.t === "global" || atom.t === "claim" || atom.t === "public" || atom.t === "authenticated";
 }

@@ -13,7 +13,7 @@ import {
   type BootstrapMessage,
   type SyncEngine,
 } from "@clientdb/server";
-import { compileAccess } from "../src/permissions/compile";
+import { compilePlan } from "../src/permissions/plan";
 import { describePg, freshEngine } from "./pg";
 
 const $staff = declareClaim("staff");
@@ -38,6 +38,8 @@ const license = model(
   {
     subscription: t.belongsTo("subscription", { inverse: "licenses", onDelete: "cascade", eager: true }),
     assignee: t.belongsTo("user", { inverse: "licenses" }).nullable(),
+    // The team billing the seat: billing members of a team read its keys (one relation away, as memberships must be).
+    team: t.belongsTo("team", { inverse: "licenses" }).nullable(),
     key: t.string().unique().restricted(),
     maxDevices: t.number().default(2),
   },
@@ -64,7 +66,7 @@ const billingPermissions = definePermissions(billingSchema, [
     read: {
       when: (row, $) => $.anyOf({ subscription: $.canRead(row.subscription), assignee: row.assigneeId.is($.viewer.id) }),
       fields: {
-        key: (row, $) => $.anyOf({ customer: row.subscription.customerId.is($.viewer.id), assignee: row.assigneeId.is($.viewer.id), billing: isBilling(row.subscription.team), staff: $staff }),
+        key: (row, $) => $.anyOf({ customer: row.subscription.customerId.is($.viewer.id), assignee: row.assigneeId.is($.viewer.id), billing: isBilling(row.team), staff: $staff }),
       },
     },
     update: { when: (row) => canManageBilling(row.subscription), fields: ["assigneeId", "key"] },
@@ -105,8 +107,8 @@ async function billing(options: { snapshotStore?: MemorySnapshotStore } = {}) {
     { type: "create", model: "teamMember", id: ids.adamInTeam, data: { teamId: ids.team, userId: ids.adam, role: "admin" } },
     { type: "create", model: "teamMember", id: ids.miaInTeam, data: { teamId: ids.team, userId: ids.mia, role: "member" } },
     { type: "create", model: "subscription", id: ids.subscription, data: { customerId: ids.cara, teamId: ids.team, plan: "pro" } },
-    { type: "create", model: "license", id: ids.seat, data: { subscriptionId: ids.subscription, assigneeId: null, key: "KEY-SEAT" } },
-    { type: "create", model: "license", id: ids.miasSeat, data: { subscriptionId: ids.subscription, assigneeId: ids.mia, key: "KEY-MIA" } },
+    { type: "create", model: "license", id: ids.seat, data: { subscriptionId: ids.subscription, assigneeId: null, teamId: ids.team, key: "KEY-SEAT" } },
+    { type: "create", model: "license", id: ids.miasSeat, data: { subscriptionId: ids.subscription, assigneeId: ids.mia, teamId: ids.team, key: "KEY-MIA" } },
     { type: "create", model: "device", id: ids.laptop, data: { licenseId: ids.seat, name: "Laptop" } },
     { type: "create", model: "receipt", id: ids.receipt, data: { subscriptionId: ids.subscription, total: 120, cardLast4: "4242" } },
   ]);
@@ -131,29 +133,31 @@ describePg("restricted fields", () => {
     const width = billingSchema.meta.license.fieldNames.length;
     const cara = (await bootstrapOf(engine, ids.cara))("license");
     expect(cara.get(ids.seat)![keyIndex]).toBe("KEY-SEAT");
-    expect(Object.keys(cara.get(ids.seat)![width + 2] as object)).toEqual(["key"]);
+    expect(cara.get(ids.seat)).toHaveLength(width + 1);
     const adam = (await bootstrapOf(engine, ids.adam))("license");
     expect([...adam.keys()].sort()).toEqual([ids.seat, ids.miasSeat].sort());
     expect(adam.get(ids.seat)![keyIndex]).toBeNull();
-    expect(adam.get(ids.seat)![width + 2]).toEqual({});
+    expect(adam.get(ids.seat)![width + 1]).toEqual(["key"]);
     const mia = (await bootstrapOf(engine, ids.mia))("license");
     expect([...mia.keys()]).toEqual([ids.miasSeat]);
     expect(mia.get(ids.miasSeat)![keyIndex]).toBe("KEY-MIA");
     const sam = (await bootstrapOf(engine, ids.sam, [$staff()]))("license");
     expect(sam.get(ids.seat)![keyIndex]).toBe("KEY-SEAT");
-    // Rows of models without restricted fields keep the three-part wire shape.
-    expect((await bootstrapOf(engine, ids.adam))("subscription").get(ids.subscription)).toHaveLength(billingSchema.meta.subscription.fieldNames.length + 2);
+    // Rows whose fields the viewer all reads end with their stamp.
+    expect((await bootstrapOf(engine, ids.adam))("subscription").get(ids.subscription)).toHaveLength(billingSchema.meta.subscription.fieldNames.length + 1);
   });
 
-  it("masks rows served from shared snapshot chunks per viewer", async () => {
+  it("shares snapshot chunks of models without restricted fields, and masks the others per viewer", async () => {
     const store = new MemorySnapshotStore();
     const engine = await billing({ snapshotStore: store });
-    // Cara and Adam share the team admin group once Cara is an admin too.
     await engine.systemWrite([{ type: "create", model: "teamMember", id: generateId(), data: { teamId: ids.team, userId: ids.cara, role: "admin" } }]);
     expect((await bootstrapOf(engine, ids.adam))("license").get(ids.seat)![keyIndex]).toBeNull();
     const hits = engine.stats.snapshotHits;
-    expect((await bootstrapOf(engine, ids.cara))("license").get(ids.seat)![keyIndex]).toBe("KEY-SEAT");
+    const cara = await bootstrapOf(engine, ids.cara);
+    expect(cara("license").get(ids.seat)![keyIndex]).toBe("KEY-SEAT");
+    // Users (read by every authenticated viewer) come from Adam's chunk.
     expect(engine.stats.snapshotHits).toBeGreaterThan(hits);
+    expect(cara("user").size).toBe(4);
     expect((await bootstrapOf(engine, ids.adam))("license").get(ids.seat)![keyIndex]).toBeNull();
   });
 
@@ -165,10 +169,10 @@ describePg("restricted fields", () => {
 
     const adamLoad = upserts((await engine.partial(createSession(ids.adam), "receipt", "subscriptionId", ids.subscription)).actions, "receipt").get(ids.receipt)!;
     expect(adamLoad.row[cardIndex]).toBeNull();
-    expect(adamLoad.fieldGroups).toEqual({});
+    expect(adamLoad.hidden).toEqual(["cardLast4"]);
     const caraLoad = upserts((await engine.partial(createSession(ids.cara), "receipt", "id", ids.receipt)).actions, "receipt").get(ids.receipt)!;
     expect(caraLoad.row[cardIndex]).toBe("4242");
-    expect(Object.keys(caraLoad.fieldGroups!)).toEqual(["cardLast4"]);
+    expect(caraLoad.hidden).toBeUndefined();
 
     const request = { model: "receipt", where: [{ field: "total", op: "gte" as const, value: 100 }], orderBy: null, limit: 10, after: null };
     expect(upserts((await engine.query(createSession(ids.adam), request)).actions, "receipt").get(ids.receipt)!.row[cardIndex]).toBeNull();
@@ -176,7 +180,7 @@ describePg("restricted fields", () => {
     await expect(engine.query(createSession(ids.cara), { ...request, orderBy: ["cardLast4", "asc"] })).rejects.toThrow("receipt.cardLast4 is restricted, so queries can't order by it");
   });
 
-  it("masks live updates and pulls, and hands rows whose read rule is $.canRead(license) the row's groups only", async () => {
+  it("masks live updates and pulls; rows whose read rule is $.canRead(license) name no tokens of their own", async () => {
     const engine = await billing();
     const packets = { adam: [] as SyncPacket[], cara: [] as SyncPacket[] };
     await engine.connect({ session: createSession(ids.adam), clientId: "adam", send: (packet) => packets.adam.push(packet) });
@@ -190,15 +194,15 @@ describePg("restricted fields", () => {
     expect(live("cara").row[keyIndex]).toBe("KEY-ROTATED");
 
     const pulled: SyncAction[] = [];
-    for await (const message of engine.pull({ session: createSession(ids.adam), clientId: "adam-pull", since: head, knownGroups: [] })) if (message.t === "actions") pulled.push(...message.actions);
+    for await (const message of engine.pull({ session: createSession(ids.adam), clientId: "adam-pull", since: head, knownTokens: await engine.sessionTokens(createSession(ids.adam), engine.pool), planHash: engine.plan.hash })) if (message.t === "actions") pulled.push(...message.actions);
     expect(upserts(pulled, "license").get(ids.seat)!.row[keyIndex]).toBeNull();
-    expect(upserts(pulled, "license").get(ids.seat)!.fieldGroups).toEqual({});
-    expect(live("cara").fieldGroups).toEqual({ key: expect.any(Array) });
+    expect(upserts(pulled, "license").get(ids.seat)!.hidden).toEqual(["key"]);
+    expect(live("cara").hidden).toBeUndefined();
     for (const action of [...pulled, live("cara")]) expect(ajv.validate("protocol#/$defs/SyncAction", action), ajv.errorsText()).toBe(true);
 
-    const laptop = (await engine.pool.query(`SELECT _groups FROM m_device WHERE id = $1`, [ids.laptop])).rows[0]._groups as string[];
-    expect(laptop.length).toBeGreaterThan(0);
-    expect(laptop.some((tag) => tag.startsWith("@"))).toBe(false);
+    const laptop = (await engine.pool.query(`SELECT action FROM clientdb.log WHERE action->>'kind' = 'row' AND action->>'id' = $1`, [ids.laptop])).rows[0].action;
+    expect(laptop.tokens).toEqual([]);
+    expect(laptop.edgeKeys.length).toBeGreaterThan(0);
   });
 
   it("reveals the field when the viewer gains access and hides it again when they lose it", async () => {
@@ -316,14 +320,13 @@ describe("restricted field rules", () => {
     expect(() => definePermissions(restrictedOnly, rules)).toThrow(`defineModelRules(schema, "receipt", { query }): "cardLast4" is restricted, so queries can't filter by it`);
   });
 
-  it("compiles field rules into routes of their own", () => {
-    const plan = compileAccess(billingPermissions);
-    expect(Object.keys(plan.fieldRoutes)).toEqual(["license", "receipt"]);
-    expect(Object.keys(plan.fieldRoutes.license!)).toEqual(["key"]);
-    expect(plan.explain()).toContain("license.key  →  claim:staff(*)");
-    // A model with restricted fields routes its own rows, so it never just inherits its parent's groups.
-    expect(plan.inherit.license).toBeUndefined();
-    expect(plan.inherit.device).toEqual({ parent: "license", fk: "licenseId" });
+  it("compiles field rules into terms of their own", () => {
+    const { plan } = compilePlan(billingSchema, billingPermissions);
+    const withFields = Object.entries(plan.models).filter(([, access]) => Object.keys(access.fields).length).map(([model]) => model);
+    expect(withFields).toEqual(["license", "receipt"]);
+    expect(Object.keys(plan.models.license!.fields)).toEqual(["key"]);
+    expect(plan.models.license!.fields.key!.some((term) => term.atoms.some((atom) => atom.t === "claim" && atom.name === "staff"))).toBe(true);
+    expect(plan.models.device!.read.every((term) => term.atoms.some((atom) => atom.t === "edge" && atom.model === "license"))).toBe(true);
   });
 
   it("exports restricted fields in the schema IR and keeps them out of load keys", () => {

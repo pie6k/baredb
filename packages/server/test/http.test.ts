@@ -144,7 +144,7 @@ describePg("HTTP + WebSocket transport", () => {
     expect(() => anon.issue.create({ teamId: ids.team, title: "x" })).toThrow(/read-only/);
   });
 
-  it("serves bootstraps from the snapshot cache until a group's contents change", async () => {
+  it("serves bootstraps from the snapshot cache until a change names the chunk's token", async () => {
     const store = new MemorySnapshotStore();
     const { client, engine } = await boot({ snapshotStore: store });
     const first = client(ids.bob);

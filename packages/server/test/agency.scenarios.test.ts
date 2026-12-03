@@ -242,16 +242,16 @@ describePg("agency scenarios (design doc §3.13)", () => {
     expect(has("adam", "timeEntry", w.teTina)).toBe(false);
   });
 
-  it("13. converting a guest to staff swaps their groups in one packet", async () => {
+  it("13. converting a guest to staff swaps their tokens in one packet", async () => {
     const packets: string[][] = [];
     const original = c.gina.db.$view.receive.bind(c.gina.db.$view);
     c.gina.db.$view.receive = ((packet: SyncPacket) => {
-      for (const action of packet.actions) if (action.type === "groups") packets.push([...action.add.map((g) => `+${g}`), ...action.remove.map((g) => `-${g}`)]);
+      for (const action of packet.actions) if (action.type === "tokens") packets.push([...action.add.map((token) => `+${token}`), ...action.remove.map((token) => `-${token}`)]);
       original(packet);
     }) as typeof c.gina.db.$view.receive;
     await c.olivia.db.member.get(w.m.gina)!.update({ role: "staff", orgId: null }).confirmed;
     await idle();
-    expect(packets.some((p) => p.some((g) => g.startsWith("+ws.staff")) && p.some((g) => g.startsWith("-org.guest")))).toBe(true);
+    expect(packets.some((tokens) => tokens.some((token) => token.startsWith("+viewer[") && token.includes('"staff"')) && tokens.some((token) => token.startsWith("-org.guest")))).toBe(true);
     expect(has("gina", "project", w.beacon)).toBe(true);
   });
 

@@ -13,6 +13,7 @@ import {
   sessionTokens,
   validateClause,
   type AccessPlan,
+  type Cond,
   type ForceSyncRequest,
   type ForceSyncResult,
   type LoadKey,
@@ -45,7 +46,8 @@ import type { Pool, PoolClient } from "pg";
 import { RuleInterpreter, type RowObject } from "./permissions/interpret";
 import { branchLabels, type ModelUpdateGroup, type Permissions } from "./permissions/ir";
 import { compilePlan, viewerTokens, type CompiledAccess } from "./permissions/plan";
-import { PredicateCompiler } from "./permissions/sql";
+import { isTokenAtom, PredicateCompiler } from "./permissions/sql";
+import type { SnapshotChunk, SnapshotStore } from "./snapshots";
 import { PgAccess } from "./pg/access";
 import { captureSpecs, type CaptureSpec, type SetupInput } from "./pg/setup";
 import { ExternalTables, NativeTables, type Queryable, type Tables } from "./pg/tables";
@@ -255,6 +257,12 @@ export interface EngineOptions<S extends AnySchema = AnySchema> {
    * cascade didn't deliver completely stay partial on the client, which loads them when they are read.
    */
   readonly cascadeRowLimit?: number;
+  /**
+   * Caches bootstrap rows in chunks per (model, token), shared by every viewer holding the token and read again once a
+   * logged change names the token. Serves models whose read terms each name one token and compare nothing with the
+   * viewer, without restricted fields; other models are read directly.
+   */
+  readonly snapshotStore?: SnapshotStore;
   /**
    * Warn (once per viewer) when one bootstrap sends more rows than this (default 20,000); `false` turns
    * the warning off.
@@ -822,6 +830,10 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   private readonly warnedBootstraps = new Set<string>();
   /** Viewers (`tenant\0viewer`) whose stored tokens exist. */
   private readonly storedViewers = new Set<string>();
+  /** Bootstrap chunks served from `snapshotStore` and read again. */
+  readonly stats = { snapshotHits: 0, snapshotMisses: 0 };
+  /** Per model: what its chunks are keyed by (`snapshotStore`), or null when it isn't cached. */
+  private readonly chunkKinds = new Map<string, { readonly kinds: ReadonlySet<string>; readonly exact: ReadonlySet<string> } | null>();
   /** `options.retention` in milliseconds. */
   readonly retention: Retention;
   private lastPrune = 0;
@@ -950,6 +962,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   markSetUp() {
     this.servingCheck = Promise.resolve(null);
     this.served = true;
+    this.storedViewers.clear();
   }
 
   /**
@@ -1451,6 +1464,33 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         const meta = this.schema.meta[model]!;
         const sql = this.tables.sql(model);
         const ids: string[] = [];
+        const wantParents = (target: unknown, relation: { readonly target: string }) => {
+          if (target == null || wholeModels.includes(relation.target) || !this.syncs(relation.target)) return;
+          let wanted = parents.get(relation.target);
+          if (!wanted) parents.set(relation.target, (wanted = new Set()));
+          wanted.add(String(target));
+        };
+        const store = this.options.snapshotStore;
+        if (store && this.chunkKindsOf(model)) {
+          const sent = new Set<string>();
+          const out: WireRow[] = [];
+          for (const chunk of await this.snapshotChunks(client, store, reader, session.tenant, model, tokens, head)) {
+            for (const values of chunk.rows) {
+              const id = String(values[meta.fieldIndex.id!]);
+              if (sent.has(id)) continue;
+              sent.add(id);
+              ids.push(id);
+              for (const relation of Object.values(meta.forward)) wantParents(values[meta.fieldIndex[relation.fk]!], relation);
+              out.push([...values, head]);
+              if (out.length >= batchSize) yield { t: "rows", model, rows: out.splice(0) };
+            }
+          }
+          if (out.length) yield { t: "rows", model, rows: out };
+          counts.set(model, ids.length);
+          roots.push({ model, ids });
+          yield { t: "done", model };
+          continue;
+        }
         let after: string | null = null;
         for (;;) {
           const from: string | null = after;
@@ -1458,13 +1498,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
           if (page.length === 0) break;
           for (const read of page) {
             ids.push(String(read.row.id));
-            for (const relation of Object.values(meta.forward)) {
-              const target = read.row[relation.fk];
-              if (target == null || wholeModels.includes(relation.target) || !this.syncs(relation.target)) continue;
-              let wanted = parents.get(relation.target);
-              if (!wanted) parents.set(relation.target, (wanted = new Set()));
-              wanted.add(String(target));
-            }
+            for (const relation of Object.values(meta.forward)) wantParents(read.row[relation.fk], relation);
           }
           yield { t: "rows", model, rows: page.map((read) => wireRow(this.schema, read, head)) };
           after = String(page[page.length - 1]!.row.id);
@@ -1499,6 +1533,86 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       if (!committed) await client.query("ROLLBACK").catch(() => {});
       client.release();
     }
+  }
+
+  /**
+   * The token kinds a model's chunks are keyed by (`kinds`: `kind|value` tokens; `exact`: `kind|*` and claim tokens),
+   * or null when its rows can't be shared: a read term without exactly one token atom, with an edge, a deny or a
+   * comparison with the viewer, or restricted fields.
+   */
+  private chunkKindsOf(model: string): { readonly kinds: ReadonlySet<string>; readonly exact: ReadonlySet<string> } | null {
+    if (this.chunkKinds.has(model)) return this.chunkKinds.get(model)!;
+    const access = this.plan.models[model];
+    const comparesViewer = (condition: Cond): boolean => {
+      if (condition.t === "and" || condition.t === "or") return condition.items.some(comparesViewer);
+      return (condition.t === "eq" || condition.t === "ne") && condition.value !== null && typeof condition.value === "object";
+    };
+    const shareable =
+      access !== undefined &&
+      Object.keys(access.fields).length === 0 &&
+      access.read.every((term) => term.atoms.filter(isTokenAtom).length === 1 && term.atoms.every((atom) => isTokenAtom(atom) || (atom.t === "local" && !comparesViewer(atom.condition))));
+    let keyed: { kinds: Set<string>; exact: Set<string> } | null = null;
+    if (shareable) {
+      keyed = { kinds: new Set(), exact: new Set() };
+      for (const term of access.read) {
+        for (const atom of term.atoms) {
+          if (atom.t === "token" || atom.t === "fkToken" || atom.t === "id") keyed.kinds.add(atom.kind);
+          else if (atom.t === "global") keyed.exact.add(`${atom.kind}|*`);
+          else if (atom.t === "claim") keyed.exact.add(claimToken(atom.name));
+          else if (atom.t === "public") keyed.exact.add("public|*");
+          else if (atom.t === "authenticated") keyed.exact.add("authenticated|*");
+        }
+      }
+    }
+    this.chunkKinds.set(model, keyed);
+    return keyed;
+  }
+
+  /**
+   * The chunks of `model` under the viewer's tokens, inside the bootstrap's snapshot: a stored chunk serves while no
+   * logged action since it was built names its token for the model (row actions by `tokens`, invalidations by
+   * theirs) and the log still holds every entry since; others are read again and stored at `head`.
+   */
+  private async snapshotChunks(client: Queryable, store: SnapshotStore, reader: Reader, tenantId: string, model: string, tokens: readonly string[], head: number): Promise<SnapshotChunk[]> {
+    const keyed = this.chunkKindsOf(model)!;
+    const named = tokens.filter((token) => keyed.exact.has(token) || keyed.kinds.has(token.slice(0, token.lastIndexOf("|"))));
+    const prefix = `${this.plan.hash}/${this.schema.hash}/${tenantId}/${model}/`;
+    const stored = await Promise.all(named.map((token) => store.get(prefix + token)));
+    const oldest = Math.min(head, ...stored.map((chunk) => chunk?.syncId ?? head));
+    /** The last position at which a token's chunk changed (`"*"`: every token's). */
+    const changedAt = new Map<string, number>();
+    let retainedFrom = 0;
+    if (oldest < head) {
+      retainedFrom = Number((await client.query(`SELECT coalesce(min(position), 0) AS position FROM clientdb.log`)).rows[0].position);
+      const touched = await client.query(
+        `SELECT position, action FROM clientdb.log WHERE position > $1 AND position <= $2 AND tenant_id IN ($3, '*') AND (
+           (action->>'kind' = 'row' AND action->>'model' = $4)
+           OR (action->>'kind' = 'invalidate' AND action->'models' ? $4 AND NOT coalesce((action->>'lazyOnly')::boolean, false))
+           OR action->>'kind' = 'plan')`,
+        [oldest, head, tenantId, model],
+      );
+      for (const row of touched.rows) {
+        const action = row.action as LogAction;
+        const position = Number(row.position);
+        const names = action.kind === "row" ? action.tokens : action.kind === "invalidate" && action.tokens !== null ? action.tokens : ["*"];
+        for (const name of names) changedAt.set(name, Math.max(changedAt.get(name) ?? 0, position));
+      }
+    }
+    return Promise.all(
+      named.map(async (token, index) => {
+        const chunk = stored[index];
+        const fresh = chunk !== null && chunk !== undefined && (chunk.syncId === head || (retainedFrom > 0 && retainedFrom <= chunk.syncId + 1 && Math.max(changedAt.get(token) ?? 0, changedAt.get("*") ?? 0) <= chunk.syncId));
+        if (fresh) {
+          this.stats.snapshotHits++;
+          return chunk;
+        }
+        this.stats.snapshotMisses++;
+        const rows = await reader.select(model, null, { scope: token });
+        const built: SnapshotChunk = { syncId: head, rows: rows.map((read) => wireValues(this.schema, model, read.row)) };
+        await store.put(prefix + token, built);
+        return built;
+      }),
+    );
   }
 
   /** Logs once per viewer when a bootstrap sent more rows than `bootstrapRowWarning`. */
