@@ -124,8 +124,10 @@ interface Slot {
   entity?: object;
   /** Field atoms, then `archived`, then `dirty`. */
   atoms?: (ReactiveAtom | undefined)[];
-  /** Reported by `get(id)` with eviction on: while observed, no load holding the row is evicted. */
+  /** Reported by `get(id)` with eviction on, so a row read but none of its fields counts as observed. */
   observer?: ReactiveAtom;
+  /** With eviction on: how many of the row's atoms are observed. */
+  observedAtoms?: number;
 }
 
 interface ModelQueries {
@@ -167,7 +169,7 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
   private accessChanges = 0;
   /** Reported by every observed read of a lazy collection or a missing row: changed when the viewer's groups change, so those reads run again and fetch what the new groups allow. */
   private accessAtom: ReactiveAtom | undefined;
-  /** Rows observed through `get(id)` (they keep the loads holding them from eviction). */
+  /** Rows with an observed atom (a field, `archived`, `dirty`, or `get(id)`): they keep the loads holding them from eviction. */
   private readonly observedRows = new Set<RowState>();
   private readonly handles = new Map<string, Handle>();
   private readonly sent = new Set<string>();
@@ -355,7 +357,23 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
   private atomFor(row: RowState, index: number, label: string): ReactiveAtom {
     const slot = (row.slot ??= {}) as Slot;
     const atoms = (slot.atoms ??= []);
-    return (atoms[index] ??= this.reactivity.atom(`${row.model}#${row.id}.${label}`));
+    return (atoms[index] ??= this.rowAtom(row, label));
+  }
+
+  private rowAtom(row: RowState, label: string): ReactiveAtom {
+    const name = `${row.model}#${row.id}.${label}`;
+    if (!this.options.eviction) return this.reactivity.atom(name);
+    const slot = row.slot as Slot;
+    return this.reactivity.atom(name, {
+      onObserved: () => {
+        slot.observedAtoms = (slot.observedAtoms ?? 0) + 1;
+        if (slot.observedAtoms === 1) this.observedRows.add(row);
+      },
+      onUnobserved: () => {
+        slot.observedAtoms! -= 1;
+        if (slot.observedAtoms === 0) this.observedRows.delete(row);
+      },
+    });
   }
 
   private reportMembership(model: string) {
@@ -398,10 +416,7 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
 
   private rowObserver(row: RowState): ReactiveAtom {
     const slot = (row.slot ??= {}) as Slot;
-    return (slot.observer ??= this.reactivity.atom(`${row.model}#${row.id}.observed`, {
-      onObserved: () => this.observedRows.add(row),
-      onUnobserved: () => this.observedRows.delete(row),
-    }));
+    return (slot.observer ??= this.rowAtom(row, "observed"));
   }
 
   isDeleted(row: RowState): boolean {
@@ -704,18 +719,33 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
     else this.observedCoverage.delete(coverageId);
   }
 
-  private isObserved(load: TrackedLoad): boolean {
-    for (const query of this.activeServerQueries) if (query.load === load.id) return true;
-    for (const coverageId of load.keys) if (this.observedCoverage.has(coverageId)) return true;
-    for (const row of this.observedRows) if (this.replica.loadHolds(load, row)) return true;
-    return false;
+  /**
+   * The loads something observes: an observed server query's pages, and every load holding a row an observed
+   * collection shows or whose atoms are observed (a component reading its fields, or `get(id)`).
+   */
+  private observedLoads(): Set<number> {
+    const observed = new Set<number>();
+    for (const query of this.activeServerQueries) if (query.load !== null) observed.add(query.load);
+    const holdRow = (row: RowState) => {
+      for (const id of this.replica.loadsHolding(row)) observed.add(id);
+    };
+    for (const row of this.observedRows) holdRow(row);
+    for (const queries of this.queries.values()) {
+      for (const query of queries.all) for (const row of query.shownRows()) holdRow(row);
+      for (const byKey of queries.buckets.values()) {
+        for (const bucket of byKey.values()) for (const query of bucket) for (const row of query.shownRows()) holdRow(row);
+      }
+    }
+    return observed;
   }
 
   /** Over `eviction.maxRows`: drops the loads used longest ago that nothing observes (`keep`: the one just applied). */
   private evict(keep: number | null) {
     const maxRows = this.options.eviction?.maxRows;
-    if (maxRows === undefined) return;
-    const evicted = new Set(this.replica.evict(maxRows, (load) => load.id === keep || this.isObserved(load)));
+    if (maxRows === undefined || this.replica.rowCount <= maxRows) return;
+    const observed = this.observedLoads();
+    const isObserved = (load: TrackedLoad) => observed.has(load.id) || [...load.keys].some((coverageId) => this.observedCoverage.has(coverageId));
+    const evicted = new Set(this.replica.evict(maxRows, (load) => load.id === keep || isObserved(load)));
     if (evicted.size === 0) return;
     for (const [key, query] of this.serverQueries) {
       if (query.load === null || !evicted.has(query.load)) continue;

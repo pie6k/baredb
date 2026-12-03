@@ -97,6 +97,21 @@ describe("eviction", () => {
     expect(has("order", "o1")).toBe(false);
   });
 
+  it("keeps the loads holding a row whose fields alone are observed", async () => {
+    const { db, has, open } = setup(5);
+    const order = (await open("c1")).orders.all[0]!;
+    const totals: number[] = [];
+    const stop = db.$reactivity.effect(() => void totals.push(order.total));
+    await open("c2");
+    await open("c3");
+    expect(has("order", "o1")).toBe(true);
+    expect(order.isDeleted).toBe(false);
+    expect(totals).toEqual([1]);
+    stop();
+    await open("c4");
+    expect(has("order", "o1")).toBe(false);
+  });
+
   it("a read through get(id) marks the load that brought the row as used, whichever load it was", async () => {
     const { db, has, open } = setup(5);
     await open("c1");

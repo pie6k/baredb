@@ -940,9 +940,10 @@ export class Replica {
     return this.loads.get(id);
   }
 
-  /** Whether evicting the load could remove the row: the load delivered it, or completed a coverage that includes it. */
-  loadHolds(load: TrackedLoad, row: RowState): boolean {
-    return load.rows.has(row) || includesRow(load.keys, row.table, row.data);
+  /** The tracked loads whose eviction could remove the row: they delivered it, or completed a coverage that includes it. */
+  *loadsHolding(row: RowState): Generator<number> {
+    yield* this.rowHolders.get(row) ?? [];
+    for (const coverageId of rowCoverageKeys(row.table, row.data)) yield* this.keyHolders.get(coverageId) ?? [];
   }
 
   /** Marks a tracked load as just used. */

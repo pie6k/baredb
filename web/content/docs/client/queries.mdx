@@ -258,7 +258,7 @@ export const adminDb = createDatabaseClient({
 
 Past `maxRows`, the client drops the loads used longest ago, each as a whole: a todo's comments, a server query's pages, one load with its cascade. Collections that held those rows read as `"partial"` again and load them when read. What stays:
 
-- loads something observes: a collection or server query on screen, or an entity read with `get(id)`;
+- whatever is on screen: every row an observed collection, server query or `get(id)` shows, every row whose fields a component reads (wherever the entity came from), and the loads that brought them, with their eager cascade;
 - eager models (with `load: "lazy"` on the client, nothing is eager);
 - rows with unsent writes or unsaved drafts.
 

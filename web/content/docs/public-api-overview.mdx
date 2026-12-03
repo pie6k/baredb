@@ -660,7 +660,7 @@ export const adminDb = createDatabaseClient({
 });
 ```
 
-Eviction removes whatever one load brought in (one customer and their eager children) as a whole. Every collection that held those rows reads as `"partial"` again, so nothing reads as complete while part of it is gone, and the next read loads it again. What the app still observes stays: a collection or server query on screen, or an entity read with `get(id)`.
+Eviction removes whatever one load brought in (one customer and their eager children) as a whole. Every collection that held those rows reads as `"partial"` again, so nothing reads as complete while part of it is gone, and the next read loads it again. What the app still observes stays: a collection or server query on screen, an entity read with `get(id)`, and any row whose fields a component reads, with the loads that brought it.
 
 ```ts title="src/sync/types.ts"
 import type { EntitiesOf, ReadOnlyEntity } from "@clientdb/client";

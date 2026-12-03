@@ -214,6 +214,11 @@ export class Query<E> implements Collection<E> {
     return this.windowCache;
   }
 
+  /** The rows an observer of this query sees now (its window), untracked. */
+  shownRows(): readonly RowState[] {
+    return this.window();
+  }
+
   /** The current result (rows), tracked. */
   rows(): readonly RowState[] {
     this.atom.report();
