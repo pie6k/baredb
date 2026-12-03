@@ -137,4 +137,16 @@ describePg("write path security", () => {
       await expect(engine.query(session, { model: "subscription", where: [{ field: name, op: "is", value: "x" }], orderBy: null, limit: 10, after: null })).rejects.toMatchObject({ code: "Validation" });
     }
   });
+
+  it("tells clients what a database constraint refused without naming tables or constraints", async () => {
+    const { engine } = await framecastEngine();
+    const duplicate = await write(engine, ids.cara, {
+      type: "create",
+      model: "subscription",
+      id: generateId(),
+      data: { customerId: ids.cara, plan: "free", seats: 1, invoiceCode: "INV-1", note: null },
+    });
+    expect(duplicate).toMatchObject({ status: "rejected", rejection: { code: "Conflict" } });
+    expect(duplicate.rejection!.message).not.toMatch(/m_subscription|constraint|duplicate key/);
+  });
 });

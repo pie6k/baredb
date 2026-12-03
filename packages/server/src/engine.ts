@@ -1771,7 +1771,11 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         if (error instanceof Unavailable) throw error;
         // Whether a lost COMMIT applied is unknown: the resend is deduplicated by its transaction id.
         if (isTransient(error)) throw new Unavailable(`the database failed applying transaction ${tx.clientTransactionId}; retry`, { cause: error });
-        return refuse("Validation", (error as Error).message, writer?.at ?? null);
+        const refused = databaseRefusal(error);
+        if (!refused) console.error(`clientdb: transaction ${tx.clientTransactionId} failed`, error);
+        const at = writer?.at ?? null;
+        const where = at?.model ? ` (${at.operation} ${at.model})` : "";
+        return refuse(refused?.code ?? "Validation", `${refused?.message ?? "the server couldn't apply this transaction"}${where}`, at);
       } finally {
         client?.release();
       }
@@ -2024,6 +2028,20 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       if (!this.passRunning) return;
     }
   }
+}
+
+/**
+ * What a constraint violation means for the client, without the table and constraint names Postgres puts in its
+ * message; null for any other error.
+ */
+function databaseRefusal(error: unknown): { code: RejectionCode; message: string } | null {
+  const code = (error as { code?: unknown }).code;
+  if (typeof code !== "string") return null;
+  if (code === "23505") return { code: "Conflict", message: "another row already holds a value that must be unique" };
+  if (code === "23503") return { code: "Conflict", message: "the row references a row that doesn't exist, or is referenced by one" };
+  if (code.startsWith("23")) return { code: "Validation", message: "a value breaks a database constraint" };
+  if (code.startsWith("22")) return { code: "Validation", message: "a value doesn't fit its database column" };
+  return null;
 }
 
 /** The log action of a changed row or routing; `fieldReaders` only when the row has readers of restricted fields. */
