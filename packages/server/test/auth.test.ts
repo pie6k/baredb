@@ -20,8 +20,9 @@ describe("verifyJwt", () => {
     expect(await session(request(await signJwt({ sub: "alice", iss: "app", aud: "sync" }, "s3cret")))).toBeNull();
     expect(await session(request("not.a.jwt"))).toBeNull();
     expect(await session(request(null))).toBeNull();
-    // WebSockets carry the token in the query string.
-    expect(await session({ headers: {}, url: `http://app/sync/live?token=${good}` })).toEqual({ viewer: "alice" });
+    // WebSocket upgrades carry the token in the query string; plain HTTP requests never do.
+    expect(await session({ headers: { upgrade: "websocket" }, url: `http://app/sync/live?token=${good}` })).toEqual({ viewer: "alice" });
+    expect(await session({ headers: {}, url: `http://app/sync/bootstrap?token=${good}` })).toBeNull();
   });
 
   it("verifies ES256 tokens against a JWKS endpoint (Clerk, Supabase, Auth0, …) and maps claims", async () => {

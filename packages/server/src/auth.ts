@@ -80,11 +80,18 @@ interface HeadersLike {
   readonly [name: string]: unknown;
 }
 
-/** The client's token: `Authorization: Bearer …` (HTTP) or `?token=` (WebSocket, where browsers can't set headers). */
+/**
+ * The client's token: `Authorization: Bearer …`, or `?token=` on a WebSocket upgrade, where browsers can't set
+ * headers. Plain HTTP requests never read the query string: URLs end up in logs, history and Referer headers.
+ */
 export function requestToken(request: { readonly headers: HeadersLike | Headers; readonly url: URL | string }): string | null {
   const headers = request.headers as HeadersLike;
-  const header = typeof headers.get === "function" ? headers.get("authorization") : ((headers.authorization as string | undefined) ?? null);
-  if (header?.startsWith("Bearer ")) return header.slice(7);
+  const header = (name: string) => {
+    return typeof headers.get === "function" ? headers.get(name) : ((headers[name] as string | undefined) ?? null);
+  };
+  const authorization = header("authorization");
+  if (authorization?.startsWith("Bearer ")) return authorization.slice(7);
+  if (header("upgrade")?.toLowerCase() !== "websocket") return null;
   return new URL(request.url).searchParams.get("token");
 }
 

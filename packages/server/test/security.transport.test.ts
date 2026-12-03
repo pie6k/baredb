@@ -128,4 +128,16 @@ describePg("transport security", () => {
     const stored = await engine.pool.query(`SELECT title FROM m_issue WHERE id = $1`, [ids.issue]);
     expect(stored.rows[0]?.title).toBe("First");
   });
+
+  it("reads tokens from the query string on WebSocket upgrades only, where they can't end up in links and Referer headers", async () => {
+    const { http, live } = await boot({ tokens: { secret } });
+    const { token } = await mintSyncToken(createSession(ids.alice, { tenant }), { secret });
+    const inQuery = await fetch(`${http}/bootstrap?token=${token}`);
+    expect(inQuery.status).toBe(401);
+    await inQuery.body?.cancel();
+    const inHeader = await fetch(`${http}/bootstrap`, { headers: { authorization: `Bearer ${token}` } });
+    expect(inHeader.status).toBe(200);
+    await inHeader.body?.cancel();
+    expect(await upgradeOutcome(`${live}?token=${token}`, {})).toBe("open");
+  });
 });
