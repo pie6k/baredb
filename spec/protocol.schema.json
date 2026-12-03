@@ -491,6 +491,18 @@
           "required": ["since"],
           "properties": {
             "since": { "type": "string" },
+            "interestHash": { "type": "string", "description": "interestHash of the interest the pull asks with: the address count, then two FNV-1a sums. With it, interest may be left out (the server has the set from an earlier pull of this client) or sent as interestChange." },
+            "interestChange": {
+              "description": "The interest as a change of the set whose hash is base.",
+              "type": "object",
+              "required": ["base", "add", "remove"],
+              "properties": {
+                "base": { "type": "string" },
+                "add": { "type": "array", "items": { "type": "string" } },
+                "remove": { "type": "array", "items": { "type": "string" } }
+              },
+              "additionalProperties": false
+            },
             "replays": {
               "type": "array",
               "items": { "$ref": "#/$defs/Replay" }
@@ -622,6 +634,13 @@
             "t": { "const": "reset" },
             "reason": { "type": "string" }
           },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "The pull named its interest by a hash the server doesn't have: nothing was applied; pull again with the whole set.",
+          "required": ["t"],
+          "properties": { "t": { "const": "interestUnknown" } },
           "additionalProperties": false
         },
         { "$ref": "#/$defs/ErrorMessage" }

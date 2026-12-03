@@ -1,4 +1,4 @@
-# Replica semantics (spec v2)
+# Replica semantics (spec v3)
 
 The replica is the client-side state machine every clientdb client implements (`@clientdb/core` in TypeScript is the reference; the Swift `ClientDBCore` mirrors it). It is pure: no IO, clocks, randomness or reactivity. Shells feed it local transactions and server packets, and apply the change sets it returns.
 
@@ -20,9 +20,8 @@ Each known row has:
 | Field | Meaning |
 |---|---|
 | `base` | last server-confirmed row, or null when the server copy is unknown or gone |
-| `revision` | revision of `base` (0 when none) |
-| `groups` | routing groups the server reported for the row, or null |
-| `fieldGroups` | restricted fields the viewer reads, each with its groups (rows of models with restricted fields), or null |
+| `stamp` | the stream position of the action that brought `base`, or the head a read answered it at (0 when none) |
+| `hidden` | the restricted fields the viewer can't read (undefined in `base`), or null |
 | `transactions` | pending local transactions that touch the row, in commit order |
 | `draft` | unsaved field values (field index → value), or none |
 | `data`, `visible` | the visible state, derived (§3) |
@@ -30,7 +29,15 @@ Each known row has:
 
 A row is *known* while it has a `base`, a pending transaction or a draft. Otherwise it is forgotten: removed from its table and its index buckets.
 
-The replica also holds the viewer's `groups`, the last applied `syncId`, tombstones (`model:id` → revision), moved marks (`model:id` → revision), a server clock (counts `receive`, `ingest`, `load` and answered loads; each row records the clock when the server last sent it), coverage keys (§7), the pending transactions in commit order, and the undo and redo stacks (§6).
+The replica also holds:
+
+- the viewer's `tokens`, the access plan (`plan`) and the hash of the plan the stream says is current (`planHash`), plus the plans it has seen by hash and the hashes it moved away from;
+- `syncId`, the last stream position applied; its stamp (the number before the dash) is the replica's *cursor*;
+- tombstones (`model:id` → stamp of the last removal) and absent marks (`model:id` → the stamp of a read that answered the id missing);
+- *staged* rows (kept only through a parent that isn't on the device, §7.3);
+- `tokensChangedAt` (the position where the tokens last changed) and `baseline` (the stamp of the last full revalidation): answers read before either are stale;
+- whether a full revalidation is pending, the packets waiting for it, and the revalidations deferred behind it;
+- revalidation requests and replays in flight, coverage keys (§7.6), the pending transactions in commit order, and the undo and redo stacks (§6).
 
 ## 3. Visible state
 
@@ -109,7 +116,7 @@ A transaction begun in mode `preview` is a local-only overlay, e.g. the optimist
 - it is never in the outbox, never counted as pending, never confirmed or rejected, and never persisted (it changes no `base`);
 - it records no undo entry;
 - `setDraft` inside it applies the values at once as an `update` operation, and `includeDraft` does nothing, so a row's own unsaved draft stays out of the preview; a preview's `delete` keeps the deleted rows' drafts;
-- a lost group (§7) and `clear` drop it without settling it;
+- lost access (§7.3) and `clear` drop it without settling it;
 - **discardPreview(transactionId)** removes it and recomputes the rows it touched: rows only it created are gone, others show their server state and remaining transactions again.
 
 A shell runs a preview's writes without the read-only check (nothing is sent) and discards the preview when the backend call fails or once a pull that started after the call has completed.
@@ -142,35 +149,95 @@ The operations are then committed as transaction `transactionId` in mode `undo`,
 
 ## 7. Server input
 
-**ingest(model, rows)** takes wire rows `[...fields, revision, groups, fieldGroups]`; `revision` defaults to 1, `groups` and `fieldGroups` to null. When `fieldGroups` is given, every restricted field it doesn't list is *hidden*: stored as undefined, whatever the slot held. For each row:
+Every server copy of a row carries a **stamp**: the stream position of the action that brought it, or the head a read (bootstrap, load, revalidation, server query, force sync) answered it at. Removals leave **tombstones** by stamp. A copy older than the held one or than a tombstone loses; at the same stamp only an answer wins (§7.1). So an older copy never overwrites a newer one, whatever order the stream and answers arrive in.
 
-- **Known row:** if `revision` > the row's `revision` → set `base`, `revision`, `groups`, `fieldGroups`, then recompute. If `revision` equals the row's `revision` and groups are given → update groups; when `fieldGroups` is given too, set it, and if the set of fields it lists changed, set `base` to the row and recompute (a re-delivery that reveals or hides restricted fields).
-- **Unknown row:** skip it if a tombstone ≥ `revision` or a moved mark > `revision` exists. Otherwise create it visible with `base` = row. New rows are reported as a model *reset*, not per row.
+### 7.1 Applying a server copy
 
-**receive(packet)** handles the actions in order, then `confirmed`, then `rejected`, then sets `syncId` if the packet carries one. A packet's `covered` load keys (rows of newly granted groups and their eager-relation cascade) are marked covered after its leading `groups` actions and before the rest, so the upserts that follow are kept and the coverage survives the groups change.
+`applyServerRow(model, id, row, stamp, hidden, authoritative, fromStream)`:
 
-- **groups(add, remove):** update the viewer's groups.
-  - If any were removed, *evict*: every row with non-null `groups` and a `base` whose groups no longer intersect the viewer's gets `base = null` and `revision = 0`, and each of its sealed pending transactions not sent yet (`base` null) is settled with rejection `AccessLost`: the whole transaction is refused, including its operations on rows the viewer still reads. A sent transaction may already be applied; it stays pending until the server settles it.
-  - Then *hide*: in every remaining row with non-null `fieldGroups` and a `base`, each restricted field none of whose groups the viewer still holds is dropped from `fieldGroups` and hidden in `base` (undefined); the row is recomputed and persisted. The row stays.
-  - If any were added or removed, drop all coverage.
-- **invalidate(model):** report `reload: [model]`. The shell then calls `startReload` (bumps the model's generation), fetches the rows (each received row is stamped with the generation) as a load (below), and calls `finishReload`, which sets `base = null, revision = 0` on rows not seen. An eager model is fetched whole; a lazy one by `reloadLoads(model)`: the coverage it has, plus `(model, "id", id)` for every row with a `base` no coverage includes. When it lists nothing there is nothing to fetch.
-- **Replacing reload:** when the server can't catch the replica up (it pruned its log past the replica's `syncId`, or was restored from a backup, so its revisions may be lower than the held ones) the shell reloads every model with `startReload(model, replace)`. It also forgets the model's tombstones and moved marks, and until `finishReload` the first copy of each row the reload sees replaces the held `base` and `revision` whatever the revisions; later copies in the same reload follow the usual rules.
-- **upsert(model, id, revision, row, groups?):**
-  - skip if a tombstone ≥ `revision` exists, or the row is unknown and a moved mark > `revision` exists;
-  - skip an unknown row of a lazy model (§1) unless a coverage matches it: the whole-model coverage, or `(model, field, row[field])` for one of its `loadKeys`. While a load is in flight, a skipped upsert is kept and applied again (with the same rule) when the load finishes, as the load's coverage may now match it;
-  - unknown row → create it visible;
-  - known row with `revision` > its `revision` → set `base`, `revision` and `groups` (if given);
-  - known row with equal `revision` and groups given → update groups, and `fieldGroups` as for **ingest**.
-  - `fieldGroups` (when given) hides the restricted fields it doesn't list, as for **ingest**.
-- **delete(model, id, revision, moved: true):** moved mark = max(existing, `revision`); if the row is known and `revision` > its `revision`: `base = null, revision = revision`. No tombstone, no cascade. The mark keeps out older copies still on their way (a load answer computed before the move); a later grant delivers the row at the moved revision or later, so equal revisions pass.
-- **delete(model, id, revision):** tombstone = max(existing, `revision`). The row gets `base = null` and `revision = max(revision, row.revision)`, and the same applies recursively to its cascading children (each also tombstoned).
-- **confirmed / rejected:** settle the transaction: remove it and its effects, and recompute the touched rows. On rejection, also drop its undo entries. Settlements are reported in order.
+- unless a replacing reload sees the row for the first time (§7.7): skip when a tombstone > `stamp` exists, or one = `stamp` and the copy is not `authoritative`; skip when the held `base` has a stamp > `stamp`, or = `stamp` and the copy is not `authoritative`;
+- `fromStream` (a pushed upsert) of a lazy model's row the replica doesn't hold (no `base`, no pending transaction) is kept only when it is *wanted*: a coverage key includes it (the whole model, or the value of one of its `loadKeys`), or it is the parent row of a covered collection (`(child, fk, its id)`);
+- each field `hidden` names is stored as undefined; the absent mark goes; `base`, `stamp` and `hidden` are set and the row recomputed (a new row is created visible);
+- a lazy row that appears adds `model:id` to the stream's interest (§7.6);
+- the result is *appeared* for a row new to the device, or a row whose routing fields changed (the fields the plan reads on it: token columns, conditions, edge columns, and the fields children's parent conditions read). Appeared rows are revalidated below (§7.4).
 
-**load(state)** ingests the persisted rows (in schema model order, without reporting persistence), sets `groups` and `syncId`, then commits each outbox transaction again in mode `replay` with its original `clientId`, **re-expanding its operations against the loaded rows**. An operation that no longer applies locally is kept in the transaction without local effects; the server decides.
+**ingest(model, rows)** takes wire rows `[...fields, stamp, hidden?]` and applies each authoritatively. New rows are reported as a model *reset*, not per row.
 
-**Coverage:** `markCovered(model, field, key)` records that every visible row of `(model, field = key)` is present (`field` null means the whole model). Which coverage a read needs is in §1.
+**setAccess(tokens, planHash, plan?)** (a bootstrap's `meta`): records the plan, adopts `planHash` (§7.5) and replaces the tokens.
 
-**Loads:** a fetch of lazy rows is bracketed by `beginLoad()`, which returns a ticket (the server clock), and `finishLoad(ticket, result)`. `result` is the server's `{ actions, covered }` with the requested load keys added to `covered`, or null when the fetch failed. `finishLoad` marks every `covered` load key, applies `actions` like `receive` but without the upsert skip above (the rows were asked for), then drops (`base = null, revision = 0`) every row with a `base` that matches a `covered` key by its `base`, isn't among the answer's upserts, and that the server last sent at or before `ticket`: the answer is newer, so the row left that key or the viewer's reach. Then it applies the upserts skipped during the load again. Several loads may be in flight; the skipped upserts are dropped when the last one finishes.
+### 7.2 receive(packet)
+
+While a full revalidation is pending, the packet waits (it is applied, in order, when the revalidation lands). Otherwise the actions apply in order:
+
+- **upsert(model, id, stamp, row, hidden?):** `applyServerRow(…, authoritative: false, fromStream: true)`.
+- **delete(model, id, stamp):** unless the held copy is newer: tombstone = max(existing, `stamp`), the row is unstaged and its `base` goes (persisted as deleted when there was none). When held rows point at it, evaluation runs now (§7.3), so a parent's removal cascades before later actions could make its dependents look supported again.
+- **tokens(add, remove):** update the tokens. When any were removed, evaluation runs now: rows that depended on a lost token go even if a later action of the same batch brings it back (actions routed while it was gone never reached the replica).
+- **invalidate(models):** those models are revalidated (§7.4).
+- **plan(hash):** adopt it (§7.5); everything is revalidated before anything else applies.
+
+Then `confirmed`, then `rejected` settle transactions, and `syncId` moves when the packet carries a position at or past the cursor. A token change records its position in `tokensChangedAt`: the packet's position, or, for a packet without one (a pull's `actions` line), the next position the stream reaches. Until then every answer counts as stale. Finally the replica evaluates and asks for what the batch calls for (§7.3, §7.4).
+
+**advance(syncId)** (a barrier's answer: the stream reached `syncId` with nothing for this replica) moves `syncId` forward, except while a full revalidation is pending.
+
+### 7.3 Evaluation
+
+The replica evaluates the access plan (`docs/sync-architecture.md` §5) over the rows it holds (their `base`), with the viewer's tokens, whenever `plan` is the plan the stream says is current:
+
+- Each model's read **terms** are alternatives; a term holds when all its **atoms** do. Token atoms name a token the row's own columns give (`kind|row[column]`, `kind|row.id`, `kind|*`, `claim:<name>|*`, `public|*`, `authenticated|*`) that the viewer must hold; `deny` atoms one it must not hold; `local` atoms a condition on the row's columns (comparisons with the viewer's id hold only for a signed-in viewer, whose id is its `user|<id>` token); `edge` atoms that the parent the foreign key points at is visible; `parent` atoms a condition on that parent.
+- Visibility is a **least fixpoint**: rows passing a term without edges are roots, rows passing through edges must be reachable from a root. Models are visited in the plan's order, rows in insertion order, until nothing changes.
+- A parent that isn't on the device passes, unless it is known gone (a tombstone or absent mark and no `base`): the row is then *pending*, as is a row held only through a pending parent.
+- A restricted field is readable when its row is visible and one of the field's terms holds.
+
+After evaluation:
+
+- **Staging:** pending rows that weren't staged are staged and read again by id (one revalidation); staged rows that are no longer pending are unstaged. While its support was uncertain, the row's own changes may have been routed elsewhere, so the answer decides.
+- **Dropping:** every held row evaluation doesn't keep is tombstoned at the position just applied (the action's stamp, or the cursor) and loses its `base`; its sealed transactions not sent yet are settled `AccessLost`. An answer read before that position can't bring it back; later answers and actions can. Restricted fields the viewer no longer reads are hidden (undefined in `base`) and persisted.
+- **Missing parents:** for pending rows, the parents not on the device and not known missing are read by id.
+
+### 7.4 Revalidation
+
+The replica asks for reads with `POST …/revalidate` (`spec/protocol.md`, "Revalidation"): each request has an id and items (a load key, ids of one model, the rows of `models` a token grants, or the rows of `models` below a row). For items that name held rows (keys and ids) it sends the **digest** of those rows: the XOR of a 64-bit FNV-1a hash per row of `model`, `id` and the row's canonical encoding (field values in order as a JSON array, object keys sorted, hidden fields as `~`). The server answers `same` for an item whose rows hash the same.
+
+What triggers a revalidation, after evaluation:
+
+- a **plan change**: a *full* revalidation, which blocks the stream (packets wait) and covers the eager models whole, every lazy coverage key and every held lazy row by id;
+- an **invalidation**, or lost tokens that a deny atom names (rows it kept out may be readable now): those models, eager ones whole, lazy ones by coverage key and held id (each key's held rows are read by id too: a row a key no longer returns may have moved);
+- **gained tokens**: for each, the rows of the eager models it grants (`token` item), and every lazy model's coverage keys and held rows;
+- an **appeared** row: the eager models below it (`subtree` item), and its held subtree and the coverage keys of collections under it (by id and key).
+
+**answer(id, result)** applies an answer read at `result.stamp`, once the shell saw the stream reach that stamp:
+
+- while a full revalidation is pending, other answers are deferred and asked again after it;
+- a **stale** answer (read before `tokensChangedAt` or `baseline`, under a plan the replica moved away from, or while a token change waits for its position) is asked again;
+- otherwise each item's rows apply authoritatively. For lazy models an answer keeps only rows still held, covered, asked for by id, or wanted, plus the ancestors they need (the answer ships every readable ancestor). Held rows of a key item that the answer doesn't return, and requested ids it doesn't return, are removed: tombstoned at the answer's stamp, unless a newer copy arrived since; an id never held gets an absent mark. A `same` item keeps its rows. The answer's `covered` keys of lazy models are marked covered;
+- when `stamp` ≥ the cursor, the answer's tokens replace the viewer's (gained and lost tokens act as in §7.2);
+- a full revalidation sets `baseline`, adopts the answer's plan and moves `syncId` to the answer's position; then the deferred requests are asked again and the waiting packets apply.
+
+A request that failed is sent again with `retry(id)` (with fresh digests).
+
+### 7.5 Plans
+
+`adoptPlan(hash)` records the previous hash as one the replica moved away from, sets `planHash`, and takes the plan with that hash when the replica has it (a `meta`, a packet's or an answer's `plan`). Evaluation waits while `plan` isn't the current one.
+
+### 7.6 Loads, interest and replays
+
+**Coverage:** `markCovered(model, field, key)` records that every visible row of `(model, field = key)` is present (`field` null means the whole model); which coverage a read needs is in §1.
+
+**finishLoad(result, { into?, ids? })** applies a load's answer (`LoadResult`: upserts, `covered`, `stamp`, the viewer's `tokens` at the read, `planHash`), once the stream reached `stamp`. A null result (the fetch failed) does nothing. While a full revalidation is pending, or when the answer is stale, nothing applies and the outcome is `retry`. Otherwise every `covered` key is marked covered, the upserts apply authoritatively, and held rows of a covered key the answer doesn't return that the server sent at or before `stamp` are removed. `ids` (force sync) removes the requested ids it doesn't return, as for an ids item.
+
+**Interest** (lazy models): the stream sends a lazy client only changes of the **addresses** it wants: `model:id` for held and locally created rows, coverage keys (`model:*`, `model.field=value`), and for a collection under a parent, the parent row. The replica reports addresses it adds in the change set; `interest()` returns the whole set (or undefined when no model is lazy).
+
+**Replays:** an answer read behind the stream (`stamp` < cursor) missed the changes its rows received in between, which the stream filtered out while the replica had no interest in them. For its lazy rows and keys the replica asks for a **replay**: `{ id, addresses, since: stamp, tokens }`. **applyReplay(result)** applies the actions at or before the cursor (later ones the stream delivers): upserts of held or wanted rows, and deletes. A replay whose log was pruned (`actions` null) starts a non-blocking full revalidation; one that saw the tokens change revalidates the answer's keys and rows, and one that saw an invalidation revalidates those models' keys and rows.
+
+An answer read before the viewer gained tokens it holds now misses what they grant: its lazy keys are revalidated.
+
+### 7.7 Reloads and settlement
+
+**Replacing reload:** when the server was restored from a backup, the shell reloads with `startReload(model)` (bumps the generation, forgets the model's tombstones and absent marks), ingests what the fresh bootstrap delivers (the first copy of each row replaces the held one whatever the stamps), and `finishReload(model, generation)` drops rows the reload didn't see. Lazy models are revalidated.
+
+**confirmed / rejected:** settle the transaction: remove it and its effects, and recompute the touched rows. On rejection, also drop its undo entries. Settlements are reported in order.
+
+**load(state)** ingests the persisted rows (in schema model order, without reporting persistence), restores `tokens`, the plan and `syncId`, then commits each outbox transaction again in mode `replay` with its original `clientId`, **re-expanding its operations against the loaded rows**. An operation that no longer applies locally is kept in the transaction without local effects; the server decides.
 
 ## 8. Change sets and conformance
 
@@ -181,26 +248,28 @@ Each call's effects are collected until `take()`, which returns:
 - `settled`: in order;
 - `drafts`: rows whose draft changed;
 - `coverage`: changed coverage keys;
-- `reload`: invalidated models;
-- `groups`: whether a `groups` action added or removed groups. The shell revalidates what it learned under the old groups: every observed lazy read (a collection, or a `get(id)` of a missing row) asks for its coverage again at once, unobserved ones on their next read; answered server queries are asked again (at once while observed); and the answer to a load or query page requested before the change is discarded and asked again, since it may hold rows the viewer lost or miss rows it gained;
-- `persist`: server-confirmed rows (`{model, id, row: base | null, revision, groups}`, plus `fieldGroups` when the row has them) plus the current `syncId` and `groups`, or null when nothing changed that needs persisting.
+- `tokens`: whether the viewer's tokens changed (the shell asks answered server queries again);
+- `requests`: revalidations to send, by id;
+- `interest`: addresses added to the stream's interest, and replays to ask for, or null;
+- `persist`: server-confirmed rows (`{model, id, row: base | null, stamp}`, plus `hidden` when the row has hidden fields), the current `syncId`, `tokens` and plan, or null when nothing changed that needs persisting.
 
 A conformance vector (`spec/vector.schema.json`) lists steps. After each step, the implementation calls `take()` and compares this observation with `expect`, using a canonical JSON comparison with sorted keys:
 
 - `error`: the step's error code or null;
-- `visible`: visible rows per model, sorted by id, as field arrays (a hidden restricted field shows as null; `persist`'s `fieldGroups` tells it apart); models without visible rows are omitted;
+- `visible`: visible rows per model, sorted by id, as field arrays (a hidden restricted field shows as null; `persist`'s `hidden` tells it apart); models without visible rows are omitted;
 - `archived`: sorted `model:id`;
 - `drafts`: `model:id` → field → value;
-- `outbox`: wire transactions in commit order;
+- `outbox`: wire transactions in commit order, without `base`;
 - `settled`;
 - `persist`: rows sorted by model then id;
 - `syncId`;
-- `groups`: sorted;
+- `tokens`: sorted;
 - `canUndo` / `canRedo`;
-- `skipped` (undo and redo) and `unloaded` (commits containing a delete), when present;
-- `reload`.
+- `skipped` (undo and redo), `unloaded` (commits containing a delete) and `retry` (a load answer to ask again), when present;
+- `requests`: `{ id, request }` with the request's `items`, `digests` (when any) and `planHash`;
+- `interest`: `{ add (sorted), replays }` or null.
 
-Step kinds: `ingest`, `commit` (with optional mode), `draft`, `revertDraft`, `discardPreview`, `save` (begin, `includeDraft` the listed rows, seal), `receive`, `undo`, `redo`, `undoGroup` (nested steps, observed once), `markCovered`, `beginLoad`, `finishLoad`, `reload` (`startReload`, `beginLoad`, `finishLoad` with the packet's actions, `finishReload`) and `load`. A vector with `load` (`"lazy"` or `"all"`) runs against a replica created with that option.
+Step kinds: `ingest`, `commit` (with optional mode), `draft`, `revertDraft`, `discardPreview`, `save` (begin, `includeDraft` the listed rows, seal), `receive`, `undo`, `redo`, `undoGroup` (nested steps, observed once), `markCovered`, `access` (`setAccess`), `finishLoad` (with optional `ids`), `answer`, `retry`, `replay`, `advance`, `reload` (`startReload`, `ingest` the rows, `finishReload`) and `load`. A vector with `load` (`"lazy"` or `"all"`) runs against a replica created with that option.
 
 ## 9. Predicates (`where`)
 
@@ -216,6 +285,6 @@ Ordering uses the same comparison, with nulls first; a descending order reverses
 
 ## 10. Load tracking (eviction)
 
-A replica created with `trackLoads` records each `finishLoad` as a load: the coverage keys it completed and the rows it delivered, with a last-used counter (`touchLoad`, `touchCoverage`, `touchRow` — the loads holding a row — and every load added to it bump it). `finishLoad(result, { into })` adds to an existing load (a server query's further pages) and returns the load's id; a load with neither coverage nor rows isn't recorded. Coverage from `markCovered` (bootstraps) is permanent.
+A replica created with `trackLoads` records each applied `finishLoad` as a load: the coverage keys it completed and the rows it delivered, with a last-used counter (`touchLoad`, `touchCoverage`, `touchRow` (the loads holding a row) and every load added to it bump it). `finishLoad(result, { into })` adds to an existing load (a server query's further pages) and returns the load's id; a load with neither coverage nor rows isn't recorded. Coverage from `markCovered` (bootstraps) is permanent.
 
-`evict(maxRows, keep)` drops loads, least recently used first and skipping those `keep` names, until at most `maxRows` rows are held. Dropping a load removes each coverage key no other remaining load completed (and that isn't permanent), then every row the load delivered or a removed key matched, except rows another remaining load delivered, rows a remaining coverage matches, rows of eager models (unless every model is lazy), and rows with pending transactions or drafts. Dropped rows are persisted as deleted (`row: null`, `revision: 0`), so a later load fetches them again; removed coverage is reported in `coverage`. `loadsHolding(row)` names the loads whose dropping could remove a row (they delivered it, or completed a coverage key that matches it). Shells keep every load that holds a row something observes: a row whose atoms (fields, `archived`, `dirty`, or a `get(id)` read) are observed, or a row an observed collection shows; plus the loads that completed an observed collection's coverage and an observed server query's pages. Only loads nothing observes are dropped.
+`evict(maxRows, keep)` drops loads, least recently used first and skipping those `keep` names, until at most `maxRows` rows are held. Dropping a load removes each coverage key no other remaining load completed (and that isn't permanent), then every row the load delivered or a removed key matched, except rows another remaining load delivered, rows a remaining coverage matches, rows of eager models (unless every model is lazy), and rows with pending transactions or drafts. Dropped rows are persisted as deleted (`row: null`, `stamp: 0`), so a later load fetches them again; removed coverage is reported in `coverage`. `loadsHolding(row)` names the loads whose dropping could remove a row (they delivered it, or completed a coverage key that matches it). Shells keep every load that holds a row something observes: a row whose atoms (fields, `archived`, `dirty`, or a `get(id)` read) are observed, or a row an observed collection shows; plus the loads that completed an observed collection's coverage and an observed server query's pages. Only loads nothing observes are dropped.
