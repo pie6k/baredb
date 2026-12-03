@@ -215,7 +215,7 @@ describePg("eager-relation cascades", () => {
     const { engine, rows, create } = await accounts();
     await seedAccounts(engine, rows, create);
     const handler = createFetchHandler(engine, { session: () => ({ viewer: rows.ann }) });
-    const response = await handler(new Request("http://x/sync/partial", { method: "POST", body: JSON.stringify({ loads: [{ model: "subscription", field: null, key: null }] }) }));
+    const response = await handler(new Request("http://x/sync/partial", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ loads: [{ model: "subscription", field: null, key: null }] }) }));
     const result = (await response.json()) as { actions: SyncAction[]; covered: LoadKey[] };
     expect(ids(result.actions, "subscription")).toEqual([rows.s1, rows.bobSubscription].sort());
     expect(ids(result.actions, "license")).toEqual([rows.l1, rows.l2]);

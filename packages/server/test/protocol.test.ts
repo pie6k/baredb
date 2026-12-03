@@ -82,7 +82,7 @@ describePg("wire protocol v2 (spec/protocol.schema.json)", () => {
     expect(only.filter((m) => m.t === "rows" || m.t === "done").every((m) => m.model === "comment")).toBe(true);
 
     const handler = createFetchHandler(engine, { session: () => ({ viewer: ids.bob, tenant }) });
-    const old = await handler(new Request("http://x/sync/pull", { method: "POST", body: JSON.stringify({ protocol: 1, clientId: "c", since: "0", knownGroups: [] }) }));
+    const old = await handler(new Request("http://x/sync/pull", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ protocol: 1, clientId: "c", since: "0", knownGroups: [] }) }));
     expect(old.status).toBe(409);
     expect(await old.json()).toMatchObject({ t: "error", code: "ProtocolMismatch" });
     const models = await handler(new Request("http://x/sync/bootstrap?models=team"));

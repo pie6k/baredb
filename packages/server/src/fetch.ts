@@ -74,15 +74,21 @@ function corsHeaders(cors: CorsOptions | undefined, request: Request): Record<st
 
 class BodyError extends Error {
   constructor(
-    readonly status: 400 | 413,
+    readonly status: 400 | 413 | 415,
     message: string,
   ) {
     super(message);
   }
 }
 
-/** The request body as JSON, refusing bodies over `limit` bytes before they are buffered. */
+/**
+ * The request body as JSON, refusing bodies over `limit` bytes before they are buffered. Only
+ * `application/json` is read: other pages can send form and text bodies with the viewer's cookies without
+ * asking (no CORS preflight), JSON they can't.
+ */
 async function readJson(request: Request, limit: number): Promise<unknown> {
+  const mediaType = request.headers.get("content-type")?.split(";")[0]!.trim().toLowerCase();
+  if (mediaType !== "application/json") throw new BodyError(415, "content-type must be application/json");
   const tooLarge = () => new BodyError(413, `request body is larger than ${limit} bytes`);
   if (Number(request.headers.get("content-length")) > limit) throw tooLarge();
   if (!request.body) throw new BodyError(400, "request body is required");

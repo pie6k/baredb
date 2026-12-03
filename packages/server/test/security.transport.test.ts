@@ -93,4 +93,39 @@ describePg("transport security", () => {
     expect(await upgradeOutcome(withCors.live, { cookie: `sid=${ids.alice}` }, "https://evil.example.com")).toBe("403");
     expect(await upgradeOutcome(`${withCors.live}?token=${token}`, {}, "https://evil.example.com")).toBe("403");
   });
+
+  it("refuses POST bodies that are not JSON, so a cross-site form can't push with the viewer's cookies", async () => {
+    const { engine, http } = await boot();
+    const transaction = {
+      clientId: "forged",
+      clientTransactionId: generateId(),
+      operations: [{ type: "update", model: "issue", id: ids.issue, data: { title: "Forged" } }],
+    };
+    // What `<form enctype="text/plain">` or `fetch(…, { mode: "no-cors" })` can send without a preflight.
+    for (const contentType of ["text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x", null]) {
+      const response = await fetch(`${http}/push`, {
+        method: "POST",
+        headers: { cookie: `sid=${ids.alice}`, ...(contentType ? { "content-type": contentType } : {}) },
+        body: JSON.stringify({ clientId: "forged", transactions: [transaction] }),
+      });
+      expect(response.status).toBe(415);
+      await response.body?.cancel();
+    }
+    const pull = await fetch(`${http}/pull`, {
+      method: "POST",
+      headers: { cookie: `sid=${ids.alice}`, "content-type": "text/plain" },
+      body: JSON.stringify({ protocol: 1, clientId: "forged", since: "0", transactions: [transaction] }),
+    });
+    expect(pull.status).toBe(415);
+    await pull.body?.cancel();
+    await engine.idle();
+    const pushed = await fetch(`${http}/push`, {
+      method: "POST",
+      headers: { cookie: `sid=${ids.alice}`, "content-type": "application/json; charset=utf-8" },
+      body: JSON.stringify({ clientId: "app", transactions: [] }),
+    });
+    expect(pushed.status).toBe(200);
+    const stored = await engine.pool.query(`SELECT title FROM m_issue WHERE id = $1`, [ids.issue]);
+    expect(stored.rows[0]?.title).toBe("First");
+  });
 });
