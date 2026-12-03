@@ -24,6 +24,7 @@
     "bench": "node --expose-gc --max-old-space-size=8192 --import tsx bench/run.ts",
     "bench:server": "node --max-old-space-size=8192 --import tsx bench/server.ts",
     "bench:prisma": "node --max-old-space-size=8192 --import tsx bench/prisma.ts",
+    "bench:scale": "node --max-old-space-size=4096 --import tsx bench/scale/run.ts",
     "spec:generate": "node --import tsx spec/tools/generate.ts",
     "web": "yarn workspace @clientdb/web",
     "build": "yarn workspaces foreach --all --no-private --topological run build",

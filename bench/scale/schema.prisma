@@ -1,0 +1,218 @@
+// The scale benchmark's app: a Linear-style workspace. Users belong to teams; issues belong to a team; comments
+// belong to an issue. Every write of the benchmark goes through Prisma Client, and the capture triggers
+// (bench/scale/generated/clientdb/triggers.sql) hand it to clientdb.
+
+generator client {
+  provider = "prisma-client"
+  output   = "./generated/prisma"
+}
+
+generator clientdb {
+  provider = "node ../../packages/prisma/bin/clientdb-prisma.mjs"
+  output   = "./generated/clientdb"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model User {
+  id        String   @id @default(uuid(7))
+  name      String
+  email     String   @unique
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+
+  memberships    TeamMember[]
+  assignedIssues Issue[]      @relation("assignee")
+  createdIssues  Issue[]      @relation("creator")
+  comments       Comment[]
+}
+
+enum TeamRole {
+  ADMIN
+  MEMBER
+}
+
+model Team {
+  id        String   @id @default(uuid(7))
+  key       String   @unique
+  name      String
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+
+  members TeamMember[]
+  issues  Issue[]
+}
+
+model TeamMember {
+  id        String   @id @default(uuid(7))
+  teamId    String
+  userId    String
+  role      TeamRole @default(MEMBER)
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  team Team @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([teamId, userId])
+  @@index([userId])
+}
+
+enum IssueStatus {
+  BACKLOG
+  TODO
+  IN_PROGRESS
+  DONE
+  CANCELED
+}
+
+model Issue {
+  id          String      @id @default(uuid(7))
+  teamId      String
+  number      Int
+  title       String
+  description String?
+  status      IssueStatus @default(TODO)
+  priority    Int         @default(0)
+  assigneeId  String?
+  creatorId   String
+  createdAt   DateTime    @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime    @updatedAt @db.Timestamptz(3)
+
+  team     Team      @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  assignee User?     @relation("assignee", fields: [assigneeId], references: [id], onDelete: SetNull)
+  creator  User      @relation("creator", fields: [creatorId], references: [id])
+  comments Comment[]
+
+  @@index([teamId])
+  @@index([assigneeId])
+}
+
+model Comment {
+  id        String   @id @default(uuid(7))
+  issueId   String
+  authorId  String
+  body      String
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+
+  issue  Issue @relation(fields: [issueId], references: [id], onDelete: Cascade)
+  author User  @relation(fields: [authorId], references: [id])
+
+  @@index([issueId])
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// clientdb sync engine tables (from `npx clientdb-prisma models`; do not edit)
+// ---------------------------------------------------------------------------------------------------------------------
+
+model ClientdbOutbox {
+  id         BigInt              @id @default(autoincrement())
+  tenantId   String              @map("tenant_id")
+  xid        Unsupported("xid8") @default(dbgenerated("pg_current_xact_id()"))
+  clientId   String?             @map("client_id")
+  clientTransactionId String?             @map("client_transaction_id")
+  actions    Json
+
+  @@map("clientdb_outbox")
+}
+
+model ClientdbLog {
+  syncId              BigInt   @id @map("sync_id")
+  tenantId            String   @map("tenant_id")
+  clientId            String?  @map("client_id")
+  clientTransactionId String?  @map("client_transaction_id")
+  actions             Json
+  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  nonce               String   @default("")
+
+  @@index([tenantId, syncId], map: "clientdb_log_tenant")
+  @@map("clientdb_log")
+}
+
+model ClientdbHead {
+  id                  Int    @id
+  head                BigInt
+  transactionsHorizon BigInt @default(0) @map("transactions_horizon")
+
+  @@map("clientdb_head")
+}
+
+model ClientdbGroupTouch {
+  tenantId   String @map("tenant_id")
+  groupKey   String @map("group_key")
+  lastSyncId BigInt @map("last_sync_id")
+
+  @@id([tenantId, groupKey])
+  @@map("clientdb_group_touch")
+}
+
+model ClientdbTransaction {
+  tenantId   String   @map("tenant_id")
+  clientId   String   @map("client_id")
+  clientTransactionId String   @map("client_transaction_id")
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  head       BigInt?
+
+  @@id([tenantId, clientId, clientTransactionId])
+  @@map("clientdb_transactions")
+}
+
+model ClientdbViewerGroups {
+  tenantId String   @map("tenant_id")
+  viewerId String   @map("viewer_id")
+  groups   String[]
+
+  @@id([tenantId, viewerId])
+  @@map("clientdb_viewer_groups")
+}
+
+/// Revision, routing and last synced value of every row of the app's tables that clientdb tracks.
+/// fieldReaders: which groups read which restricted fields, { group: [field, …] }.
+model ClientdbRow {
+  tenantId     String   @map("tenant_id")
+  model        String
+  id           String
+  revision     BigInt
+  groups       String[]
+  fieldReaders Json     @default("{}") @map("field_readers")
+  data         Json
+
+  @@id([tenantId, model, id])
+  @@index([groups], map: "clientdb_row_groups", type: Gin)
+  @@index([fieldReaders], map: "clientdb_row_field_readers", type: Gin)
+  @@map("clientdb_row")
+}
+
+/// Its id sequence (clientdb_revision_id_seq) issues row revisions.
+model ClientdbRevision {
+  id BigInt @id @default(autoincrement())
+
+  @@map("clientdb_revision")
+}
+
+model ClientdbMigration {
+  version   Int      @id
+  name      String?
+  appliedAt DateTime @default(now()) @map("applied_at") @db.Timestamptz(6)
+
+  @@map("clientdb_migrations")
+}
+
+/// Ids of rows written outside clientdb, recorded by the triggers from `npx clientdb-prisma triggers`.
+model ClientdbChange {
+  id    BigInt @id @default(autoincrement())
+  model String
+  rowId String @map("row_id")
+
+  @@map("clientdb_changes")
+}
+
+model ClientdbSchema {
+  id       Int  @id
+  snapshot Json
+  plan     Json
+
+  @@map("clientdb_schema")
+}

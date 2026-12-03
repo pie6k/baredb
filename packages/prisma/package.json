@@ -34,7 +34,7 @@
     }
   },
   "scripts": {
-    "generate": "cd test/sharekit && prisma generate --config prisma.config.ts",
+    "generate": "cd test/sharekit && prisma generate --config prisma.config.ts && cd ../../../../bench/scale && prisma generate --config prisma.config.ts",
     "build": "tsdown"
   },
   "dependencies": {
