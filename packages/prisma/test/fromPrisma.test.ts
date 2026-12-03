@@ -326,6 +326,32 @@ describe("fromPrisma models", () => {
     expect(() => fromPrisma(datamodel, { ...base, models: { TeamMember: { relations: { team: { inverse: "people" } } } } })).toThrow('unknown option "inverse"');
   });
 
+  it("refuses implicit many-to-many relations with guidance, unless a side is omitted", () => {
+    const field = (name: string, extra: Partial<Record<string, unknown>> = {}) => {
+      return { name, kind: "scalar", type: "String", isList: false, isRequired: true, isId: false, isUnique: false, isUpdatedAt: false, hasDefaultValue: false, default: null, dbName: null, nativeType: null, relationName: null, relationFromFields: null, relationToFields: null, relationOnDelete: null, documentation: null, ...extra } as const;
+    };
+    const links = { ...field("teams"), kind: "object", type: "Team", isList: true, relationName: "ShareableLinkToTeam", relationFromFields: [], relationToFields: [] } as const;
+    const teams = { ...field("shareableLinks"), kind: "object", type: "ShareableLink", isList: true, relationName: "ShareableLinkToTeam", relationFromFields: [], relationToFields: [] } as const;
+    const manyToMany = {
+      models: [
+        { name: "Team", dbName: null, primaryKey: null, fields: [{ ...field("id"), isId: true }, field("name"), teams] },
+        { name: "ShareableLink", dbName: null, primaryKey: null, fields: [{ ...field("id"), isId: true }, field("url"), links] },
+      ],
+      enums: [],
+    } as const;
+    expect(() => fromPrisma(manyToMany)).toThrow(
+      'fromPrisma: ShareableLink.teams ↔ Team.shareableLinks is an implicit many-to-many relation; its rows live in Prisma\'s join table _ShareableLinkToTeam, which has no model, so clientdb can\'t sync it. ' +
+        "To sync it, make the join table an explicit model in schema.prisma (a ShareableLinkTeam model with shareableLinkId and teamId, their two relations, and @@id([shareableLinkId, teamId])). " +
+        'To leave it out, omit the list fields: omit: { ShareableLink: ["teams"], Team: ["shareableLinks"] }.',
+    );
+    expect(Object.keys(fromPrisma(manyToMany, { omit: { ShareableLink: ["teams"], Team: ["shareableLinks"] } }).models).sort()).toEqual(["shareableLink", "team"]);
+    expect(Object.keys(fromPrisma(manyToMany, { omit: { Team: ["shareableLinks"] } }).models)).toHaveLength(2);
+    expect(Object.keys(fromPrisma(manyToMany, { exclude: ["ShareableLink"] }).models)).toEqual(["team"]);
+    // Only implicit many-to-many relations can be omitted, not other relations.
+    // @ts-expect-error back-relations aren't omittable
+    expect(() => fromPrisma(datamodel, { omit: { Team: ["members"] } })).toThrow("omit: Team.members is a relation");
+  });
+
   it("refuses an id prefix on ids that can't hold one, in types and at runtime", () => {
     // @ts-expect-error Team's id is @db.Uuid
     expect(() => fromPrisma(datamodel, { ...base, models: { Team: { id: { prefix: "team" } } } })).toThrow("models.Team.id: Team's id can't take a prefix");

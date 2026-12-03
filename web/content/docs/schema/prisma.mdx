@@ -176,4 +176,5 @@ See [Migrations](/docs/server/migrations).
 
 - One engine tenant on Prisma's tables: tenancy inside your app comes from your rules.
 - `fromPrisma` refuses, with an error that names the field: ids that aren't `String`, composite foreign keys, `@map` on enum values, `Bytes` and other unsupported types, and `@default` functions it doesn't know. Omit the field, or exclude the model.
+- Implicit many-to-many relations (`teams Team[]` on one side, `links ShareableLink[]` on the other) keep their rows in Prisma's hidden join table, which has no model to sync. `fromPrisma` refuses them and says how to go on: make the join table an explicit model with both foreign keys and `@@id([…])` to sync it, or leave it out with `omit: { ShareableLink: ["teams"], Team: ["links"] }`.
 - `BigInt` values beyond 2^53 lose precision on clients.

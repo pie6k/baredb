@@ -16,6 +16,16 @@ export type PrismaModelName<D extends PrismaDatamodel> = Exclude<ModelsOf<D>, { 
 
 type ScalarFields<M extends PrismaModel> = Extract<M["fields"][number], { readonly kind: "scalar" | "enum" }>;
 type ScalarFieldName<D extends PrismaDatamodel, N> = ScalarFields<ModelNamed<D, N>>["name"];
+/** List relations whose other side is a list too: implicit many-to-many relations (Prisma's hidden join table). */
+type ManyToManyName<D extends PrismaDatamodel, N> = {
+  [F in BackRelations<ModelNamed<D, N>> as F extends { readonly isList: true }
+    ? Extract<BackRelations<ModelNamed<D, F["type"]>>, { readonly isList: true; readonly relationName: F["relationName"] }> extends never
+      ? never
+      : F["name"]
+    : never]: true;
+} extends infer Names
+  ? keyof Names
+  : never;
 /** Relation fields that hold a (single-column) foreign key: the `belongsTo` side. */
 type ForeignKeyRelations<M extends PrismaModel> = Extract<M["fields"][number], { readonly kind: "object"; readonly relationFromFields: readonly [string] }>;
 /** Relation fields without the foreign key: lists (`User.memberships`) and the back side of one-to-one relations. */
@@ -67,7 +77,7 @@ export interface FromPrismaOptions<D extends PrismaDatamodel> {
    */
   readonly notSecret?: { readonly [N in PrismaModelName<D>]?: readonly ScalarFieldName<D, N>[] };
   /** Fields that never sync (token hashes, secrets). Omitted columns keep their database defaults on insert. */
-  readonly omit?: { readonly [N in PrismaModelName<D>]?: readonly ScalarFieldName<D, N>[] };
+  readonly omit?: { readonly [N in PrismaModelName<D>]?: readonly (ScalarFieldName<D, N> | ManyToManyName<D, N>)[] };
   /** The model whose rows are the signed-in users (`db.$viewer`, `$.viewer`). Default: `User`, when there is one. */
   readonly viewer?: PrismaModelName<D>;
   /**
@@ -412,12 +422,17 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
     }
   }
   const kept = datamodel.models.filter((candidate) => !isEngineModel(candidate) && !excluded.has(candidate.name));
+  checkImplicitManyToMany(kept, omit);
 
   const models: Record<string, Model> = {};
   for (const prismaModel of kept) {
     const settings = modelOptions[prismaModel.name] ?? {};
     const omitted = new Set([...(omit[prismaModel.name] ?? []), ...prismaModel.fields.filter((field) => field.documentation?.includes("@clientdb.omit")).map((field) => field.name)]);
-    for (const name of omitted) if (!prismaModel.fields.some((field) => field.name === name)) throw new Error(`omit: ${prismaModel.name} has no field "${name}"`);
+    for (const name of omitted) {
+      const field = prismaModel.fields.find((candidate) => candidate.name === name);
+      if (!field) throw new Error(`omit: ${prismaModel.name} has no field "${name}"`);
+      if (field.kind === "object" && !isManyToMany(datamodel.models, field)) throw new Error(`omit: ${prismaModel.name}.${name} is a relation; only fields and implicit many-to-many relations can be omitted (exclude the other model instead)`);
+    }
     const idFrom = idFromOf(prismaModel);
     for (const key of idFrom ?? []) if (omitted.has(key)) throw new Error(`omit: ${prismaModel.name}.${key} is part of the primary key`);
     const restricted = restrictedFields(prismaModel, settings.restricted ?? [], omitted, idFrom);
@@ -576,6 +591,47 @@ function relationsOf(prismaModel: PrismaModel, kept: readonly PrismaModel[], set
     });
   }
   return relations;
+}
+
+/**
+ * Refuses implicit many-to-many relations between kept models (`teams Team[]` on one side, `links ShareableLink[]` on
+ * the other, no foreign key): their rows live in Prisma's hidden join table, which has no id and no model, so clientdb
+ * can't sync them. Omitting either side's list field says to leave the relation out.
+ */
+function checkImplicitManyToMany(kept: readonly PrismaModel[], omit: Listing) {
+  for (const prismaModel of kept) {
+    for (const field of prismaModel.fields) {
+      const target = kept.find((candidate) => candidate.name === field.type);
+      const other = target && manyToManyOtherSide(target, field);
+      if (!target || !other) continue;
+      if (omit[prismaModel.name]?.includes(field.name) || omit[target.name]?.includes(other.name)) continue;
+      // Each relation once: from the side whose name sorts first.
+      if (`${target.name}.${other.name}` < `${prismaModel.name}.${field.name}`) continue;
+      const [first, second] = [prismaModel.name, target.name].sort() as [string, string];
+      throw new Error(
+        `fromPrisma: ${prismaModel.name}.${field.name} ↔ ${target.name}.${other.name} is an implicit many-to-many relation; its rows live in Prisma's join table _${field.relationName}, which has no model, so clientdb can't sync it. ` +
+          `To sync it, make the join table an explicit model in schema.prisma (a ${first}${second} model with ${lowerFirst(first)}Id and ${lowerFirst(second)}Id, their two relations, and @@id([${lowerFirst(first)}Id, ${lowerFirst(second)}Id])). ` +
+          `To leave it out, omit the list fields: omit: { ${prismaModel.name}: ["${field.name}"], ${target.name}: ["${other.name}"] }.`,
+      );
+    }
+  }
+}
+
+const listWithoutKey = (field: PrismaField) => field.kind === "object" && field.isList && !field.relationFromFields?.length;
+
+/** The other side of `field` when the two make an implicit many-to-many relation (both lists, no foreign key). */
+function manyToManyOtherSide(target: PrismaModel, field: PrismaField): PrismaField | undefined {
+  if (!listWithoutKey(field)) return undefined;
+  return target.fields.find((candidate) => candidate !== field && candidate.relationName === field.relationName && listWithoutKey(candidate));
+}
+
+function isManyToMany(models: readonly PrismaModel[], field: PrismaField): boolean {
+  const target = models.find((candidate) => candidate.name === field.type);
+  return !!target && !!manyToManyOtherSide(target, field);
+}
+
+function lowerFirst(name: string): string {
+  return name.charAt(0).toLowerCase() + name.slice(1);
 }
 
 /** `Model.relation` on the other side of back relation `field`: the one that holds the foreign key. */
