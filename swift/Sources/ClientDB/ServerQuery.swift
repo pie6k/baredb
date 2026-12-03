@@ -13,7 +13,7 @@ protocol AnyServerQuery: AnyObject {
 /// A server query (`db.issues.query(where: …, limit: 20)`), interned by its request while someone holds it.
 /// Its rows are the device's matching rows, live and in order, up to the last row of the loaded pages (at most
 /// `limit` per loaded page). The first read asks the server; once answered it reads as complete. When the
-/// session's groups change, it reads as partial and asks again on its next read.
+/// session's groups change, it reads as partial and asks again at once (it is held, so someone reads it).
 @MainActor
 @Observable
 public final class ServerQuery<T: Entity>: AnyServerQuery {
@@ -177,6 +177,7 @@ public final class ServerQuery<T: Entity>: AnyServerQuery {
     guard answered else { return }
     stale = true
     failure = nil
+    Task { @MainActor in try? await self.refresh() }
   }
 
   /// Its rows are gone (evicted, or the local data was cleared): it reads as not answered again.

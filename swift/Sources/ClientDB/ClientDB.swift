@@ -69,6 +69,8 @@ public final class ClientDB {
   @ObservationIgnored private var openPreview: String?
   /// `clearLocalData()` calls so far: answers to requests made before the last one are discarded.
   @ObservationIgnored private var clears = 0
+  /// Changes of the viewer's groups so far: loads and query pages requested before the last one are asked again.
+  @ObservationIgnored private var accessChanges = 0
   /// The session the stored rows belong to (nil: nothing stored, or never verified).
   @ObservationIgnored var storedSession: SessionState?
   /// Called with errors from storage and sync (they also surface through `syncStatus`).
@@ -523,11 +525,23 @@ public final class ClientDB {
     if let persist = changes.persist { enqueueStorage { try await $0.write(persist) } }
     for model in changes.reload { Task { await self.reloadModel(model) } }
     if !changes.coverage.isEmpty { for (_, query) in queries { refreshCoverage(query.value) } }
-    if changes.groups {
-      serverQueries = serverQueries.filter { $0.value.value != nil }
-      for (_, query) in serverQueries { query.value?.invalidate() }
-    }
+    if changes.groups { accessChanged() }
     refreshCounters()
+  }
+
+  /// The viewer's groups changed, so what the server sent under the old ones may be incomplete or too much. Held live
+  /// queries fetch their coverage again at once, views that read a missing row of a lazy model run again (and fetch
+  /// it), and held server queries ask again.
+  private func accessChanged() {
+    accessChanges += 1
+    failedCoverage = [:]
+    for (_, weak) in queries {
+      guard let query = weak.value else { continue }
+      requestCoverage(model: query.compiled.spec.model, field: query.compiled.coverage.field, key: query.compiled.coverage.key)
+    }
+    for meta in schema.models where replica.isLazy(meta) { versions[meta.name]?.value &+= 1 }
+    serverQueries = serverQueries.filter { $0.value.value != nil }
+    for (_, query) in serverQueries { query.value?.invalidate() }
   }
 
   private func refreshCounters() {
@@ -672,6 +686,7 @@ public final class ClientDB {
   func fetchLoads(_ loads: [LoadKey]) async throws {
     guard let sync else { throw SyncError.notConnected }
     let clearsBefore = clears
+    let accessChangesBefore = accessChanges
     replica.beginLoad()
     let result: LoadResult
     do {
@@ -681,7 +696,13 @@ public final class ClientDB {
       flush()
       throw error
     }
-    // An answer to a request made before the local data was cleared may hold another viewer's rows.
+    // An answer to a request made before the local data was cleared may hold another viewer's rows; one made
+    // before the viewer's groups changed, rows it lost (or miss rows it gained): ask again.
+    if clearsBefore == clears && accessChangesBefore != accessChanges {
+      replica.finishLoad(nil)
+      flush()
+      return try await fetchLoads(loads)
+    }
     let load = replica.finishLoad(clearsBefore == clears ? LoadResult(actions: result.actions, covered: loads + result.covered) : nil)
     evict(keeping: load)
     flush()
@@ -735,6 +756,7 @@ public final class ClientDB {
   func runQuery(_ request: QueryRequest, into: Int?) async throws -> (result: QueryResult, load: Int?) {
     guard let sync else { throw SyncError.notConnected }
     let clearsBefore = clears
+    let accessChangesBefore = accessChanges
     replica.beginLoad()
     let result: QueryResult
     do {
@@ -743,6 +765,11 @@ public final class ClientDB {
       replica.finishLoad(nil)
       flush()
       throw error
+    }
+    if clearsBefore == clears && accessChangesBefore != accessChanges {
+      replica.finishLoad(nil)
+      flush()
+      return try await runQuery(request, into: into)
     }
     let load = replica.finishLoad(clearsBefore == clears ? result.load : nil, into: into)
     evict(keeping: load)

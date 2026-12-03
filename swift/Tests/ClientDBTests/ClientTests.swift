@@ -267,6 +267,13 @@ struct SyncTests {
     for _ in 0..<400 where !condition() { try? await Task.sleep(for: .milliseconds(5)) }
   }
 
+  func eventually(on server: FakeServer, _ condition: @escaping @Sendable (isolated FakeServer) -> Bool) async {
+    for _ in 0..<400 {
+      if await server.check(condition) { return }
+      try? await Task.sleep(for: .milliseconds(5))
+    }
+  }
+
   func seedIssue(_ server: FakeServer, _ id: String, title: String = "A", updatedAt: Double = 1) async {
     await server.seed("issue", ["id": .string(id), "teamId": "t1", "title": .string(title), "hidden": false, "updatedAt": .number(updatedAt), "archivedAt": nil, "archivedBy": nil])
   }
@@ -462,12 +469,50 @@ struct SyncTests {
     for _ in 0..<400 where await server.heldCount < 2 { try? await Task.sleep(for: .milliseconds(5)) }
     #expect(await server.heldCount == 2)
     await db.clear()
-    await server.releaseAnswers()
+    await server.releaseAnswers(first: 2)
     try? await Task.sleep(for: .milliseconds(50))
     #expect(db.replica.get("team", "t1") == nil)
     #expect(search.status != .complete)
+    await server.releaseAnswers()
     try await search.preload()
     #expect(search.rows.map(\.id) == ["t1"])
+    await db.close()
+  }
+
+  @Test func heldLazyReadsLoadAgainWhenTheGroupsChange() async throws {
+    let server = FakeServer(schema: .generated)
+    await server.seed("team", ["id": "t1", "name": "Core"])
+    let db = try await open(server, load: .lazy)
+    try await db.ready()
+    let teams = db.teams.all
+    try await teams.preload()
+    let search = db.teams.query(limit: 5)
+    try await search.preload()
+    #expect(teams.status == .complete && search.status == .complete)
+    let requests = await server.partialRequests.count
+
+    // A new group makes another team readable; nobody reads `rows` again.
+    await server.grant("g2")
+    await server.seed("team", ["id": "t2", "name": "Shared"])
+    try await db.sync()
+    await eventually { teams.status == .complete && db.replica.get("team", "t2") != nil }
+    #expect(await server.partialRequests.count == requests + 1)
+    await eventually(on: server) { $0.queries.count == 2 }
+    #expect(await server.queries.count == 2)
+    #expect(teams.rows.map(\.id) == ["t1", "t2"])
+    #expect(search.rows.map(\.id) == ["t1", "t2"])
+
+    // A load answered for the old groups is asked again.
+    await server.holdAnswers()
+    let comments = db.comments.all
+    #expect(comments.rows.isEmpty)
+    await eventually(on: server) { $0.heldCount == 1 }
+    await server.grant("g3")
+    try await db.sync()
+    await server.releaseAnswers()
+    await eventually { comments.status == .complete }
+    await eventually(on: server) { $0.partialRequests.filter { $0 == ["comment:*"] }.count == 2 }
+    #expect(await server.partialRequests.filter { $0 == ["comment:*"] }.count == 2)
     await db.close()
   }
 

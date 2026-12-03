@@ -28,6 +28,7 @@ actor FakeServer: SyncTransport {
   }
 
   func field(_ model: String, _ id: String, _ index: Int) -> JSONValue? { rows[model]?[id]?.row[index] }
+  func check(_ condition: @Sendable (isolated FakeServer) -> Bool) -> Bool { condition(self) }
 
   func setReject(_ reject: @escaping @Sendable (WireTransaction) -> String?) { self.reject = reject }
   func setSchemaHash(_ hash: String) { schemaHash = hash }
@@ -182,6 +183,12 @@ actor FakeServer: SyncTransport {
     let waiting = heldRequests ?? []
     heldRequests = nil
     for request in waiting { request.resume() }
+  }
+  /// Answers the `count` oldest held requests and keeps holding the rest.
+  func releaseAnswers(first count: Int) {
+    let waiting = heldRequests ?? []
+    heldRequests = Array(waiting.dropFirst(count))
+    for request in waiting.prefix(count) { request.resume() }
   }
   private func waitWhileHeld() async {
     guard heldRequests != nil else { return }
