@@ -54,4 +54,14 @@ describe("schema IR", () => {
     expect(back.hash).toBe(built.hash);
     expect(exportSchema(back)).toEqual(ir);
   });
+
+  it("round-trips relations marked mayBeUnreadable", () => {
+    const user = model({ name: t.string() });
+    const team = model({ owner: t.belongsTo("user", { inverse: "ownedTeams" }).mayBeUnreadable() });
+    const ir = exportSchema(createSchema({ user, team }));
+    expect(ir.relations[0]).toMatchObject({ child: "team", as: "owner", mayBeUnreadable: true });
+    const back = schemaFromIR(JSON.parse(JSON.stringify(ir)));
+    expect(back.meta.team!.forward.owner!.mayBeUnreadable).toBe(true);
+    expect(exportSchema(back)).toEqual(ir);
+  });
 });

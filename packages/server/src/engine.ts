@@ -1320,7 +1320,8 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       connection.reindex();
       if (!add.length && !remove.length) return;
       if (remove.length) this.accessRemoved(session, remove, "claim");
-      connection.send({ syncId: null, actions: [{ type: "tokens", add, remove }] });
+      // At the connection's position: answers read before it are stale (an unpositioned change would make every answer stale until the stream moves).
+      connection.send({ syncId: connection.position, actions: [{ type: "tokens", add, remove }] });
     });
   }
 

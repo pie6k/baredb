@@ -13,13 +13,13 @@ protocol AnyServerQuery: AnyObject {
 /// A server query (`db.issues.query(where: …, limit: 20)`), interned by its request while someone holds it.
 /// Its rows are the device's matching rows, live and in order, up to the last row of the loaded pages (at most
 /// `limit` per loaded page). The first read asks the server; once answered it reads as complete. When the
-/// session's groups change, it reads as partial and asks again at once (it is held, so someone reads it).
+/// viewer's tokens change, it reads as partial and asks again at once (it is held, so someone reads it).
 @MainActor
 @Observable
 public final class ServerQuery<T: Entity>: AnyServerQuery {
   public let request: QueryRequest
   private var answered = false
-  /// Answered before the session's groups changed: reads as partial until it is asked again.
+  /// Answered before the viewer's tokens changed: reads as partial until it is asked again.
   private var stale = false
   /// Position of the last loaded row while the server has more; nil once every page is loaded.
   private var boundary: QueryCursor?

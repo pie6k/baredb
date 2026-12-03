@@ -59,6 +59,8 @@ export interface RelationIR {
   readonly onDelete: OnDelete;
   /** Children come along whenever their parent row arrives on a device. */
   readonly eager: boolean;
+  /** The parent may be unreadable where the child is readable: clients type the relation as optional. */
+  readonly mayBeUnreadable?: true;
 }
 
 function defaultIR(config: FieldConfig): DefaultIR | null {
@@ -105,6 +107,7 @@ export function exportSchema(s: AnySchema): SchemaIR {
     nullable: e.nullable,
     onDelete: e.onDelete,
     eager: e.eager,
+    ...(e.mayBeUnreadable ? { mayBeUnreadable: true as const } : {}),
   }));
   return { format: "clientdb.schema", version: 2, hash: s.hash, models, relations };
 }
@@ -165,13 +168,14 @@ export function schemaFromIR(ir: SchemaIR): AnySchema {
         declared[f.name] = fieldFromIR(f, m.updatedAt.includes(f.name));
         continue;
       }
-      const belongsTo = t.belongsTo(relation.parent, {
+      let belongsTo = t.belongsTo(relation.parent, {
         inverse: relation.inverse,
         foreignKey: relation.fk,
         onDelete: relation.onDelete,
         ...(relation.eager ? { eager: true } : {}),
-      } as never);
-      declared[relation.as] = relation.nullable ? belongsTo.nullable() : belongsTo;
+      } as never) as AnyBelongsTo;
+      if (relation.mayBeUnreadable) belongsTo = (belongsTo as unknown as { mayBeUnreadable(): AnyBelongsTo }).mayBeUnreadable();
+      declared[relation.as] = relation.nullable ? (belongsTo as unknown as { nullable(): AnyBelongsTo }).nullable() : belongsTo;
     }
     models[m.name] = model(declared as never, {
       load: m.load,

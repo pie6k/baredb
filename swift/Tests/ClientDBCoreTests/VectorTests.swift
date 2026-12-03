@@ -89,16 +89,20 @@ struct LazyModelTests {
 @Suite("Load tracking (eviction)")
 struct LoadTrackingTests {
   private func upsert(_ id: String, task: String = "t1") -> SyncAction {
-    .upsert(model: "comment", id: id, revision: 1, row: [.string(id), .string(task), "m1", "hi", false], groups: nil, fieldGroups: nil)
+    .upsert(model: "comment", id: id, stamp: 1, row: [.string(id), .string(task), "m1", "hi", false], hidden: nil)
+  }
+
+  private func load(_ actions: [SyncAction], covered: [LoadKey] = []) -> LoadResult {
+    LoadResult(actions: actions, covered: covered, stamp: 1, tokens: [], planHash: "")
   }
 
   private func ids(_ replica: Replica) -> [String] { (try? replica.table("comment").rows.keys.sorted()) ?? [] }
 
   @Test func dropsALoadsRowsUnlessAnotherLoadAPermanentCoverageOrAPendingWriteHoldsThem() throws {
     let replica = Replica(schema: try schemaCache.schema("agency.json"), clientId: "client", trackLoads: true)
-    let first = try #require(replica.finishLoad(replica.beginLoad(), LoadResult(actions: [upsert("c1"), upsert("c2")], covered: [LoadKey(model: "comment", field: "id", key: "c1")])))
-    let second = try #require(replica.finishLoad(replica.beginLoad(), LoadResult(actions: [upsert("c2"), upsert("c3")], covered: [])))
-    replica.finishLoad(replica.beginLoad(), LoadResult(actions: [upsert("c4")], covered: []))
+    let first = try #require(replica.finishLoad(load([upsert("c1"), upsert("c2")], covered: [LoadKey(model: "comment", field: "id", key: "c1")])).load)
+    let second = try #require(replica.finishLoad(load([upsert("c2"), upsert("c3")])).load)
+    replica.finishLoad(load([upsert("c4")]))
     replica.markCovered("comment", "id", "c4")
     #expect(replica.rowCount == 4)
     #expect(replica.trackedLoad(first)?.keys == ["comment.id=c1"])
@@ -117,8 +121,8 @@ struct LoadTrackingTests {
 
   @Test func aRowReadMarksEveryLoadHoldingItAsUsed() throws {
     let replica = Replica(schema: try schemaCache.schema("agency.json"), clientId: "client", trackLoads: true)
-    let byTask = try #require(replica.finishLoad(replica.beginLoad(), LoadResult(actions: [upsert("c1")], covered: [LoadKey(model: "comment", field: "taskId", key: "t1")])))
-    let other = try #require(replica.finishLoad(replica.beginLoad(), LoadResult(actions: [upsert("c2", task: "t2")], covered: [])))
+    let byTask = try #require(replica.finishLoad(load([upsert("c1")], covered: [LoadKey(model: "comment", field: "taskId", key: "t1")])).load)
+    let other = try #require(replica.finishLoad(load([upsert("c2", task: "t2")])).load)
     let row = try #require(replica.get("comment", "c1"))
     #expect(replica.loadsHolding(row) == [byTask])
     replica.touchRow(row)
@@ -131,9 +135,8 @@ struct RestrictedFieldTests {
   @Test func fieldsTheViewerDoesNotReadAreHidden() throws {
     let replica = Replica(schema: try schemaCache.schema("license.json"), clientId: "client")
     replica.receive(SyncPacket(syncId: "1", actions: [
-      .groups(add: ["g1"], remove: []),
-      .upsert(model: "license", id: "l1", revision: 1, row: ["l1", "t1", "pro", "secret"], groups: ["g1"], fieldGroups: ["key": ["g1"]]),
-      .upsert(model: "license", id: "l2", revision: 1, row: ["l2", "t1", "pro", "leaked"], groups: ["g1"], fieldGroups: [:]),
+      .upsert(model: "license", id: "l1", stamp: 1, row: ["l1", "t1", "pro", "secret"], hidden: nil),
+      .upsert(model: "license", id: "l2", stamp: 1, row: ["l2", "t1", "pro", .null], hidden: ["key"]),
     ]))
     let readable = try #require(replica.get("license", "l1"))
     let hidden = try #require(replica.get("license", "l2"))
@@ -143,21 +146,31 @@ struct RestrictedFieldTests {
   }
 }
 
-@Suite("Eviction of pending writes")
-struct EvictionTests {
-  @Test func rejectsUnsentTransactionsOnEvictedRowsAndLeavesSentOnesToTheServer() throws {
+@Suite("Access evaluation")
+struct AccessTests {
+  @Test func rowsATokenNoLongerGrantsGoAndUnsentTransactionsOnThemAreRejected() throws {
     let replica = Replica(schema: try schemaCache.schema("issues.json"), clientId: "client")
-    replica.receive(SyncPacket(syncId: "1", actions: [.groups(add: ["g1", "g2"], remove: [])]))
-    replica.ingest("team", [["t1", "one", 1, ["g1"]], ["t2", "two", 1, ["g2"]]])
+    let plan = try AccessPlan(json: ["hash": "p1", "models": ["team": ["read": [["atoms": [["t": "id", "kind": "team.member"]]]], "fields": [:]]]])
+    replica.setAccess(tokens: ["team.member|t1", "team.member|t2"], planHash: "p1", plan: plan)
+    replica.ingest("team", [["t1", "one", 1], ["t2", "two", 1]])
+    replica.receive(SyncPacket(syncId: "1"))
     _ = try replica.commit("sent", [.update(model: "team", id: "t1", data: ["name": "sent edit"]), .update(model: "team", id: "t2", data: ["name": "kept"])])
     _ = replica.stampBases()
     _ = try replica.commit("unsent", [.update(model: "team", id: "t1", data: ["name": "unsent edit"])])
     _ = replica.take()
-    replica.receive(SyncPacket(syncId: "2", actions: [.groups(add: [], remove: ["g1"])]))
+    replica.receive(SyncPacket(syncId: "2", actions: [.tokens(add: [], remove: ["team.member|t1"])]))
     let settled = replica.take().settled
     #expect(settled.map(\.transactionId) == ["unsent"])
     #expect(settled.first?.rejection?.code == "AccessLost")
     #expect(replica.outbox().map(\.clientTransactionId) == ["sent"])
     #expect(replica.get("team", "t2")?.data == ["t2", "kept"])
+  }
+
+  @Test func digestsAndInterestHashesMatchTheTypeScriptImplementation() {
+    var digest = Digest()
+    digest.add(model: "issue", id: "i1", encoded: canonicalRow(["id", "title", "meta"], ["i1", "Héllo \"q\"", ["b": 1, "a": [true, .null]]], hidden: nil))
+    #expect(digest.description == "2b6ada8e3017ad5f")
+    #expect(interestHash(["a:1", "b.x=2", "c:*"]) == interestHash(["c:*", "a:1", "b.x=2"]))
+    #expect(interestHash(["issue:i1", "comment.issueId=i1"]) == "2.cad486673741ac8f")
   }
 }

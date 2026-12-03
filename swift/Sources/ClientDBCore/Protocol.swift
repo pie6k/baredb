@@ -1,16 +1,13 @@
 import Foundation
 
-/// Wire protocol v2 (`spec/protocol.md`, `spec/protocol.schema.json`). Rows travel as arrays in schema
+/// Wire protocol v3 (`spec/protocol.md`, `spec/protocol.schema.json`). Rows travel as arrays in schema
 /// field order; operations are keyed by field name.
-public let protocolVersion = 2
+public let protocolVersion = 3
 
 public typealias RowData = JSONObject
-/// A row as stored and bootstrapped: `[...fields, revision, groups]`, followed by its `FieldGroups` when
-/// the model has restricted fields.
+/// A row as stored and bootstrapped: `[...fields, stamp]`, followed by the names of its hidden restricted fields when
+/// it has any. `stamp` is the log position of the action that carried the row, or the head a load read it at.
 public typealias WireRow = [JSONValue]
-/// The restricted fields of a row the viewer reads, each with the groups through which it does. A restricted
-/// field missing here is hidden: null on the wire, and nil (with `RowState.isHidden`) on the client.
-public typealias FieldGroups = [String: [String]]
 
 public struct ProtocolError: Error, CustomStringConvertible {
   public let description: String
@@ -26,16 +23,11 @@ private func strings(_ json: JSONValue?) -> [String] { json?.arrayValue?.compact
 
 private func stringList(_ values: [String]) -> JSONValue { .array(values.map(JSONValue.string)) }
 
-public func fieldGroups(_ json: JSONValue?) -> FieldGroups? {
-  guard let object = json?.objectValue else { return nil }
-  var out = FieldGroups()
-  for (field, groups) in object { out[field] = strings(groups) }
-  return out
-}
-
-/// Field groups as JSON, keys sorted.
-public func fieldGroupsJSON(_ groups: FieldGroups) -> JSONValue {
-  .object(JSONObject(groups.keys.sorted().map { ($0, stringList(groups[$0]!)) }))
+/// A position's stamp: the sequence number of `"<sequence>-<nonce>"` (`"0"`: 0).
+public func positionStamp(_ position: String?) -> Int {
+  guard let position else { return 0 }
+  let head = position.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? position
+  return Int(head) ?? 0
 }
 
 public struct RestoreRow: Sendable, Hashable {
@@ -135,44 +127,44 @@ public struct WireTransaction: Sendable, Hashable {
 }
 
 public enum SyncAction: Sendable, Hashable {
-  /// Full row (schema field order), its revision and the groups through which the viewer sees it.
-  /// `fieldGroups` comes with every row of a model with restricted fields.
-  case upsert(model: String, id: String, revision: Int, row: [JSONValue], groups: [String]?, fieldGroups: FieldGroups?)
-  /// `moved`: the row left the viewer's groups; otherwise it was deleted and its cascading children with it.
-  case delete(model: String, id: String, revision: Int, moved: Bool)
-  /// Re-fetch every visible row of the model and drop rows no longer present.
-  case invalidate(model: String)
-  /// Group membership change for the viewer.
-  case groups(add: [String], remove: [String])
+  /// The row as the viewer reads it (schema field order) at `stamp`; `hidden` names the restricted fields it can't read.
+  case upsert(model: String, id: String, stamp: Int, row: [JSONValue], hidden: [String]?)
+  /// The row is gone for this viewer (deleted, or out of its reach) as of `stamp`.
+  case delete(model: String, id: String, stamp: Int)
+  /// The viewer's tokens changed.
+  case tokens(add: [String], remove: [String])
+  /// Rows of these models changed in bulk (or, `lazyOnly`, may have become readable or unreadable through a parent).
+  case invalidate(models: [String], lazyOnly: Bool)
+  /// The access plan changed to `hash`.
+  case plan(hash: String)
 
   public init(json: JSONValue) throws {
     switch json["type"]?.stringValue {
     case "upsert":
       self = .upsert(
-        model: try string(json, "model"), id: try string(json, "id"), revision: json["revision"]?.intValue ?? 0, row: json["row"]?.arrayValue ?? [],
-        groups: json["groups"]?.arrayValue.map { $0.compactMap(\.stringValue) }, fieldGroups: fieldGroups(json["fieldGroups"]))
-    case "delete":
-      self = .delete(
-        model: try string(json, "model"), id: try string(json, "id"), revision: json["revision"]?.intValue ?? 0, moved: json["moved"]?.boolValue ?? false)
-    case "invalidate": self = .invalidate(model: try string(json, "model"))
-    case "groups": self = .groups(add: strings(json["add"]), remove: strings(json["remove"]))
+        model: try string(json, "model"), id: try string(json, "id"), stamp: json["stamp"]?.intValue ?? 0, row: json["row"]?.arrayValue ?? [],
+        hidden: json["hidden"]?.arrayValue.map { $0.compactMap(\.stringValue) })
+    case "delete": self = .delete(model: try string(json, "model"), id: try string(json, "id"), stamp: json["stamp"]?.intValue ?? 0)
+    case "tokens": self = .tokens(add: strings(json["add"]), remove: strings(json["remove"]))
+    case "invalidate": self = .invalidate(models: strings(json["models"]), lazyOnly: json["lazyOnly"]?.boolValue ?? false)
+    case "plan": self = .plan(hash: try string(json, "hash"))
     default: throw ProtocolError("Unknown action \(json.serialized())")
     }
   }
 
   public var json: JSONValue {
     switch self {
-    case .upsert(let model, let id, let revision, let row, let groups, let fieldGroups):
-      var object: JSONObject = ["type": "upsert", "model": .string(model), "id": .string(id), "revision": .number(Double(revision)), "row": .array(row)]
-      if let groups { object["groups"] = stringList(groups) }
-      if let fieldGroups { object["fieldGroups"] = fieldGroupsJSON(fieldGroups) }
+    case .upsert(let model, let id, let stamp, let row, let hidden):
+      var object: JSONObject = ["type": "upsert", "model": .string(model), "id": .string(id), "stamp": .number(Double(stamp)), "row": .array(row)]
+      if let hidden { object["hidden"] = stringList(hidden) }
       return .object(object)
-    case .delete(let model, let id, let revision, let moved):
-      var object: JSONObject = ["type": "delete", "model": .string(model), "id": .string(id), "revision": .number(Double(revision))]
-      if moved { object["moved"] = true }
+    case .delete(let model, let id, let stamp): return ["type": "delete", "model": .string(model), "id": .string(id), "stamp": .number(Double(stamp))]
+    case .tokens(let add, let remove): return ["type": "tokens", "add": stringList(add), "remove": stringList(remove)]
+    case .invalidate(let models, let lazyOnly):
+      var object: JSONObject = ["type": "invalidate", "models": stringList(models)]
+      if lazyOnly { object["lazyOnly"] = true }
       return .object(object)
-    case .invalidate(let model): return ["type": "invalidate", "model": .string(model)]
-    case .groups(let add, let remove): return ["type": "groups", "add": stringList(add), "remove": stringList(remove)]
+    case .plan(let hash): return ["type": "plan", "hash": .string(hash)]
     }
   }
 }
@@ -229,45 +221,193 @@ public struct LoadKey: Sendable, Hashable {
 
 private func loadKeys(_ json: JSONValue?) throws -> [LoadKey] { try (json?.arrayValue ?? []).map(LoadKey.init(json:)) }
 
-/// Answer to `…/partial`: the loaded rows (with their eager-relation cascade) and every load key they complete.
+private func plan(_ json: JSONValue?) throws -> AccessPlan? {
+  guard let json, !json.isNull else { return nil }
+  return try AccessPlan(json: json)
+}
+
+/// Rows read at one position: `upsert` actions stamped with the head at the read, every load key they complete, the
+/// viewer's tokens at the read and the access plan it was computed under.
 public struct LoadResult: Sendable, Hashable {
   public var actions: [SyncAction]
   public var covered: [LoadKey]
+  public var stamp: Int
+  public var tokens: [String]
+  public var planHash: String
 
-  public init(actions: [SyncAction], covered: [LoadKey]) {
+  public init(actions: [SyncAction], covered: [LoadKey], stamp: Int, tokens: [String], planHash: String) {
     self.actions = actions
     self.covered = covered
+    self.stamp = stamp
+    self.tokens = tokens
+    self.planHash = planHash
   }
 
   public init(json: JSONValue) throws {
     actions = try (json["actions"]?.arrayValue ?? []).map(SyncAction.init(json:))
     covered = try loadKeys(json["covered"])
+    stamp = json["stamp"]?.intValue ?? 0
+    tokens = strings(json["tokens"])
+    planHash = json["planHash"]?.stringValue ?? ""
   }
 }
 
 public struct SyncPacket: Sendable, Hashable {
+  /// The position the stream reached with this packet.
   public var syncId: String?
   public var actions: [SyncAction]
-  /// Load keys the packet delivers completely (the eager-relation cascade under the rows of newly granted
-  /// groups); marked covered after the packet's leading `groups` actions, before its other actions.
-  public var covered: [LoadKey]
   public var confirmed: [String]
   public var rejected: [TransactionRejection]
+  /// The access plan, when a `plan` action announced one the client doesn't have.
+  public var plan: AccessPlan?
 
-  public init(syncId: String?, actions: [SyncAction] = [], covered: [LoadKey] = [], confirmed: [String] = [], rejected: [TransactionRejection] = []) {
+  public init(syncId: String?, actions: [SyncAction] = [], confirmed: [String] = [], rejected: [TransactionRejection] = [], plan: AccessPlan? = nil) {
     self.syncId = syncId
     self.actions = actions
-    self.covered = covered
     self.confirmed = confirmed
     self.rejected = rejected
+    self.plan = plan
   }
 
   public init(json: JSONValue) throws {
     syncId = json["syncId"]?.stringValue
     actions = try (json["actions"]?.arrayValue ?? []).map(SyncAction.init(json:))
-    covered = try loadKeys(json["covered"])
     confirmed = strings(json["confirmed"])
     rejected = try (json["rejected"]?.arrayValue ?? []).map(TransactionRejection.init(json:))
+    plan = try ClientDBCore.plan(json["plan"])
+  }
+}
+
+/// Changes of `addresses` the stream filtered out after `since` (a lazy answer read behind the stream).
+public struct Replay: Sendable, Hashable {
+  public let id: String
+  public let addresses: [String]
+  public let since: Int
+  public let tokens: [String]
+
+  public init(id: String, addresses: [String], since: Int, tokens: [String]) {
+    self.id = id
+    self.addresses = addresses
+    self.since = since
+    self.tokens = tokens
+  }
+
+  public init(json: JSONValue) throws {
+    id = try string(json, "id")
+    addresses = strings(json["addresses"])
+    since = json["since"]?.intValue ?? 0
+    tokens = strings(json["tokens"])
+  }
+
+  public var json: JSONValue { ["id": .string(id), "addresses": stringList(addresses), "since": .number(Double(since)), "tokens": stringList(tokens)] }
+}
+
+/// A replay's answer through the stream position `through`; `actions` nil: the log was pruned past `since`.
+public struct ReplayResult: Sendable, Hashable {
+  public let id: String
+  public let through: Int
+  public let actions: [SyncAction]?
+
+  public init(id: String, through: Int, actions: [SyncAction]?) {
+    self.id = id
+    self.through = through
+    self.actions = actions
+  }
+
+  public init(json: JSONValue) throws {
+    id = try string(json, "id")
+    through = json["through"]?.intValue ?? 0
+    let list = json["actions"]
+    actions = list == nil || list!.isNull ? nil : try (list!.arrayValue ?? []).map(SyncAction.init(json:))
+  }
+}
+
+/// One part of a `POST …/revalidate`: the rows of a load key, rows by id, the rows of `models` a token grants, or
+/// those below a row through foreign keys.
+public enum RevalidateItem: Sendable, Hashable {
+  case key(LoadKey)
+  case ids(model: String, ids: [String])
+  case token(String, models: [String])
+  case subtree(model: String, id: String, models: [String])
+
+  public var json: JSONValue {
+    switch self {
+    case .key(let load): ["key": load.json]
+    case .ids(let model, let ids): ["ids": ["model": .string(model), "ids": stringList(ids)]]
+    case .token(let token, let models): ["token": .string(token), "models": stringList(models)]
+    case .subtree(let model, let id, let models): ["subtree": ["model": .string(model), "id": .string(id)], "models": stringList(models)]
+    }
+  }
+
+  public init(json: JSONValue) throws {
+    if let key = json["key"] { self = .key(try LoadKey(json: key)) }
+    else if let ids = json["ids"] { self = .ids(model: try string(ids, "model"), ids: strings(ids["ids"])) }
+    else if let token = json["token"]?.stringValue { self = .token(token, models: strings(json["models"])) }
+    else if let subtree = json["subtree"] { self = .subtree(model: try string(subtree, "model"), id: try string(subtree, "id"), models: strings(json["models"])) }
+    else { throw ProtocolError("Bad revalidate item \(json.serialized())") }
+  }
+}
+
+/// Body of `POST …/revalidate`. `digests`, by item index, are the client's digests of the server-confirmed rows it
+/// holds in that item: an item whose rows still hash the same is answered `same`.
+public struct RevalidateRequest: Sendable, Hashable {
+  public let items: [RevalidateItem]
+  public let digests: [String: String]
+  public let planHash: String?
+
+  public init(items: [RevalidateItem], digests: [String: String], planHash: String?) {
+    self.items = items
+    self.digests = digests
+    self.planHash = planHash
+  }
+
+  public var json: JSONValue {
+    var object: JSONObject = ["items": .array(items.map(\.json)), "planHash": planHash.map(JSONValue.string) ?? .null]
+    if !digests.isEmpty { object["digests"] = .object(JSONObject(digests.keys.sorted { $0.jsLess($1) }.map { ($0, .string(digests[$0]!)) })) }
+    return .object(object)
+  }
+}
+
+/// An item's answer: `same`, or its rows (and, for ids, the requested ids it doesn't return).
+public enum RevalidateAnswer: Sendable, Hashable {
+  case same
+  case rows([SyncAction])
+
+  public init(json: JSONValue) throws {
+    if json["same"]?.boolValue == true { self = .same }
+    else { self = .rows(try (json["actions"]?.arrayValue ?? []).map(SyncAction.init(json:))) }
+  }
+}
+
+/// Answer to `POST …/revalidate`: every item read at `stamp`, with the viewer's tokens recomputed before reading.
+public struct RevalidateResult: Sendable, Hashable {
+  public let stamp: Int
+  /// The position at `stamp`: where a client that revalidated everything resumes its stream.
+  public let syncId: String
+  public let tokens: [String]
+  public let planHash: String
+  public let plan: AccessPlan?
+  public let items: [RevalidateAnswer]
+  public let covered: [LoadKey]
+
+  public init(stamp: Int, syncId: String, tokens: [String], planHash: String, plan: AccessPlan? = nil, items: [RevalidateAnswer], covered: [LoadKey] = []) {
+    self.stamp = stamp
+    self.syncId = syncId
+    self.tokens = tokens
+    self.planHash = planHash
+    self.plan = plan
+    self.items = items
+    self.covered = covered
+  }
+
+  public init(json: JSONValue) throws {
+    stamp = json["stamp"]?.intValue ?? 0
+    syncId = json["syncId"]?.stringValue ?? "0"
+    tokens = strings(json["tokens"])
+    planHash = json["planHash"]?.stringValue ?? ""
+    plan = try ClientDBCore.plan(json["plan"])
+    items = try (json["items"]?.arrayValue ?? []).map(RevalidateAnswer.init(json:))
+    covered = try loadKeys(json["covered"])
   }
 }
 
@@ -293,46 +433,80 @@ public struct Hello: Sendable, Hashable {
   public var clientId: String
   /// Last applied sync id; nil for a client that needs a bootstrap.
   public var since: String?
-  public var knownGroups: [String]
+  /// The viewer's tokens as of `since`.
+  public var knownTokens: [String]
+  /// The access plan the client evaluates with.
+  public var planHash: String?
   /// Other client ids whose transactions this connection carries (transactions restored from another session).
   public var clientIds: [String]
-  /// The client's load mode: which rows newly granted groups bring, and what the session must allow.
+  /// The client's load mode: what the session must allow.
   public var load: LoadMode
+  /// The addresses whose row changes the client wants (lazy models); nil: every change the viewer may read.
+  public var interest: [String]?
 
-  public init(clientId: String, since: String?, knownGroups: [String], clientIds: [String] = [], load: LoadMode = .schema) {
+  public init(clientId: String, since: String?, knownTokens: [String], planHash: String?, clientIds: [String] = [], load: LoadMode = .schema, interest: [String]? = nil) {
     self.clientId = clientId
     self.since = since
-    self.knownGroups = knownGroups
+    self.knownTokens = knownTokens
+    self.planHash = planHash
     self.clientIds = clientIds
     self.load = load
+    self.interest = interest
   }
 
   public var json: JSONObject {
     var object: JSONObject = [
       "protocol": .number(Double(protocolVersion)), "clientId": .string(clientId), "since": since.map(JSONValue.string) ?? .null,
-      "knownGroups": stringList(knownGroups),
+      "knownTokens": stringList(knownTokens), "planHash": planHash.map(JSONValue.string) ?? .null,
     ]
     if !clientIds.isEmpty { object["clientIds"] = stringList(clientIds) }
     if load != .schema { object["load"] = .string(load.rawValue) }
+    if let interest { object["interest"] = stringList(interest) }
     return object
   }
 }
 
+/// An interest set as a change of the set whose hash is `base`.
+public struct InterestChange: Sendable, Hashable {
+  public let base: String
+  public let add: [String]
+  public let remove: [String]
+
+  public init(base: String, add: [String], remove: [String]) {
+    self.base = base
+    self.add = add
+    self.remove = remove
+  }
+
+  public var json: JSONValue { ["base": .string(base), "add": stringList(add), "remove": stringList(remove)] }
+}
+
 public struct PullRequest: Sendable, Hashable {
+  /// `interest` there is the whole set; leave it nil to name the set by `interestHash` (or change it with `interestChange`).
   public var hello: Hello
+  public var interestHash: String?
+  public var interestChange: InterestChange?
+  /// Replays to answer through the pull's position.
+  public var replays: [Replay]
   /// Pushed before pulling, in one round trip.
   public var transactions: [WireTransaction]
   /// Transaction ids the client awaits; the server confirms those already applied.
   public var pending: [String]
 
-  public init(hello: Hello, transactions: [WireTransaction] = [], pending: [String] = []) {
+  public init(hello: Hello, interestHash: String? = nil, interestChange: InterestChange? = nil, replays: [Replay] = [], transactions: [WireTransaction] = [], pending: [String] = []) {
     self.hello = hello
+    self.interestHash = interestHash
+    self.interestChange = interestChange
+    self.replays = replays
     self.transactions = transactions
     self.pending = pending
   }
 
   public var json: JSONValue {
     var object = hello.json
+    if let interestHash { object["interestHash"] = .string(interestHash) }
+    if let interestChange { object["interestChange"] = interestChange.json }
+    if !replays.isEmpty { object["replays"] = .array(replays.map(\.json)) }
     if !transactions.isEmpty { object["transactions"] = .array(transactions.map(\.json)) }
     if !pending.isEmpty { object["pending"] = stringList(pending) }
     return .object(object)
@@ -544,34 +718,19 @@ public struct ForceSyncRequest: Sendable, Hashable {
   public var json: JSONValue { ["model": .string(model), "ids": stringList(ids)] }
 }
 
-/// A row the server found out of date and repaired.
-public struct RowReference: Sendable, Hashable {
-  public let model: String
-  public let id: String
-
-  public init(model: String, id: String) {
-    self.model = model
-    self.id = id
-  }
-}
-
-/// Answer to `POST …/force-sync`: the requested rows (and their eager-relation cascade) as the viewer reads them
-/// after the repair, the rows among them that were out of date, and the requested ids it doesn't hold (missing and
-/// hidden alike).
+/// Answer to `POST …/force-sync`: the requested rows (and their eager-relation cascade) as the viewer reads them now,
+/// and the requested ids it doesn't return (missing and hidden alike).
 public struct ForceSyncResult: Sendable, Hashable {
   public var load: LoadResult
-  public var repaired: [RowReference]
   public var missing: [String]
 
-  public init(load: LoadResult, repaired: [RowReference], missing: [String]) {
+  public init(load: LoadResult, missing: [String]) {
     self.load = load
-    self.repaired = repaired
     self.missing = missing
   }
 
   public init(json: JSONValue) throws {
     load = try LoadResult(json: json)
-    repaired = try (json["repaired"]?.arrayValue ?? []).map { RowReference(model: try string($0, "model"), id: try string($0, "id")) }
     missing = strings(json["missing"])
   }
 }
@@ -580,16 +739,20 @@ public struct ForceSyncResult: Sendable, Hashable {
 
 /// NDJSON lines of `GET …/bootstrap` and `POST …/pull`.
 public enum StreamMessage: Sendable, Hashable {
-  case meta(protocol: Int, syncId: String, groups: [String], schemaHash: String, session: SessionState)
+  case meta(protocol: Int, syncId: String, tokens: [String], planHash: String, plan: AccessPlan?, schemaHash: String, session: SessionState)
   case rows(model: String, rows: [WireRow])
   case done(model: String)
   /// Load keys the bootstrap's eager-relation cascade delivered completely.
   case covered([LoadKey])
-  /// A pull's actions; the first line carries the `covered` of the granted groups' cascade.
-  case actions([SyncAction], covered: [LoadKey])
+  case actions([SyncAction])
+  case replay(ReplayResult)
   case end(syncId: String?, confirmed: [String], rejected: [TransactionRejection])
-  /// The server can't catch the client up from its `since`: start over with a bootstrap.
+  /// The server can't catch the client up from `since` (pruned past it): revalidate everything, then pull from the answer.
+  case revalidate(reason: String)
+  /// The server never issued `since` (restored from a backup): load afresh.
   case reset(reason: String)
+  /// The pull named its interest by a hash the server doesn't have: nothing was applied; pull again with the whole set.
+  case interestUnknown
   /// `permission` names what a `NotAllowed` error refused.
   case error(code: String, message: String, permission: SessionPermission?)
 
@@ -597,17 +760,20 @@ public enum StreamMessage: Sendable, Hashable {
     switch json["t"]?.stringValue {
     case "meta":
       self = .meta(
-        protocol: json["protocol"]?.intValue ?? 0, syncId: json["syncId"]?.stringValue ?? "0", groups: strings(json["groups"]),
-        schemaHash: json["schemaHash"]?.stringValue ?? "", session: SessionState(json: json))
+        protocol: json["protocol"]?.intValue ?? 0, syncId: json["syncId"]?.stringValue ?? "0", tokens: strings(json["tokens"]),
+        planHash: json["planHash"]?.stringValue ?? "", plan: try plan(json["plan"]), schemaHash: json["schemaHash"]?.stringValue ?? "", session: SessionState(json: json))
     case "rows": self = .rows(model: try string(json, "model"), rows: (json["rows"]?.arrayValue ?? []).map { $0.arrayValue ?? [] })
     case "done": self = .done(model: try string(json, "model"))
     case "covered": self = .covered(try loadKeys(json["covered"]))
-    case "actions": self = .actions(try (json["actions"]?.arrayValue ?? []).map(SyncAction.init(json:)), covered: try loadKeys(json["covered"]))
+    case "actions": self = .actions(try (json["actions"]?.arrayValue ?? []).map(SyncAction.init(json:)))
+    case "replay": self = .replay(try ReplayResult(json: json))
     case "end":
       self = .end(
         syncId: json["syncId"]?.stringValue, confirmed: strings(json["confirmed"]),
         rejected: try (json["rejected"]?.arrayValue ?? []).map(TransactionRejection.init(json:)))
+    case "revalidate": self = .revalidate(reason: json["reason"]?.stringValue ?? "")
     case "reset": self = .reset(reason: json["reason"]?.stringValue ?? "")
+    case "interestUnknown": self = .interestUnknown
     case "error": self = .error(code: json["code"]?.stringValue ?? "Error", message: json["message"]?.stringValue ?? "", permission: errorPermission(json))
     default: throw ProtocolError("Unknown stream message \(json.serialized())")
     }
@@ -621,9 +787,12 @@ public enum ServerMessage: Sendable, Hashable {
   /// The session changed on a periodic check or a token renewal (claims, read-only).
   case session(SessionState)
   case packet(SyncPacket)
-  /// Answers the client's `sync` barrier: every packet it needed came before this message.
-  case synced(id: String)
-  /// Instead of the catch-up: the server can't resume from the hello's `since` and closes the socket.
+  case replay(ReplayResult)
+  /// Answers the client's `sync` barrier: every packet it needed came before this message; the stream is at `syncId`.
+  case synced(id: String, syncId: String?)
+  /// Answers a `hello` the server can't catch up from `since`: revalidate, then reconnect from the answer.
+  case revalidate(reason: String)
+  /// Answers a `hello` whose `since` the server never issued, then closes the socket: load afresh.
   case reset(reason: String)
   /// `permission` names what a `NotAllowed` error refused (the server then closes the socket with 4403).
   case error(code: String, message: String, permission: SessionPermission?)
@@ -633,7 +802,9 @@ public enum ServerMessage: Sendable, Hashable {
     case "hello": self = .hello(SessionState(json: json))
     case "session": self = .session(SessionState(json: json))
     case "packet": self = .packet(try SyncPacket(json: json["packet"] ?? [:]))
-    case "synced": self = .synced(id: try string(json, "id"))
+    case "replay": self = .replay(try ReplayResult(json: json))
+    case "synced": self = .synced(id: try string(json, "id"), syncId: json["syncId"]?.stringValue)
+    case "revalidate": self = .revalidate(reason: json["reason"]?.stringValue ?? "")
     case "reset": self = .reset(reason: json["reason"]?.stringValue ?? "")
     case "error": self = .error(code: json["code"]?.stringValue ?? "Error", message: json["message"]?.stringValue ?? "", permission: errorPermission(json))
     default: throw ProtocolError("Unknown server message \(json.serialized())")
@@ -651,6 +822,8 @@ public enum ClientMessage: Sendable, Hashable {
   case token(String)
   /// A barrier: the server answers `synced` with the same id once everything committed before it is delivered.
   case sync(id: String)
+  /// More addresses the client wants changes of; `replay` asks for what they received behind the stream.
+  case interest(add: [String], replay: Replay?)
 
   public var json: JSONValue {
     switch self {
@@ -661,6 +834,10 @@ public enum ClientMessage: Sendable, Hashable {
     case .transactions(let transactions): return ["t": "transactions", "transactions": .array(transactions.map(\.json))]
     case .token(let token): return ["t": "token", "token": .string(token)]
     case .sync(let id): return ["t": "sync", "id": .string(id)]
+    case .interest(let add, let replay):
+      var object: JSONObject = ["t": "interest", "add": stringList(add)]
+      if let replay { object["replay"] = replay.json }
+      return .object(object)
     }
   }
 }

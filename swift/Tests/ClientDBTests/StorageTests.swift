@@ -77,18 +77,21 @@ struct StorageTests {
     await online.close()
   }
 
-  @Test func restrictedFieldGroupsAndTheSessionAreStored() async throws {
+  @Test func hiddenFieldsTokensThePlanAndTheSessionAreStored() async throws {
     let path = tempPath()
     let storage = try SQLiteStorage(path: path)
     try await storage.writeIdentity(clientId: "c1", schemaHash: "h", modelHashes: [:])
-    let row = PersistRow(model: "license", id: "l1", row: ["l1", "t1", "pro", .null], revision: 3, groups: ["g1"], fieldGroups: ["key": []])
-    try await storage.write(PersistDelta(rows: [row], syncId: "5", groups: ["g1"]))
+    let row = PersistRow(model: "license", id: "l1", row: ["l1", "t1", "pro", .null], stamp: 3, hidden: ["key"])
+    let plan = try AccessPlan(json: ["hash": "p1", "models": ["license": ["read": [["atoms": [["t": "public"]]]], "fields": [:]]]])
+    try await storage.write(PersistDelta(rows: [row], syncId: "5", tokens: ["public|*"], plan: plan))
     let session = SessionState(viewer: SessionViewer(model: "user", id: "u1"), claims: ["staff"], readOnly: true)
     try await storage.writeSession(session)
 
     let stored = try #require(try await SQLiteStorage(path: path).load())
-    #expect(stored.snapshot.rows["license"] == [["l1", "t1", "pro", .null, 3, ["g1"], ["key": []]]])
+    #expect(stored.snapshot.rows["license"] == [["l1", "t1", "pro", .null, 3, ["key"]]])
     #expect(stored.snapshot.syncId == "5")
+    #expect(stored.snapshot.tokens == ["public|*"])
+    #expect(stored.snapshot.plan?.hash == "p1")
     #expect(stored.session == session)
 
     try await storage.clear()

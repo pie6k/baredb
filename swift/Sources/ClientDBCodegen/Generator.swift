@@ -139,7 +139,8 @@ public struct Generator {
       let foreignKey = Names.identifier(relation.fk)
       let target = Names.type(relation.parent)
       let nullable = model.field(relation.fk)?.nullable ?? false
-      out.line("  /// `\(relation.fk)` → \(relation.parent)\(relation.onDelete == .cascade ? " (cascade)" : "")")
+      let unreadable = relation.mayBeUnreadable ? "; nil for viewers who can't read it" : ""
+      out.line("  /// `\(relation.fk)` → \(relation.parent)\(relation.onDelete == .cascade ? " (cascade)" : "")\(unreadable)")
       if nullable {
         out.line("  \(access) var \(Names.identifier(relation.as)): \(target)? { \(foreignKey).flatMap { _row.db?.get(\(target).self, $0) } }")
       } else {

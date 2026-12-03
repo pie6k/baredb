@@ -73,7 +73,11 @@ final class SyncClient {
   private var live: (any LiveConnection)?
   /// The live connection once its `hello` is sent; barriers go through it.
   private var liveReady = false
-  private var barriers: [String: CheckedContinuation<Bool, Never>] = [:]
+  private var barriers: [String: CheckedContinuation<String??, Never>] = [:]
+  /// Replays the replica asked for and the server hasn't answered: sent with every pull, and again on a new socket.
+  private var replays = OrderedDictionary<String, Replay>()
+  /// The interest set the server has from this client's last answered pull: later pulls name it by hash or change it.
+  private var sentInterest: (hash: String, addresses: Set<String>)?
   private var sentTransactionIds = Set<String>()
   /// Transactions first sent on the current socket (their `base` is dropped if the server answers `reset`).
   private var firstSentOnSocket: [String] = []
@@ -210,11 +214,13 @@ final class SyncClient {
     }
   }
 
-  private func hello(_ transactions: [WireTransaction]) -> Hello {
+  private func hello(_ transactions: [WireTransaction], interest: Bool) -> Hello {
     let own = db?.clientId ?? ""
     var others = OrderedSet<String>()
     for transaction in transactions where transaction.clientId != own { others.insert(transaction.clientId) }
-    return Hello(clientId: own, since: db?.replica.syncId, knownGroups: db?.replica.groups.elements ?? [], clientIds: others.elements, load: load)
+    return Hello(
+      clientId: own, since: db?.replica.syncId, knownTokens: db?.replica.tokens.elements ?? [], planHash: db?.replica.planHash, clientIds: others.elements,
+      load: load, interest: interest ? db?.replica.interest() : nil)
   }
 
   private func checkMeta(protocol version: Int, schemaHash: String) throws {
@@ -225,7 +231,7 @@ final class SyncClient {
 
   // MARK: Bootstrap
 
-  /// A full bootstrap, or a refetch of `models`. A lazy database gets only the session's meta (groups, sync id, viewer).
+  /// A full bootstrap, or a refetch of `models`. A lazy database gets only the session's meta (tokens, plan, sync id, viewer).
   private func bootstrap(models: [String]?) async throws {
     guard let db else { return }
     setStatus(.bootstrapping)
@@ -233,13 +239,12 @@ final class SyncClient {
     for try await message in try await transport.bootstrap(models: models, load: load) {
       try checkRunning()
       switch message {
-      case .meta(let version, let metaSyncId, let groups, let schemaHash, let session):
+      case .meta(let version, let metaSyncId, let tokens, let planHash, let plan, let schemaHash, let session):
         try checkMeta(protocol: version, schemaHash: schemaHash)
         db.verified(session)
         if models != nil { continue }
         syncId = metaSyncId
-        let granted = Set(groups)
-        db.receive(SyncPacket(syncId: nil, actions: [.groups(add: groups, remove: db.replica.groups.elements.filter { !granted.contains($0) })]))
+        db.setAccess(tokens: tokens, planHash: planHash, plan: plan)
       case .rows(let model, let rows):
         db.ingest(model, rows)
       case .covered(let loads):
@@ -248,7 +253,7 @@ final class SyncClient {
         if models == nil { db.receive(SyncPacket(syncId: syncId)) }
       case .error(let code, let message, let permission):
         throw SyncError.server(code: code, message: message, permission: permission)
-      case .done, .actions, .reset:
+      case .done, .actions, .reset, .revalidate, .replay, .interestUnknown:
         break
       }
     }
@@ -297,7 +302,9 @@ final class SyncClient {
       let number = pullsStarted
       var failure: Error?
       do {
-        if !(await liveBarrier()) {
+        if let syncId = await liveBarrier() {
+          db?.advance(syncId)
+        } else {
           try await pullOnce()
           if live == nil { setStatus(.online) }
           db?.markReady()
@@ -319,25 +326,56 @@ final class SyncClient {
     }
   }
 
+  /// A pull's interest: the whole set the first time, then its hash with what changed since the last answered pull.
+  private func pullInterest() -> (hello: [String]?, hash: String?, change: InterestChange?, sent: (hash: String, addresses: Set<String>)?) {
+    guard let list = db?.replica.interest() else { return (nil, nil, nil, nil) }
+    let addresses = Set(list)
+    let sent = (hash: interestHash(list), addresses: addresses)
+    guard let last = sentInterest else { return (list, sent.hash, nil, sent) }
+    if last.hash == sent.hash { return (nil, sent.hash, nil, sent) }
+    let add = list.filter { !last.addresses.contains($0) }
+    let remove = last.addresses.filter { !addresses.contains($0) }.sorted { $0.jsLess($1) }
+    if add.count + remove.count >= addresses.count { return (list, sent.hash, nil, sent) }
+    return (nil, sent.hash, InterestChange(base: last.hash, add: add, remove: remove), sent)
+  }
+
   private func pullOnce() async throws {
     guard let db else { return }
     if db.replica.syncId == nil { return try await bootstrap(models: nil) }
     if let startingOver { try await startingOver.value }
     if live == nil { setStatus(.syncing) }
     let (outbox, firstSent) = live == nil ? await db.outgoing() : ([], [])
-    var hello = hello(outbox)
+    var hello = hello(outbox, interest: false)
     hello.since = db.replica.syncId ?? "0"
+    let interest = pullInterest()
+    hello.interest = interest.hello
+    let request = PullRequest(
+      hello: hello, interestHash: interest.hash, interestChange: interest.change, replays: replays.values, transactions: outbox,
+      pending: outbox.map(\.clientTransactionId))
     do {
-      for try await message in try await transport.pull(PullRequest(hello: hello, transactions: outbox, pending: outbox.map(\.clientTransactionId))) {
+      for try await message in try await transport.pull(request) {
         try checkRunning()
+        if case .interestUnknown = message {
+          sentInterest = nil
+          return try await pullOnce()
+        }
+        sentInterest = interest.sent
         switch message {
-        case .meta(let version, _, _, let schemaHash, let session):
+        case .meta(let version, _, _, _, _, let schemaHash, let session):
           try checkMeta(protocol: version, schemaHash: schemaHash)
           if db.verified(session) { throw ViewerChanged() }
-        case .actions(let actions, let covered):
-          db.receive(SyncPacket(syncId: nil, actions: actions, covered: covered))
+        case .actions(let actions):
+          db.receive(SyncPacket(syncId: nil, actions: actions))
+        case .replay(let result):
+          guard replays[result.id] != nil else { continue }
+          replays[result.id] = nil
+          db.applyReplay(result)
         case .end(let syncId, let confirmed, let rejected):
           db.receive(SyncPacket(syncId: syncId, confirmed: confirmed, rejected: rejected))
+        case .revalidate:
+          await db.unsend(firstSent)
+          await db.revalidateAll()
+          return try await pullOnce()
         case .reset:
           await db.unsend(firstSent)
           try await startOver()
@@ -349,12 +387,39 @@ final class SyncClient {
           db.ingest(model, rows)
         case .covered(let loads):
           db.markLoaded(loads)
-        case .done:
+        case .done, .interestUnknown:
           break
         }
       }
     } catch is ViewerChanged {
+      replays = OrderedDictionary()
+      sentInterest = nil
       try await bootstrap(models: nil)
+    }
+  }
+
+  /// The replica wants changes of more addresses, or replays of what they received behind the stream: over the live
+  /// socket at once, otherwise with the next pull (started now when there is a replay to ask).
+  func interest(_ delta: InterestDelta) {
+    for replay in delta.replays { replays[replay.id] = replay }
+    if liveReady, let live {
+      Task {
+        if !delta.add.isEmpty { try? await live.send(.interest(add: delta.add, replay: nil)) }
+        for replay in delta.replays { try? await live.send(.interest(add: [], replay: replay)) }
+      }
+      return
+    }
+    if !delta.replays.isEmpty { Task { try? await self.sync() } }
+  }
+
+  /// An answer waits for the stream to reach its stamp: a barrier on the live socket, otherwise a pull.
+  func reach() {
+    Task {
+      if liveReady, let syncId = await liveBarrier() {
+        db?.advance(syncId)
+        return
+      }
+      do { try await sync() } catch { failed(error) }
     }
   }
 
@@ -390,16 +455,16 @@ final class SyncClient {
 
   // MARK: Live
 
-  /// Sends unsent transactions, then `sync`; the server answers `synced` once everything committed before it is
-  /// delivered on this socket. False without an open socket, or when it closes first.
-  private func liveBarrier() async -> Bool {
-    guard liveReady, let connection = live else { return false }
+  /// Sends unsent transactions, then `sync`; the server answers `synced` with the stream's position once everything
+  /// committed before it is delivered on this socket. Nil without an open socket, or when it closes first.
+  private func liveBarrier() async -> String?? {
+    guard liveReady, let connection = live else { return nil }
     await sendOutbox()
     let id = db?.environment.newId() ?? UUID().uuidString
     return await withCheckedContinuation { continuation in
       barriers[id] = continuation
       Task {
-        do { try await connection.send(.sync(id: id)) } catch { self.barriers.removeValue(forKey: id)?.resume(returning: false) }
+        do { try await connection.send(.sync(id: id)) } catch { self.barriers.removeValue(forKey: id)?.resume(returning: nil) }
       }
     }
   }
@@ -407,12 +472,12 @@ final class SyncClient {
   private func endBarriers() {
     let waiting = barriers
     barriers = [:]
-    for (_, continuation) in waiting { continuation.resume(returning: false) }
+    for (_, continuation) in waiting { continuation.resume(returning: nil) }
   }
 
   private func runLive() async throws {
     guard let db, running else { return }
-    let connection = try await transport.connect(hello(db.replica.outbox()))
+    let connection = try await transport.connect(hello(db.replica.outbox(), interest: true))
     live = connection
     liveReady = true
     db.isLive = true
@@ -429,6 +494,7 @@ final class SyncClient {
     attempt = 0
     // The server applies a transaction at most once, so resending everything after a reconnect is safe.
     await sendOutbox()
+    for replay in replays.values { try? await connection.send(.interest(add: [], replay: replay)) }
     // A `sync()` whose pull failed is still waiting for one.
     if !syncCallers.isEmpty || !syncWaiters.isEmpty { Task { try? await self.sync() } }
     for try await message in connection.messages {
@@ -439,8 +505,17 @@ final class SyncClient {
         if db.verified(session) { throw ViewerChanged() }
       case .packet(let packet):
         db.receive(packet)
-      case .synced(let id):
-        barriers.removeValue(forKey: id)?.resume(returning: true)
+      case .synced(let id, let syncId):
+        barriers.removeValue(forKey: id)?.resume(returning: .some(syncId))
+      case .replay(let result):
+        guard replays[result.id] != nil else { continue }
+        replays[result.id] = nil
+        db.applyReplay(result)
+      case .revalidate:
+        await db.unsend(firstSentOnSocket)
+        // Everything held is read again; the next connection resumes from the answer's position.
+        await db.revalidateAll()
+        return
       case .reset:
         // The server answers `reset` before applying anything sent on this socket.
         await db.unsend(firstSentOnSocket)
@@ -469,6 +544,12 @@ final class SyncClient {
     return result
   }
 
+  func revalidate(_ request: RevalidateRequest) async throws -> RevalidateResult {
+    let result = try await transport.revalidate(request)
+    try checkRunning()
+    return result
+  }
+
   func forceSync(_ request: ForceSyncRequest) async throws -> ForceSyncResult {
     let result = try await transport.forceSync(request)
     try checkRunning()
@@ -479,16 +560,5 @@ final class SyncClient {
   /// database may already use its storage.
   private func checkRunning() throws {
     if !running { throw CancellationError() }
-  }
-}
-
-extension Array {
-  fileprivate func partitioned(_ isFirst: (Element) -> Bool) -> ([Element], [Element]) {
-    var first: [Element] = []
-    var second: [Element] = []
-    for element in self {
-      if isFirst(element) { first.append(element) } else { second.append(element) }
-    }
-    return (first, second)
   }
 }

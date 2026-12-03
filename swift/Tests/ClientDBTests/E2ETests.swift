@@ -45,7 +45,7 @@ struct E2ETests {
     #expect(bob.issues[Seed.issue1]?.title == "Seeded")
     #expect(bob.issues[Seed.hidden] == nil, "hidden issues are admin-only")
     #expect(bob.teams[Seed.team]!.members.count == 2)
-    #expect(!bob.replica.groups.isEmpty)
+    #expect(!bob.replica.tokens.isEmpty)
     let alice = try await open(Seed.alice)
     #expect(alice.issues[Seed.hidden]?.title == "Admins only")
     await bob.close()

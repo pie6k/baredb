@@ -71,8 +71,10 @@ public final class ClientDB {
   @ObservationIgnored private var openPreview: String?
   /// `clearLocalData()` calls so far: answers to requests made before the last one are discarded.
   @ObservationIgnored private var clears = 0
-  /// Changes of the viewer's groups so far: loads and query pages requested before the last one are asked again.
-  @ObservationIgnored private var accessChanges = 0
+  /// Answers waiting for the stream to reach their stamp (resumed with false when the local data is cleared).
+  @ObservationIgnored private var positionWaiters: [(stamp: Int, continuation: CheckedContinuation<Bool, Never>)] = []
+  @ObservationIgnored private var revalidatedWaiters: [CheckedContinuation<Void, Never>] = []
+  @ObservationIgnored private var revalidationFailures = 0
   /// The session the stored rows belong to (nil: nothing stored, or never verified).
   @ObservationIgnored var storedSession: SessionState?
   /// Called with errors from storage and sync (they also surface through `syncStatus`).
@@ -203,6 +205,9 @@ public final class ClientDB {
   func clearLocalData() {
     clears += 1
     replica.clear()
+    let waiting = positionWaiters
+    positionWaiters = []
+    for waiter in waiting { waiter.continuation.resume(returning: false) }
     for (_, query) in serverQueries { query.value?.reset() }
     flush()
     verifiedSession = nil
@@ -527,6 +532,7 @@ public final class ClientDB {
   /// Applies the replica's pending change set to entities, queries, storage and sync.
   func flush() {
     let changes = replica.take()
+    releaseWaiters()
     if changes.isEmpty {
       refreshCounters()
       return
@@ -564,17 +570,28 @@ public final class ClientDB {
       enqueueStorage { try await $0.outboxDelete(ids) }
     }
     if let persist = changes.persist { enqueueStorage { try await $0.write(persist) } }
-    for model in changes.reload { Task { await self.reloadModel(model) } }
+    for request in changes.requests { Task { await self.revalidate(request) } }
+    if let interest = changes.interest { sync?.interest(interest) }
     if !changes.coverage.isEmpty { for (_, query) in queries { refreshCoverage(query.value) } }
-    if changes.groups { accessChanged() }
+    if changes.tokens { accessChanged() }
     refreshCounters()
   }
 
-  /// The viewer's groups changed, so what the server sent under the old ones may be incomplete or too much. Held live
-  /// queries fetch their coverage again at once, views that read a missing row of a lazy model run again (and fetch
-  /// it), and held server queries ask again.
+  private func releaseWaiters() {
+    let cursor = replica.cursor
+    let (due, waiting) = positionWaiters.partitioned { $0.stamp <= cursor }
+    positionWaiters = waiting
+    for waiter in due { waiter.continuation.resume(returning: true) }
+    if !replica.awaitingFull && !revalidatedWaiters.isEmpty {
+      let resumed = revalidatedWaiters
+      revalidatedWaiters = []
+      for continuation in resumed { continuation.resume() }
+    }
+  }
+
+  /// The viewer's tokens changed, so what the server answered under the old ones may be incomplete or too much: views
+  /// that read a missing row of a lazy model run again (and fetch it), and held server queries ask again.
   private func accessChanged() {
-    accessChanges += 1
     failedCoverage = [:]
     for (_, weak) in queries {
       guard let query = weak.value else { continue }
@@ -644,6 +661,75 @@ public final class ClientDB {
   func receive(_ packet: SyncPacket) {
     replica.receive(packet)
     flush()
+  }
+
+  /// A bootstrap's `meta`: the viewer's tokens and the access plan.
+  func setAccess(tokens: [String], planHash: String, plan: AccessPlan?) {
+    replica.setAccess(tokens: tokens, planHash: planHash, plan: plan)
+    flush()
+  }
+
+  /// The stream reached `syncId` (a barrier's answer).
+  func advance(_ syncId: String?) {
+    guard let syncId else { return }
+    replica.advance(syncId)
+    flush()
+  }
+
+  /// The answer to a replay the replica asked for.
+  func applyReplay(_ result: ReplayResult) {
+    replica.applyReplay(result)
+    flush()
+  }
+
+  /// Waits for the stream to reach `stamp`; false when the local data was cleared meanwhile (the answer may hold
+  /// another viewer's rows).
+  private func reached(_ stamp: Int, clears clearsBefore: Int) async -> Bool {
+    if clearsBefore != clears { return false }
+    if stamp > replica.cursor, !replica.awaitingFull, let sync {
+      let reachedStamp = await withCheckedContinuation { continuation in
+        positionWaiters.append((stamp, continuation))
+        sync.reach()
+      }
+      if !reachedStamp { return false }
+    }
+    return clearsBefore == clears
+  }
+
+  /// Resolves once no full revalidation is pending.
+  private func revalidated() async {
+    if !replica.awaitingFull { return }
+    await withCheckedContinuation { revalidatedWaiters.append($0) }
+  }
+
+  /// Sends a revalidation the replica asked for and applies its answer; a failed one is asked again after a delay.
+  private func revalidate(_ request: ReplicaRequest) async {
+    guard let sync else { return }
+    let clearsBefore = clears
+    let result: RevalidateResult
+    do {
+      result = try await sync.revalidate(request.request)
+    } catch {
+      guard clearsBefore == clears else { return }
+      let delay = min(30_000, 250 * (1 << min(revalidationFailures, 7)))
+      revalidationFailures += 1
+      try? await Task.sleep(for: .milliseconds(delay))
+      guard clearsBefore == clears else { return }
+      replica.retry(request.id)
+      flush()
+      return
+    }
+    revalidationFailures = 0
+    guard await reached(result.stamp, clears: clearsBefore) else { return }
+    replica.answer(request.id, result)
+    flush()
+  }
+
+  /// Reads everything held again (the server can't catch the stream up), then resumes.
+  func revalidateAll() async {
+    replica.requestFullRevalidation(blocking: true)
+    flush()
+    await revalidated()
   }
 
   /// Load keys a bootstrap delivered completely (its eager-relation cascade).
@@ -722,63 +808,36 @@ public final class ClientDB {
     }
   }
 
-  /// Fetches load keys; their rows and load keys (the requested ones and the cascade's) are applied when the
-  /// server answers.
+  /// Fetches load keys; their rows and load keys (the requested ones and the cascade's) are applied once the stream
+  /// reached the answer's stamp. An answer the replica can't apply (read before the viewer's tokens changed, or under
+  /// another plan) is asked again.
   func fetchLoads(_ loads: [LoadKey]) async throws {
     guard let sync else { throw SyncError.notConnected }
     let clearsBefore = clears
-    let accessChangesBefore = accessChanges
-    let ticket = replica.beginLoad()
-    let result: LoadResult
-    do {
-      result = try await sync.partial(loads)
-    } catch {
-      replica.finishLoad(ticket, nil)
+    let result = try await sync.partial(loads)
+    guard await reached(result.stamp, clears: clearsBefore) else { return }
+    var answer = result
+    answer.covered = loads + result.covered
+    let outcome = replica.finishLoad(answer)
+    if outcome.retry {
       flush()
-      throw error
-    }
-    // An answer to a request made before the local data was cleared may hold another viewer's rows; one made
-    // before the viewer's groups changed, rows it lost (or miss rows it gained): ask again.
-    if clearsBefore == clears && accessChangesBefore != accessChanges {
-      replica.finishLoad(ticket, nil)
-      flush()
+      await revalidated()
       return try await fetchLoads(loads)
     }
-    let load = replica.finishLoad(ticket, clearsBefore == clears ? LoadResult(actions: result.actions, covered: loads + result.covered) : nil)
-    evict(keeping: load)
+    evict(keeping: outcome.load)
     flush()
   }
 
-  /// After an `invalidate`: fetches the model again and drops rows the server no longer returns. An eager model
-  /// reloads whole; a lazy one reloads the loads that were complete, and by id the rows it holds outside them.
-  /// `replace`: see `Replica.startReload`.
-  func reloadModel(_ model: String, replace: Bool = false) async {
-    guard sync != nil, let meta = schema[model] else { return }
-    do {
-      let loads = replica.isLazy(meta) ? try replica.reloadLoads(model) : [.model(model)]
-      if loads.isEmpty && !replace { return }
-      let generation = try replica.startReload(model, replace: replace)
-      if !loads.isEmpty { try await fetchLoads(loads) }
-      try replica.finishReload(model, generation)
-      flush()
-    } catch {
-      report(error)
-    }
-  }
-
-  /// Replaces what the server sent before with what `bootstrap` delivers (the server can't catch this client up:
-  /// it pruned its log past our position, or was restored from a backup, so its revisions may be lower than the
-  /// held ones). Rows of the eager models it delivers that it doesn't deliver again are dropped, lazy models
-  /// reload, loads in flight are asked again, and pending transactions stay.
+  /// The server can't catch this client up (restored from a backup): what `bootstrap` delivers replaces the eager
+  /// models' rows whatever their stamps, lazy models are read again, and pending transactions stay.
   func replaceServerState(_ bootstrap: () async throws -> Void) async throws {
     let models = schema.models.filter { !$0.serverOnly }
-    accessChanges += 1
     var generations: [(model: String, generation: Int)] = []
-    for meta in models where !replica.isLazy(meta) { generations.append((meta.name, try replica.startReload(meta.name, replace: true))) }
+    for meta in models where !replica.isLazy(meta) { generations.append((meta.name, try replica.startReload(meta.name))) }
     try await bootstrap()
     for (model, generation) in generations { try replica.finishReload(model, generation) }
+    replica.requestRevalidation(models.filter { replica.isLazy($0) }.map(\.name))
     flush()
-    for meta in models where replica.isLazy(meta) { await reloadModel(meta.name, replace: true) }
   }
 
   // MARK: Server queries
@@ -799,54 +858,38 @@ public final class ClientDB {
   func runQuery(_ request: QueryRequest, into: Int?) async throws -> (result: QueryResult, load: Int?) {
     guard let sync else { throw SyncError.notConnected }
     let clearsBefore = clears
-    let accessChangesBefore = accessChanges
-    let ticket = replica.beginLoad()
-    let result: QueryResult
-    do {
-      result = try await sync.query(request)
-    } catch {
-      replica.finishLoad(ticket, nil)
+    let result = try await sync.query(request)
+    guard await reached(result.load.stamp, clears: clearsBefore) else { return (result, nil) }
+    let outcome = replica.finishLoad(result.load, into: into)
+    if outcome.retry {
       flush()
-      throw error
-    }
-    if clearsBefore == clears && accessChangesBefore != accessChanges {
-      replica.finishLoad(ticket, nil)
-      flush()
+      await revalidated()
       return try await runQuery(request, into: into)
     }
-    let load = replica.finishLoad(ticket, clearsBefore == clears ? result.load : nil, into: into)
-    evict(keeping: load)
+    evict(keeping: outcome.load)
     flush()
-    return (result, load)
+    return (result, outcome.load)
   }
 
   // MARK: Force sync
 
-  /// Asks the server to repair rows of `model` (and their eager-relation children) from its database, applies the
-  /// answer as a load of those rows, then syncs, so what the repair changed elsewhere is on the device too.
+  /// Reads rows of `model` (and their eager-relation children) again from the server and applies the answer as a
+  /// revalidation of those rows: requested ids it doesn't return are dropped.
   public func forceSync(_ model: String, ids: [String]) async throws -> ForceSyncOutcome {
     guard let sync else { throw SyncError.notConnected }
     let clearsBefore = clears
-    let accessChangesBefore = accessChanges
-    let ticket = replica.beginLoad()
-    let result: ForceSyncResult
-    do {
-      result = try await sync.forceSync(ForceSyncRequest(model: model, ids: ids))
-    } catch {
-      replica.finishLoad(ticket, nil)
+    let result = try await sync.forceSync(ForceSyncRequest(model: model, ids: ids))
+    if await reached(result.load.stamp, clears: clearsBefore) {
+      let outcome = replica.finishLoad(result.load, ids: (model, ids))
+      if outcome.retry {
+        flush()
+        await revalidated()
+        return try await forceSync(model, ids: ids)
+      }
+      evict(keeping: outcome.load)
       flush()
-      throw error
     }
-    if clearsBefore == clears && accessChangesBefore == accessChanges {
-      let covered = ids.map { LoadKey(model: model, field: "id", key: .string($0)) } + result.load.covered
-      let load = replica.finishLoad(ticket, LoadResult(actions: result.load.actions, covered: covered))
-      evict(keeping: load)
-    } else {
-      replica.finishLoad(ticket, nil)
-    }
-    flush()
-    do { try await sync.sync() } catch { report(error) }
-    return ForceSyncOutcome(repaired: result.repaired, missing: result.missing)
+    return ForceSyncOutcome(missing: result.missing)
   }
 
   // MARK: Eviction
@@ -958,9 +1001,6 @@ public struct ModelCollection<T: Entity> {
 
 /// What `forceSync` found.
 public struct ForceSyncOutcome: Sendable, Hashable {
-  /// Rows the server found out of date and repaired: the requested ones and their eager-relation children, as this
-  /// viewer reads them.
-  public let repaired: [RowReference]
   /// Requested ids that don't exist or this viewer can't read (the server answers both alike).
   public let missing: [String]
 }
@@ -999,4 +1039,15 @@ struct WeakQuery {
 @MainActor
 struct WeakServerQuery {
   weak var value: (any AnyServerQuery)?
+}
+
+extension Array {
+  func partitioned(_ isFirst: (Element) -> Bool) -> ([Element], [Element]) {
+    var first: [Element] = []
+    var second: [Element] = []
+    for element in self {
+      if isFirst(element) { first.append(element) } else { second.append(element) }
+    }
+    return (first, second)
+  }
 }

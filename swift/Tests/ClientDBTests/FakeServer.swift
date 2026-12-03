@@ -2,14 +2,17 @@ import ClientDB
 import ClientDBCore
 import Foundation
 
-/// A tiny in-process sync server for driver tests: applies operations naively (no permissions, no cascades),
-/// keeps a log, and answers bootstrap / pull / partial / query / live like the real one.
+/// A tiny in-process sync server for driver tests: applies operations naively (no permissions, no cascades: its
+/// access plan reads every row publicly), keeps a log, and answers bootstrap / pull / partial / query / revalidate /
+/// live like the real one.
 actor FakeServer: SyncTransport {
   let schema: Schema
-  var rows: [String: OrderedDictionary<String, (row: [JSONValue], revision: Int)>] = [:]
+  var rows: [String: OrderedDictionary<String, (row: [JSONValue], stamp: Int)>] = [:]
   var log: [(syncId: Int, action: SyncAction)] = []
   var syncId = 0
-  /// Pulls from a position before this answer `reset` (the log was pruned).
+  /// Positions before this were never issued (the server was restored from a backup): answered `reset`.
+  var restoredBefore = 0
+  /// Positions before this were pruned from the log: answered `revalidate`.
   var prunedBefore = 0
   /// Applied transaction ids, each with the sync id it was applied at.
   var applied: [String: Int] = [:]
@@ -17,7 +20,8 @@ actor FakeServer: SyncTransport {
   var transactionsHorizon = 0
   /// Pulls apply what they carry, then fail before the client sees the answer.
   var losesAnswers = false
-  var groups = ["g1"]
+  var tokens = ["public|*", "authenticated|*", "user|u-alice", "claim:staff|*"]
+  let plan: AccessPlan
   var reject: @Sendable (WireTransaction) -> String? = { _ in nil }
   var pulls: [PullRequest] = []
   var bootstraps: [(models: [String]?, load: LoadMode)] = []
@@ -34,12 +38,15 @@ actor FakeServer: SyncTransport {
   /// One entry per partial request: the coverage keys it asked for.
   var partialRequests: [[String]] = []
   var queries: [QueryRequest] = []
+  var revalidations: [RevalidateRequest] = []
   var schemaHash: String
   var session = SessionState(viewer: SessionViewer(model: "user", id: "u-alice"), claims: ["staff"])
 
   init(schema: Schema) {
     self.schema = schema
     schemaHash = schema.hash
+    let models = JSONObject(schema.models.map { ($0.name, ["read": [["atoms": [["t": "public"]]]], "fields": [:]] as JSONValue) })
+    plan = try! AccessPlan(json: ["hash": "fakeplan", "models": .object(models)])
   }
 
   func field(_ model: String, _ id: String, _ index: Int) -> JSONValue? { rows[model]?[id]?.row[index] }
@@ -48,6 +55,12 @@ actor FakeServer: SyncTransport {
   func setReject(_ reject: @escaping @Sendable (WireTransaction) -> String?) { self.reject = reject }
   func setSchemaHash(_ hash: String) { schemaHash = hash }
   func setSession(_ session: SessionState) { self.session = session }
+  /// Commits past the client's position and forgets the positions up to there (a restore from a backup).
+  func restoreFromBackup() {
+    syncId += 1
+    restoredBefore = syncId
+  }
+
   /// Commits past the client's position and prunes the log up to there.
   func pruneLog() {
     syncId += 1
@@ -64,7 +77,7 @@ actor FakeServer: SyncTransport {
 
   func invalidate(_ model: String) {
     syncId += 1
-    log.append((syncId, .invalidate(model: model)))
+    log.append((syncId, .invalidate(models: [model], lazyOnly: false)))
     broadcast()
   }
 
@@ -78,25 +91,26 @@ actor FakeServer: SyncTransport {
     guard let existing = rows[model]?[id] else { return }
     rows[model]?[id] = nil
     syncId += 1
-    log.append((syncId, .delete(model: model, id: id, revision: existing.revision + 1, moved: false)))
+    _ = existing
+    log.append((syncId, .delete(model: model, id: id, stamp: syncId)))
   }
 
   /// Removes a row without logging it (a restore from a backup the client's position doesn't know about).
   func forget(_ model: String, _ id: String) { rows[model]?[id] = nil }
 
-  func grant(_ group: String) {
-    groups.append(group)
+  /// The viewer gains a token (a membership).
+  func grant(_ token: String) {
+    tokens.append(token)
     syncId += 1
-    log.append((syncId, .groups(add: [group], remove: [])))
+    log.append((syncId, .tokens(add: [token], remove: [])))
     broadcast()
   }
 
   private func write(_ model: String, _ row: [JSONValue]) {
     let id = row[0].stringValue!
-    let revision = (rows[model]?[id]?.revision ?? 0) + 1
-    rows[model, default: OrderedDictionary()][id] = (row, revision)
     syncId += 1
-    log.append((syncId, .upsert(model: model, id: id, revision: revision, row: row, groups: groups, fieldGroups: nil)))
+    rows[model, default: OrderedDictionary()][id] = (row, syncId)
+    log.append((syncId, .upsert(model: model, id: id, stamp: syncId, row: row, hidden: nil)))
   }
 
   private func apply(_ transaction: WireTransaction) -> TransactionRejection? {
@@ -145,7 +159,7 @@ actor FakeServer: SyncTransport {
   }
 
   private var meta: StreamMessage {
-    .meta(protocol: protocolVersion, syncId: String(syncId), groups: groups, schemaHash: schemaHash, session: session)
+    .meta(protocol: protocolVersion, syncId: String(syncId), tokens: tokens, planHash: plan.hash, plan: plan, schemaHash: schemaHash, session: session)
   }
 
   nonisolated func bootstrap(models: [String]?, load: LoadMode) async throws -> AsyncThrowingStream<StreamMessage, Error> {
@@ -158,7 +172,7 @@ actor FakeServer: SyncTransport {
     var out: [StreamMessage] = [meta]
     let whole = schema.models.filter { load == .all || (load == .schema && $0.load == .eager) }
     for model in whole where models?.contains(model.name) ?? true {
-      let list = (rows[model.name] ?? OrderedDictionary()).values.map { $0.row + [.number(Double($0.revision)), .array(groups.map(JSONValue.string))] }
+      let list = (rows[model.name] ?? OrderedDictionary()).values.map { $0.row + [.number(Double($0.stamp))] }
       if !list.isEmpty { out.append(.rows(model: model.name, rows: list)) }
       out.append(.done(model: model.name))
     }
@@ -214,11 +228,17 @@ actor FakeServer: SyncTransport {
 
   private func pullMessages(_ request: PullRequest) -> AsyncThrowingStream<StreamMessage, Error> {
     pulls.append(request)
-    let since = Int(request.hello.since ?? "0") ?? 0
-    if since < prunedBefore { return stream([meta, .reset(reason: "pruned")]) }
+    let since = positionStamp(request.hello.since)
+    if since < restoredBefore { return stream([meta, .reset(reason: "restored from a backup")]) }
+    if since < prunedBefore { return stream([meta, .revalidate(reason: "pruned")]) }
     let (confirmed, rejected) = settle(request.transactions)
     let actions = log.filter { $0.syncId > since }.map(\.action)
-    return stream([meta, .actions(actions, covered: []), .end(syncId: String(syncId), confirmed: confirmed, rejected: rejected)])
+    let replays = request.replays.map { StreamMessage.replay(replayResult($0)) }
+    return stream([meta, .actions(actions)] + replays + [.end(syncId: String(syncId), confirmed: confirmed, rejected: rejected)])
+  }
+
+  private func replayResult(_ replay: Replay) -> ReplayResult {
+    ReplayResult(id: replay.id, through: syncId, actions: log.filter { $0.syncId > replay.since }.map(\.action))
   }
 
   nonisolated func push(clientId: String, transactions: [WireTransaction]) async throws -> [PushResult] { [] }
@@ -243,14 +263,16 @@ actor FakeServer: SyncTransport {
     await withCheckedContinuation { heldRequests?.append($0) }
   }
 
+  /// Answers are read when asked (at the current position), then held.
   nonisolated func partial(_ loads: [LoadKey]) async throws -> LoadResult {
+    let result = await partialResult(loads)
     await waitWhileHeld()
-    return await partialResult(loads)
+    return result
   }
 
   private func upserts(_ model: String, where matches: ([JSONValue]) -> Bool) -> [SyncAction] {
     (rows[model] ?? OrderedDictionary()).values.filter { matches($0.row) }.map {
-      .upsert(model: model, id: $0.row[0].stringValue!, revision: $0.revision, row: $0.row, groups: groups, fieldGroups: nil)
+      .upsert(model: model, id: $0.row[0].stringValue!, stamp: $0.stamp, row: $0.row, hidden: nil)
     }
   }
 
@@ -260,15 +282,32 @@ actor FakeServer: SyncTransport {
       let meta = schema[load.model]!
       return upserts(load.model) { load.field == nil || $0[meta.fieldIndex[load.field!]!].jsString == load.key.jsString }
     }
-    return LoadResult(actions: actions, covered: [])
+    return LoadResult(actions: actions, covered: [], stamp: syncId, tokens: tokens, planHash: plan.hash)
+  }
+
+  nonisolated func revalidate(_ request: RevalidateRequest) async throws -> RevalidateResult { await revalidateResult(request) }
+
+  private func revalidateResult(_ request: RevalidateRequest) -> RevalidateResult {
+    revalidations.append(request)
+    let items = request.items.map { item -> RevalidateAnswer in
+      switch item {
+      case .key(let load):
+        let meta = schema[load.model]!
+        return .rows(upserts(load.model) { load.field == nil || $0[meta.fieldIndex[load.field!]!].jsString == load.key.jsString })
+      case .ids(let model, let ids):
+        return .rows(upserts(model) { ids.contains($0[0].stringValue!) })
+      case .token(_, let models), .subtree(_, _, let models):
+        return .rows(models.flatMap { model in upserts(model) { _ in true } })
+      }
+    }
+    return RevalidateResult(stamp: syncId, syncId: String(syncId), tokens: tokens, planHash: plan.hash, items: items)
   }
 
   nonisolated func forceSync(_ request: ForceSyncRequest) async throws -> ForceSyncResult {
     try await forceSyncResult(request)
   }
 
-  /// Records the requested rows again (a new revision, as the real server does for rows it repairs), then answers
-  /// with them as they are now.
+  /// Records the requested rows again (a new stamp), then answers with them as they are now.
   private func forceSyncResult(_ request: ForceSyncRequest) throws -> ForceSyncResult {
     forceSyncs.append(request)
     guard allowsForceSync else { throw SyncError.notAllowed(permission: .forceSync, message: "this session may not force sync rows") }
@@ -276,13 +315,14 @@ actor FakeServer: SyncTransport {
     broadcast()
     let actions = upserts(request.model) { request.ids.contains($0[0].stringValue!) }
     var held = Set<String>()
-    for case .upsert(_, let id, _, _, _, _) in actions { held.insert(id) }
-    return ForceSyncResult(load: LoadResult(actions: actions, covered: []), repaired: [], missing: request.ids.filter { !held.contains($0) })
+    for case .upsert(_, let id, _, _, _) in actions { held.insert(id) }
+    return ForceSyncResult(load: LoadResult(actions: actions, covered: [], stamp: syncId, tokens: tokens, planHash: plan.hash), missing: request.ids.filter { !held.contains($0) })
   }
 
   nonisolated func query(_ request: QueryRequest) async throws -> QueryResult {
+    let result = await queryResult(request)
     await waitWhileHeld()
-    return await queryResult(request)
+    return result
   }
 
   private func queryResult(_ request: QueryRequest) -> QueryResult {
@@ -306,7 +346,8 @@ actor FakeServer: SyncTransport {
     let page = Array(sorted.prefix(request.limit))
     let ids = page.map { $0[0].stringValue! }
     let cursor = sorted.count > request.limit ? page.last.map { QueryCursor(value: $0[order.0], id: $0[0].stringValue!) } : nil
-    return QueryResult(load: LoadResult(actions: upserts(request.model) { ids.contains($0[0].stringValue!) }, covered: []), ids: ids, cursor: cursor)
+    let load = LoadResult(actions: upserts(request.model) { ids.contains($0[0].stringValue!) }, covered: [], stamp: syncId, tokens: tokens, planHash: plan.hash)
+    return QueryResult(load: load, ids: ids, cursor: cursor)
   }
 
   // MARK: Live (WebSocket) connections
@@ -322,13 +363,19 @@ actor FakeServer: SyncTransport {
   private func open(_ hello: Hello) throws -> FakeLive {
     guard liveEnabled else { throw NSError(domain: NSURLErrorDomain, code: NSURLErrorUnsupportedURL) }
     let live = FakeLive(server: self)
-    if Int(hello.since ?? "0") ?? 0 < prunedBefore {
+    let since = positionStamp(hello.since)
+    if since < restoredBefore {
       live.resetting = true
-      live.continuation.yield(.reset(reason: "pruned"))
+      live.continuation.yield(.reset(reason: "restored from a backup"))
+      return live
+    }
+    if since < prunedBefore {
+      live.resetting = true
+      live.continuation.yield(.revalidate(reason: "pruned"))
       return live
     }
     live.continuation.yield(.hello(session))
-    lives.append((live, Int(hello.since ?? "0") ?? 0))
+    lives.append((live, since))
     broadcast()
     return live
   }
@@ -342,7 +389,9 @@ actor FakeServer: SyncTransport {
     case .sync(let id):
       barriers.append(id)
       broadcast()
-      live.continuation.yield(.synced(id: id))
+      live.continuation.yield(.synced(id: id, syncId: String(syncId)))
+    case .interest(_, let replay):
+      if let replay { live.continuation.yield(.replay(replayResult(replay))) }
     case .hello, .token:
       break
     }

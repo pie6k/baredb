@@ -188,6 +188,19 @@ const scenarios: { name: string; description: string; schema?: string; load?: "l
     ],
   },
   {
+    name: "pulled-token-change",
+    description:
+      "A token change in a pull's actions has no position until the pull's end: answers are asked again until then, and answers read before that position after it.",
+    steps: [
+      ...seed,
+      { do: "receive", packet: { syncId: null, actions: [{ type: "tokens", add: ["team.member|t2"], remove: [] }] } },
+      { do: "finishLoad", result: loaded([full("issue", issue("i2", { title: "read at 1" }), 1)], [], 1) },
+      { do: "receive", packet: { syncId: "3", actions: [] } },
+      { do: "finishLoad", result: loaded([full("issue", issue("i2", { title: "read at 2" }), 2)], [], 2) },
+      { do: "finishLoad", result: loaded([full("issue", issue("i2", { title: "read at 3" }), 3)], [], 3) },
+    ],
+  },
+  {
     name: "tombstones",
     description: "A server delete leaves a tombstone: older copies can't resurrect the row, newer ones can.",
     steps: [

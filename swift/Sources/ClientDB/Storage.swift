@@ -24,7 +24,7 @@ public struct StoredState: Sendable {
 /// Calls are made in order from one task.
 public protocol ClientStorage: Sendable {
   func load() async throws -> StoredState?
-  /// Server-confirmed rows (`row == nil` deletes), the sync id and the viewer's groups.
+  /// Server-confirmed rows (`row == nil` deletes), the sync id, the viewer's tokens and the access plan.
   func write(_ delta: PersistDelta) async throws
   /// Records the schema and client identity the stored rows belong to.
   func writeIdentity(clientId: String, schemaHash: String, modelHashes: [String: String]) async throws
@@ -45,7 +45,8 @@ public actor MemoryStorage: ClientStorage {
   private var modelHashes: [String: String] = [:]
   private var rows: [String: OrderedDictionary<String, WireRow>] = [:]
   private var syncId: String?
-  private var groups: [String] = []
+  private var tokens: [String] = []
+  private var plan: AccessPlan?
   private var session: SessionState?
   private var outbox = OrderedDictionary<String, WireTransaction>()
 
@@ -55,7 +56,7 @@ public actor MemoryStorage: ClientStorage {
     guard let clientId else { return nil }
     return StoredState(
       clientId: clientId, schemaHash: schemaHash, modelHashes: modelHashes,
-      snapshot: ReplicaSnapshot(rows: rows.mapValues { $0.values }, groups: groups, syncId: syncId, outbox: outbox.values), session: session)
+      snapshot: ReplicaSnapshot(rows: rows.mapValues { $0.values }, tokens: tokens, plan: plan, syncId: syncId, outbox: outbox.values), session: session)
   }
 
   public func write(_ delta: PersistDelta) {
@@ -67,7 +68,8 @@ public actor MemoryStorage: ClientStorage {
       }
     }
     syncId = delta.syncId
-    groups = delta.groups
+    tokens = delta.tokens
+    plan = delta.plan
   }
 
   public func writeIdentity(clientId: String, schemaHash: String, modelHashes: [String: String]) {
@@ -94,7 +96,8 @@ public actor MemoryStorage: ClientStorage {
     modelHashes = [:]
     rows = [:]
     syncId = nil
-    groups = []
+    tokens = []
+    plan = nil
     session = nil
     outbox = OrderedDictionary()
   }

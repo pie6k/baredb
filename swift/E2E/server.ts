@@ -1,5 +1,5 @@
 /**
- * The real clientdb server (protocol v2) for the Swift end-to-end tests: the issues fixture schema and
+ * The real clientdb server (protocol v3) for the Swift end-to-end tests: the issues fixture schema and
  * permissions on a fresh Postgres database, plus query rules for comments. The bearer token is the
  * viewer's user id, a session that may download everything (`load: "all"`); `reader:<id>` signs that user in
  * read-only; `staff:<id>` signs them in as staff: read-only, loading lazily, and allowed to force sync.

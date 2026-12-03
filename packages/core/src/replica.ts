@@ -333,6 +333,8 @@ export class Replica {
   private readonly staged = new Set<string>();
   /** The stream position at which the tokens last changed: answers read before it are stale. */
   private tokensChangedAt = 0;
+  /** The tokens changed in a pull's actions, whose position comes with the pull's end: every answer is stale until then. */
+  private tokensChangePending = false;
   /** Where evaluation removals are tombstoned: the position of the stream action just applied. */
   private evaluatedAt = 0;
   /** Stamp of the last full revalidation: answers read before it are stale. */
@@ -1254,7 +1256,17 @@ export class Replica {
 
   /** Whether an answer read at `stamp` under `planHash` must be asked again (S2, S17). */
   private stale(stamp: number, planHash: string): boolean {
-    return stamp < this.tokensChangedAt || stamp < this.baseline || this.previousPlans.has(planHash);
+    return this.tokensChangePending || stamp < this.tokensChangedAt || stamp < this.baseline || this.previousPlans.has(planHash);
+  }
+
+  /** The stream reached `syncId`; a token change waiting for its position takes this one. */
+  private moveTo(syncId: string) {
+    this.syncId = syncId;
+    this.persistMeta = true;
+    if (this.tokensChangePending) {
+      this.tokensChangePending = false;
+      this.tokensChangedAt = this.cursor;
+    }
   }
 
   private dropMissing(load: LoadKey, answered: ReadonlySet<RowState>, stamp: number) {
@@ -1482,11 +1494,9 @@ export class Replica {
     }
     for (const id of packet.confirmed ?? []) this.settle(id, null);
     for (const rejection of packet.rejected ?? []) this.settle(rejection.clientTransactionId, rejection);
-    if (packet.syncId !== null && positionStamp(packet.syncId) >= this.cursor && packet.syncId !== this.syncId) {
-      this.syncId = packet.syncId;
-      this.persistMeta = true;
-    }
-    if (tokens) this.tokensChangedAt = this.cursor;
+    if (tokens && packet.syncId === null) this.tokensChangePending = true;
+    if (packet.syncId !== null && positionStamp(packet.syncId) >= this.cursor && packet.syncId !== this.syncId) this.moveTo(packet.syncId);
+    if (tokens && packet.syncId !== null) this.tokensChangedAt = this.cursor;
     this.evaluatedAt = this.cursor;
     this.settleAccess({ appeared, gained, lost, invalidated, plan });
   }
@@ -1494,8 +1504,7 @@ export class Replica {
   /** The stream reached `syncId` without anything for this replica (a barrier's answer). */
   advance(syncId: string) {
     if (this.awaitingFull || positionStamp(syncId) <= this.cursor) return;
-    this.syncId = syncId;
-    this.persistMeta = true;
+    this.moveTo(syncId);
   }
 
   private adoptPlan(hash: string) {
@@ -1919,10 +1928,7 @@ export class Replica {
     if (record.full) this.baseline = Math.max(this.baseline, stamp);
     if (record.full && this.awaitingFull) {
       this.adoptPlan(result.planHash);
-      if (stamp >= this.cursor && result.syncId !== this.syncId) {
-        this.syncId = result.syncId;
-        this.persistMeta = true;
-      }
+      if (stamp >= this.cursor && result.syncId !== this.syncId) this.moveTo(result.syncId);
     }
     this.settleAccess({ appeared, gained, lost, invalidated: new Set(), plan: false });
     if (record.full && this.awaitingFull) this.finishFull(stamp);
@@ -2165,6 +2171,7 @@ export class Replica {
     this.received.clear();
     this.staged.clear();
     this.tokensChangedAt = 0;
+    this.tokensChangePending = false;
     this.evaluatedAt = 0;
     this.baseline = 0;
     this.awaitingFull = false;

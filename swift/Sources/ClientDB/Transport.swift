@@ -54,7 +54,9 @@ public protocol SyncTransport: Sendable {
   func partial(_ loads: [LoadKey]) async throws -> LoadResult
   /// One page of a server query.
   func query(_ request: QueryRequest) async throws -> QueryResult
-  /// Repairs rows on the server (`POST …/force-sync`).
+  /// Reads held rows again (`POST …/revalidate`).
+  func revalidate(_ request: RevalidateRequest) async throws -> RevalidateResult
+  /// Reads rows again from the database (`POST …/force-sync`).
   func forceSync(_ request: ForceSyncRequest) async throws -> ForceSyncResult
   func connect(_ hello: Hello) async throws -> any LiveConnection
 }
@@ -168,6 +170,10 @@ public struct HTTPTransport: SyncTransport {
 
   public func query(_ query: QueryRequest) async throws -> QueryResult {
     try QueryResult(json: await json(request("query", method: "POST", body: query.json)))
+  }
+
+  public func revalidate(_ request: RevalidateRequest) async throws -> RevalidateResult {
+    try RevalidateResult(json: await json(self.request("revalidate", method: "POST", body: request.json)))
   }
 
   public func forceSync(_ request: ForceSyncRequest) async throws -> ForceSyncResult {

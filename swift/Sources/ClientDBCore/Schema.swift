@@ -117,6 +117,8 @@ public struct RelationIR: Sendable {
   public let onDelete: OnDelete
   /// Children come along whenever their parent row arrives on a device.
   public let eager: Bool
+  /// The parent may be unreadable where the child is readable (`.mayBeUnreadable()`).
+  public let mayBeUnreadable: Bool
 
   init(json: JSONValue) throws {
     guard let child = json["child"]?.stringValue, let fk = json["fk"]?.stringValue, let parent = json["parent"]?.stringValue else {
@@ -130,6 +132,7 @@ public struct RelationIR: Sendable {
     nullable = json["nullable"]?.boolValue ?? false
     onDelete = json["onDelete"]?.stringValue.flatMap(OnDelete.init(rawValue:)) ?? .restrict
     eager = json["eager"]?.boolValue ?? false
+    mayBeUnreadable = json["mayBeUnreadable"]?.boolValue ?? false
   }
 }
 

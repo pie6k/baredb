@@ -31,9 +31,8 @@ public enum Conformance {
   /// Replays a vector; returns the first mismatch, or nil when the implementation conforms.
   public static func check(vector: JSONValue, schema: Schema) throws -> Mismatch? {
     let replica = replica(for: vector, schema: schema)
-    var tickets: [Int] = []
     for (index, step) in (vector["steps"]?.arrayValue ?? []).enumerated() {
-      let actual = try runStep(replica, step, tickets: &tickets)
+      let actual = try runStep(replica, step)
       if let expected = step["expect"], expected != actual {
         return Mismatch(step: index, kind: step["do"]?.stringValue ?? "?", expected: expected, actual: actual)
       }
@@ -41,13 +40,12 @@ public enum Conformance {
     return nil
   }
 
-  /// Runs one step and returns what an implementation must observe afterwards. `tickets`: the `beginLoad` tickets of
-  /// the loads in flight, oldest first (a `finishLoad` step answers the oldest).
-  public static func runStep(_ replica: Replica, _ step: JSONValue, tickets: inout [Int]) throws -> JSONValue {
+  /// Runs one step and returns what an implementation must observe afterwards.
+  public static func runStep(_ replica: Replica, _ step: JSONValue) throws -> JSONValue {
     var error: JSONValue = .null
     var extra = Extra()
     do {
-      try perform(replica, step, &extra, &tickets)
+      try perform(replica, step, &extra)
     } catch let coreError as CoreError {
       error = .string(coreError.code.rawValue)
     }
@@ -58,9 +56,10 @@ public enum Conformance {
   struct Extra {
     var skipped: [SkippedField]?
     var unloaded: Int?
+    var retry = false
   }
 
-  static func perform(_ replica: Replica, _ step: JSONValue, _ extra: inout Extra, _ tickets: inout [Int]) throws {
+  static func perform(_ replica: Replica, _ step: JSONValue, _ extra: inout Extra) throws {
     let model = step["model"]?.stringValue ?? ""
     let id = step["id"]?.stringValue ?? ""
     let transactionId = step["transactionId"]?.stringValue ?? ""
@@ -101,26 +100,38 @@ public enum Conformance {
       let opened = replica.beginUndoGroup()
       defer { if opened { replica.endUndoGroup() } }
       var ignored = Extra()
-      for inner in step["steps"]?.arrayValue ?? [] { try perform(replica, inner, &ignored, &tickets) }
+      for inner in step["steps"]?.arrayValue ?? [] { try perform(replica, inner, &ignored) }
     case "markCovered":
       replica.markCovered(model, step["field"]?.stringValue, step["key"] ?? .null)
-    case "beginLoad":
-      tickets.append(replica.beginLoad())
+    case "access":
+      let plan = step["plan"].flatMap { $0.isNull ? nil : $0 }
+      replica.setAccess(
+        tokens: step["tokens"]?.arrayValue?.compactMap(\.stringValue) ?? [], planHash: step["planHash"]?.stringValue ?? "",
+        plan: try plan.map(AccessPlan.init(json:)))
     case "finishLoad":
-      guard !tickets.isEmpty else { throw CoreError(.validation, "finishLoad without a load in flight") }
       let result = step["result"] ?? .null
-      replica.finishLoad(tickets.removeFirst(), result.isNull ? nil : try LoadResult(json: result))
+      let ids = step["ids"].map { (model: $0["model"]?.stringValue ?? "", ids: $0["ids"]?.arrayValue?.compactMap(\.stringValue) ?? []) }
+      if replica.finishLoad(result.isNull ? nil : try LoadResult(json: result), ids: ids).retry { extra.retry = true }
+    case "answer":
+      replica.answer(step["id"]?.intValue ?? 0, try RevalidateResult(json: step["result"] ?? [:]))
+    case "retry":
+      replica.retry(step["id"]?.intValue ?? 0)
+    case "replay":
+      replica.applyReplay(try ReplayResult(json: step["result"] ?? [:]))
+    case "advance":
+      replica.advance(step["syncId"]?.stringValue ?? "")
     case "reload":
-      let generation = try replica.startReload(model, replace: step["replace"]?.boolValue == true)
-      replica.finishLoad(replica.beginLoad(), LoadResult(actions: try SyncPacket(json: step["packet"] ?? [:]).actions, covered: []))
+      let generation = try replica.startReload(model)
+      replica.ingest(model, (step["rows"]?.arrayValue ?? []).map { $0.arrayValue ?? [] })
       try replica.finishReload(model, generation)
     case "load":
       var rows: [String: [WireRow]] = [:]
       for (name, list) in step["rows"]?.objectValue ?? [:] { rows[name] = (list.arrayValue ?? []).map { $0.arrayValue ?? [] } }
+      let plan = step["plan"].flatMap { $0.isNull ? nil : $0 }
       replica.load(
         ReplicaSnapshot(
-          rows: rows, groups: step["groups"]?.arrayValue?.compactMap(\.stringValue) ?? [], syncId: step["syncId"]?.stringValue,
-          outbox: try (step["outbox"]?.arrayValue ?? []).map(WireTransaction.init(json:))))
+          rows: rows, tokens: step["tokens"]?.arrayValue?.compactMap(\.stringValue) ?? [], plan: try plan.map(AccessPlan.init(json:)),
+          syncId: step["syncId"]?.stringValue, outbox: try (step["outbox"]?.arrayValue ?? []).map(WireTransaction.init(json:))))
     default:
       throw ProtocolError("Unknown step \(step["do"]?.serialized() ?? "")")
     }
@@ -156,15 +167,22 @@ public enum Conformance {
       "visible": .object(visible),
       "archived": .array(archived.sorted { $0.jsLess($1) }.map(JSONValue.string)),
       "drafts": .object(drafts),
-      "outbox": .array(replica.outbox().map(\.json)),
+      "outbox": .array(replica.outbox().map { ["clientId": .string($0.clientId), "clientTransactionId": .string($0.clientTransactionId), "operations": .array($0.operations.map(\.json))] }),
       "settled": .array(changes.settled.map { ["transactionId": .string($0.transactionId), "rejection": $0.rejection?.json ?? .null] }),
       "persist": .array(persist.map(\.json)),
       "syncId": replica.syncId.map(JSONValue.string) ?? .null,
-      "groups": .array(replica.groups.elements.sorted { $0.jsLess($1) }.map(JSONValue.string)),
+      "tokens": .array(replica.tokens.elements.sorted { $0.jsLess($1) }.map(JSONValue.string)),
       "canUndo": .bool(replica.canUndo),
       "canRedo": .bool(replica.canRedo),
-      "reload": .array(changes.reload.map(JSONValue.string)),
+      "requests": .array(changes.requests.map { ["id": .number(Double($0.id)), "request": $0.request.json] }),
+      "interest": changes.interest.map { interest in
+        [
+          "add": .array(interest.add.sorted { $0.jsLess($1) }.map(JSONValue.string)),
+          "replays": .array(interest.replays.map(\.json)),
+        ]
+      } ?? .null,
     ]
+    if extra.retry { observation["retry"] = true }
     if let skipped = extra.skipped {
       observation["skipped"] = .array(skipped.map { ["model": .string($0.model), "id": .string($0.id), "field": .string($0.field)] })
     }
@@ -175,11 +193,8 @@ public enum Conformance {
 
 extension PersistRow {
   public var json: JSONValue {
-    var object: JSONObject = [
-      "model": .string(model), "id": .string(id), "row": row.map(JSONValue.array) ?? .null, "revision": .number(Double(revision)),
-      "groups": groups.map { .array($0.map(JSONValue.string)) } ?? .null,
-    ]
-    if let fieldGroups { object["fieldGroups"] = fieldGroupsJSON(fieldGroups) }
+    var object: JSONObject = ["model": .string(model), "id": .string(id), "row": row.map(JSONValue.array) ?? .null, "stamp": .number(Double(stamp))]
+    if let hidden { object["hidden"] = .array(hidden.map(JSONValue.string)) }
     return .object(object)
   }
 }

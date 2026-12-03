@@ -75,7 +75,8 @@
           "inverse": { "type": "string" },
           "nullable": { "type": "boolean" },
           "onDelete": { "enum": ["restrict", "setNull", "cascade"], "description": "What deleting the parent does. `cascade`: the child is deleted with it (and restored by undo), and it is archived while the parent is. A child may cascade from several parents." },
-          "eager": { "type": "boolean", "description": "Children come along whenever their parent row arrives on a device." }
+          "eager": { "type": "boolean", "description": "Children come along whenever their parent row arrives on a device." },
+          "mayBeUnreadable": { "const": true, "description": "The parent may be unreadable where the child is readable (`.mayBeUnreadable()`): clients type the relation as optional, and a viewer who can't read the parent reads it as missing." }
         },
         "additionalProperties": false
       }

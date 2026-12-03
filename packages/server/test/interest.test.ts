@@ -49,7 +49,7 @@ describePg("interest-scoped delivery", () => {
         pulls.push({ body: JSON.parse(String(init?.body)), first: JSON.parse(text.split("\n")[0]!).t });
         for (const line of text.split("\n").filter(Boolean)) {
           const message = JSON.parse(line);
-          if (Array.isArray(message.actions)) pulled.push(...message.actions);
+          if (message.t === "actions") pulled.push(...message.actions);
         }
       }
       const gate = gates.find((entry) => url.includes(entry.match));

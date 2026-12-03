@@ -532,7 +532,7 @@ struct SyncTests {
     await db.close()
   }
 
-  @Test func heldLazyReadsLoadAgainWhenTheGroupsChange() async throws {
+  @Test func heldLazyReadsRevalidateWhenTheTokensChange() async throws {
     let server = FakeServer(schema: .generated)
     await server.seed("team", ["id": "t1", "name": "Core"])
     let db = try await open(server, load: .lazy)
@@ -544,23 +544,24 @@ struct SyncTests {
     #expect(teams.status == .complete && search.status == .complete)
     let requests = await server.partialRequests.count
 
-    // A new group makes another team readable; nobody reads `rows` again.
-    await server.grant("g2")
+    // A new token makes another team readable; nobody reads `rows` again.
+    await server.grant("team.member|t2")
     await server.seed("team", ["id": "t2", "name": "Shared"])
     try await db.sync()
     await eventually { teams.status == .complete && db.replica.get("team", "t2") != nil }
-    #expect(await server.partialRequests.count == requests + 1)
+    #expect(await server.partialRequests.count == requests)
+    #expect(await server.revalidations.contains { $0.items.contains(.key(.model("team"))) })
     await eventually(on: server) { $0.queries.count == 2 }
     #expect(await server.queries.count == 2)
     #expect(teams.rows.map(\.id) == ["t1", "t2"])
     #expect(search.rows.map(\.id) == ["t1", "t2"])
 
-    // A load answered for the old groups is asked again.
+    // A load answered before the tokens changed is asked again.
     await server.holdAnswers()
     let comments = db.comments.all
     #expect(comments.rows.isEmpty)
     await eventually(on: server) { $0.heldCount == 1 }
-    await server.grant("g3")
+    await server.grant("team.member|t3")
     try await db.sync()
     await server.releaseAnswers()
     await eventually { comments.status == .complete }
@@ -581,7 +582,27 @@ struct SyncTests {
     try await db.sync()
     await eventually { db.teams["t2"] == nil }
     #expect(db.teams.all.rows.map(\.id) == ["t1"])
-    #expect(await server.partialRequests == [["team:*"]])
+    #expect(await server.revalidations.map(\.items) == [[.key(.model("team"))]])
+    #expect(await server.partialRequests.isEmpty)
+    await db.close()
+  }
+
+  @Test func aPrunedLogRevalidatesEverythingHeldAndResumes() async throws {
+    let server = FakeServer(schema: .generated)
+    await server.seed("team", ["id": "t1", "name": "Core"])
+    await server.seed("team", ["id": "t2", "name": "Gone"])
+    let db = try await open(server)
+    try await db.ready()
+    await server.forget("team", "t2")
+    await server.pruneLog()
+    try await db.sync()
+    await eventually { db.teams["t2"] == nil }
+    #expect(db.teams.all.rows.map(\.id) == ["t1"])
+    #expect(await server.revalidations.count == 1)
+    #expect(await server.bootstraps.count == 1, "nothing is downloaded afresh")
+    await server.seed("team", ["id": "t3", "name": "New"])
+    try await db.sync()
+    #expect(db.teams["t3"]?.name == "New")
     await db.close()
   }
 
@@ -592,7 +613,7 @@ struct SyncTests {
     let db = try await open(server)
     try await db.ready()
     await server.forget("team", "t2")
-    await server.pruneLog()
+    await server.restoreFromBackup()
     try db.teams["t1"]!.update { $0.name = "Renamed" }
     try await db.sync()
     #expect(db.teams["t2"] == nil, "rows the fresh bootstrap doesn't deliver are dropped")
@@ -623,7 +644,7 @@ struct SyncTests {
     await server.setLosesAnswers(false)
 
     try await max.teams["t1"]!.update { $0.name = "Max's name" }.confirmed()
-    await server.pruneLog()
+    await server.restoreFromBackup()
     await server.pruneTransactions()
 
     try await olga.sync()
@@ -649,7 +670,7 @@ struct SyncTests {
     let max = try await open(server, environment: ClientEnvironment(now: { 1_000_000 }, newId: { UUID().uuidString }))
     try await max.ready()
     try await max.teams["t1"]!.update { $0.name = "Max's name" }.confirmed()
-    await server.pruneLog()
+    await server.restoreFromBackup()
     await server.pruneTransactions()
 
     let rename = try olga.teams["t1"]!.update { $0.name = "Olga's name" }

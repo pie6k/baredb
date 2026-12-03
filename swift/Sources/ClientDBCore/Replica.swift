@@ -10,28 +10,28 @@ public final class RowState: Hashable {
   public let id: String
   public internal(set) var data: [JSONValue]
   public internal(set) var base: [JSONValue]?
-  public internal(set) var revision: Int
+  /// The stream position (or load head) of the server copy in `base`.
+  public internal(set) var stamp: Int
   public internal(set) var visible: Bool
-  public internal(set) var groups: [String]?
-  /// The restricted fields the viewer reads, with their groups (rows of models with restricted fields).
-  public internal(set) var fieldGroups: FieldGroups?
+  /// Restricted fields the viewer can't read (null in `base`); nil when it reads every field.
+  public internal(set) var hidden: [String]?
   /// Effectively archived: its own `archivedAt` is set, or a cascading parent (transitively) is archived.
   public internal(set) var archived = false
   /// Reserved for the shell. The core never reads it.
   public var slot: AnyObject?
   var transactions: [LocalTransaction]?
   var draft: OrderedDictionary<Int, JSONValue>?
-  /// Generation of the last model reload that saw this row.
+  /// Generation of the last replacing reload that saw this row.
   var seen = 0
-  /// The replica's server clock when the server last sent this row.
-  var stamp = 0
+  /// `base` as the access plan reads it, built when evaluation first needs it.
+  var access: AccessRow?
 
-  init(table: Table, id: String, data: [JSONValue], base: [JSONValue]?, revision: Int, visible: Bool) {
+  init(table: Table, id: String, data: [JSONValue], base: [JSONValue]?, stamp: Int, visible: Bool) {
     self.table = table
     self.id = id
     self.data = data
     self.base = base
-    self.revision = revision
+    self.stamp = stamp
     self.visible = visible
   }
 
@@ -42,10 +42,7 @@ public final class RowState: Hashable {
   public subscript(field: String) -> JSONValue? { table.meta.fieldIndex[field].map { data[$0] } }
 
   /// A restricted field the viewer doesn't read: its value is not on the device (it reads as null).
-  public func isHidden(_ field: String) -> Bool {
-    guard let fieldGroups, table.meta.field(field)?.restricted == true else { return false }
-    return fieldGroups[field]?.isEmpty ?? true
-  }
+  public func isHidden(_ field: String) -> Bool { hidden?.contains(field) ?? false }
 
   public static func == (left: RowState, right: RowState) -> Bool { left === right }
   public func hash(into hasher: inout Hasher) { hasher.combine(ObjectIdentifier(self)) }
@@ -72,7 +69,7 @@ public final class Table {
   public let archivedAt: Int
   public internal(set) var visibleCount = 0
   var generation = 0
-  /// The generation of a reload that replaces the server's rows whatever their revisions (0: none).
+  /// The generation of a reload that replaces the server's rows whatever their stamps (0: none).
   var replacing = 0
 
   init(meta: ModelMeta) {
@@ -176,25 +173,23 @@ public struct PersistRow: Sendable, Hashable {
   public let id: String
   /// Server-confirmed row, or nil when the row is gone.
   public let row: [JSONValue]?
-  public let revision: Int
-  public let groups: [String]?
-  /// Set for rows of models with restricted fields.
-  public let fieldGroups: FieldGroups?
+  public let stamp: Int
+  /// Restricted fields the viewer can't read, when there are any.
+  public let hidden: [String]?
 
-  public init(model: String, id: String, row: [JSONValue]?, revision: Int, groups: [String]?, fieldGroups: FieldGroups? = nil) {
+  public init(model: String, id: String, row: [JSONValue]?, stamp: Int, hidden: [String]? = nil) {
     self.model = model
     self.id = id
     self.row = row
-    self.revision = revision
-    self.groups = groups
-    self.fieldGroups = fieldGroups
+    self.stamp = stamp
+    self.hidden = hidden
   }
 
-  /// The row as stored: `[...fields, revision, groups]`, then its field groups when it has them.
+  /// The row as stored: `[...fields, stamp]`, then its hidden fields when it has any.
   public var wireRow: WireRow? {
     guard let row else { return nil }
-    var wire = row + [.number(Double(revision)), groups.map { .array($0.map(JSONValue.string)) } ?? .null]
-    if let fieldGroups { wire.append(fieldGroupsJSON(fieldGroups)) }
+    var wire = row + [.number(Double(stamp))]
+    if let hidden { wire.append(.array(hidden.map(JSONValue.string))) }
     return wire
   }
 }
@@ -202,12 +197,14 @@ public struct PersistRow: Sendable, Hashable {
 public struct PersistDelta: Sendable {
   public let rows: [PersistRow]
   public let syncId: String?
-  public let groups: [String]
+  public let tokens: [String]
+  public let plan: AccessPlan?
 
-  public init(rows: [PersistRow], syncId: String?, groups: [String]) {
+  public init(rows: [PersistRow], syncId: String?, tokens: [String], plan: AccessPlan?) {
     self.rows = rows
     self.syncId = syncId
-    self.groups = groups
+    self.tokens = tokens
+    self.plan = plan
   }
 }
 
@@ -222,6 +219,18 @@ public struct SkippedField: Sendable, Hashable {
   public let field: String
 }
 
+/// A read the replica needs (`POST …/revalidate`): answer it with `Replica.answer(id, result)`, or `retry(id)` when it failed.
+public struct ReplicaRequest: Sendable {
+  public let id: Int
+  public let request: RevalidateRequest
+}
+
+/// Addresses the stream should now send changes of, and replays of what they received behind the stream.
+public struct InterestDelta: Sendable {
+  public let add: [String]
+  public let replays: [Replay]
+}
+
 public struct ChangeSet {
   public let rows: [RowChange]
   /// Models that received many new rows at once (bulk ingest): rebuild instead of applying per row.
@@ -231,27 +240,31 @@ public struct ChangeSet {
   public let drafts: [RowState]
   /// Coverage keys that were added or removed.
   public let coverage: [String]
-  /// The viewer's groups changed: what the server answered under the old ones (server queries) may be stale.
-  public let groups: Bool
-  /// Models the server invalidated: re-fetch them (`startReload` … `finishReload`).
-  public let reload: [String]
+  /// The viewer's tokens changed: what the server answered under the old ones (server queries) may be stale.
+  public let tokens: Bool
+  /// Reads to send (see `ReplicaRequest`).
+  public let requests: [ReplicaRequest]
+  /// New interest for the stream (lazy models), or nil.
+  public let interest: InterestDelta?
   public let persist: PersistDelta?
 
   public var isEmpty: Bool {
-    rows.isEmpty && resets.isEmpty && settled.isEmpty && drafts.isEmpty && coverage.isEmpty && !groups && reload.isEmpty && persist == nil
+    rows.isEmpty && resets.isEmpty && settled.isEmpty && drafts.isEmpty && coverage.isEmpty && !tokens && requests.isEmpty && interest == nil && persist == nil
   }
 }
 
 /// What a storage load restores.
 public struct ReplicaSnapshot: Sendable {
   public var rows: [String: [WireRow]]
-  public var groups: [String]
+  public var tokens: [String]
+  public var plan: AccessPlan?
   public var syncId: String?
   public var outbox: [WireTransaction]
 
-  public init(rows: [String: [WireRow]], groups: [String], syncId: String?, outbox: [WireTransaction]) {
+  public init(rows: [String: [WireRow]], tokens: [String], plan: AccessPlan?, syncId: String?, outbox: [WireTransaction]) {
     self.rows = rows
-    self.groups = groups
+    self.tokens = tokens
+    self.plan = plan
     self.syncId = syncId
     self.outbox = outbox
   }
@@ -274,11 +287,65 @@ public struct TrackedLoad {
   public internal(set) var lastUsed: Int
 }
 
+/// The outcome of a load answer: applied (and the tracked load it recorded), or to be asked again.
+public struct LoadOutcome: Sendable {
+  public let load: Int?
+  /// Read before the viewer's tokens last changed, under a plan this replica left, or while everything is revalidated.
+  public let retry: Bool
+}
+
+/// A revalidation in flight. `full`: everything held, after a plan change or a pruned log.
+private struct RequestRecord {
+  let id: Int
+  let items: [RevalidateItem]
+  let full: Bool
+}
+
+/// What a revalidation asks for: whole models, coverage keys (re-run), held rows by id.
+private struct Scope {
+  var models: [String] = []
+  var keys: [String] = []
+  var ids: OrderedDictionary<String, [String]> = OrderedDictionary()
+}
+
+/// A replay in flight: the coverage keys and rows of the answer it completes.
+private struct ReplayRecord {
+  let keys: [String]
+  let rows: [RowReference]
+}
+
+public struct RowReference: Sendable, Hashable {
+  public let model: String
+  public let id: String
+}
+
+private struct AccessEvents {
+  var appeared: [String] = []
+  var gained: [String] = []
+  /// Tokens the viewer lost: rows a deny atom kept out may be readable now.
+  var lost: [String] = []
+  var invalidated = OrderedSet<String>()
+  var plan = false
+}
+
+private func rowKey(_ model: String, _ id: String) -> String { "\(model):\(id)" }
+
+private func splitRowKey(_ key: String) -> (String, String) {
+  let colon = key.firstIndex(of: ":")!
+  return (String(key[..<colon]), String(key[key.index(after: colon)...]))
+}
+
 // MARK: - Replica
 
-/// The client-side replica as a pure state machine (`spec/replica.md`). No IO, timers, concurrency or
-/// reactivity: shells feed it local transactions and server packets and apply the returned change sets.
-/// Not thread-safe; confine it to one actor.
+/// The client-side replica as a pure state machine (`spec/replica.md`). No IO, timers, concurrency or reactivity:
+/// shells feed it local transactions, server packets and answers, apply the returned change sets and send the reads
+/// it asks for. Not thread-safe; confine it to one actor.
+///
+/// Server rows carry the stamp of the action or load that brought them, and removals leave tombstones by stamp, so an
+/// older copy never overwrites a newer one. The replica evaluates the access plan over its rows with the viewer's
+/// tokens after every batch (`docs/sync-architecture.md` §5.5–§5.8): rows the plan no longer grants are dropped, rows
+/// whose parent isn't on the device are staged and read again, and grants, invalidations, new parents and plan changes
+/// turn into revalidations.
 public final class Replica {
   public let schema: Schema
   public let clientId: String
@@ -287,26 +354,46 @@ public final class Replica {
   /// eager (a client that bootstraps every model). `.schema`: each model's own `load`.
   public let load: LoadMode
   private let tableByName: [String: Table]
-  public private(set) var groups = OrderedSet<String>()
+  /// The viewer's tokens (as of `syncId`).
+  public private(set) var tokens = OrderedSet<String>()
   public private(set) var syncId: String?
+  /// The access plan the replica evaluates (nil: none yet, nothing is evaluated).
+  public private(set) var plan: AccessPlan?
+  /// Hash of the plan the stream says is current; evaluation waits while `plan` is another.
+  public private(set) var planHash: String?
   private var pending: [LocalTransaction] = []
   private var open: LocalTransaction?
-  /// `model:id` → revision of the server delete.
-  private var tombstones: [String: Int] = [:]
-  /// `model:id` → revision of a moved delete: older copies of the row may still be on their way.
-  private var moves: [String: Int] = [:]
-  /// Counts server inputs; a load answer drops only rows the server sent before the load was asked.
-  private var serverClock = 0
+  /// model → id → stamp of the last removal.
+  private var tombstones: [String: [String: Int]] = [:]
+  /// `model:id` of rows a read answered as missing or hidden, at the read's stamp.
+  private var absent: [String: Int] = [:]
+  /// Rows kept only through a parent that isn't on the device: read again by id.
+  private var staged = OrderedSet<String>()
+  /// The stream position at which the tokens last changed: answers read before it are stale.
+  private var tokensChangedAt = 0
+  /// The tokens changed in a pull's actions, whose position comes with the pull's end: every answer is stale until then.
+  private var tokensChangePending = false
+  /// Where evaluation removals are tombstoned: the position of the stream action just applied.
+  private var evaluatedAt = 0
+  /// Stamp of the last full revalidation: answers read before it are stale.
+  private var baseline = 0
+  /// A full revalidation is pending: stream packets wait for it, other answers are asked again after it.
+  public private(set) var awaitingFull = false
+  private var queued: [SyncPacket] = []
+  private var deferred: [RequestRecord] = []
+  /// Plans this replica moved away from: answers computed under them are asked again.
+  private var previousPlans = Set<String>()
+  private var knownPlans: [String: AccessPlan] = [:]
+  private var inFlight = OrderedDictionary<Int, RequestRecord>()
+  private var nextRequestId = 1
+  private var replays: [String: ReplayRecord] = [:]
+  private var nextReplayId = 1
   /// Coverage key → the load it stands for.
   private var covered = OrderedDictionary<String, LoadKey>()
-  /// Loads requested and not answered yet.
-  private var loadsInFlight = 0
-  /// Upserts ignored while loads were in flight: a load's answer may cover them (§7).
-  private var ignoredUpserts: [SyncAction] = []
   public let trackLoads: Bool
   /// Coverage keys no eviction removes (bootstraps, `markCovered`). Only kept while tracking loads.
   private var permanent = Set<String>()
-  private var loads: [Int: TrackedLoad] = [:]
+  private var loads = OrderedDictionary<Int, TrackedLoad>()
   /// Coverage key → tracked loads that completed it.
   private var keyHolders: [String: Set<Int>] = [:]
   /// Row → tracked loads that delivered it.
@@ -323,8 +410,10 @@ public final class Replica {
   private var settled: [Settled] = []
   private var drafts = OrderedSet<RowState>()
   private var coverageChanged = OrderedSet<String>()
-  private var groupsChanged = false
-  private var reloads: [String] = []
+  private var tokensChanged = false
+  private var requests: [ReplicaRequest] = []
+  private var interestAdded = OrderedSet<String>()
+  private var replaysOut: [Replay] = []
   private var persistRows = OrderedSet<RowState>()
   private var persistDeleted: [PersistRow] = []
   private var persistMeta = false
@@ -356,6 +445,9 @@ public final class Replica {
     return row
   }
 
+  /// The stream position the replica reached (the stamp of `syncId`).
+  public var cursor: Int { positionStamp(syncId) }
+
   // MARK: Change collection
 
   private func touch(_ row: RowState) {
@@ -364,8 +456,10 @@ public final class Replica {
 
   private func persist(_ row: RowState) { persistRows.insert(row) }
 
-  private func persistRow(_ row: RowState) -> PersistRow {
-    PersistRow(model: row.model, id: row.id, row: row.base, revision: row.revision, groups: row.groups, fieldGroups: row.fieldGroups)
+  private func tombstone(_ model: String, _ id: String) -> Int? { tombstones[model]?[id] }
+
+  private func setTombstone(_ model: String, _ id: String, _ stamp: Int) {
+    tombstones[model, default: [:]][id] = max(stamp, tombstones[model]?[id] ?? 0)
   }
 
   /// Returns everything that changed since the last call.
@@ -379,18 +473,21 @@ public final class Replica {
     if !persistRows.isEmpty || !persistDeleted.isEmpty || persistMeta {
       var out = persistDeleted
       for row in persistRows { out.append(persistRow(row)) }
-      persist = PersistDelta(rows: out, syncId: syncId, groups: groups.elements)
+      persist = PersistDelta(rows: out, syncId: syncId, tokens: tokens.elements.sorted { $0.jsLess($1) }, plan: plan)
     }
+    let interest = interestAdded.isEmpty && replaysOut.isEmpty ? nil : InterestDelta(add: interestAdded.elements, replays: replaysOut)
     let result = ChangeSet(
-      rows: rows, resets: resets.elements, settled: settled, drafts: drafts.elements, coverage: coverageChanged.elements, groups: groupsChanged,
-      reload: reloads, persist: persist)
+      rows: rows, resets: resets.elements, settled: settled, drafts: drafts.elements, coverage: coverageChanged.elements, tokens: tokensChanged,
+      requests: requests, interest: interest, persist: persist)
     changed = OrderedDictionary()
     resets.removeAll()
     settled = []
     drafts.removeAll()
     coverageChanged.removeAll()
-    groupsChanged = false
-    reloads = []
+    tokensChanged = false
+    requests = []
+    interestAdded.removeAll()
+    replaysOut = []
     persistRows.removeAll()
     persistDeleted = []
     persistMeta = false
@@ -488,8 +585,8 @@ public final class Replica {
     table.rows[row.id] = nil
   }
 
-  private func newRow(_ table: Table, _ id: String, _ data: [JSONValue], base: [JSONValue]?, revision: Int) -> RowState {
-    let row = RowState(table: table, id: id, data: data, base: base, revision: revision, visible: false)
+  private func newRow(_ table: Table, _ id: String, _ data: [JSONValue], base: [JSONValue]?, stamp: Int) -> RowState {
+    let row = RowState(table: table, id: id, data: data, base: base, stamp: stamp, visible: false)
     table.rows[id] = row
     for (field, index) in table.indexes { index.add(row, data[field]) }
     return row
@@ -567,6 +664,11 @@ public final class Replica {
     return unloaded
   }
 
+  /// A row created here is held from now on: the stream must send a lazy model's row its changes (the confirming upsert first).
+  private func wantCreated(_ row: RowState) {
+    if row.base == nil, isLazy(row.table.meta) { interestAdded.insert(rowKey(row.table.name, row.id)) }
+  }
+
   /// `expand` (`spec/replica.md` §4): one op into row effects plus its undo steps.
   private func expand(_ transaction: LocalTransaction, _ operation: WriteOperation, _ touched: inout OrderedSet<RowState>) throws -> Int {
     switch operation {
@@ -577,8 +679,9 @@ public final class Replica {
       let data = try toRowArray(table.meta, full)
       let existing = table.rows[id]
       if existing?.visible == true { throw CoreError(.conflict, "\(model) \(id) already exists") }
-      let row = existing ?? newRow(table, id, data, base: nil, revision: 0)
+      let row = existing ?? newRow(table, id, data, base: nil, stamp: 0)
       addEffect(transaction, row, .create(data))
+      wantCreated(row)
       touched.insert(row)
       transaction.undo.append(.delete(model: model, id: id))
       return 0
@@ -587,8 +690,9 @@ public final class Replica {
         let table = try self.table(entry.model)
         let data = try toRowArray(table.meta, entry.data)
         let id = data[0].stringValue ?? data[0].jsString
-        let row = table.rows[id] ?? newRow(table, id, data, base: nil, revision: 0)
+        let row = table.rows[id] ?? newRow(table, id, data, base: nil, stamp: 0)
         addEffect(transaction, row, .create(data))
+        wantCreated(row)
         touched.insert(row)
         transaction.undo.append(.delete(model: entry.model, id: id))
       }
@@ -909,8 +1013,8 @@ public final class Replica {
     }
   }
 
-  /// What a read of `(model, field = key)` loads: itself when `field` is a load key of a lazy model, else the
-  /// whole model (`field` nil). Nil for eager models: their rows are all on the device.
+  /// What a read of `(model, field == key)` loads: itself when `field` is a load key of a lazy model, else the whole
+  /// model. Nil for eager models: their rows are all on the device.
   public func coverage(of meta: ModelMeta, field: String?, key: JSONValue) -> LoadKey? {
     guard isLazy(meta) else { return nil }
     if let field, meta.loadKeys.contains(field) { return LoadKey(model: meta.name, field: field, key: key) }
@@ -922,46 +1026,37 @@ public final class Replica {
     return covered[LoadKey.model(model).coverageKey] != nil || covered[coverage.coverageKey] != nil
   }
 
-  /// Records that every row of `(model, field = key)` the viewer may see is present locally; no eviction removes it.
+  /// Records that every row of `(model, field == key)` the viewer may see is present locally; no eviction removes it.
   public func markCovered(_ model: String, _ field: String?, _ key: JSONValue) {
     cover(LoadKey(model: model, field: field, key: key), holder: nil)
   }
 
   private func cover(_ load: LoadKey, holder: Int?) {
-    let coverageKey = load.coverageKey
-    if covered[coverageKey] == nil {
-      covered[coverageKey] = load
-      coverageChanged.insert(coverageKey)
+    let coverageId = load.coverageKey
+    if covered[coverageId] == nil {
+      covered[coverageId] = load
+      coverageChanged.insert(coverageId)
+      if let table = tableByName[load.model], isLazy(table.meta) { for address in keyAddresses(coverageId) { interestAdded.insert(address) } }
     }
     guard trackLoads else { return }
     guard let holder else {
-      permanent.insert(coverageKey)
-      keyHolders[coverageKey] = nil
+      permanent.insert(coverageId)
+      keyHolders[coverageId] = nil
       return
     }
-    if permanent.contains(coverageKey) { return }
-    loads[holder]?.keys.insert(coverageKey)
-    keyHolders[coverageKey, default: []].insert(holder)
+    if permanent.contains(coverageId) { return }
+    loads[holder]?.keys.insert(coverageId)
+    keyHolders[coverageId, default: []].insert(holder)
   }
 
-  /// The loads that are complete for a model.
+  /// The loads covered for a model (a reload asks for them again).
   public func coveredLoads(_ model: String) -> [LoadKey] { covered.values.filter { $0.model == model } }
 
-  /// What reloading a lazy model asks for: its coverage, and by id every held row no coverage includes.
-  public func reloadLoads(_ model: String) throws -> [LoadKey] {
-    var loads = coveredLoads(model)
-    let table = try self.table(model)
-    for row in table.rows.values {
-      if let base = row.base, !coversRow(table, base) { loads.append(LoadKey(model: model, field: "id", key: .string(row.id))) }
-    }
-    return loads
-  }
-
   private func dropCoverage() {
-    for key in covered.keys { coverageChanged.insert(key) }
+    for coverageId in covered.keys { coverageChanged.insert(coverageId) }
     covered = OrderedDictionary()
-    permanent = []
-    keyHolders = [:]
+    permanent.removeAll()
+    keyHolders.removeAll()
   }
 
   /// Whether a covered load includes this row (by whole model, or by the value of one of its load keys).
@@ -969,7 +1064,7 @@ public final class Replica {
     !covered.isEmpty && rowCoverageKeys(table, data).contains { covered[$0] != nil }
   }
 
-  // MARK: Eviction (`trackLoads`)
+  // MARK: Eviction (trackLoads)
 
   /// Rows held in memory, visible or not.
   public var rowCount: Int { tables.reduce(0) { $0 + $1.rows.count } }
@@ -984,40 +1079,38 @@ public final class Replica {
     loads[id]!.lastUsed = usage
   }
 
-  /// Marks the tracked loads that completed the coverage a read of `(model, field = key)` needs as just used.
+  /// Marks the tracked loads that completed the coverage a read of `(model, field == key)` needs as just used.
   public func touchCoverage(_ model: String, _ field: String?, _ key: JSONValue) {
     guard !loads.isEmpty, let meta = tableByName[model]?.meta, let coverage = coverage(of: meta, field: field, key: key) else { return }
-    touch(holdersOf: Set([coverage.coverageKey, LoadKey.model(model).coverageKey]), rows: [])
+    usage += 1
+    for coverageId in Set([coverage.coverageKey, LoadKey.model(model).coverageKey]) {
+      for id in keyHolders[coverageId] ?? [] { loads[id]?.lastUsed = usage }
+    }
   }
 
   /// Marks the tracked loads that hold the row (they delivered it, or completed a coverage that includes it) as just used.
   public func touchRow(_ row: RowState) {
     guard !loads.isEmpty else { return }
-    touch(holdersOf: rowCoverageKeys(row.table, row.data), rows: rowHolders[row] ?? [])
-  }
-
-  private func touch(holdersOf coverageKeys: some Sequence<String>, rows holders: Set<Int>) {
     usage += 1
-    var ids = holders
-    for coverageKey in coverageKeys { ids.formUnion(keyHolders[coverageKey] ?? []) }
-    for id in ids { loads[id]?.lastUsed = usage }
+    for id in loadsHolding(row) { loads[id]?.lastUsed = usage }
   }
 
   /// The tracked loads whose eviction could remove the row: they delivered it, or completed a coverage that includes it.
   public func loadsHolding(_ row: RowState) -> Set<Int> {
-    var ids = rowHolders[row] ?? []
-    for coverageKey in rowCoverageKeys(row.table, row.data) { ids.formUnion(keyHolders[coverageKey] ?? []) }
-    return ids
+    var out = rowHolders[row] ?? []
+    for coverageId in rowCoverageKeys(row.table, row.data) { out.formUnion(keyHolders[coverageId] ?? []) }
+    return out
   }
 
   /// Drops least recently used loads, one at a time, until at most `maxRows` rows are held, skipping those `keep`
   /// returns true for. A dropped load's coverage goes (unless another load or a bootstrap completed it too), and with
-  /// it its rows, except rows that a remaining coverage or load still holds, rows of eager models (unless every model
-  /// is lazy), and rows with pending writes or unsaved drafts. Returns the ids of the dropped loads.
+  /// it its rows, except rows a remaining coverage or load still holds, rows of eager models, and rows with pending
+  /// writes or unsaved drafts. Returns the ids of the dropped loads.
   public func evict(maxRows: Int, keep: (TrackedLoad) -> Bool) -> [Int] {
     var evicted: [Int] = []
     guard rowCount > maxRows else { return evicted }
-    for load in loads.values.sorted(by: { $0.lastUsed < $1.lastUsed }) where !keep(load) {
+    for load in loads.values.enumerated().sorted(by: { $0.element.lastUsed == $1.element.lastUsed ? $0.offset < $1.offset : $0.element.lastUsed < $1.element.lastUsed }).map(\.element) {
+      if keep(load) { continue }
       dropLoad(load)
       evicted.append(load.id)
       if rowCount <= maxRows { break }
@@ -1030,25 +1123,23 @@ public final class Replica {
     var candidates = OrderedSet<RowState>()
     for row in load.rows {
       rowHolders[row]?.remove(load.id)
-      if rowHolders[row]?.isEmpty == true { rowHolders[row] = nil }
+      if rowHolders[row]?.isEmpty ?? true { rowHolders[row] = nil }
       candidates.insert(row)
     }
-    for coverageKey in load.keys {
-      keyHolders[coverageKey]?.remove(load.id)
-      if keyHolders[coverageKey]?.isEmpty == false { continue }
-      keyHolders[coverageKey] = nil
-      guard let coverage = covered[coverageKey], !permanent.contains(coverageKey) else { continue }
-      covered[coverageKey] = nil
-      coverageChanged.insert(coverageKey)
+    for coverageId in load.keys {
+      keyHolders[coverageId]?.remove(load.id)
+      if !(keyHolders[coverageId]?.isEmpty ?? true) { continue }
+      keyHolders[coverageId] = nil
+      guard let coverage = covered[coverageId], !permanent.contains(coverageId) else { continue }
+      covered[coverageId] = nil
+      coverageChanged.insert(coverageId)
       let table = tableByName[coverage.model]!
-      if let field = coverage.field {
-        if field == "id" {
-          if let row = table.rows[coverage.key.stringValue ?? coverage.key.jsString] { candidates.insert(row) }
-        } else {
-          for row in table.bucket(field, coverage.key) { candidates.insert(row) }
-        }
-      } else {
+      if coverage.field == nil {
         for row in table.rows.values { candidates.insert(row) }
+      } else if coverage.field == "id" {
+        if let row = table.rows[coverage.key.jsString] { candidates.insert(row) }
+      } else {
+        for row in table.bucket(table.meta.fieldIndex[coverage.field!]!, coverage.key) { candidates.insert(row) }
       }
     }
     for row in candidates {
@@ -1056,7 +1147,7 @@ public final class Replica {
       if table.rows[row.id] !== row || rowHolders[row] != nil || !isLazy(table.meta) { continue }
       if row.transactions != nil || row.draft != nil || coversRow(table, row.data) { continue }
       drop(row)
-      persistDeleted.append(PersistRow(model: table.name, id: row.id, row: nil, revision: 0, groups: nil))
+      persistDeleted.append(PersistRow(model: table.name, id: row.id, row: nil, stamp: 0))
     }
   }
 
@@ -1072,325 +1163,856 @@ public final class Replica {
     return id
   }
 
-  private func hold(_ row: RowState?, in load: Int) {
-    guard let row, loads[load]?.rows.contains(row) == false else { return }
+  private func hold(_ row: RowState, in load: Int) {
+    guard loads[load]?.rows.contains(row) == false else { return }
     loads[load]!.rows.insert(row)
     rowHolders[row, default: []].insert(load)
   }
 
-  /// A load was requested; upserts of rows it may cover are kept aside until `finishLoad`. Returns the ticket to
-  /// finish it with.
-  public func beginLoad() -> Int {
-    loadsInFlight += 1
-    return serverClock
-  }
+  // MARK: Loads
 
-  /// The answer to a load (`result`, with the requested load keys in its `covered`), or nil when it failed. Marks its
-  /// load keys covered, applies its rows (a load's rows are always kept), then applies again the upserts ignored
-  /// meanwhile, which the new coverage may include. Held rows of a key it completes that it doesn't hold, and that
-  /// the server last sent before the load was asked (`ticket`), left that key or the viewer's reach: they are
-  /// dropped. With `trackLoads`, returns the id of the tracked load it recorded (`into`: add to that one while it exists).
+  /// The answer to a load (`result`, nil when it failed), read at `result.stamp`; the shell applies it once the stream
+  /// reached that stamp. Marks its load keys covered and applies its rows. Held rows of a key it completes that it
+  /// doesn't return, and that the server sent at or before its stamp, are gone. An answer read before the viewer's
+  /// tokens last changed, under a plan this replica left, or while a full revalidation is pending is not applied: ask
+  /// again (`retry`). With `trackLoads`, `load` is the tracked load it recorded (`into`: add to that one while it exists).
   @discardableResult
-  public func finishLoad(_ ticket: Int, _ result: LoadResult?, into: Int? = nil) -> Int? {
-    var tracked: Int?
-    if let result {
-      serverClock += 1
-      let record = trackLoads ? recordLoad(into: into) : nil
-      for load in result.covered { cover(load, holder: record) }
-      var answered = Set<RowState>()
-      for action in result.actions {
-        receiveAction(action, filter: false)
-        guard case .upsert(let model, let id, _, _, _, _) = action, let row = tableByName[model]?.rows[id] else { continue }
-        answered.insert(row)
-        if let record { hold(row, in: record) }
+  public func finishLoad(_ result: LoadResult?, into: Int? = nil, ids requested: (model: String, ids: [String])? = nil) -> LoadOutcome {
+    guard let result else { return LoadOutcome(load: nil, retry: false) }
+    if awaitingFull || stale(result.stamp, result.planHash) { return LoadOutcome(load: nil, retry: true) }
+    let record = trackLoads ? recordLoad(into: into) : nil
+    for load in result.covered { cover(load, holder: record) }
+    var answered = Set<RowState>()
+    var appeared: [String] = []
+    var rows: [RowReference] = []
+    for action in result.actions {
+      guard case .upsert(let model, let id, _, let row, let hidden) = action else { continue }
+      if applyUpsert(model, id, row, hidden, stamp: result.stamp, authoritative: true, fromStream: false) { appeared.append(rowKey(model, id)) }
+      if let held = tableByName[model]?.rows[id], held.base != nil {
+        answered.insert(held)
+        rows.append(RowReference(model: model, id: id))
+        if let record { hold(held, in: record) }
       }
-      for load in result.covered { dropMissing(load, answered: answered, ticket: ticket) }
-      let ignored = ignoredUpserts
-      ignoredUpserts = []
-      for action in ignored { receiveAction(action, filter: true) }
-      if let record, let load = loads[record], load.keys.isEmpty, load.rows.isEmpty { loads[record] = nil } else { tracked = record }
     }
-    loadsInFlight = max(0, loadsInFlight - 1)
-    if loadsInFlight == 0 { ignoredUpserts = [] }
-    return tracked.flatMap { loads[$0] != nil ? $0 : nil }
+    for load in result.covered { dropMissing(load, answered: answered, stamp: result.stamp) }
+    if let requested {
+      let returned = Set(rows.filter { $0.model == requested.model }.map(\.id))
+      for id in requested.ids where !returned.contains(id) { removeHeld(requested.model, id, stamp: result.stamp, absent: true) }
+    }
+    let keys = result.covered.map(\.coverageKey)
+    replaySince(result.stamp, result.tokens, keys, rows)
+    refreshIfTokensGrew(result.tokens, keys)
+    settleAccess(AccessEvents(appeared: appeared))
+    var tracked: Int?
+    if let record {
+      if let load = loads[record], !load.keys.isEmpty || !load.rows.isEmpty { tracked = record } else { loads[record] = nil }
+    }
+    return LoadOutcome(load: tracked, retry: false)
   }
 
-  private func dropMissing(_ load: LoadKey, answered: Set<RowState>, ticket: Int) {
+  /// Whether an answer read at `stamp` under `planHash` must be asked again.
+  private func stale(_ stamp: Int, _ planHash: String) -> Bool {
+    tokensChangePending || stamp < tokensChangedAt || stamp < baseline || previousPlans.contains(planHash)
+  }
+
+  /// The stream reached `next`; a token change waiting for its position takes this one.
+  private func move(to next: String) {
+    syncId = next
+    persistMeta = true
+    if tokensChangePending {
+      tokensChangePending = false
+      tokensChangedAt = cursor
+    }
+  }
+
+  private func dropMissing(_ load: LoadKey, answered: Set<RowState>, stamp: Int) {
     guard let table = tableByName[load.model] else { return }
-    var field = -1
+    let field: Int
     if let name = load.field {
       guard let index = table.meta.fieldIndex[name] else { return }
       field = index
+    } else {
+      field = -1
     }
     let candidates: [RowState]
     if field == -1 {
-      candidates = Array(table.rows.values)
+      candidates = table.rows.values
     } else if field == 0 {
-      candidates = table.rows[load.key.stringValue ?? load.key.jsString].map { [$0] } ?? []
+      candidates = table.rows[load.key.jsString].map { [$0] } ?? []
     } else {
       candidates = table.bucket(field, load.key) + table.rows.values.filter { $0.transactions != nil }
     }
     for row in candidates {
-      guard let base = row.base, row.stamp <= ticket, !answered.contains(row) else { continue }
-      if field != -1, base[field] != load.key { continue }
-      row.base = nil
-      row.revision = 0
-      persist(row)
-      recompute(row)
+      guard let base = row.base, row.stamp <= stamp, !answered.contains(row) else { continue }
+      if field != -1 && base[field] != load.key { continue }
+      removeHeld(load.model, row.id, stamp: stamp, absent: false)
     }
   }
 
   // MARK: Server input
 
-  /// Bulk rows from a bootstrap or local storage: `[...fields, revision, groups]`, then `fieldGroups` for models
-  /// with restricted fields. Existing rows update only when `revision` is newer, or with the same revision when
-  /// the restricted fields they reveal changed.
+  /// The session's tokens and access plan, from a bootstrap's `meta` (rows follow with `ingest`, then a `receive` of
+  /// the bootstrap's position evaluates).
+  public func setAccess(tokens: [String], planHash: String, plan: AccessPlan?) {
+    if let plan { knownPlans[plan.hash] = plan }
+    adoptPlan(planHash)
+    let next = Set(tokens)
+    if next != Set(self.tokens.elements) {
+      self.tokens = OrderedSet()
+      for token in tokens { self.tokens.insert(token) }
+      tokensChanged = true
+    }
+    persistMeta = true
+  }
+
+  /// Bulk rows from a bootstrap or local storage: `[...fields, stamp]`, then the names of the hidden restricted fields.
+  /// A held row updates only from a newer stamp (or the same one, read again).
   public func ingest(_ model: String, _ rows: [WireRow], persist shouldPersist: Bool = true) {
     guard let table = tableByName[model] else { return }
     let width = table.meta.fieldNames.count
-    serverClock += 1
     var added = false
     for wire in rows {
-      var data = Array(wire.prefix(width))
-      let revision = wire.count > width ? wire[width].intValue ?? 1 : 1
-      let groups: [String]? = wire.count > width + 1 ? wire[width + 1].arrayValue?.compactMap(\.stringValue) : nil
-      let rowFieldGroups = wire.count > width + 2 ? fieldGroups(wire[width + 2]) : nil
-      hideRestricted(table.meta, &data, rowFieldGroups)
+      let stamp = wire.count > width ? wire[width].intValue ?? 0 : 0
+      let hidden = wire.count > width + 1 ? wire[width + 1].arrayValue?.compactMap(\.stringValue) : nil
+      let data = Array(wire.prefix(width))
       let id = data[0].stringValue ?? data[0].jsString
-      if let existing = table.rows[id] {
-        if applyServer(existing, data, revision) {
-          existing.groups = groups
-          existing.fieldGroups = rowFieldGroups
-          if shouldPersist { persist(existing) }
-          recompute(existing)
-        } else if revision == existing.revision, groups != nil {
-          existing.groups = groups
-          redeliver(existing, data, rowFieldGroups)
-          if shouldPersist { persist(existing) }
-        }
-        continue
-      }
-      if superseded(model, id, revision) { continue }
-      let row = newRow(table, id, data, base: data, revision: revision)
-      row.groups = groups
-      row.fieldGroups = rowFieldGroups
-      sighted(row)
-      row.visible = true
-      table.visibleCount += 1
-      added = true
-      if shouldPersist { persist(row) }
-      if table.archivedAt >= 0 || !table.meta.cascadingParents.isEmpty, computeArchived(row) {
-        row.archived = false
-        updateArchived(row)
-      }
-      archiveChildren(row)
+      let existed = table.rows[id]?.base != nil
+      if applyServerRow(table, id, data, stamp: stamp, hidden: hidden, authoritative: true, fromStream: false, persist: shouldPersist), !existed { added = true }
     }
     if added { resets.insert(model) }
   }
 
   /// A newly arrived parent may archive children that arrived before it.
   private func archiveChildren(_ row: RowState) {
-    if row.archived { propagateArchived(row) }
+    guard row.archived else { return }
+    propagateArchived(row)
   }
 
-  /// A row re-delivered with its revision: the restricted fields it reveals may have changed.
-  private func redeliver(_ row: RowState, _ data: [JSONValue], _ rowFieldGroups: FieldGroups?) {
-    guard let rowFieldGroups, row.base != nil else { return }
-    let changed = Set(rowFieldGroups.keys) != Set((row.fieldGroups ?? [:]).keys)
-    row.fieldGroups = rowFieldGroups
-    if !changed { return }
-    row.base = data
-    recompute(row)
-  }
-
-  /// Whether a server delete or move of an unknown row supersedes this copy of it.
-  private func superseded(_ model: String, _ id: String, _ revision: Int) -> Bool {
-    let key = "\(model):\(id)"
-    if let tombstone = tombstones[key], tombstone >= revision { return true }
-    if let moved = moves[key], moved > revision { return true }
-    return false
-  }
-
-  /// Marks a row the server sent; returns whether a replacing reload sees it for the first time (its copy wins
-  /// whatever the revisions).
-  @discardableResult
+  /// Marks a row the server sent; returns whether a replacing reload sees it for the first time (its copy wins whatever the stamps).
   private func sighted(_ row: RowState) -> Bool {
     let table = row.table
     let replace = table.replacing != 0 && table.replacing == table.generation && row.seen != table.generation
     row.seen = table.generation
-    row.stamp = serverClock
     return replace
   }
 
-  private func applyServer(_ row: RowState, _ data: [JSONValue]?, _ revision: Int) -> Bool {
-    let replace = sighted(row)
-    if !replace, revision <= row.revision { return false }
-    row.revision = revision
-    row.base = data
-    return true
+  private func applyUpsert(_ model: String, _ id: String, _ row: [JSONValue], _ hidden: [String]?, stamp: Int, authoritative: Bool, fromStream: Bool) -> Bool {
+    guard let table = tableByName[model] else { return false }
+    return applyServerRow(table, id, row, stamp: stamp, hidden: hidden, authoritative: authoritative, fromStream: fromStream, persist: true)
   }
 
-  public func receive(_ packet: SyncPacket) {
-    serverClock += 1
-    var covered = packet.covered.isEmpty
-    for action in packet.actions {
-      if !covered, !action.isGroups {
-        covered = true
-        for load in packet.covered { markCovered(load.model, load.field, load.key) }
-      }
-      receiveAction(action, filter: true)
+  /// Applies a server copy of a row read at `stamp`. Older than the held copy or a removal it loses; at the same stamp
+  /// only an answer (`authoritative`) wins. A lazy model's row the stream pushes is kept only when a coverage key
+  /// includes it (`fromStream`). Returns true when the row appeared on the device, or its routing changed.
+  private func applyServerRow(
+    _ table: Table, _ id: String, _ input: [JSONValue], stamp: Int, hidden: [String]?, authoritative: Bool, fromStream: Bool, persist shouldPersist: Bool
+  ) -> Bool {
+    let model = table.name
+    let meta = table.meta
+    var row = table.rows[id]
+    let replace = row.map(sighted) ?? (table.replacing != 0 && table.replacing == table.generation)
+    if !replace {
+      if let tomb = tombstone(model, id), tomb > stamp || (tomb == stamp && !authoritative) { return false }
+      if let held = row, held.base != nil, held.stamp > stamp || (held.stamp == stamp && !authoritative) { return false }
     }
-    if !covered { for load in packet.covered { markCovered(load.model, load.field, load.key) } }
-    for id in packet.confirmed { settle(id, nil) }
-    for rejection in packet.rejected { settle(rejection.clientTransactionId, rejection) }
-    if let id = packet.syncId, id != syncId {
-      syncId = id
-      persistMeta = true
+    var data = input
+    if data.count < meta.fieldNames.count { data += Array(repeating: .null, count: meta.fieldNames.count - data.count) }
+    if fromStream, isLazy(meta), row?.base == nil, row?.transactions == nil, !wanted(table, data) { return false }
+    let hiddenFields = hidden?.isEmpty == false ? hidden : nil
+    for field in hiddenFields ?? [] { if let index = meta.fieldIndex[field] { data[index] = .null } }
+    let key = rowKey(model, id)
+    absent[key] = nil
+    let previous = row?.base
+    if row == nil {
+      let created = newRow(table, id, data, base: data, stamp: stamp)
+      created.seen = table.generation
+      created.hidden = hiddenFields
+      if shouldPersist { persist(created) }
+      setVisible(created, data, true)
+      archiveChildren(created)
+      row = created
+    } else {
+      let held = row!
+      held.base = data
+      held.stamp = stamp
+      held.hidden = hiddenFields
+      held.access = nil
+      if shouldPersist { persist(held) }
+      recompute(held)
+      archiveChildren(held)
     }
+    guard let previous else {
+      if isLazy(meta) { interestAdded.insert(key) }
+      return true
+    }
+    return routingChanged(model, previous, data)
   }
 
-  /// `filter`: an upsert of a lazy model's row this replica doesn't hold is kept only when a covered load includes it.
-  private func receiveAction(_ action: SyncAction, filter: Bool) {
-    switch action {
-    case .groups(let add, let remove):
-      for group in add { groups.insert(group) }
-      for group in remove { groups.remove(group) }
-      persistMeta = true
-      if !remove.isEmpty {
-        evictUnreachable()
-        hideUnreachableFields()
-        pruneIgnoredUpserts()
-      }
-      // New groups can add rows to lazily loaded collections, so their coverage is no longer complete.
-      if !add.isEmpty || !remove.isEmpty {
-        dropCoverage()
-        groupsChanged = true
-      }
-    case .invalidate(let model):
-      reloads.append(model)
-    case .upsert(let model, let id, let revision, let row, let actionGroups, let actionFieldGroups):
-      guard let table = tableByName[model] else { return }
-      if let tombstone = tombstones["\(model):\(id)"], tombstone >= revision { return }
-      var data = row
-      hideRestricted(table.meta, &data, actionFieldGroups)
-      guard let existing = table.rows[id] else {
-        if superseded(model, id, revision) { return }
-        if filter, isLazy(table.meta), !coversRow(table, data) {
-          if loadsInFlight > 0 { ignoredUpserts.append(action) }
-          return
-        }
-        let created = newRow(table, id, data, base: data, revision: revision)
-        created.groups = actionGroups
-        created.fieldGroups = actionFieldGroups
-        sighted(created)
-        persist(created)
-        setVisible(created, data, true)
-        archiveChildren(created)
-        return
-      }
-      if applyServer(existing, data, revision) {
-        if let actionGroups { existing.groups = actionGroups }
-        existing.fieldGroups = actionFieldGroups
-        persist(existing)
-        recompute(existing)
-      } else if revision == existing.revision, let actionGroups {
-        // Same revision re-delivered through another group (e.g. a newly granted one).
-        existing.groups = actionGroups
-        redeliver(existing, data, actionFieldGroups)
-        persist(existing)
-      }
-    case .delete(let model, let id, let revision, let moved):
-      guard let table = tableByName[model] else { return }
-      let row = table.rows[id]
-      if moved {
-        moves["\(model):\(id)"] = max(revision, moves["\(model):\(id)"] ?? 0)
-        if let row, revision > row.revision {
-          row.base = nil
-          row.revision = revision
-          persist(row)
-          recompute(row)
-        }
-        return
-      }
-      let key = "\(model):\(id)"
-      tombstones[key] = max(revision, tombstones[key] ?? 0)
-      if let row {
-        serverDelete(row, revision)
-      } else {
-        persistDeleted.append(PersistRow(model: model, id: id, row: nil, revision: revision, groups: nil))
-      }
-    }
+  /// The server removed the row (deleted, or out of the viewer's reach) at `stamp`.
+  private func applyServerDelete(_ model: String, _ id: String, _ stamp: Int) {
+    guard let table = tableByName[model] else { return }
+    let row = table.rows[id]
+    if let row, row.base != nil, row.stamp > stamp { return }
+    setTombstone(model, id, stamp)
+    staged.remove(rowKey(model, id))
+    if let row, row.base != nil { dropBase(row) } else { persistDeleted.append(PersistRow(model: model, id: id, row: nil, stamp: stamp)) }
   }
 
-  private func serverDelete(_ row: RowState, _ revision: Int) {
+  /// The server copy is gone; a pending transaction on it that the server may already have applied settles as `AccessLost`.
+  private func dropBase(_ row: RowState, accessLost: Bool = false) {
     row.base = nil
-    row.revision = max(row.revision, revision)
+    row.access = nil
+    row.hidden = nil
     persist(row)
-    for child in row.table.meta.cascadingChildren {
-      let childTable = tableByName[child.child]!
-      for childRow in childTable.bucket(childTable.meta.fieldIndex[child.fk]!, .string(row.id)) {
-        let key = "\(child.child):\(childRow.id)"
-        tombstones[key] = max(revision, childRow.revision, tombstones[key] ?? 0)
-        serverDelete(childRow, revision)
+    if accessLost {
+      for transaction in row.transactions ?? [] where transaction.sealed && transaction.base == nil && transaction.mode != .preview {
+        settle(transaction.id, TransactionRejection(clientTransactionId: transaction.id, code: "AccessLost", message: "Lost access to \(row.model) \(row.id)"))
       }
     }
     recompute(row)
   }
 
-  /// Drops rows whose groups no longer intersect the viewer's (demotion, removal) and rejects their pending writes.
-  private func evictUnreachable() {
+  /// Removes a held row an answer read at `stamp` doesn't return (unless a newer copy arrived since); `absent` marks an id never held.
+  private func removeHeld(_ model: String, _ id: String, stamp: Int, absent markAbsent: Bool) {
+    let key = rowKey(model, id)
+    staged.remove(key)
+    guard let row = tableByName[model]?.rows[id], row.base != nil else {
+      if markAbsent { absent[key] = stamp }
+      return
+    }
+    if row.stamp > stamp { return }
+    setTombstone(model, id, stamp)
+    dropBase(row, accessLost: true)
+  }
+
+  /// Lazy: whether an unrequested pushed row belongs on the device (a coverage key includes it, or it is the parent of a covered collection).
+  private func wanted(_ table: Table, _ data: [JSONValue]) -> Bool {
+    if covered.isEmpty { return false }
+    if coversRow(table, data) { return true }
+    for load in covered.values {
+      if let field = load.field, load.key.jsString == (data[0].stringValue ?? data[0].jsString), relationTarget(tableByName[load.model]!.meta, field) == table.name { return true }
+    }
+    return false
+  }
+
+  /// Applies a stream packet (live or pulled). While a full revalidation is pending, packets wait for its answer.
+  public func receive(_ packet: SyncPacket) {
+    if let plan = packet.plan { knownPlans[plan.hash] = plan }
+    if awaitingFull {
+      queued.append(packet)
+      return
+    }
+    var events = AccessEvents()
+    var tokensMoved = false
+    evaluatedAt = cursor
+    for action in packet.actions {
+      switch action {
+      case .upsert(let model, let id, let stamp, let row, let hidden):
+        evaluatedAt = stamp
+        if applyUpsert(model, id, row, hidden, stamp: stamp, authoritative: false, fromStream: true) { events.appeared.append(rowKey(model, id)) }
+      case .delete(let model, let id, let stamp):
+        evaluatedAt = stamp
+        applyServerDelete(model, id, stamp)
+        // A removed parent cascades now, before later actions could make its dependents look supported again.
+        if hasDependents(model, id) { removeUnreadable() }
+      case .tokens(let add, let remove):
+        tokensMoved = true
+        for token in add {
+          if !tokens.contains(token) { events.gained.append(token) }
+          tokens.insert(token)
+        }
+        for token in remove where tokens.contains(token) {
+          tokens.remove(token)
+          events.lost.append(token)
+        }
+        tokensChanged = true
+        persistMeta = true
+        // What depended on a lost token goes now: if it comes back in the same batch, actions routed while it was gone never reached this replica.
+        if !remove.isEmpty { removeUnreadable() }
+      case .invalidate(let models, _):
+        for model in models { events.invalidated.insert(model) }
+      case .plan(let hash):
+        adoptPlan(hash)
+        events.plan = true
+      }
+    }
+    for id in packet.confirmed { settle(id, nil) }
+    for rejection in packet.rejected { settle(rejection.clientTransactionId, rejection) }
+    if tokensMoved && packet.syncId == nil { tokensChangePending = true }
+    if let next = packet.syncId, positionStamp(next) >= cursor, next != syncId { move(to: next) }
+    if tokensMoved && packet.syncId != nil { tokensChangedAt = cursor }
+    evaluatedAt = cursor
+    settleAccess(events)
+  }
+
+  /// The stream reached `syncId` without anything for this replica (a barrier's answer).
+  public func advance(_ next: String) {
+    if awaitingFull || positionStamp(next) <= cursor { return }
+    move(to: next)
+  }
+
+  private func adoptPlan(_ hash: String) {
+    if let current = planHash, current != hash { previousPlans.insert(current) }
+    planHash = hash
+    if let known = knownPlans[hash], plan?.hash != known.hash || plan == nil {
+      plan = known
+      persistMeta = true
+    }
+  }
+
+  private func hasDependents(_ model: String, _ id: String) -> Bool {
     for table in tables {
-      for row in table.rows.values {
-        guard let rowGroups = row.groups, row.base != nil else { continue }
-        if rowGroups.contains(where: groups.contains) { continue }
-        // Eviction is not a server delete: a later re-delivery with the same revision must apply.
-        row.base = nil
-        row.revision = 0
-        persist(row)
-        // A sent transaction may already be applied: the server's answer settles it.
-        for transaction in row.transactions ?? [] where transaction.sealed && transaction.base == nil && transaction.mode != .preview {
-          settle(
-            transaction.id, TransactionRejection(clientTransactionId: transaction.id, code: "AccessLost", message: "Lost access to \(table.name) \(row.id)"))
-        }
-        recompute(row)
+      for relation in table.meta.forward where relation.parent == model {
+        if table.bucket(table.meta.fieldIndex[relation.fk]!, .string(id)).contains(where: { $0.base != nil }) { return true }
       }
     }
+    return false
   }
 
-  /// Upserts kept aside for loads in flight reach the viewer only through the groups it still holds.
-  private func pruneIgnoredUpserts() {
-    ignoredUpserts = ignoredUpserts.compactMap { action in
-      guard case .upsert(let model, let id, let revision, let row, let actionGroups, let actionFieldGroups) = action else { return action }
-      if let actionGroups, !actionGroups.contains(where: groups.contains) { return nil }
-      guard let actionFieldGroups else { return action }
-      var kept = FieldGroups()
-      for (field, fieldGroups) in actionFieldGroups {
-        let held = fieldGroups.filter(groups.contains)
-        if !held.isEmpty { kept[field] = held }
+  // MARK: Evaluation
+
+  /// The viewer's id, from its `user|<id>` token (nil: anonymous).
+  private var viewerId: String? {
+    for token in tokens where token.hasPrefix("user|") { return String(token.dropFirst(5)) }
+    return nil
+  }
+
+  /// Whether a parent is known gone: a read answered it missing, or the server removed it, and it isn't held.
+  private func blocked(_ model: String, _ id: String) -> Bool {
+    if tableByName[model]?.rows[id]?.base != nil { return false }
+    return absent[rowKey(model, id)] != nil || tombstone(model, id) != nil
+  }
+
+  private func accessRow(_ row: RowState) -> AccessRow {
+    if let access = row.access { return access }
+    var out = AccessRow()
+    for (index, name) in row.table.meta.fieldNames.enumerated() { out[name] = row.base![index] }
+    row.access = out
+    return out
+  }
+
+  /// Evaluates the plan over the held rows; nil without the current plan.
+  private func evaluate() -> AccessEvaluation? {
+    guard let plan, plan.hash == planHash else { return nil }
+    let source = AccessRowSource(
+      rows: { [unowned self] model in tableByName[model]?.rows.values.compactMap { $0.base == nil ? nil : self.accessRow($0) } ?? [] },
+      get: { [unowned self] model, id in
+        guard let row = tableByName[model]?.rows[id], row.base != nil else { return nil }
+        return self.accessRow(row)
+      })
+    return evaluateRows(plan, source, viewerId: viewerId, tokens: Set(tokens.elements), knownAbsent: blocked)
+  }
+
+  /// The removal half of `settleAccess`: rows and fields the plan no longer grants are dropped.
+  private func removeUnreadable() {
+    guard let evaluation = evaluate() else { return }
+    stage(evaluation)
+    dropUnreadable(evaluation)
+  }
+
+  /// Rows evaluation removed are unreadable as of the stream position just applied: an answer read before it can't
+  /// bring them back, later answers and actions can.
+  private func dropUnreadable(_ evaluation: AccessEvaluation) {
+    let at = max(evaluatedAt, cursor)
+    for model in plan?.modelOrder ?? [] {
+      guard let visible = evaluation.rows[model], let table = tableByName[model] else { continue }
+      for row in table.rows.values where row.base != nil && !visible.contains(row.id) {
+        setTombstone(model, row.id, at)
+        dropBase(row, accessLost: true)
       }
-      return .upsert(model: model, id: id, revision: revision, row: row, groups: actionGroups, fieldGroups: kept)
-    }
-  }
-
-  /// Hides restricted fields the viewer read only through groups it lost.
-  private func hideUnreachableFields() {
-    for table in tables where !table.meta.restrictedFields.isEmpty {
+      let restricted = table.meta.restrictedFields
+      if restricted.isEmpty { continue }
+      let readable = evaluation.fields[model]
       for row in table.rows.values {
-        guard let rowFieldGroups = row.fieldGroups, var base = row.base else { continue }
-        var kept = FieldGroups()
-        var hidden = false
-        for (field, fieldGroups) in rowFieldGroups {
-          let held = fieldGroups.filter(groups.contains)
-          if held.isEmpty { hidden = true } else { kept[field] = held }
-        }
-        if !hidden { continue }
-        row.fieldGroups = kept
-        hideRestricted(table.meta, &base, kept)
+        guard var base = row.base else { continue }
+        let fields = readable?[row.id]
+        let hide = restricted.filter { !(fields?.contains($0) ?? false) && !(row.hidden?.contains($0) ?? false) }
+        if hide.isEmpty { continue }
+        for field in hide { base[table.meta.fieldIndex[field]!] = .null }
         row.base = base
+        row.access = nil
+        row.hidden = (row.hidden ?? []) + hide
         persist(row)
         recompute(row)
       }
     }
+  }
+
+  /// Staged rows: kept only through a parent that isn't on the device. While that support was uncertain the row's own
+  /// changes may have been routed elsewhere, so the row itself is read again by id and the answer decides.
+  private func stage(_ evaluation: AccessEvaluation) {
+    for key in staged.elements where !evaluation.pending.contains(key) { staged.remove(key) }
+    var reread = OrderedDictionary<String, [String]>()
+    for key in evaluation.pending where !staged.contains(key) {
+      staged.insert(key)
+      let (model, id) = splitRowKey(key)
+      reread[model] = (reread[model] ?? []) + [id]
+    }
+    if !reread.isEmpty { sendRevalidation(Scope(ids: reread), full: false) }
+  }
+
+  /// After a batch: evaluation, then the reads it calls for (missing parents, grants, invalidations, new parents, a new plan).
+  private func settleAccess(_ events: AccessEvents) {
+    if let evaluation = evaluate() {
+      stage(evaluation)
+      dropUnreadable(evaluation)
+      var missing = OrderedDictionary<String, OrderedSet<String>>()
+      for key in evaluation.pending {
+        let (model, id) = splitRowKey(key)
+        guard let row = tableByName[model]?.rows[id], let base = row.base else { continue }
+        for relation in row.table.meta.forward {
+          let parentId = base[row.table.meta.fieldIndex[relation.fk]!]
+          if parentId.isNull { continue }
+          let parentKey = parentId.jsString
+          if tableByName[relation.parent]?.rows[parentKey]?.base != nil || absent[rowKey(relation.parent, parentKey)] != nil { continue }
+          var ids = missing[relation.parent] ?? OrderedSet()
+          ids.insert(parentKey)
+          missing[relation.parent] = ids
+        }
+      }
+      if !missing.isEmpty { request(missing.map { RevalidateItem.ids(model: $0.key, ids: $0.value.elements) }, full: false) }
+    }
+    if events.plan {
+      // A new plan: earlier actions were routed under the old one; nothing more applies until everything is read again.
+      requestFullRevalidation(blocking: true)
+      return
+    }
+    let lifted = deniedModels(events.lost)
+    var revalidate = events.invalidated
+    for model in lifted { revalidate.insert(model) }
+    if !revalidate.isEmpty { requestRevalidation(revalidate.elements) }
+    if !events.gained.isEmpty {
+      let whole = wholeModels()
+      if !whole.isEmpty { for token in events.gained { request([.token(token, models: whole)], full: false) } }
+      let lazy = lazyModels()
+      if !lazy.isEmpty { requestRevalidation(lazy) }
+    }
+    var seen = Set<String>()
+    for key in events.appeared where seen.insert(key).inserted {
+      let (model, id) = splitRowKey(key)
+      guard tableByName[model]?.rows[id]?.base != nil else { continue }
+      let whole = modelsBelow(model).filter { !isLazy(tableByName[$0]!.meta) && !tableByName[$0]!.meta.serverOnly }
+      if !whole.isEmpty { request([.subtree(model: model, id: id, models: whole)], full: false) }
+      let below = heldSubtree(model, id)
+      let keys = covered.filter { entry in
+        guard let field = entry.value.field else { return false }
+        return entry.value.key.jsString == id && relationTarget(tableByName[entry.value.model]!.meta, field) == model
+      }.map(\.key)
+      if !keys.isEmpty || !below.isEmpty { sendRevalidation(Scope(keys: keys, ids: below), full: false) }
+    }
+  }
+
+  /// Models a deny atom on one of these tokens' kinds keeps rows out of, and the models below them.
+  private func deniedModels(_ lost: [String]) -> OrderedSet<String> {
+    var out = OrderedSet<String>()
+    guard !lost.isEmpty, let plan else { return out }
+    let kinds = Set(lost.map { token in String(token[..<(token.lastIndex(of: "|") ?? token.endIndex)]) })
+    for model in plan.modelOrder {
+      let denies = plan.models[model]!.read.contains { term in
+        term.atoms.contains { atom in
+          if case .deny(let token) = atom { return kinds.contains(token.kind) }
+          return false
+        }
+      }
+      if !denies || tableByName[model] == nil { continue }
+      out.insert(model)
+      for below in modelsBelow(model) { out.insert(below) }
+    }
+    return out
+  }
+
+  /// Synced models held whole (every row the viewer reads).
+  private func wholeModels() -> [String] { tables.filter { !$0.meta.serverOnly && !isLazy($0.meta) }.map(\.name) }
+
+  private func lazyModels() -> [String] { tables.filter { !$0.meta.serverOnly && isLazy($0.meta) }.map(\.name) }
+
+  /// Models with rows below a row of `model` through foreign keys, transitively.
+  private func modelsBelow(_ model: String) -> [String] {
+    var out = OrderedSet<String>()
+    var pendingModels = [model]
+    while let parent = pendingModels.popLast() {
+      for table in tables where !out.contains(table.name) && table.meta.forward.contains(where: { $0.parent == parent }) {
+        out.insert(table.name)
+        pendingModels.append(table.name)
+      }
+    }
+    return out.elements
+  }
+
+  /// Held rows below a row through foreign keys, transitively.
+  private func heldSubtree(_ model: String, _ id: String) -> OrderedDictionary<String, [String]> {
+    var out = OrderedDictionary<String, [String]>()
+    var seen: Set<String> = [rowKey(model, id)]
+    var queue = [(model, id)]
+    var index = 0
+    while index < queue.count {
+      let (parentModel, parentId) = queue[index]
+      index += 1
+      for table in tables {
+        for relation in table.meta.forward where relation.parent == parentModel {
+          for row in table.bucket(table.meta.fieldIndex[relation.fk]!, .string(parentId)) {
+            guard row.base != nil, seen.insert(rowKey(table.name, row.id)).inserted else { continue }
+            out[table.name] = (out[table.name] ?? []) + [row.id]
+            queue.append((table.name, row.id))
+          }
+        }
+      }
+    }
+    return out
+  }
+
+  /// A held row's routing columns (what the plan reads on it) changed: it may have left reach and come back between two states this replica saw.
+  private func routingChanged(_ model: String, _ previous: [JSONValue], _ next: [JSONValue]) -> Bool {
+    guard let plan else { return false }
+    let meta = tableByName[model]!.meta
+    let fields = planFields(plan, model)
+    for field in fields.routing + fields.parentConditions {
+      if let index = meta.fieldIndex[field], previous[index] != next[index] { return true }
+    }
+    return false
+  }
+
+  private var planFieldsCache: (hash: String, fields: [String: (routing: [String], parentConditions: [String])])?
+
+  private func planFields(_ plan: AccessPlan, _ model: String) -> (routing: [String], parentConditions: [String]) {
+    if planFieldsCache?.hash != plan.hash { planFieldsCache = (plan.hash, [:]) }
+    if let cached = planFieldsCache!.fields[model] { return cached }
+    var routing = Set<String>()
+    if let access = plan.models[model] {
+      for term in access.read + access.fields.values.flatMap({ $0 }) { for atom in term.atoms { atom.fields(into: &routing) } }
+    }
+    var parentConditions = Set<String>()
+    for child in plan.models.values {
+      for term in child.read + child.fields.values.flatMap({ $0 }) {
+        for atom in term.atoms {
+          if case .parent(_, _, let parent, let condition) = atom, parent == model { condition.fields(into: &parentConditions) }
+        }
+      }
+    }
+    let fields = (routing: routing.sorted(), parentConditions: parentConditions.sorted())
+    planFieldsCache!.fields[model] = fields
+    return fields
+  }
+
+  // MARK: Revalidation
+
+  /// Revalidates everything held (a plan change, or a log pruned past this replica). `blocking`: stream packets wait for it.
+  public func requestFullRevalidation(blocking: Bool = true) {
+    if blocking { awaitingFull = true }
+    var ids = OrderedDictionary<String, [String]>()
+    for table in tables where isLazy(table.meta) {
+      let held = table.rows.values.filter { $0.base != nil }.map(\.id)
+      if !held.isEmpty { ids[table.name] = held }
+    }
+    let keys = covered.keys.filter { isLazy(tableByName[covered[$0]!.model]!.meta) }
+    sendRevalidation(Scope(models: wholeModels(), keys: keys, ids: ids), full: true)
+  }
+
+  /// Revalidates what is held of these models: eager ones whole, lazy ones by coverage key and held id.
+  public func requestRevalidation(_ models: [String]) {
+    var ids = OrderedDictionary<String, [String]>()
+    var whole: [String] = []
+    for model in models {
+      guard let table = tableByName[model] else { continue }
+      if !isLazy(table.meta) {
+        whole.append(model)
+        continue
+      }
+      let held = table.rows.values.filter { $0.base != nil }.map(\.id)
+      if !held.isEmpty { ids[model] = held }
+    }
+    let keys = covered.filter { models.contains($0.value.model) && isLazy(tableByName[$0.value.model]!.meta) }.map(\.key)
+    sendRevalidation(Scope(models: whole, keys: keys, ids: ids), full: false)
+  }
+
+  /// Builds the request's items; the held rows of each key are read again by id too (a row a key no longer returns may have moved).
+  private func sendRevalidation(_ scope: Scope, full: Bool) {
+    var ids = OrderedDictionary<String, OrderedSet<String>>()
+    for (model, list) in scope.ids {
+      var set = OrderedSet<String>()
+      for id in list { set.insert(id) }
+      ids[model] = set
+    }
+    var items: [RevalidateItem] = scope.models.map { .key(.model($0)) }
+    for coverageId in scope.keys {
+      guard let load = covered[coverageId] else { continue }
+      items.append(.key(load))
+      guard let field = load.field else { continue }
+      let table = tableByName[load.model]!
+      let index = table.meta.fieldIndex[field]!
+      for row in table.rows.values {
+        guard let base = row.base, base[index] == load.key else { continue }
+        var list = ids[load.model] ?? OrderedSet()
+        list.insert(row.id)
+        ids[load.model] = list
+      }
+    }
+    for (model, list) in ids where !list.isEmpty { items.append(.ids(model: model, ids: list.elements)) }
+    // A full revalidation is sent even when nothing is held: its answer is where the stream resumes.
+    if items.isEmpty && !full { return }
+    request(items, full: full)
+  }
+
+  private func request(_ items: [RevalidateItem], full: Bool) {
+    let record = RequestRecord(id: nextRequestId, items: items, full: full)
+    nextRequestId += 1
+    inFlight[record.id] = record
+    requests.append(ReplicaRequest(id: record.id, request: revalidateRequest(record)))
+  }
+
+  private func revalidateRequest(_ record: RequestRecord) -> RevalidateRequest {
+    var digests: [String: String] = [:]
+    for (index, item) in record.items.enumerated() {
+      if let held = itemRows(item) { digests[String(index)] = digest(held) }
+    }
+    return RevalidateRequest(items: record.items, digests: digests, planHash: plan?.hash)
+  }
+
+  /// The held server rows an item's answer covers (nil for items the server can't compare: token scopes and subtrees).
+  private func itemRows(_ item: RevalidateItem) -> [RowState]? {
+    switch item {
+    case .key(let load):
+      guard let table = tableByName[load.model] else { return [] }
+      guard let field = load.field else { return table.rows.values.filter { $0.base != nil } }
+      guard let index = table.meta.fieldIndex[field] else { return [] }
+      return table.rows.values.filter { $0.base != nil && $0.base![index] == load.key }
+    case .ids(let model, let ids):
+      guard let table = tableByName[model] else { return [] }
+      return ids.compactMap { table.rows[$0] }.filter { $0.base != nil }
+    case .token, .subtree:
+      return nil
+    }
+  }
+
+  private func digest(_ rows: [RowState]) -> String {
+    var digest = Digest()
+    for row in rows { digest.add(model: row.model, id: row.id, encoded: canonicalRow(row.table.meta.fieldNames, row.base!, hidden: row.hidden)) }
+    return digest.description
+  }
+
+  /// A request failed: send it again (with fresh digests).
+  public func retry(_ id: Int) {
+    guard let record = inFlight[id] else { return }
+    inFlight[id] = nil
+    request(record.items, full: record.full)
+  }
+
+  /// Requests sent and not answered yet.
+  public var requestsInFlight: Int { inFlight.count }
+
+  /// The answer to request `id`, read at `result.stamp`; the shell applies it once the stream reached that stamp.
+  /// Answers read before the last token change or full revalidation, or under a plan this replica left, are asked
+  /// again; while a full revalidation is pending, other answers are asked again after it.
+  public func answer(_ id: Int, _ result: RevalidateResult) {
+    guard let record = inFlight[id] else { return }
+    inFlight[id] = nil
+    if let plan = result.plan { knownPlans[plan.hash] = plan }
+    if !record.full && awaitingFull {
+      deferred.append(record)
+      return
+    }
+    if stale(result.stamp, result.planHash) {
+      if record.full { requestFullRevalidation(blocking: true) } else { request(record.items, full: false) }
+      return
+    }
+    let stamp = result.stamp
+    var returned = Set<String>()
+    var appeared: [String] = []
+    var rows: [RowReference] = []
+    var keys: [String] = []
+    var requested: [String: Set<String>] = [:]
+    for item in record.items {
+      if case .ids(let model, let ids) = item { requested[model, default: []].formUnion(ids) }
+    }
+    for (index, item) in record.items.enumerated() {
+      if case .key(let load) = item { keys.append(load.coverageKey) }
+      guard index < result.items.count else { continue }
+      switch result.items[index] {
+      case .same:
+        for row in itemRows(item) ?? [] { returned.insert(rowKey(row.model, row.id)) }
+      case .rows(let actions):
+        takeAnswer(actions, stamp: stamp, requested: requested, returned: &returned, appeared: &appeared, rows: &rows)
+      }
+    }
+    for load in result.covered {
+      if let table = tableByName[load.model], isLazy(table.meta) { cover(load, holder: nil) }
+    }
+    replaySince(stamp, result.tokens, keys, rows)
+    refreshIfTokensGrew(result.tokens, keys)
+    for item in record.items {
+      switch item {
+      case .key(let load):
+        guard let table = tableByName[load.model] else { continue }
+        let index: Int
+        if let field = load.field {
+          guard let found = table.meta.fieldIndex[field] else { continue }
+          index = found
+        } else {
+          index = -1
+        }
+        for row in table.rows.values {
+          guard let base = row.base, !returned.contains(rowKey(table.name, row.id)), index == -1 || base[index] == load.key else { continue }
+          removeHeld(table.name, row.id, stamp: stamp, absent: false)
+        }
+      case .ids(let model, let ids):
+        for id in ids where !returned.contains(rowKey(model, id)) { removeHeld(model, id, stamp: stamp, absent: true) }
+      default: break
+      }
+    }
+    var events = AccessEvents(appeared: appeared)
+    if stamp >= cursor {
+      let next = Set(result.tokens)
+      let current = Set(tokens.elements)
+      events.gained = result.tokens.filter { !current.contains($0) }
+      events.lost = tokens.elements.filter { !next.contains($0) }
+      if !events.gained.isEmpty || !events.lost.isEmpty {
+        tokens = OrderedSet()
+        for token in result.tokens { tokens.insert(token) }
+        tokensChanged = true
+        persistMeta = true
+      }
+    }
+    if record.full { baseline = max(baseline, stamp) }
+    if record.full && awaitingFull {
+      adoptPlan(result.planHash)
+      if stamp >= cursor && result.syncId != syncId { move(to: result.syncId) }
+    }
+    settleAccess(events)
+    if record.full && awaitingFull { finishFull(stamp) }
+  }
+
+  /// The full revalidation landed: deferred answers are asked again and the packets that waited apply.
+  private func finishFull(_ stamp: Int) {
+    awaitingFull = false
+    baseline = max(baseline, stamp)
+    let waiting = deferred
+    deferred = []
+    for record in waiting { request(record.items, full: false) }
+    let packets = queued
+    queued = []
+    for packet in packets { receive(packet) }
+  }
+
+  /// Applies an answer's rows. Lazy models keep only what is still held, covered or asked for by id, plus the parents
+  /// those rows need (the answer ships every readable ancestor); rows evicted since the request stay out.
+  private func takeAnswer(
+    _ actions: [SyncAction], stamp: Int, requested: [String: Set<String>], returned: inout Set<String>, appeared: inout [String], rows: inout [RowReference]
+  ) {
+    var upserts: [(model: String, id: String, row: [JSONValue], hidden: [String]?)] = []
+    for action in actions {
+      if case .upsert(let model, let id, _, let row, let hidden) = action, tableByName[model] != nil { upserts.append((model, id, row, hidden)) }
+    }
+    func keep(_ upsert: (model: String, id: String, row: [JSONValue], hidden: [String]?)) -> Bool {
+      let table = tableByName[upsert.model]!
+      return !isLazy(table.meta) || table.rows[upsert.id]?.base != nil || requested[upsert.model]?.contains(upsert.id) == true || wanted(table, upsert.row)
+    }
+    var byKey: [String: (model: String, id: String, row: [JSONValue], hidden: [String]?)] = [:]
+    for upsert in upserts { byKey[rowKey(upsert.model, upsert.id)] = upsert }
+    let kept = upserts.filter(keep)
+    var parents = Set<String>()
+    var stack = kept
+    while let upsert = stack.popLast() {
+      let meta = tableByName[upsert.model]!.meta
+      for relation in meta.forward {
+        let index = meta.fieldIndex[relation.fk]!
+        guard index < upsert.row.count, !upsert.row[index].isNull else { continue }
+        let parentKey = rowKey(relation.parent, upsert.row[index].jsString)
+        if !parents.insert(parentKey).inserted { continue }
+        if let parent = byKey[parentKey] { stack.append(parent) }
+      }
+    }
+    let keptKeys = Set(kept.map { rowKey($0.model, $0.id) })
+    for upsert in upserts {
+      let key = rowKey(upsert.model, upsert.id)
+      returned.insert(key)
+      if !keptKeys.contains(key) && !parents.contains(key) { continue }
+      if applyUpsert(upsert.model, upsert.id, upsert.row, upsert.hidden, stamp: stamp, authoritative: true, fromStream: false) { appeared.append(key) }
+      rows.append(RowReference(model: upsert.model, id: upsert.id))
+    }
+  }
+
+  // MARK: Interest and replays
+
+  /// Lazy: an answer read behind the stream misses the changes its rows received in between (the stream filtered them
+  /// out, the replica had no interest yet). Asks for a replay from the answer's stamp for just those addresses.
+  private func replaySince(_ stamp: Int, _ tokens: [String], _ keys: [String], _ rows: [RowReference]) {
+    if stamp >= cursor { return }
+    let lazyRows = rows.filter { isLazy(tableByName[$0.model]!.meta) }
+    let lazyKeys = keys.filter { key in covered[key].map { isLazy(tableByName[$0.model]!.meta) } ?? false }
+    if lazyRows.isEmpty && lazyKeys.isEmpty { return }
+    var addresses = OrderedSet<String>()
+    for row in lazyRows { addresses.insert(rowKey(row.model, row.id)) }
+    for key in lazyKeys { for address in keyAddresses(key) { addresses.insert(address) } }
+    let id = String(nextReplayId)
+    nextReplayId += 1
+    replays[id] = ReplayRecord(keys: lazyKeys, rows: lazyRows)
+    for address in addresses { interestAdded.insert(address) }
+    replaysOut.append(Replay(id: id, addresses: addresses.elements, since: stamp, tokens: tokens))
+  }
+
+  /// The answer to a replay: what its addresses received after the answer was read.
+  public func applyReplay(_ result: ReplayResult) {
+    guard let record = replays[result.id] else { return }
+    replays[result.id] = nil
+    var ids = OrderedDictionary<String, [String]>()
+    for row in record.rows { ids[row.model] = (ids[row.model] ?? []) + [row.id] }
+    guard let actions = result.actions else {
+      requestFullRevalidation(blocking: false)
+      return
+    }
+    // The tokens changed since the answer was read (even lost and regained): what it covers may have been routed elsewhere meanwhile.
+    if actions.contains(where: { if case .tokens = $0 { true } else { false } }) { sendRevalidation(Scope(keys: record.keys, ids: ids), full: false) }
+    var invalidated = Set<String>()
+    for action in actions { if case .invalidate(let models, _) = action { invalidated.formUnion(models) } }
+    if !invalidated.isEmpty {
+      var invalidatedIds = OrderedDictionary<String, [String]>()
+      for (model, list) in ids where invalidated.contains(model) { invalidatedIds[model] = list }
+      sendRevalidation(Scope(keys: record.keys.filter { invalidated.contains(covered[$0]?.model ?? "") }, ids: invalidatedIds), full: false)
+    }
+    var appeared: [String] = []
+    // Past the replica's position the stream delivers them (the addresses are in its interest now).
+    for action in actions {
+      switch action {
+      case .upsert(let model, let id, let stamp, let row, let hidden):
+        if stamp > cursor { continue }
+        guard let table = tableByName[model], table.rows[id]?.base != nil || wanted(table, row) else { continue }
+        if applyUpsert(model, id, row, hidden, stamp: stamp, authoritative: false, fromStream: false) { appeared.append(rowKey(model, id)) }
+      case .delete(let model, let id, let stamp):
+        if stamp > cursor { continue }
+        applyServerDelete(model, id, stamp)
+      default: break
+      }
+    }
+    settleAccess(AccessEvents(appeared: appeared))
+  }
+
+  /// Lazy: an answer computed before the viewer gained a token misses what that token grants: its keys are read again.
+  private func refreshIfTokensGrew(_ read: [String], _ keys: [String]) {
+    let lazyKeys = keys.filter { key in covered[key].map { isLazy(tableByName[$0.model]!.meta) } ?? false }
+    if lazyKeys.isEmpty { return }
+    let readSet = Set(read)
+    if tokens.contains(where: { !readSet.contains($0) }) { sendRevalidation(Scope(keys: lazyKeys), full: false) }
+  }
+
+  /// A coverage key's interest addresses: the key itself and, for a collection under a parent, the parent row.
+  private func keyAddresses(_ coverageId: String) -> [String] {
+    guard let load = covered[coverageId] else { return [] }
+    guard let field = load.field else { return [LoadKey.model(load.model).coverageKey] }
+    var out = [field == "id" ? rowKey(load.model, load.key.jsString) : coverageId]
+    if let target = relationTarget(tableByName[load.model]!.meta, field) { out.append(rowKey(target, load.key.jsString)) }
+    return out
+  }
+
+  /// The addresses the stream should send changes of (`Hello.interest`), or nil when it should send everything (no
+  /// model is lazy): whole models as `model:*`, held and locally created rows of lazy models, coverage keys and their parents.
+  public func interest() -> [String]? {
+    let lazy = tables.filter { !$0.meta.serverOnly && isLazy($0.meta) }
+    if lazy.isEmpty { return nil }
+    var out = OrderedSet<String>()
+    for model in wholeModels() { out.insert(LoadKey.model(model).coverageKey) }
+    for table in lazy { for id in table.rows.keys { out.insert(rowKey(table.name, id)) } }
+    for key in covered.keys { for address in keyAddresses(key) { out.insert(address) } }
+    return out.elements
   }
 
   private func settle(_ transactionId: String, _ rejection: TransactionRejection?) {
@@ -1400,19 +2022,15 @@ public final class Replica {
     settled.append(Settled(transactionId: transactionId, rejection: rejection))
   }
 
-  /// Starts re-fetching a model after `invalidate`; rows the reload doesn't see are dropped by `finishReload`. With
-  /// `replace` (the server can't catch this replica up, and may have been restored from a backup), the first copy of
-  /// each row the reload sees replaces the held one whatever their revisions, and the model's deletes and moves are
-  /// forgotten.
-  public func startReload(_ model: String, replace: Bool = false) throws -> Int {
+  /// Starts replacing the server's rows of a model (the server can't catch this replica up and may have been restored
+  /// from a backup): the first copy of each row the reload sees replaces the held one whatever their stamps, the
+  /// model's removals are forgotten, and `finishReload` drops the rows it didn't see.
+  public func startReload(_ model: String) throws -> Int {
     let table = try self.table(model)
     table.generation += 1
-    if replace {
-      table.replacing = table.generation
-      let prefix = "\(model):"
-      tombstones = tombstones.filter { !$0.key.hasPrefix(prefix) }
-      moves = moves.filter { !$0.key.hasPrefix(prefix) }
-    }
+    table.replacing = table.generation
+    tombstones[model] = nil
+    for key in absent.keys where key.hasPrefix("\(model):") { absent[key] = nil }
     return table.generation
   }
 
@@ -1420,33 +2038,35 @@ public final class Replica {
     let table = try self.table(model)
     guard table.generation == generation else { return }
     table.replacing = 0
-    for row in table.rows.values {
-      if row.base == nil || row.seen == generation { continue }
-      row.base = nil
-      row.revision = 0
-      persist(row)
-      recompute(row)
-    }
+    for row in table.rows.values where row.base != nil && row.seen != generation { dropBase(row) }
   }
 
   // MARK: Persistence
 
-  /// Restores persisted state: rows, groups, sync id, then the outbox (re-expanded against the loaded rows).
+  private func persistRow(_ row: RowState) -> PersistRow {
+    PersistRow(model: row.model, id: row.id, row: row.base, stamp: row.stamp, hidden: row.hidden)
+  }
+
+  /// Restores persisted state: rows, tokens, plan, sync id, then the outbox (re-expanded against the loaded rows).
   public func load(_ state: ReplicaSnapshot) {
     for table in tables {
       if let rows = state.rows[table.name], !rows.isEmpty { ingest(table.name, rows, persist: false) }
     }
-    for group in state.groups { groups.insert(group) }
+    for token in state.tokens { tokens.insert(token) }
+    if let plan = state.plan {
+      knownPlans[plan.hash] = plan
+      adoptPlan(plan.hash)
+    }
     syncId = state.syncId
     for wire in state.outbox {
-      let transaction: LocalTransaction?
+      var transaction: LocalTransaction?
       do {
         transaction = try commit(wire.clientTransactionId, wire.operations, mode: .replay, clientId: wire.clientId)
       } catch {
         // An op that no longer applies locally (e.g. its row is gone) is still sent; the server decides.
         try? begin(wire.clientTransactionId, mode: .replay, clientId: wire.clientId)
         for operation in wire.operations {
-          do { try apply(operation) } catch { open!.operations.append(operation) }
+          do { try apply(operation) } catch { open?.operations.append(operation) }
         }
         transaction = try? seal()
       }
@@ -1455,31 +2075,41 @@ public final class Replica {
   }
 
   /// Forgets everything (sign-out, or the server reports another viewer): rows, pending transactions (settled as
-  /// `AccessLost`), drafts, undo history, groups, sync id, tombstones and coverage. Emits the removals.
+  /// `AccessLost`), drafts, undo history, tokens, plan, sync id, tombstones, coverage and reads in flight.
   public func clear() {
     if open != nil { abort() }
-    for table in tables {
-      for row in table.rows.values { drop(row) }
-    }
-    let cleared = pending
-    pending = []
-    for transaction in cleared where transaction.mode != .preview {
+    for table in tables { for row in table.rows.values { drop(row) } }
+    for transaction in pending where transaction.mode != .preview {
       settled.append(
-        Settled(
-          transactionId: transaction.id,
-          rejection: TransactionRejection(clientTransactionId: transaction.id, code: "AccessLost", message: "local data was cleared")))
+        Settled(transactionId: transaction.id, rejection: TransactionRejection(clientTransactionId: transaction.id, code: "AccessLost", message: "local data was cleared")))
     }
+    pending = []
     undoStack = []
     redoStack = []
     undoGroupEntry = nil
-    groups.removeAll()
+    tokens = OrderedSet()
+    plan = nil
+    planHash = nil
     syncId = nil
     tombstones = [:]
-    moves = [:]
+    absent = [:]
+    staged = OrderedSet()
+    tokensChangedAt = 0
+    tokensChangePending = false
+    evaluatedAt = 0
+    baseline = 0
+    awaitingFull = false
+    queued = []
+    deferred = []
+    previousPlans = []
+    inFlight = OrderedDictionary()
+    replays = [:]
     dropCoverage()
-    loads = [:]
+    loads = OrderedDictionary()
     rowHolders = [:]
-    ignoredUpserts = []
+    requests = []
+    interestAdded.removeAll()
+    replaysOut = []
     persistRows.removeAll()
     persistDeleted = []
     persistMeta = false
@@ -1487,14 +2117,10 @@ public final class Replica {
 
   /// Every server-confirmed row (a full storage dump).
   public func snapshot() -> [PersistRow] {
-    var out: [PersistRow] = []
-    for table in tables {
-      for (_, row) in table.rows where row.base != nil { out.append(persistRow(row)) }
-    }
-    return out
+    tables.flatMap { table in table.rows.values.filter { $0.base != nil }.map(persistRow) }
   }
 
-  /// Unsaved draft values of a row, field name → value, in the order they were set.
+  /// The row's unsaved draft as field values, if any.
   public func draft(of row: RowState) -> RowData? {
     guard let draft = row.draft else { return nil }
     var out = RowData()
@@ -1503,26 +2129,17 @@ public final class Replica {
   }
 }
 
-extension SyncAction {
-  var isGroups: Bool { if case .groups = self { true } else { false } }
-}
-
-/// Hides (null) the restricted fields `fieldGroups` doesn't list; without `fieldGroups` the row is as sent.
-private func hideRestricted(_ meta: ModelMeta, _ data: inout [JSONValue], _ fieldGroups: FieldGroups?) {
-  guard let fieldGroups else { return }
-  for field in meta.restrictedFields where fieldGroups[field]?.isEmpty ?? true { data[meta.fieldIndex[field]!] = .null }
-}
-
-public func coverageKey(_ model: String, _ field: String?, _ key: JSONValue) -> String {
-  LoadKey(model: model, field: field, key: key).coverageKey
+/// The model a foreign key field points at, if it is one.
+private func relationTarget(_ meta: ModelMeta, _ field: String) -> String? {
+  meta.forward.first { $0.fk == field }?.parent
 }
 
 /// The coverage keys that include a row: its whole model, and the value of each of its load keys.
 private func rowCoverageKeys(_ table: Table, _ data: [JSONValue]) -> [String] {
-  var keys = [LoadKey.model(table.name).coverageKey]
+  var out = [LoadKey.model(table.name).coverageKey]
   for field in table.meta.loadKeys {
     let value = data[table.meta.fieldIndex[field]!]
-    if !value.isNull { keys.append(LoadKey(model: table.name, field: field, key: value).coverageKey) }
+    if !value.isNull { out.append(LoadKey(model: table.name, field: field, key: value).coverageKey) }
   }
-  return keys
+  return out
 }
