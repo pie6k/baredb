@@ -29,6 +29,7 @@ async function framecast() {
 }
 
 const rename = (id: string, name: string, clientTransactionId: string): WireTransaction => ({
+  clientId: "olga",
   clientTransactionId,
   operations: [{ type: "update", model: "device", id, data: { name } }],
 });

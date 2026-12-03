@@ -19,9 +19,9 @@ async function framecast() {
 }
 
 /** Olga's live connection, recording what it receives and whether the engine dropped it. */
-async function olgaConnects(engine: SyncEngine, olga: string, resume?: { since: string; knownGroups: readonly string[] }) {
+async function olgaConnects(engine: SyncEngine, olga: string, resume?: { since: number; knownGroups: readonly string[] }) {
   const packets: SyncPacket[] = [];
-  const dropped: Error[] = [];
+  const dropped: unknown[] = [];
   const connection = await engine.connect({
     session: createSession(olga),
     clientId: "olga",
@@ -33,7 +33,7 @@ async function olgaConnects(engine: SyncEngine, olga: string, resume?: { since: 
   return { connection, packets, dropped };
 }
 
-const lastSyncId = (packets: readonly SyncPacket[]) => packets.filter((packet) => packet.syncId !== null).at(-1)!.syncId!;
+const lastSyncId = (packets: readonly SyncPacket[]) => Number(packets.filter((packet) => packet.syncId !== null).at(-1)!.syncId!);
 const groupsOf = (packets: readonly SyncPacket[]) => {
   const groups = new Set<string>();
   for (const action of packets.flatMap((packet) => packet.actions)) {

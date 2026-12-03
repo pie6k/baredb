@@ -48,9 +48,11 @@ export class PgAccess implements DataAccess {
     return stored;
   }
 
-  async update(model: string, id: string, data: RowObject, revision: number, after: RowObject) {
-    await this.tables.update(this.client, this.tenantId, model, id, data, revision, after);
-    this.cache.delete(`${model}:${id}`);
+  /** Returns the row as stored. */
+  async update(model: string, id: string, data: RowObject, revision: number): Promise<RowObject> {
+    const stored = await this.tables.update(this.client, this.tenantId, model, id, data, revision);
+    this.cache.set(`${model}:${id}`, { ...stored });
+    return stored;
   }
 
   async setRouting(model: string, id: string, routing: Routing, revision: number, row: RowObject) {

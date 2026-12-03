@@ -457,8 +457,7 @@ class TxWriter {
     }
     await this.validate(model, kind, before, after);
     const [revision] = await this.db.nextRevisions(1);
-    await this.db.update(model, id, patch, revision!, after);
-    this.record(model, id, before, stored.groups, after);
+    this.record(model, id, before, stored.groups, await this.db.update(model, id, patch, revision!));
   }
 
   private async delete(model: string, id: string) {
@@ -484,8 +483,7 @@ class TxWriter {
               const childStored = await this.db.getStored(childMeta.name, child.id as string, true);
               if (!childStored || childStored.row[relation.fk] === null) continue;
               const [revision] = await this.db.nextRevisions(1);
-              await this.db.update(childMeta.name, child.id as string, { [relation.fk]: null }, revision!, { ...childStored.row, [relation.fk]: null });
-              this.record(childMeta.name, child.id as string, childStored.row, childStored.groups, { ...childStored.row, [relation.fk]: null });
+              this.record(childMeta.name, child.id as string, childStored.row, childStored.groups, await this.db.update(childMeta.name, child.id as string, { [relation.fk]: null }, revision!));
             } else {
               throw new Rejection("Conflict", `Cannot delete ${m} ${row.id}: referenced by ${childMeta.name}.${relation.fk}`);
             }

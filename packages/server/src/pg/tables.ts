@@ -46,7 +46,8 @@ export interface Tables {
   find(q: Queryable, tenantId: string, model: string, field: string, value: unknown): Promise<RowObject[]>;
   /** Inserts the row, leaving generated fields without a value to the database; returns the row as stored. */
   insert(q: Queryable, tenantId: string, model: string, row: RowObject, revision: number, routing: Routing): Promise<RowObject>;
-  update(q: Queryable, tenantId: string, model: string, id: string, patch: RowObject, revision: number, after: RowObject): Promise<void>;
+  /** Writes the patch; returns the row as stored (the database may have normalized values or run triggers). */
+  update(q: Queryable, tenantId: string, model: string, id: string, patch: RowObject, revision: number): Promise<RowObject>;
   /** Stores routing metadata (and, for external tables, the last synced row snapshot). */
   setMeta(q: Queryable, tenantId: string, model: string, id: string, row: RowObject, revision: number, routing: Routing): Promise<void>;
   /** `setMeta` for many rows in one statement (re-routing, adoption). */
@@ -162,7 +163,8 @@ export class NativeTables implements Tables {
   async update(q: Queryable, tenantId: string, model: string, id: string, patch: RowObject, revision: number) {
     const fields = Object.keys(patch);
     const sets = [...fields.map((f, i) => `${quote(f)} = $${i + 3}`), `_revision = $${fields.length + 3}`];
-    await q.query(`UPDATE ${tableName(model)} SET ${sets.join(", ")} WHERE tenant_id = $1 AND id = $2`, [tenantId, id, ...fields.map((f) => patch[f]), revision]);
+    const result = await q.query(`UPDATE ${tableName(model)} SET ${sets.join(", ")} WHERE tenant_id = $1 AND id = $2 RETURNING *`, [tenantId, id, ...fields.map((f) => patch[f]), revision]);
+    return nativeRow(this.meta(model), result.rows[0]);
   }
 
   async setMeta(q: Queryable, tenantId: string, model: string, id: string, _row: RowObject, revision: number, routing: Routing) {
@@ -471,15 +473,17 @@ export class ExternalTables implements Tables {
     return stored;
   }
 
-  async update(q: Queryable, tenantId: string, model: string, id: string, patch: RowObject, revision: number, after: RowObject) {
+  async update(q: Queryable, tenantId: string, model: string, id: string, patch: RowObject, revision: number) {
     const mapped = this.model(model);
     const params: unknown[] = [];
     const now = Date.now();
     const fields = [...new Set([...Object.keys(patch), ...mapped.updatedAt])];
     const sets = fields.map((f) => `${quote(mapped.columns[f]!.column)} = $${params.push(this.param(model, f, mapped.updatedAt.includes(f) && !(f in patch) ? now : patch[f]))}${this.cast(model, f)}`);
     const where = this.keyWhere(model, id, params);
-    await q.query(`UPDATE ${quote(mapped.table)} t SET ${sets.join(", ")} WHERE ${where}`, params);
-    await q.query(`UPDATE ${META} SET revision = $4::bigint, data = $5::jsonb WHERE tenant_id = $1 AND model = $2 AND id = $3`, [tenantId, model, id, String(revision), JSON.stringify(after)]);
+    const result = await q.query(`UPDATE ${quote(mapped.table)} t SET ${sets.join(", ")} WHERE ${where} RETURNING ${this.selectList(model)}`, params);
+    const stored = this.toRow(model, result.rows[0]);
+    await q.query(`UPDATE ${META} SET revision = $4::bigint, data = $5::jsonb WHERE tenant_id = $1 AND model = $2 AND id = $3`, [tenantId, model, id, String(revision), JSON.stringify(stored)]);
+    return stored;
   }
 
   async setMeta(q: Queryable, tenantId: string, model: string, id: string, row: RowObject, revision: number, routing: Routing) {
