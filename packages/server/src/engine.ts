@@ -1450,6 +1450,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     const eagerModels = this.eagerModels();
     const models = options.load === "lazy" ? [] : eagerModels.filter((model) => !options.models || options.models.includes(model));
     const client = await this.pool.connect();
+    let committed = false;
     try {
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
       await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [this.tenantScope(tenantId)]);
@@ -1517,12 +1518,12 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         if (loader.covered.length) yield { t: "covered", covered: loader.covered };
       }
       await client.query("COMMIT");
+      committed = true;
       this.warnLargeBootstrap(session, counts);
       yield { t: "end" };
-    } catch (error) {
-      await client.query("ROLLBACK").catch(() => {});
-      throw error;
     } finally {
+      // Also when the consumer stops reading: a closed response ends the generator at a `yield`, mid-transaction.
+      if (!committed) await client.query("ROLLBACK").catch(() => {});
       client.release();
     }
   }
@@ -1763,6 +1764,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     }
     if (input.sequenceInline !== false) await this.sequenceNow();
     const client = await this.pool.connect();
+    let committed = false;
     try {
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
       await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [this.tenantScope(input.session.tenant)]);
@@ -1770,6 +1772,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       const reset = await this.resumeProblem(client, since, head);
       if (reset || since === null) {
         await client.query("COMMIT");
+        committed = true;
         yield { t: "reset", reason: reset ?? "" };
         return;
       }
@@ -1778,13 +1781,13 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       const pending = [...(input.pending ?? []), ...(input.transactions ?? []).map((tx) => tx.clientTransactionId)];
       const { actions, confirmed, covered } = await this.catchUp(client, { session: input.session, since: since.syncId, head, groups, knownGroups: input.knownGroups, clientIds, pending });
       await client.query("COMMIT");
+      committed = true;
       const size = input.chunkSize ?? 1000;
       for (let i = 0; i < actions.length; i += size) yield { t: "actions", actions: actions.slice(i, i + size), ...(i === 0 && covered.length ? { covered } : {}) };
       yield { t: "end", syncId: position, confirmed: confirmed.filter((id) => !rejected.some((r) => r.clientTransactionId === id)), rejected };
-    } catch (error) {
-      await client.query("ROLLBACK").catch(() => {});
-      throw error;
     } finally {
+      // Also when the consumer stops reading: a closed response ends the generator at a `yield`, mid-transaction.
+      if (!committed) await client.query("ROLLBACK").catch(() => {});
       client.release();
     }
   }
