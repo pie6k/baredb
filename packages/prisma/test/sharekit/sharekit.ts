@@ -18,7 +18,7 @@ export const sharekitSchema = fromPrisma(prismaModels, {
     UploadLink: { load: "eager" },
     UploadLinkSubscriber: { load: "eager" },
     Upload: { load: "eager", restricted: ["uploaderEmail"] }, // team admins only
-    UploadFile: { load: "eager", relations: { upload: { owned: true } } },
+    UploadFile: { load: "eager" },
     NotificationSettings: { load: "eager" },
   },
 });
@@ -55,7 +55,7 @@ export const sharekitPermissions = definePermissions(sharekitSchema, [
   defineModelRules(sharekitSchema, "upload", {
     read: { when: (u) => isMember(u.team), fields: { uploaderEmail: (u) => isAdmin(u.team) } },
     update: { when: (u) => isMember(u.team), fields: ["deletedAt"] } }),
-  defineModelRules(sharekitSchema, "uploadFile", { read: (f) => f.upload.canRead() }),
+  defineModelRules(sharekitSchema, "uploadFile", { read: (f, $) => $.canRead(f.upload) }),
   defineModelRules(sharekitSchema, "notificationSettings", { read: (s, $) => s.userId.is($.viewer.id), update: { when: (s, $) => s.userId.is($.viewer.id), fields: ["submissionEmailCadence"] } }),
   defineModelRules(sharekitSchema, "notification", { read: (n, $) => n.userId.is($.viewer.id), delete: { when: (n, $) => n.userId.is($.viewer.id) } }),
 ]);

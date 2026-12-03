@@ -29,7 +29,7 @@ const schema = fromPrisma(prismaModels, {
   models: {
     User: { load: "eager" },
     Team: { load: "eager", archivable: true },
-    TeamMember: { load: "eager", relations: { team: { owned: true } } },
+    TeamMember: { load: "eager" },
   },
 });
 
@@ -53,6 +53,11 @@ const permissions = definePermissions(schema, [
       when: (team) => {
         return isMember(team);
       },
+    },
+  }),
+  defineModelRules(schema, "teamMember", {
+    read: (member, $) => {
+      return $.canRead(member.team);
     },
   }),
 ]);

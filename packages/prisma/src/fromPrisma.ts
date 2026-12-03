@@ -23,17 +23,13 @@ type BackRelations<M extends PrismaModel> = Extract<M["fields"][number], { reado
 type ForeignKeyOf<R extends PrismaField> = NonNullable<R["relationFromFields"]>[0];
 type ForeignKeyNullable<M extends PrismaModel, Key> = Extract<M["fields"][number], { readonly name: Key }>["isRequired"] extends true ? false : true;
 
-/** Options of one relation that holds a foreign key, as `t.belongsTo` takes them. */
+/**
+ * Options of one relation that holds a foreign key. What deleting the parent does comes from the relation's
+ * `onDelete` in schema.prisma.
+ */
 export interface PrismaRelationOptions {
-  /**
-   * The row lives and dies with its parent: deleted with it and, without a read rule of its own, readable exactly
-   * when the parent is. Needs a required foreign key and `onDelete: Cascade` in schema.prisma.
-   */
-  readonly owned?: true;
   /** Whenever a parent row arrives on a device, the rows that point at it through this relation come with it. */
   readonly eager?: true;
-  /** What deleting the parent does to clientdb writes. Default: the relation's referential action in schema.prisma. */
-  readonly onDelete?: OnDelete;
 }
 
 /** What `fromPrisma` adds to one Prisma model: what schema.prisma can't say. */
@@ -90,8 +86,6 @@ type Kept<D extends PrismaDatamodel, O> = Exclude<PrismaModelName<D>, ExcludedOf
 type ListedOf<O, Key extends string, N> = O extends { readonly [K in Key]: infer Listed } ? (N extends keyof Listed ? (Listed[N] extends readonly (infer F)[] | undefined ? F : never) : never) : never;
 type ModelOptionsOf<O, N> = O extends { readonly models: infer Models } ? (N extends keyof Models ? Models[N] : {}) : {};
 type RestrictedOf<O, N> = ModelOptionsOf<O, N> extends { readonly restricted: readonly (infer F)[] } ? F : never;
-type RelationOptionsOf<O, N, R> = ModelOptionsOf<O, N> extends { readonly relations: infer Relations } ? (R extends keyof Relations ? Relations[R] : {}) : {};
-type IsOwned<O, N, R> = RelationOptionsOf<O, N, R> extends { readonly owned: true } ? true : false;
 /** Fields with a `/// @clientdb.omit` comment in schema.prisma. */
 type CommentOmitted<M extends PrismaModel> = Extract<M["fields"][number], { readonly documentation: `${string}@clientdb.omit${string}` }>["name"];
 type OmittedOf<O, N, M extends PrismaModel = PrismaModel> = ListedOf<O, "omit", N> | CommentOmitted<M>;
@@ -134,25 +128,14 @@ type RelationCheck<D extends PrismaDatamodel, O, N extends string, R extends str
           : `${N}.${R} doesn't hold the foreign key: set its options on ${Back["type"]}.${ForeignKeySideOf<D, Back>}`
         : never
       : Relation["type"] extends Kept<D, O>
-        ? ForeignKeyRelationCheck<D, N, R, Relation, Options>
+        ? ForeignKeyRelationCheck<Options>
         : `${N}.${R} points at ${Relation["type"]}, which is excluded`
     : never;
 
-/** Owned, onDelete and nullability rules of `t.belongsTo`, for relation `R` of model `N`. */
-type ForeignKeyRelationCheck<D extends PrismaDatamodel, N extends string, R extends string, Relation extends PrismaField, Options> =
-  Options extends { readonly owned: true }
-    ? ForeignKeyNullable<ModelNamed<D, N>, ForeignKeyOf<Relation>> extends true
-      ? `${N}.${R} is optional, so it can't be owned: make ${ForeignKeyOf<Relation>} required or drop owned`
-      : Relation["relationOnDelete"] extends "Cascade"
-        ? Options extends { readonly onDelete: OnDelete }
-          ? `${N}.${R} is owned, so it always cascades: remove onDelete`
-          : Options
-        : `${N}.${R} is owned, so schema.prisma must say onDelete: Cascade on it`
-    : Options extends { readonly onDelete: "setNull" }
-      ? ForeignKeyNullable<ModelNamed<D, N>, ForeignKeyOf<Relation>> extends true
-        ? Options
-        : `${N}.${R} is required, so it can't use onDelete "setNull"`
-      : Options;
+/** Unknown keys in the options of relation `R` (inferred options skip excess property checks). */
+type ForeignKeyRelationCheck<Options> = {
+  readonly [K in keyof Options]: K extends keyof PrismaRelationOptions ? Options[K] : `unknown option "${K & string}" (relations take eager)`;
+};
 
 type ArchiveColumn<M extends PrismaModel, Name extends string, Type extends string> = Extract<
   M["fields"][number],
@@ -248,7 +231,6 @@ type DeclaredRelationsFor<D extends PrismaDatamodel, O, N extends string> = {
     BackRelation<D, R>,
     ForeignKeyOf<R>,
     ForeignKeyNullable<ModelNamed<D, N>, ForeignKeyOf<R>>,
-    IsOwned<O, N, R["name"]>,
     undefined
   >;
 };
@@ -269,7 +251,7 @@ type BackRelation<D extends PrismaDatamodel, R extends PrismaField> = Extract<
 
 type EdgeFor<D extends PrismaDatamodel, O, N extends string, R> = R extends PrismaField
   ? R["type"] extends Kept<D, O>
-    ? Edge<Uncapitalize<N>, ForeignKeyOf<R>, Uncapitalize<R["type"]>, R["name"], BackRelation<D, R>, ForeignKeyNullable<ModelNamed<D, N>, ForeignKeyOf<R>>, IsOwned<O, N, R["name"]>>
+    ? Edge<Uncapitalize<N>, ForeignKeyOf<R>, Uncapitalize<R["type"]>, R["name"], BackRelation<D, R>, ForeignKeyNullable<ModelNamed<D, N>, ForeignKeyOf<R>>>
     : never
   : never;
 
@@ -292,7 +274,7 @@ const ARCHIVE_COLUMNS = [
   ["archivedAt", "DateTime"],
   ["archivedBy", "String"],
 ] as const;
-const RELATION_OPTIONS = new Set(["owned", "eager", "onDelete"]);
+const RELATION_OPTIONS = new Set(["eager"]);
 
 /** The name of a `@default(fn())`, or null for literal defaults. */
 function defaultFunction(field: PrismaField): string | null {
@@ -442,7 +424,7 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
     const archivable = settings.archivable === true;
     if (archivable) checkArchiveColumns(prismaModel, omitted, restricted);
     const relationsByKey = relationsOf(prismaModel, kept, settings.relations ?? {});
-    const declared: Record<string, AnyField | BelongsTo<string, string, string, boolean, boolean, OnDelete | undefined>> = {};
+    const declared: Record<string, AnyField | BelongsTo<string, string, string, boolean, OnDelete | undefined>> = {};
     if (settings.id) declared.id = prefixedId(prismaModel, idFrom, settings.id.prefix);
     for (const field of prismaModel.fields) {
       if ((field.kind !== "scalar" && field.kind !== "enum") || field.name === "id" || omitted.has(field.name)) continue;
@@ -458,9 +440,9 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
       const belongsTo = t.belongsTo(relation.target, {
         inverse: relation.inverse,
         foreignKey: field.name,
-        ...(relation.owned ? { owned: true } : { onDelete: relation.onDelete }),
+        onDelete: relation.onDelete,
         ...(relation.eager ? { eager: true } : {}),
-      } as never);
+      });
       declared[relation.name] = relation.nullable ? belongsTo.nullable() : belongsTo;
     }
     if (settings.load !== undefined && serverOnly.has(prismaModel.name)) throw new Error(`models.${prismaModel.name}.load: ${prismaModel.name} is serverOnly, so it never loads on clients`);
@@ -543,12 +525,14 @@ interface PrismaRelation {
   readonly target: string;
   readonly inverse: string;
   readonly nullable: boolean;
-  readonly owned: boolean;
   readonly eager: boolean;
   readonly onDelete: OnDelete;
 }
 
-/** Prisma's referential action as clientdb's `onDelete` (Prisma's default: SetNull when optional, Restrict when required). */
+/**
+ * Prisma's referential action as clientdb's `onDelete`: Cascade cascades, SetNull clears the key, everything else
+ * restricts. Without one, Prisma's default: SetNull when optional, Restrict when required.
+ */
 function prismaOnDelete(relationOnDelete: string | null, nullable: boolean): OnDelete {
   if (relationOnDelete === "Cascade") return "cascade";
   if (relationOnDelete === "SetNull" || (relationOnDelete === null && nullable)) return "setNull";
@@ -569,7 +553,7 @@ function relationsOf(prismaModel: PrismaModel, kept: readonly PrismaModel[], set
       throw new Error(`${option}: ${prismaModel.name}.${name} doesn't hold the foreign key${holder ? `: set its options on ${holder}` : ""}`);
     }
     if (!kept.some((candidate) => candidate.name === field.type)) throw new Error(`${option}: ${prismaModel.name}.${name} points at ${field.type}, which is excluded`);
-    for (const key of Object.keys(relationOptions ?? {})) if (!RELATION_OPTIONS.has(key)) throw new Error(`${option}.${name}: unknown option "${key}" (relations take owned, eager and onDelete)`);
+    for (const key of Object.keys(relationOptions ?? {})) if (!RELATION_OPTIONS.has(key)) throw new Error(`${option}.${name}: unknown option "${key}" (relations take eager)`);
   }
   const relations = new Map<string, PrismaRelation>();
   for (const field of prismaModel.fields) {
@@ -582,24 +566,13 @@ function relationsOf(prismaModel: PrismaModel, kept: readonly PrismaModel[], set
     if (!back) throw new Error(`${prismaModel.name}.${field.name}: no back-relation on ${parent.name}`);
     if (relations.has(foreignKey)) throw new Error(`${prismaModel.name}.${foreignKey}: the foreign key of more than one relation is not supported`);
     const nullable = !prismaModel.fields.find((candidate) => candidate.name === foreignKey)!.isRequired;
-    const relationOptions = settings[field.name] ?? {};
-    const where = `${option}.${field.name}`;
-    if (relationOptions.owned) {
-      if (nullable) throw new Error(`${where}: ${prismaModel.name}.${field.name} is optional, so it can't be owned: make ${foreignKey} required or drop owned`);
-      if (relationOptions.onDelete !== undefined) throw new Error(`${where}: ${prismaModel.name}.${field.name} is owned, so it always cascades: remove onDelete`);
-      if (field.relationOnDelete !== "Cascade") {
-        throw new Error(`${where}: ${prismaModel.name}.${field.name} is owned, so schema.prisma must say onDelete: Cascade on it (it says ${field.relationOnDelete ?? "nothing, so Restrict"})`);
-      }
-    }
-    if (relationOptions.onDelete === "setNull" && !nullable) throw new Error(`${where}: ${prismaModel.name}.${field.name} is required, so it can't use onDelete "setNull"`);
     relations.set(foreignKey, {
       name: field.name,
       target: modelKey(parent.name),
       inverse: back.name,
       nullable,
-      owned: relationOptions.owned === true,
-      eager: relationOptions.eager === true,
-      onDelete: relationOptions.onDelete ?? prismaOnDelete(field.relationOnDelete, nullable),
+      eager: settings[field.name]?.eager === true,
+      onDelete: prismaOnDelete(field.relationOnDelete, nullable),
     });
   }
   return relations;

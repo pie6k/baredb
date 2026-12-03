@@ -62,13 +62,14 @@ describe("fromPrisma (ShareKit schema)", () => {
     expect(() => fromPrisma(datamodel, { omit: SECRETS, notSecret: NOT_SECRET, owned: ["UploadFile.upload"] })).toThrow('fromPrisma: unknown option "owned"');
   });
 
-  it("derives relations, inverses, ownership and onDelete from foreign keys", () => {
+  it("derives relations, inverses, onDelete and cascades from foreign keys", () => {
     const meta = sharekitSchema.meta;
     expect(meta.teamMember.forward.team).toMatchObject({ fk: "teamId", target: "team", onDelete: "cascade", nullable: false });
     expect(meta.team.inverse.members).toMatchObject({ source: "teamMember", fk: "teamId" });
     expect(meta.user.inverse.teamMemberships).toMatchObject({ source: "teamMember", fk: "userId" });
     expect(meta.upload.forward.link).toMatchObject({ fk: "linkId", target: "uploadLink", nullable: true, onDelete: "setNull" });
-    expect(meta.uploadFile.owner).toMatchObject({ name: "upload", target: "upload", owned: true });
+    expect(meta.uploadFile.cascadingParents.map((relation) => relation.name)).toEqual(["upload", "team"]);
+    expect(meta.upload.cascadingChildren.map((relation) => relation.source)).toContain("uploadFile");
     // Relations into excluded models are dropped; the FK stays a plain field.
     expect(meta.notification.forward.email).toBeUndefined();
     expect(meta.notification.fields.emailId).toMatchObject({ kind: "uuid", nullable: true });
@@ -151,19 +152,33 @@ describe("fromPrisma (ShareKit schema)", () => {
     expect(() => fromPrisma(datamodel, { omit: SECRETS, notSecret: NOT_SECRET, models: { Upload: { restricted: ["nope"] } } })).toThrow('models.Upload.restricted: Upload has no field "nope"');
   });
 
-  it("refuses owned relations whose Prisma onDelete isn't Cascade, in types and at runtime", () => {
-    const restrict = {
+  it("takes onDelete from schema.prisma: Cascade cascades, SetNull clears, anything else restricts", () => {
+    const withAction = (action: string | null) => ({
       ...datamodel,
-      models: datamodel.models.map((m) =>
-        m.name !== "UploadFile" ? m : { ...m, fields: m.fields.map((f) => (f.name === "upload" ? { ...f, relationOnDelete: "Restrict" } : f)) },
-      ),
-    };
-    expect(() => fromPrisma(restrict as unknown as typeof datamodel, { omit: SECRETS, notSecret: NOT_SECRET, models: { UploadFile: { relations: { upload: { owned: true } } } } })).toThrow(
-      "models.UploadFile.relations.upload: UploadFile.upload is owned, so schema.prisma must say onDelete: Cascade on it (it says Restrict)",
+      models: datamodel.models.map((m) => (m.name !== "UploadFile" ? m : { ...m, fields: m.fields.map((f) => (f.name === "upload" ? { ...f, relationOnDelete: action } : f)) })),
+    }) as unknown as typeof datamodel;
+    const options = { omit: SECRETS, notSecret: NOT_SECRET } as const;
+    expect(fromPrisma(withAction("Cascade"), options).meta.uploadFile.forward.upload).toMatchObject({ onDelete: "cascade" });
+    for (const action of ["Restrict", "NoAction", "SetDefault"]) {
+      const meta = fromPrisma(withAction(action), options).meta;
+      expect(meta.uploadFile.forward.upload).toMatchObject({ onDelete: "restrict" });
+      expect(meta.uploadFile.cascadingParents.map((relation) => relation.name)).not.toContain("upload");
+    }
+    // Prisma's defaults: Restrict when required, SetNull when optional.
+    expect(fromPrisma(withAction(null), options).meta.uploadFile.forward.upload).toMatchObject({ onDelete: "restrict" });
+    expect(fromPrisma(ledger).meta.entry.forward.book).toMatchObject({ onDelete: "restrict" });
+    expect(sharekitSchema.meta.upload.forward.link).toMatchObject({ onDelete: "setNull", nullable: true });
+  });
+
+  it("refuses owned and onDelete in relation options, in types and at runtime", () => {
+    // @ts-expect-error unknown option "owned" (relations take eager)
+    expect(() => fromPrisma(datamodel, { omit: SECRETS, notSecret: NOT_SECRET, models: { UploadFile: { relations: { upload: { owned: true } } } } })).toThrow(
+      'models.UploadFile.relations.upload: unknown option "owned" (relations take eager)',
     );
-    // @ts-expect-error Entry.book is owned, so schema.prisma must say onDelete: Cascade on it
-    expect(() => fromPrisma(ledger, { models: { Entry: { relations: { book: { owned: true } } } } })).toThrow("models.Entry.relations.book: Entry.book is owned, so schema.prisma must say onDelete: Cascade on it (it says nothing, so Restrict)");
-    expect(fromPrisma(ledger).meta.entry.forward.book).toMatchObject({ onDelete: "restrict", owned: false });
+    // @ts-expect-error unknown option "onDelete": it comes from schema.prisma
+    expect(() => fromPrisma(datamodel, { omit: SECRETS, notSecret: NOT_SECRET, models: { Upload: { relations: { link: { onDelete: "restrict" } } } } })).toThrow('unknown option "onDelete"');
+    // @ts-expect-error unknown option "owned", even next to eager
+    expect(() => fromPrisma(datamodel, { omit: SECRETS, notSecret: NOT_SECRET, models: { UploadFile: { relations: { upload: { eager: true, owned: true } } } } })).toThrow('unknown option "owned"');
   });
 
   it("rejects what cannot sync, with actionable errors", () => {
@@ -237,26 +252,23 @@ describe("fromPrisma models", () => {
     expect(() => fromPrisma(datamodel, { ...base, models: { User: { id: { prefix: "u-1" } } } })).toThrow(/must be letters and digits/);
   });
 
-  it("takes owned, eager and onDelete on relations that hold the foreign key", () => {
-    expect(sharekitSchema.meta.uploadFile.forward.upload).toMatchObject({ owned: true, onDelete: "cascade", eager: false });
+  it("takes eager on relations that hold the foreign key", () => {
+    expect(sharekitSchema.meta.uploadFile.forward.upload).toMatchObject({ onDelete: "cascade", eager: false });
     const schema = fromPrisma(datamodel, {
       ...base,
       models: {
-        TeamMember: { relations: { team: { owned: true }, user: { eager: true } } },
-        Upload: { relations: { link: { onDelete: "restrict", eager: true } } },
-        UploadFile: { relations: { upload: { owned: true, eager: true } } },
+        TeamMember: { relations: { user: { eager: true } } },
+        Upload: { relations: { link: { eager: true } } },
+        UploadFile: { relations: { upload: { eager: true } } },
       },
     });
     const meta = schema.meta;
-    expect(meta.teamMember.forward.team).toMatchObject({ owned: true, eager: false, onDelete: "cascade" });
-    expect(meta.teamMember.forward.user).toMatchObject({ owned: false, eager: true, onDelete: "cascade" });
-    expect(meta.upload.forward.link).toMatchObject({ owned: false, eager: true, onDelete: "restrict", nullable: true });
-    expect(meta.uploadFile.forward.upload).toMatchObject({ owned: true, eager: true });
-    expect(meta.team.inverse.members).toMatchObject({ source: "teamMember", fk: "teamId" });
-    // Ownership is in the types: owned children have their parent as owner.
-    type Edges = (typeof schema.edges)[number];
-    expectTypeOf<Extract<Edges, { child: "teamMember"; as: "team" }>["owned"]>().toEqualTypeOf<true>();
-    expectTypeOf<Extract<Edges, { child: "teamMember"; as: "user" }>["owned"]>().toEqualTypeOf<false>();
+    expect(meta.teamMember.forward.team).toMatchObject({ eager: false, onDelete: "cascade" });
+    expect(meta.teamMember.forward.user).toMatchObject({ eager: true, onDelete: "cascade" });
+    expect(meta.teamMember.cascadingParents.map((relation) => relation.name)).toEqual(["team", "user"]);
+    expect(meta.upload.forward.link).toMatchObject({ eager: true, onDelete: "setNull", nullable: true });
+    expect(meta.uploadFile.forward.upload).toMatchObject({ onDelete: "cascade", eager: true });
+    expect(meta.team.inverse.members).toMatchObject({ source: "teamMember", fk: "teamId", onDelete: "cascade" });
   });
 
   it("refuses unknown and excluded models, in types and at runtime", () => {
@@ -291,7 +303,7 @@ describe("fromPrisma models", () => {
     const annotated: Options = { models: { Tema: { load: "eager" } } };
     // @ts-expect-error 'Tema' does not exist in models
     const satisfying = { models: { Tema: { load: "eager" } } } satisfies Options;
-    const valid = { ...base, models: { Team: { load: "eager" }, UploadFile: { relations: { upload: { owned: true } } } } } satisfies Options;
+    const valid = { ...base, models: { Team: { load: "eager" }, UploadFile: { relations: { upload: { eager: true } } } } } satisfies Options;
     expect(fromPrisma(datamodel, valid).meta.team.load).toBe("eager");
     void annotated;
     void satisfying;
@@ -310,19 +322,8 @@ describe("fromPrisma models", () => {
     expect(() => fromPrisma(datamodel, { ...base, models: { TeamMember: { relations: { teamId: { eager: true } } } } })).toThrow('TeamMember has no relation "teamId"');
     // @ts-expect-error TeamMember.user points at User, which is excluded
     expect(() => fromPrisma(datamodel, { ...base, exclude: ["User"], models: { TeamMember: { relations: { user: { eager: true } } } } })).toThrow("TeamMember.user points at User, which is excluded");
-    // @ts-expect-error relations take owned, eager and onDelete
+    // @ts-expect-error relations take eager
     expect(() => fromPrisma(datamodel, { ...base, models: { TeamMember: { relations: { team: { inverse: "people" } } } } })).toThrow('unknown option "inverse"');
-  });
-
-  it("refuses owned on optional relations, onDelete on owned ones and setNull on required ones", () => {
-    // @ts-expect-error Upload.link is optional, so it can't be owned
-    expect(() => fromPrisma(datamodel, { ...base, models: { Upload: { relations: { link: { owned: true } } } } })).toThrow(
-      "models.Upload.relations.link: Upload.link is optional, so it can't be owned: make linkId required or drop owned",
-    );
-    // @ts-expect-error owned relations always cascade
-    expect(() => fromPrisma(datamodel, { ...base, models: { UploadFile: { relations: { upload: { owned: true, onDelete: "cascade" } } } } })).toThrow("is owned, so it always cascades");
-    // @ts-expect-error UploadFile.team is required, so it can't use onDelete "setNull"
-    expect(() => fromPrisma(datamodel, { ...base, models: { UploadFile: { relations: { team: { onDelete: "setNull" } } } } })).toThrow(`UploadFile.team is required, so it can't use onDelete "setNull"`);
   });
 
   it("refuses an id prefix on ids that can't hold one, in types and at runtime", () => {
