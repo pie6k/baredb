@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { SyncAction } from "@clientdb/core";
 import { issuesSchema } from "@clientdb/fixtures";
 import { generateId } from "@clientdb/schema";
 import { createSession, type LogBatch, type SyncEngine } from "@clientdb/server";
@@ -80,7 +81,9 @@ describePg("catch-up from the recent log", () => {
     };
     await engine.systemWrite([{ type: "create", model: "issue", id: ids.issue, data: issue("First") }], { tenant });
     await engine.push({ session, clientId: "alice", transactions: [{ clientId: "alice", clientTransactionId: "t1", operations: [{ type: "update", model: "issue", id: ids.issue, data: { title: "Second" } }] }] });
-    await engine.systemWrite([{ type: "create", model: "issue", id: generateId(), data: { ...issue("Third"), id: generateId() } }], { tenant });
+    const third = generateId();
+    await engine.systemWrite([{ type: "create", model: "issue", id: third, data: { ...issue("Third"), id: third } }], { tenant });
+    await engine.systemWrite([{ type: "update", model: "issue", id: ids.issue, data: { title: "Fourth" } }], { tenant });
     await engine.idle();
 
     const fromTable = env.another(issuesPermissions, { recentLogSize: 0 });
@@ -91,5 +94,11 @@ describePg("catch-up from the recent log", () => {
     expect(fromMemory).toEqual(await pullAll(fromTable, input));
     const end = fromMemory.at(-1) as { confirmed: string[] };
     expect(end.confirmed).toEqual(["t1"]);
+    // One action per row, in the order of each row's latest change.
+    const upserts = fromMemory.flatMap((message) => (message as { t: string; actions?: SyncAction[] }).actions ?? []).filter((action) => action.type === "upsert" && action.model === "issue");
+    expect(upserts.map((action) => action.type === "upsert" && [action.id, action.row[2]])).toEqual([
+      [third, "Third"],
+      [ids.issue, "Fourth"],
+    ]);
   });
 });

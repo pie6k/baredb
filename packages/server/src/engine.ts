@@ -1714,24 +1714,43 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     // Compact: only the latest action per row matters (each carries the full row and its groups), so a
     // client never receives superseded historical states; the compacted action keeps the range-start
     // groups (first action's oldGroups) so a row that left the viewer's groups mid-range still moves out.
-    const latest = new Map<string, LogAction>();
+    // Rows come in the order of their latest action, invalidations in the order of their first.
+    type RowAction = Extract<LogAction, { kind: "row" }>;
+    const rows = new Map<string, Map<string, { action: RowAction; oldGroups: RowAction["oldGroups"]; order: number }>>();
+    const invalidations = new Map<string, { action: LogAction; order: number }>();
+    let order = 0;
     for (const batch of log) {
       for (const action of batch.actions) {
+        order++;
         if (action.kind === "invalidate") {
-          latest.set(`invalidate:${action.model}`, action);
+          const seen = invalidations.get(action.model);
+          if (seen) seen.action = action;
+          else invalidations.set(action.model, { action, order });
           continue;
         }
         if (action.kind !== "row") continue;
-        const key = `${action.model}:${action.id}`;
-        const first = latest.get(key);
-        latest.delete(key);
-        latest.set(key, first && first.kind === "row" ? { ...action, oldGroups: first.oldGroups } : action);
+        let byId = rows.get(action.model);
+        if (!byId) rows.set(action.model, (byId = new Map()));
+        const seen = byId.get(action.id);
+        if (seen) {
+          seen.action = action;
+          seen.order = order;
+        } else byId.set(action.id, { action, oldGroups: action.oldGroups, order });
       }
     }
-    for (const action of latest.values()) {
-      const projected = projectFor(this.schema, action, current);
-      if (projected) actions.push(projected);
+    const projected: { action: SyncAction; order: number }[] = [];
+    for (const { action, order } of invalidations.values()) {
+      const out = projectFor(this.schema, action, current);
+      if (out) projected.push({ action: out, order });
     }
+    for (const byId of rows.values()) {
+      for (const { action, oldGroups, order } of byId.values()) {
+        const out = projectFor(this.schema, action.oldGroups === oldGroups ? action : { ...action, oldGroups }, current);
+        if (out) projected.push({ action: out, order });
+      }
+    }
+    projected.sort((left, right) => left.order - right.order);
+    for (const { action } of projected) actions.push(action);
     return { actions, confirmed: [...confirmed], covered };
   }
 
