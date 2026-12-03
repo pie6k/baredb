@@ -1,5 +1,74 @@
 # @clientdb/client
 
+## 0.5.0
+
+### Minor Changes
+
+- 9c12ed4: **0.5.0: the public API settles.** Many breaking changes; the old APIs are removed, not deprecated. Wire protocol v2 and schema IR v2: clients and servers of 0.4 and 0.5 don't talk to each other, and open tabs reload once when you deploy. Also: sessions with claims and read-only access, restricted fields, server queries, lazy clients with eviction, at-most-once writes across long offline periods, retention, a round of security fixes and a faster sequencer. The root `CHANGELOG.md` has the same notes, grouped.
+  
+  **Breaking**
+  
+  - Schema: `model(fields, options)` takes no name; `createSchema({ user, todo }, { viewer })` names models by their key. Relations are fields, `t.belongsTo("project", { inverse, foreignKey, onDelete, eager })`, replacing `schema(models, (relations) => …)` and `relations.belongsTo`.
+  - `owned` is removed. Delete cascades come from `onDelete` alone: `t.belongsTo("todo", { inverse: "comments", onDelete: "cascade" })` (default `"setNull"` for nullable relations, `"restrict"` otherwise), or the relation's `onDelete` in `schema.prisma` with `fromPrisma` (`Cascade`, `SetNull`, anything else restricts). Client deletes, undo, `ensureUndoable` and archive inheritance follow cascading relations, and a model may cascade from several parents. Schema metadata has `cascadingParents` / `cascadingChildren` instead of `owner` / `ownedChildren`, and the schema IR drops `owned`.
+  - Load modes are `"eager"` and `"lazy"`; `"eager:critical"` and `"partial"` are gone (a lazy model loads by its id, unique fields and foreign keys). `db.$ready()` takes no level; `<DatabaseProvider ready>` is a boolean.
+  - `fromPrisma`: per-model options move under `models: { Todo: { load, id: { prefix }, restricted, archivable, relations: { project: { eager } } } }`, replacing the top-level `load` and `owned` lists; `eager` is the only relation option. Mistakes are type errors on the offending key, misspelled model names in `models`, `omit` and `notSecret` included.
+  - Permissions: rules receive `$` as an argument. `defineModelRules(schema, "todo", { … })`, `defineRule(schema, "project", (project, $) => …, { name })` and `definePermissions(schema, [rules…], { strict, groups })` replace `createRules`, `rules(…)` and `rules.fn`; explicit groups move to `definePermissions`' `groups`.
+  - `$.canRead(comment.todo)` (and `$.canRead(comment.todo, { except })`), in read and write rules, replaces `comment.todo.canRead()`. Nothing is readable implicitly: children no longer inherit their parent's read rule, so give each synced model a `read` rule; `read: (comment, $) => { return $.canRead(comment.todo); }` reads like the parent and is re-tagged in bulk when the parent's access changes. Outside production (`strict`), `definePermissions` fails on a synced model without a read rule.
+  - `update` rules are field groups: `{ when, fields }` or a list of them. Each changed field must belong to a group whose `when` holds before and after.
+  - Sessions: the handlers' `viewer(request)` option is now `session(request)`, returning `{ viewer, claims?, readOnly?, tenant? }` or `null`; `verifyJwt({ viewer })` is now `verifyJwt({ session })`. Sync tokens carry the whole session. On the client, `db.$viewerId` is `db.$session.viewerId`. Engine methods take a `Session` (`createSession(viewer, { claims, readOnly, tenant })`) instead of tenant and viewer ids (`bootstrap`, `pull`, `push`, `partial`, `connect`), and `engine.viewerGroups` is `engine.sessionGroups(session)`. Sync ids are opaque strings.
+  - Server mutators, `createEngine({ mutators })`, `db.$call` and the `call` operation are removed: server logic stays in your own server actions or routes, wrapped in `db.$action(fn)`.
+  - `EntitiesOf<Schema>` (`DB["Todo"]`) replaces the public `EntityOf`.
+  - `db.$sync()` resolves only after a pull that started after the call (a barrier on live sockets).
+  - Security defaults that refuse what 0.4 accepted: sync token secrets and `verifyJwt({ secret })` need at least 32 characters; POST bodies must be `application/json` (others get 415); `?token=` is read only on WebSocket upgrades; without `cors`, a cross-origin WebSocket needs a sync token (cookies alone get 403).
+  - Custom `Reactivity` implementations need a `reaction(onInvalidate)` method (`signals` and `mobxReactivity()` have it).
+  - Engine: `sequenceOnce()` is removed; `sequenceNow()` takes no arguments and `drainChanges()` resolves once the backlog is empty, both returning nothing.
+  - Prisma apps: re-run `npx clientdb-prisma models` and migrate (new `clientdb_row.field_readers`, `clientdb_log.created_at` and `nonce`, `clientdb_head.transactions_horizon` and `clientdb_transactions.head` columns), and regenerate the capture triggers with `npx clientdb-prisma triggers src/sync/schema.ts` (they now cover `serverOnly` models, key changes, TRUNCATE and cascaded rows, and wake the sequencer). Engine-owned tables get the new columns from `clientdb migrate`.
+  
+  **Migrating**
+  
+  1. Rewrite models as `model(fields, options)` with `t.belongsTo` relations, and build the schema with `createSchema({ … }, { viewer })`. With Prisma, move `load` under `fromPrisma`'s `models` and drop `owned`: give the relation `onDelete: Cascade` in `schema.prisma` (`onDelete: "cascade"` in a TypeScript schema).
+  2. Replace `"eager:critical"` with `"eager"` and `"partial"` with `"lazy"`; `ready="critical"` becomes `ready`.
+  3. Rewrite rules with `defineModelRules` / `defineRule` / `definePermissions(schema, …)`, taking `$` as an argument. Replace `row.rel.canRead()` with `$.canRead(row.rel)`, add `read: (child, $) => { return $.canRead(child.parent); }` to each formerly owned child, and turn `update.fields` into `{ when, fields }` groups.
+  4. Rename the handlers' `viewer:` to `session:` and return `{ viewer: id }`; use `db.$session.viewerId`.
+  5. Move mutators into server actions called through `db.$action`.
+  6. Replace `EntityOf<Schema, "todo">` with `EntitiesOf<Schema>["Todo"]`.
+  7. Use a sync token secret of at least 32 characters (`openssl rand -base64 32`), and pass `cors` if pages on other origins call the server.
+  8. Prisma: re-run `npx clientdb-prisma models` and `npx clientdb-prisma triggers <schema module>`, and migrate. Then, on every app, run `npx clientdb migrate <engine module>` when deploying (`--dry-run` shows the plan first).
+  
+  **New**
+  
+  - Restricted fields: `.restricted()` (or `models.X.restricted`) with per-field read rules, `read: { when, fields: { inviteCode: (project) => isAdmin(project) } }`; hidden fields are `undefined` on the client.
+  - Claims: `declareClaim("staff")`, granted by the session callback, used as conditions in rules, and `db.$session.hasClaim($staff)` on the client. Read-only sessions and routes (`readOnly: true`, `ReadOnly` rejections, `ReadOnlyError`), and `createDatabaseClient({ readOnly: true })`.
+  - Live sockets check their session again every token lifetime and renew sync tokens; changed claims move rows on and off the device.
+  - Writes apply at most once, also across long offline periods: applied transaction ids are kept for `retention.transactions` (default the longer of `retention.log` and 90 days), a pull from a client behind the pruned log is answered with `reset` before anything it sent is applied, and a resend the server may have applied after its id was pruned is refused with the new `Stale` code instead of applied twice. The client stamps each transaction with the sync position it is first sent from.
+  - Server queries: `db.todo.query({ where, orderBy, limit })` with `POST /query`, keyset pages and per-model `query: { fields, maxLimit }` rules; text operators (`contains`, `startsWith`, `endsWith`) in `where`.
+  - Eager relations (`eager: true`) load children with their parent; `createDatabaseClient({ load: "lazy" })`; `eviction: { maxRows }` drops the loads used longest ago that nothing observes.
+  - Fields: `t.uuid({ prefix })`, `t.decimal()`, `.unique()`, `.generated()` (Prisma autoincrement and `dbgenerated()` columns).
+  - `db.$action(fn, { optimistic })` previews a server action's outcome on the device.
+  - Engine: `retention: { log, transactions, archived }` with `engine.prune()` (clients behind the pruned log start over), `hooks: { onWriteRejected, onAccessRemoved }`, `bootstrapRowWarning`, `cascadeRowLimit` and `recentLogActions`. `clientdb migrate --dry-run` and `engine.migrationPlan()`; `clientdb migrate` prunes after migrating.
+  - Prisma: `models.X.archivable` with `archivedAt`/`archivedBy` columns, so Prisma tables support `archive()`, `unarchive()` and `retention.archived`.
+  - Transient database failures (lost connection, shutdown, statement timeout, deadlock) throw `Unavailable`: HTTP answers 503, a live socket closes with 1011, and the client keeps the transaction and resends it.
+  
+  **Fixes**
+  
+  - Security: cross-site WebSockets authenticated by cookies are refused, and an opaque `null` Origin no longer crashes the server; non-JSON POST bodies (forms, no-cors fetches) get 415, closing a CSRF path to push; tokens in URLs are read only on WebSocket upgrades, and the Swift client sends its token as a header; secrets under 32 characters are refused; malformed JWTs and JWKS keys that don't fit the token's algorithm answer 401 instead of 500; written values are checked against their field (type, enum, nullability) before rules run; client archives and creates of archived rows are stamped with the server's clock and viewer and need the archive rule, so a back-dated archive can't make retention delete a row; writes to rows the viewer can't read get the same `NotFound` as missing rows; an unreadable restricted field is refused in no-op updates too; Postgres messages stay out of rejections; model and field names such as `__proto__` are unknown names; rows are routed no wider than their read rules (`$.public` next to other conditions, claim or viewer conditions through related rows; a negated membership inside another membership is refused).
+  - Sync: a restored database is detected through per-entry nonces in sync positions, and clients past the backup start over (servers drop their in-memory recent log too); a process that would miss pruned log entries drops the affected connections; a failed delivery drops the live connection instead of skipping the batch; a process still on an access plan another process migrated away from answers `Unavailable` instead of routing with old rules; non-default tenants are refused on external tables; updates are recorded with the row as the database stored it; a Postgres-terminated connection no longer crashes the process; a bootstrap or pull stream the consumer stops reading is rolled back; concurrent capture drains no longer deadlock, and the background loop survives a failed pass; `FsSnapshotStore` names files by a hash of the key.
+  - Client: tabs and IndexedDB stay consistent across fresh loads, sign-out (`$clear()` stops every tab), stale models and storage upgrades (unsent writes survive); moved rows stay out, load answers drop rows they no longer hold, and a reset replaces local state; observed lazy reads and server queries load again after access changes; eviction keeps every load holding an observed row and settles only unsent transactions as `AccessLost`; upserts kept aside for a load are dropped when the viewer loses their groups; undo compares with the row without previews; `useLive` and `live()` keep data observed across re-renders.
+  - Prisma: capture triggers record key changes, TRUNCATE and rows that cascades or app triggers change during engine writes (`captureDrift` reports older triggers as missing); captured writes to `serverOnly` models re-route rows; fields required by Prisma's tables are checked only when writing to them.
+  
+  **Performance**
+  
+  - Captured writes are drained in batches in the same step that sequences the outbox, and Postgres notifications wake the sequencer and followers instead of the 250 ms poll (kept as a fallback). Concurrent `sequenceNow` calls share one run, and a process publishes its own batches from memory.
+  - Each log batch is delivered only to the connections it can reach, with one serialized packet per group set.
+  - Polls and reconnects catch up from an in-memory log of recent actions (`recentLogActions`, default 50,000), indexed by group so a catch-up visits only its viewer's rows.
+  - Routing prefetches each step's rows per page, side-table rows are looked up by key (adopting millions of Prisma rows is no longer quadratic), and routing metadata is written by key.
+
+### Patch Changes
+
+- Updated dependencies [9c12ed4]
+  - @clientdb/schema@0.5.0
+  - @clientdb/core@0.5.0
+
 ## 0.4.0
 
 ### Minor Changes
