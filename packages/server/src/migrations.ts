@@ -278,11 +278,16 @@ export async function reroute(engine: SyncEngine, model: string, batchSize = 500
         return changed;
       }
       const byTenant = new Map<string, typeof page>();
-      for (const record of page) byTenant.set(record.tenantId, [...(byTenant.get(record.tenantId) ?? []), record]);
+      for (const record of page) {
+        const records = byTenant.get(record.tenantId);
+        if (records) records.push(record);
+        else byTenant.set(record.tenantId, [record]);
+      }
       for (const [tenantId, records] of byTenant) {
         const access = new PgAccess(client, engine.schema, tenantId, false, engine.tables);
         const router = new Router(engine.permissions, engine.plan, access);
         const changes: { record: (typeof records)[number]; routing: Routing }[] = [];
+        if (engine.syncs(model)) await router.prefetch(model, records.map((record) => record.row));
         for (const record of records) {
           const routing = engine.syncs(model) ? await router.route(model, record.row) : UNROUTED;
           // Rows without metadata (adopted from existing tables) always get it written.

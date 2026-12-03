@@ -118,6 +118,27 @@ export class Router {
     return { groups: [...groups].sort(), fieldReaders: sortedReaders };
   }
 
+  /**
+   * Loads the rows the forward steps of `model`'s routes reach from `rows`, one query per step, so routing each
+   * of them reads from the cache instead of the database.
+   */
+  async prefetch(model: string, rows: readonly RowObject[]): Promise<void> {
+    if (!this.db.prefetch || rows.length === 0) return;
+    const schema = this.permissions.schema;
+    const routes = [...(this.plan.routes[model] ?? []), ...Object.values(this.plan.fieldRoutes[model] ?? {}).flat()];
+    for (const route of routes) {
+      let current = model;
+      let frontier = rows;
+      for (const step of route.steps) {
+        if (step.t !== "fwd") break;
+        const relation = schema.meta[current]!.forward[step.rel]!;
+        // Rows already loaded (an earlier route took the same step) aren't queried again.
+        frontier = await this.db.prefetch(relation.target, frontier.map((row) => row[relation.fk]).filter((id) => id != null).map(String));
+        current = relation.target;
+      }
+    }
+  }
+
   private async routeGroups(model: string, row: RowObject, routes: readonly Route[], add: (tag: string) => void): Promise<void> {
     const schema = this.permissions.schema;
     const out = { add };

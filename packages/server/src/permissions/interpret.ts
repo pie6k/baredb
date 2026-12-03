@@ -7,6 +7,8 @@ export type RowObject = Record<string, unknown>;
 export interface DataAccess {
   get(model: string, id: string): RowObject | null | Promise<RowObject | null>;
   find(model: string, field: string, value: unknown): RowObject[] | Promise<RowObject[]>;
+  /** Loads rows by id ahead of the `get` calls that will read them (absent ones too); returns those that exist. */
+  prefetch?(model: string, ids: readonly string[]): Promise<RowObject[]>;
 }
 
 export interface Viewer {

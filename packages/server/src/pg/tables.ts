@@ -44,7 +44,7 @@ export interface Tables {
   nextRevisions(q: Queryable, count: number): Promise<number[]>;
   get(q: Queryable, tenantId: string, model: string, id: string, lock: "share" | "update" | null): Promise<StoredRecord | null>;
   /** `get` for many rows in one statement (locks taken in id order), by id; missing rows are absent. */
-  getMany(q: Queryable, tenantId: string, model: string, ids: readonly string[], lock: "update" | null): Promise<Map<string, StoredRecord>>;
+  getMany(q: Queryable, tenantId: string, model: string, ids: readonly string[], lock: "share" | "update" | null): Promise<Map<string, StoredRecord>>;
   find(q: Queryable, tenantId: string, model: string, field: string, value: unknown): Promise<RowObject[]>;
   /** Inserts the row, leaving generated fields without a value to the database; returns the row as stored. */
   insert(q: Queryable, tenantId: string, model: string, row: RowObject, revision: number, routing: Routing): Promise<RowObject>;
@@ -151,10 +151,10 @@ export class NativeTables implements Tables {
     return result.rows[0] ? this.record(model, result.rows[0]) : null;
   }
 
-  async getMany(q: Queryable, tenantId: string, model: string, ids: readonly string[], lock: "update" | null) {
+  async getMany(q: Queryable, tenantId: string, model: string, ids: readonly string[], lock: "share" | "update" | null) {
     const out = new Map<string, StoredRecord>();
     if (ids.length === 0) return out;
-    const result = await q.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND id = ANY($2::text[]) ORDER BY id${lock === "update" ? " FOR UPDATE" : ""}`, [tenantId, ids]);
+    const result = await q.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND id = ANY($2::text[]) ORDER BY id${lock === "share" ? " FOR SHARE" : lock === "update" ? " FOR UPDATE" : ""}`, [tenantId, ids]);
     for (const record of result.rows) out.set(record.id as string, this.record(model, record));
     return out;
   }
@@ -450,7 +450,7 @@ export class ExternalTables implements Tables {
     return result.rows[0] ? this.record(model, result.rows[0]) : null;
   }
 
-  async getMany(q: Queryable, tenantId: string, model: string, ids: readonly string[], lock: "update" | null) {
+  async getMany(q: Queryable, tenantId: string, model: string, ids: readonly string[], lock: "share" | "update" | null) {
     const out = new Map<string, StoredRecord>();
     if (ids.length === 0) return out;
     const mapped = this.model(model);
@@ -465,7 +465,7 @@ export class ExternalTables implements Tables {
     const result = await q.query(
       `SELECT ${this.selectList(model)}, ${this.metaList()} FROM ${quote(mapped.table)} t
        LEFT JOIN ${META} r ON r.tenant_id = $1 AND r.model = $2 AND r.id = ${this.idExpr(model)}
-       WHERE ${this.col(model, key)} = ANY($3${this.cast(model, key)}[]) ORDER BY ${this.col(model, key)}${lock === "update" ? " FOR UPDATE OF t" : ""}`,
+       WHERE ${this.col(model, key)} = ANY($3${this.cast(model, key)}[]) ORDER BY ${this.col(model, key)}${lock === "share" ? " FOR SHARE OF t" : lock === "update" ? " FOR UPDATE OF t" : ""}`,
       [tenantId, model, ids],
     );
     for (const record of result.rows) out.set(String(record.id), this.record(model, record));

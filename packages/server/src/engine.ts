@@ -645,6 +645,7 @@ class TxWriter {
         continue;
       }
       const parent = inherit[model];
+      if (!parent) await this.router.prefetch(model, [...stored.values()].map((record) => record.row));
       const parents = parent ? await this.db.getStoredMany(parent.parent, [...new Set([...stored.values()].map((record) => record.row[parent.fk]).filter((id) => id != null).map(String))], false) : null;
       for (const [id, record] of stored) {
         const parentId = parent ? record.row[parent.fk] : null;
@@ -2152,14 +2153,16 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
           const access = new PgAccess(client, this.schema, tenantId, false, this.tables);
           const router = new Router(this.permissions, this.plan, access);
           const actions: LogAction[] = [];
-          for (const record of page) {
-            const row = record.row;
-            const routing = this.syncs(model) ? await router.route(model, row) : UNROUTED;
+          if (this.syncs(model)) await router.prefetch(model, page.map((record) => record.row));
+          const revisions = await access.nextRevisions(page.length);
+          const items: MetaItem[] = [];
+          for (const [index, record] of page.entries()) {
+            const routing = this.syncs(model) ? await router.route(model, record.row) : UNROUTED;
             for (const group of [...routing.groups, ...record.groups]) seenGroups.add(group);
-            const [revision] = await access.nextRevisions(1);
-            await access.setRouting(model, record.id, routing, revision!, row);
-            if (!invalidate && this.syncs(model)) actions.push(upsertAction(model, record.id, revision!, row, routing, record.groups));
+            items.push({ id: record.id, row: record.row, revision: revisions[index]!, ...routing });
+            if (!invalidate && this.syncs(model)) actions.push(upsertAction(model, record.id, revisions[index]!, record.row, routing, record.groups));
           }
+          await this.tables.setMetaMany(client, tenantId, model, items);
           if (actions.length) await client.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, NULL, NULL, $2) ${WAKE_SEQUENCER}`, [tenantId, JSON.stringify(actions)]);
           await client.query("COMMIT");
           const last = page[page.length - 1]!;

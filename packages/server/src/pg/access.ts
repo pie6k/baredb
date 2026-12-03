@@ -30,6 +30,15 @@ export class PgAccess implements DataAccess {
     return row;
   }
 
+  async prefetch(model: string, ids: readonly string[]): Promise<RowObject[]> {
+    const missing = [...new Set(ids)].filter((id) => !this.cache.has(`${model}:${id}`));
+    if (missing.length) {
+      const stored = await this.tables.getMany(this.client, this.tenantId, model, missing, this.lockReads ? "share" : null);
+      for (const id of missing) this.cache.set(`${model}:${id}`, stored.get(id)?.row ?? null);
+    }
+    return ids.map((id) => this.cache.get(`${model}:${id}`)).filter((row): row is RowObject => row != null);
+  }
+
   async find(model: string, field: string, value: unknown): Promise<RowObject[]> {
     if (value === null || value === undefined) return [];
     const rows = await this.tables.find(this.client, this.tenantId, model, field, value);
