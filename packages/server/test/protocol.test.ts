@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import Ajv2020 from "ajv/dist/2020.js";
 import { afterEach, expect, it } from "vitest";
-import { PROTOCOL_VERSION, type SyncPacket } from "@clientdb/core";
+import { canonicalRow, Digest, PROTOCOL_VERSION, type SyncAction, type SyncPacket } from "@clientdb/core";
 import { issuesSchema } from "@clientdb/fixtures";
 import { generateId } from "@clientdb/schema";
 import { createFetchHandler, createSession } from "@clientdb/server";
@@ -20,7 +20,7 @@ afterEach(async () => {
   for (const c of cleanups.splice(0)) await c();
 });
 
-describePg("wire protocol v2 (spec/protocol.schema.json)", () => {
+describePg("wire protocol v3 (spec/protocol.schema.json)", () => {
   it("everything the server emits matches the spec", async () => {
     const env = await freshEngine(issuesSchema, issuesPermissions);
     cleanups.push(env.close);
@@ -45,15 +45,17 @@ describePg("wire protocol v2 (spec/protocol.schema.json)", () => {
     for (const m of boot) check("StreamMessage", m);
     expect(boot[0]).toMatchObject({ t: "meta", protocol: PROTOCOL_VERSION, schemaHash: issuesSchema.hash });
     const rows = boot.find((m) => (m as { t: string; model?: string }).t === "rows" && (m as { model: string }).model === "issue") as { rows: unknown[][] };
-    expect(rows.rows[0]!.length).toBe(issuesSchema.meta.issue.fieldNames.length + 2);
+    // The row's values, then its stamp.
+    expect(rows.rows[0]!.length).toBe(issuesSchema.meta.issue.fieldNames.length + 1);
 
     const partial = await engine.partial(bobSession, "comment", "issueId", ids.i1);
     check("LoadResult", partial);
     expect(partial.actions[0]).toMatchObject({ type: "upsert", row: ["c1", ids.i1, "hi"] });
     expect(partial.covered).toEqual([{ model: "comment", field: "issueId", key: ids.i1 }]);
     // A lazy model loads only by its load keys (and wholly without a field).
-    expect(await engine.partial(bobSession, "comment", "body", "hi")).toEqual({ actions: [], covered: [] });
-    expect((await engine.partial(bobSession, "comment", null, undefined)).actions).toHaveLength(1);
+    expect(await engine.partial(bobSession, "comment", "body", "hi")).toMatchObject({ actions: [], covered: [] });
+    // Whole, with the required parents the comment can't be read without.
+    expect((await engine.partial(bobSession, "comment", null, undefined)).actions.map((action) => action.type === "upsert" && action.model)).toEqual(["comment", "issue", "team"]);
 
     const packets: SyncPacket[] = [];
     const bob = await engine.connect({ session: bobSession, clientId: "bob", send: (p) => packets.push(p) });
@@ -69,28 +71,42 @@ describePg("wire protocol v2 (spec/protocol.schema.json)", () => {
     for (const packet of packets) check("ServerMessage", { t: "packet", packet });
     const actions = packets.flatMap((p) => p.actions);
     expect(packets.some((p) => p.rejected?.some((r) => r.clientTransactionId === "t2" && r.code === "Forbidden"))).toBe(true);
-    expect(actions.some((a) => a.type === "delete" && a.moved)).toBe(true);
-    expect(actions.some((a) => a.type === "groups" && a.add.length)).toBe(true);
-    expect(actions.some((a) => a.type === "delete" && !a.moved && a.id === ids.i1)).toBe(true);
+    expect(actions.some((a) => a.type === "tokens" && a.add.length)).toBe(true);
+    expect(actions.some((a) => a.type === "delete" && a.id === ids.i1)).toBe(true);
 
     const pulled: unknown[] = [];
-    for await (const m of engine.pull({ session: bobSession, clientId: "bob2", since: "0", knownGroups: [] })) pulled.push(m);
+    for await (const m of engine.pull({ session: bobSession, clientId: "bob2", since: "0", knownTokens: [] })) pulled.push(m);
     for (const m of pulled) check("StreamMessage", m);
-    check("PullRequest", { protocol: PROTOCOL_VERSION, clientId: "x", since: "0", knownGroups: [], transactions: [{ clientId: "x", clientTransactionId: "y", operations: [{ type: "delete", model: "issue", id: "z" }] }] });
+    check("PullRequest", { protocol: PROTOCOL_VERSION, clientId: "x", since: "0", knownTokens: [], planHash: null, transactions: [{ clientId: "x", clientTransactionId: "y", operations: [{ type: "delete", model: "issue", id: "z" }] }] });
     const only: { t: string; model?: string }[] = [];
     for await (const m of engine.bootstrap(bobSession, { models: ["comment"] })) only.push(m as never);
     expect(only.filter((m) => m.t === "rows" || m.t === "done").every((m) => m.model === "comment")).toBe(true);
 
     const handler = createFetchHandler(engine, { session: () => ({ viewer: ids.bob, tenant }) });
-    const old = await handler(new Request("http://x/sync/pull", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ protocol: 1, clientId: "c", since: "0", knownGroups: [] }) }));
+    const old = await handler(new Request("http://x/sync/pull", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ protocol: 2, clientId: "c", since: "0", knownGroups: [] }) }));
     expect(old.status).toBe(409);
     expect(await old.json()).toMatchObject({ t: "error", code: "ProtocolMismatch" });
     const models = await handler(new Request("http://x/sync/bootstrap?models=team"));
     const lines = (await models.text()).trim().split("\n").map((l) => JSON.parse(l) as { t: string; model?: string });
     expect(lines.filter((m) => m.model).every((m) => m.model === "team")).toBe(true);
 
-    check("PullRequest", { protocol: PROTOCOL_VERSION, clientId: "x", since: "0", knownGroups: [], load: "all" });
-    check("ClientMessage", { t: "hello", protocol: PROTOCOL_VERSION, clientId: "x", since: null, knownGroups: [], load: "lazy" });
+    check("PullRequest", { protocol: PROTOCOL_VERSION, clientId: "x", since: "0", knownTokens: [], planHash: "f00d", load: "all", interest: ["issue:i1", "comment.issueId=i1"] });
+    check("ClientMessage", { t: "hello", protocol: PROTOCOL_VERSION, clientId: "x", since: null, knownTokens: [], planHash: null, load: "lazy" });
+    const revalidate = { items: [{ key: { model: "issue", field: null, key: null } }, { ids: { model: "comment", ids: ["c1", "gone"] } }] };
+    check("RevalidateRequest", revalidate);
+    const revalidated = await engine.revalidate(bobSession, revalidate);
+    check("RevalidateResult", revalidated);
+    const answer = revalidated.items[0]!;
+    if (!("actions" in answer)) throw new Error("expected the issues");
+    const digest = new Digest();
+    for (const action of answer.actions as SyncAction[]) {
+      if (action.type === "upsert" && action.model === "issue") digest.add(action.model, action.id, canonicalRow(issuesSchema.meta.issue.fieldNames, action.row, action.hidden));
+    }
+    const same = await engine.revalidate(bobSession, { ...revalidate, digests: { "0": digest.toString() } });
+    check("RevalidateResult", same);
+    expect(same.items[0]).toEqual({ same: true });
+    // c1 went with its issue.
+    expect(revalidated.items[1]).toEqual({ actions: [], removed: ["c1", "gone"] });
     const everything: unknown[] = [];
     for await (const m of engine.bootstrap(createSession(ids.bob, { tenant, load: "all" }), { load: "all" })) everything.push(m);
     for (const m of everything) check("StreamMessage", m);
