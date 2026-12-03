@@ -77,7 +77,7 @@ describePg("row-level security tenant guard", () => {
     const partial = await app.partial(createSession(a.user, { tenant: "tenant-a" }), "issue", null, undefined);
     expect(partial.actions).toHaveLength(3);
     // A viewer of tenant B asking tenant A's data gets nothing (no groups there).
-    expect(await app.partial(createSession(b.user, { tenant: "tenant-a" }), "issue", null, undefined)).toEqual({ actions: [], covered: [{ model: "issue", field: null, key: null }] });
+    expect(await app.partial(createSession(b.user, { tenant: "tenant-a" }), "issue", null, undefined)).toMatchObject({ actions: [], covered: [{ model: "issue", field: null, key: null }] });
     expect((await app.resync("issue")).rows).toBe(5);
   });
 });

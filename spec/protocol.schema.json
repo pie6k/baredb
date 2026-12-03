@@ -105,7 +105,8 @@
         "since": { "type": ["string", "null"] },
         "knownGroups": { "$ref": "#/$defs/Groups" },
         "clientIds": { "type": "array", "items": { "type": "string" } },
-        "load": { "$ref": "#/$defs/LoadMode", "description": "The client's load mode (absent: \"schema\"); the server refuses it (NotAllowed) beyond the session's." }
+        "load": { "$ref": "#/$defs/LoadMode", "description": "The client's load mode (absent: \"schema\"); the server refuses it (NotAllowed) beyond the session's." },
+        "interest": { "$ref": "#/$defs/Interest" }
       }
     },
     "LoadMode": {
@@ -117,6 +118,23 @@
       "type": "object",
       "required": ["t", "code", "message"],
       "properties": { "t": { "const": "error" }, "code": { "type": "string" }, "message": { "type": "string" }, "permission": { "enum": ["load", "forceSync"] } },
+      "additionalProperties": false
+    },
+    "Interest": {
+      "description": "The rows of lazy models the client keeps (see protocol.md, Interest): the server sends row changes of models only for rows matching filter. from: the earliest position rows were loaded at since the client last sent its interest.",
+      "type": "object",
+      "required": ["models", "filter"],
+      "properties": {
+        "models": { "type": "array", "items": { "type": "string" } },
+        "filter": {
+          "description": "A Bloom filter of interest keys: bits base64 (8 bits per byte, least significant first), hashes the number of hash functions.",
+          "type": "object",
+          "required": ["bits", "hashes"],
+          "properties": { "bits": { "type": "string", "minLength": 4 }, "hashes": { "type": "integer", "minimum": 1, "maximum": 32 } },
+          "additionalProperties": false
+        },
+        "from": { "type": "string" }
+      },
       "additionalProperties": false
     },
     "PullRequest": {
@@ -189,7 +207,11 @@
       "description": "Response of GET and POST …/partial: the rows (upserts), and the load keys the response delivered completely (the requested ones and the eager-relation cascade's).",
       "type": "object",
       "required": ["actions", "covered"],
-      "properties": { "actions": { "type": "array", "items": { "$ref": "#/$defs/SyncAction" } }, "covered": { "type": "array", "items": { "$ref": "#/$defs/LoadKey" } } },
+      "properties": {
+        "actions": { "type": "array", "items": { "$ref": "#/$defs/SyncAction" } },
+        "covered": { "type": "array", "items": { "$ref": "#/$defs/LoadKey" } },
+        "syncId": { "type": "string", "description": "The log position the rows were read at (sent back as Interest.from)." }
+      },
       "additionalProperties": false
     },
     "ForceSyncRequest": {
@@ -250,6 +272,7 @@
       "properties": {
         "actions": { "type": "array", "items": { "$ref": "#/$defs/SyncAction" } },
         "covered": { "type": "array", "items": { "$ref": "#/$defs/LoadKey" } },
+        "syncId": { "type": "string" },
         "ids": { "type": "array", "items": { "type": "string" } },
         "cursor": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/QueryCursor" }] }
       },
@@ -261,7 +284,14 @@
         { "allOf": [{ "type": "object", "required": ["t"], "properties": { "t": { "const": "hello" } } }, { "$ref": "#/$defs/Hello" }] },
         { "type": "object", "required": ["t", "transactions"], "properties": { "t": { "const": "transactions" }, "transactions": { "type": "array", "items": { "$ref": "#/$defs/WireTransaction" } } }, "additionalProperties": false },
         { "type": "object", "description": "A renewed sync token, before the one the socket opened with expires.", "required": ["t", "token"], "properties": { "t": { "const": "token" }, "token": { "type": "string" } }, "additionalProperties": false },
-        { "type": "object", "description": "A barrier: the server answers synced with the same id once everything committed before it is delivered on this socket.", "required": ["t", "id"], "properties": { "t": { "const": "sync" }, "id": { "type": "string" } }, "additionalProperties": false }
+        { "type": "object", "description": "A barrier: the server answers synced with the same id once everything committed before it is delivered on this socket.", "required": ["t", "id"], "properties": { "t": { "const": "sync" }, "id": { "type": "string" } }, "additionalProperties": false },
+        {
+          "type": "object",
+          "description": "The connection's new interest; the server answers interest with the same id once the packets after it follow it.",
+          "required": ["t", "id", "interest"],
+          "properties": { "t": { "const": "interest" }, "id": { "type": "string" }, "interest": { "$ref": "#/$defs/Interest" } },
+          "additionalProperties": false
+        }
       ]
     },
     "ServerMessage": {
@@ -282,6 +312,7 @@
         },
         { "type": "object", "required": ["t", "packet"], "properties": { "t": { "const": "packet" }, "packet": { "$ref": "#/$defs/SyncPacket" } }, "additionalProperties": false },
         { "type": "object", "description": "Answers the client's sync barrier with its id.", "required": ["t", "id"], "properties": { "t": { "const": "synced" }, "id": { "type": "string" } }, "additionalProperties": false },
+        { "type": "object", "description": "Answers the client's interest message with its id.", "required": ["t", "id"], "properties": { "t": { "const": "interest" }, "id": { "type": "string" } }, "additionalProperties": false },
         { "type": "object", "description": "Instead of the hello's catch-up: the server can't catch the client up from its position; the client starts over with a bootstrap, then reconnects. The server closes the socket.", "required": ["t", "reason"], "properties": { "t": { "const": "reset" }, "reason": { "type": "string" } }, "additionalProperties": false },
         { "$ref": "#/$defs/ErrorMessage" }
       ]

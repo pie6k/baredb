@@ -1,4 +1,5 @@
 import {
+  buildInterestFilter,
   completeRow,
   coverageKey,
   completeUpdate,
@@ -8,6 +9,7 @@ import {
   type ClientEnvironment,
   type ForceSyncRequest,
   type ForceSyncResult,
+  type Interest,
   type LoadKey,
   type LoadMode,
   type LoadResult,
@@ -191,6 +193,10 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
   private readonly rejectionListeners = new Set<(rejection: TransactionRejection) => void>();
   private readonly outboxListeners = new Set<() => void>();
   private undoAtom: ReactiveAtom | undefined;
+  private readonly interestListeners = new Set<() => void>();
+  private interestNotified = -1;
+  private interestScheduled = false;
+  private interestCache: { readonly version: number; readonly value: Omit<Interest, "from"> | null } | null = null;
 
   constructor(
     readonly schema: AnySchema,
@@ -276,6 +282,53 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
     )
       return;
     this.reactivity.batch(() => this.apply(changes));
+    this.checkInterest();
+  }
+
+  /* --------------------------------------------------------------------------------------------
+   * Interest (`spec/protocol.md`, "Interest")
+   * ------------------------------------------------------------------------------------------ */
+
+  /** The rows of lazy models this client keeps, as the server filters by (null when no model is lazy). */
+  private interestFilter(): Omit<Interest, "from"> | null {
+    const version = this.replica.interestVersion;
+    if (this.interestCache?.version !== version) {
+      const interest = this.replica.interest();
+      this.interestCache = { version, value: interest ? { models: interest.models, filter: buildInterestFilter(interest.keys) } : null };
+    }
+    return this.interestCache.value;
+  }
+
+  /**
+   * The interest to send now, with `from` when rows were loaded since the last one was taken. Give it back with
+   * `restoreInterest` when it never reached the server.
+   */
+  takeInterest(): Interest | undefined {
+    const interest = this.interestFilter();
+    if (!interest) return undefined;
+    const from = this.replica.takeInterestFrom();
+    return from === null ? interest : { ...interest, from };
+  }
+
+  restoreInterest(interest: Interest | undefined) {
+    if (interest?.from !== undefined) this.replica.restoreInterestFrom(interest.from);
+  }
+
+  /** Called (after the current task) when the interest changed: a live connection sends the new one. */
+  onInterestChange(listener: () => void): () => void {
+    this.interestListeners.add(listener);
+    this.interestNotified = this.replica.interestVersion;
+    return () => this.interestListeners.delete(listener);
+  }
+
+  private checkInterest() {
+    if (this.interestScheduled || !this.interestListeners.size || this.replica.interestVersion === this.interestNotified) return;
+    this.interestScheduled = true;
+    queueMicrotask(() => {
+      this.interestScheduled = false;
+      this.interestNotified = this.replica.interestVersion;
+      for (const listener of this.interestListeners) listener();
+    });
   }
 
   private apply(changes: ChangeSet) {
@@ -629,7 +682,7 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
       this.discardLoad(ticket);
       return this.fetchLoads(loads);
     }
-    const load = this.replica.finishLoad(ticket, { actions: result.actions, covered: [...loads, ...result.covered] });
+    const load = this.replica.finishLoad(ticket, { actions: result.actions, covered: [...loads, ...result.covered], ...(result.syncId === undefined ? {} : { syncId: result.syncId }) });
     this.evict(load);
     this.flushChanges();
   }

@@ -2,6 +2,9 @@ import {
   PROTOCOL_VERSION,
   type ForceSyncRequest,
   type ForceSyncResult,
+  earlierPosition,
+  type ClientMessage,
+  type Interest,
   type LoadKey,
   type LoadMode,
   type LoadResult,
@@ -360,6 +363,9 @@ function sessionOf(message: SessionState): SessionState {
   return { viewer: message.viewer, claims: message.claims, readOnly: message.readOnly };
 }
 
+/** The most loads `POST …/partial` takes at once. */
+const PARTIAL_LIMIT = 1000;
+
 class HttpTransport {
   private readonly doFetch: typeof fetch;
   private resolvedBase: string | null = null;
@@ -456,8 +462,14 @@ class HttpTransport {
     return this.stream("/pull", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ protocol: PROTOCOL_VERSION, ...body }) });
   }
 
-  /** Rows of lazy models for every load key in `loads` (with their eager relations), in one request. */
+  /** Rows of lazy models for every load key in `loads` (with their eager relations), in one request per 1,000 loads. */
   async partial(loads: readonly LoadKey[]): Promise<LoadResult> {
+    if (loads.length > PARTIAL_LIMIT) {
+      const parts: LoadResult[] = [];
+      for (let i = 0; i < loads.length; i += PARTIAL_LIMIT) parts.push(await this.partial(loads.slice(i, i + PARTIAL_LIMIT)));
+      const syncId = parts.reduce<string | null>((earliest, part) => earlierPosition(earliest, part.syncId ?? null), null);
+      return { actions: parts.flatMap((part) => part.actions), covered: parts.flatMap((part) => part.covered), ...(syncId === null ? {} : { syncId }) };
+    }
     const { url, headers } = await this.request("/partial");
     const body = { loads: loads.map((load) => ({ model: load.model, field: load.field, key: load.field === null ? null : String(load.key) })) };
     const res = await this.doFetch(url, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body) });
@@ -528,6 +540,11 @@ function createDriver(host: DriverHost): Driver {
   const load = options.load ?? "schema";
   const lazy = load === "lazy";
   const multiTab = tabsOf(options, storage);
+  /**
+   * Interest-scoped delivery: tabs share the leader's pulls and packets, and the leader doesn't know which rows the
+   * other tabs keep, so multi-tab clients ask for every change.
+   */
+  const scoped = !multiTab;
   const tabName = multiTab?.name ?? "";
   const tabId = randomId();
   const ready = new Deferred();
@@ -566,6 +583,8 @@ function createDriver(host: DriverHost): Driver {
   let storedSession: SessionState | undefined;
   /** Transactions sent on the current WebSocket connection. */
   const sentOnSocket = new Set<string>();
+  /** Interests sent on the current WebSocket and not acknowledged yet, by message id (given back if it closes). */
+  const interestsOnSocket = new Map<string, Interest | undefined>();
   /** Own unconfirmed transactions already written to the storage outbox, with the base written. */
   const journaled = new Map<string, string | undefined>();
   /** Transactions this socket sent first (see `outgoing`). */
@@ -774,6 +793,8 @@ function createDriver(host: DriverHost): Driver {
     if (staleModels.length) await refetchStale();
     const { transactions, firstSent } = await outgoing();
     const own = view.clientId;
+    const interest = scoped ? view.takeInterest() : undefined;
+    let delivered = false;
     try {
       for await (const message of await http.pull({
         ...(load === "schema" ? {} : { load }),
@@ -783,11 +804,15 @@ function createDriver(host: DriverHost): Driver {
         clientIds: [...new Set(transactions.map((tx) => tx.clientId).filter((id) => id !== own))],
         pending: transactions.map((tx) => tx.clientTransactionId),
         transactions,
+        ...(interest ? { interest } : {}),
       })) {
         if (message.t === "meta") await verifiedSession(sessionOf(message), true);
         else if (message.t === "actions") onServerPacket({ syncId: null, actions: message.actions, ...(message.covered ? { covered: message.covered } : {}) });
-        else if (message.t === "end") onServerPacket({ syncId: message.syncId ?? null, actions: [], confirmed: message.confirmed ?? [], rejected: message.rejected ?? [] });
-        else if (message.t === "reset") {
+        else if (message.t === "end") {
+          delivered = true;
+          onServerPacket({ syncId: message.syncId ?? null, actions: [], confirmed: message.confirmed ?? [], rejected: message.rejected ?? [] });
+        } else if (message.t === "reset") {
+          view.restoreInterest(interest);
           await unsend(firstSent);
           await startOver();
           // The outbox stays: send it now, so its confirmations come from the new position.
@@ -795,9 +820,21 @@ function createDriver(host: DriverHost): Driver {
         }
       }
     } catch (error) {
+      if (!delivered) view.restoreInterest(interest);
       if (!(error instanceof ViewerChanged)) throw error;
       await freshLoad();
     }
+  }
+
+  /** Live: sends the new interest on the open socket (the server answers `interest` once packets follow it). */
+  function sendInterest() {
+    const ws = liveSocket;
+    if (!scoped || !ws || ws.readyState !== 1) return;
+    const interest = view.takeInterest();
+    if (!interest) return;
+    const id = randomId();
+    interestsOnSocket.set(id, interest);
+    ws.send(JSON.stringify({ t: "interest", id, interest } satisfies ClientMessage));
   }
 
   /**
@@ -993,7 +1030,20 @@ function createDriver(host: DriverHost): Driver {
         firstSentOnSocket = firstSent;
         const own = view.clientId;
         const clientIds = [...new Set(transactions.map((tx) => tx.clientId).filter((id) => id !== own))];
-        ws.send(JSON.stringify({ t: "hello", protocol: PROTOCOL_VERSION, clientId: own, since: view.replica.syncId, knownGroups: [...view.replica.groups], clientIds, ...(load === "schema" ? {} : { load }) }));
+        const interest = scoped ? view.takeInterest() : undefined;
+        interestsOnSocket.set("hello", interest);
+        ws.send(
+          JSON.stringify({
+            t: "hello",
+            protocol: PROTOCOL_VERSION,
+            clientId: own,
+            since: view.replica.syncId,
+            knownGroups: [...view.replica.groups],
+            clientIds,
+            ...(load === "schema" ? {} : { load }),
+            ...(interest ? { interest } : {}),
+          } satisfies ClientMessage),
+        );
         if (transactions.length) {
           for (const tx of transactions) sentOnSocket.add(tx.clientTransactionId);
           ws.send(JSON.stringify({ t: "transactions", transactions }));
@@ -1008,7 +1058,10 @@ function createDriver(host: DriverHost): Driver {
     };
     ws.onmessage = (event) => {
       const message = JSON.parse(String(event.data)) as ServerMessage;
-      if (message.t === "packet") onServerPacket(message.packet);
+      if (message.t === "packet") {
+        interestsOnSocket.delete("hello");
+        onServerPacket(message.packet);
+      }
       else if (message.t === "reset") {
         // The server closes the socket, applying nothing it sent; the reconnect resumes from where the fresh load ends.
         void unsend(firstSentOnSocket)
@@ -1017,6 +1070,8 @@ function createDriver(host: DriverHost): Driver {
       } else if (message.t === "synced") {
         barriers.get(message.id)?.(true);
         barriers.delete(message.id);
+      } else if (message.t === "interest") {
+        interestsOnSocket.delete(message.id);
       } else if (message.t === "hello" || message.t === "session") {
         void verifiedSession(sessionOf(message), true).catch((error) => {
           // Another viewer than the stored data's: start over (the socket resumes from scratch).
@@ -1040,7 +1095,11 @@ function createDriver(host: DriverHost): Driver {
     };
     ws.onclose = () => {
       if (renewTimer) clearTimeout(renewTimer);
-      if (socket === ws) socket = null;
+      if (socket === ws) {
+        socket = null;
+        for (const interest of interestsOnSocket.values()) view.restoreInterest(interest);
+        interestsOnSocket.clear();
+      }
       if (liveSocket === ws) {
         liveSocket = null;
         endBarriers();
@@ -1106,6 +1165,7 @@ function createDriver(host: DriverHost): Driver {
   }
 
   cleanups.push(view.onOutboxChange(() => void journal().catch(report)));
+  cleanups.push(view.onInterestChange(sendInterest));
 
   async function startMultiTab() {
     const { BroadcastChannel: BC, locks } = multiTab!;

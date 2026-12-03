@@ -99,6 +99,23 @@ export function loadAllowed(requested: LoadMode, allowed: LoadMode): boolean {
   return order.indexOf(requested) <= order.indexOf(allowed);
 }
 
+/** A Bloom filter of interest keys (`spec/protocol.md`, "Interest"): `bits` base64, `hashes` hash functions. */
+export interface InterestFilter {
+  readonly bits: string;
+  readonly hashes: number;
+}
+
+/**
+ * The rows of lazy models a client keeps: the server sends row changes of `models` only for rows matching `filter`.
+ * `from`: rows loaded since the client last sent its interest were read at this position, earlier than `since` may
+ * be; the server also delivers their changes after it.
+ */
+export interface Interest {
+  readonly models: readonly string[];
+  readonly filter: InterestFilter;
+  readonly from?: string;
+}
+
 /** Resume point sent by `POST …/pull` and the WebSocket `hello`. */
 export interface Hello {
   readonly protocol: number;
@@ -110,6 +127,8 @@ export interface Hello {
   readonly clientIds?: readonly string[];
   /** The client's load mode (absent: `"schema"`): which rows newly granted groups bring, and what the session must allow. */
   readonly load?: LoadMode;
+  /** Without it, the server sends every row change the session may read. */
+  readonly interest?: Interest;
 }
 
 export interface PullRequest extends Hello {
@@ -146,6 +165,8 @@ export interface LoadKey {
 export interface LoadResult {
   readonly actions: readonly SyncAction[];
   readonly covered: readonly LoadKey[];
+  /** The log position the rows were read at (a client sends it back as `Interest.from`). */
+  readonly syncId?: string;
 }
 
 export type WhereOperator = "is" | "in" | "gt" | "gte" | "lt" | "lte" | "contains" | "startsWith" | "endsWith";
@@ -226,7 +247,9 @@ export type ClientMessage =
   /** A renewed sync token for a connection opened with one (before the current one expires). */
   | { readonly t: "token"; readonly token: string }
   /** A barrier: the server answers `synced` with the same id once everything committed before it is delivered. */
-  | { readonly t: "sync"; readonly id: string };
+  | { readonly t: "sync"; readonly id: string }
+  /** The connection's new interest; the server answers `interest` with the same id once packets follow it. */
+  | { readonly t: "interest"; readonly id: string; readonly interest: Interest };
 export type ServerMessage =
   /** First message on a WebSocket: the session the server verified this connection as. */
   | ({ readonly t: "hello" } & SessionState)
@@ -235,6 +258,8 @@ export type ServerMessage =
   | { readonly t: "packet"; readonly packet: SyncPacket }
   /** Answers the client's `sync` barrier: every packet it needed came before this message. */
   | { readonly t: "synced"; readonly id: string }
+  /** Answers the client's `interest`: the packets after it follow the new interest (catch-up for `from` included). */
+  | { readonly t: "interest"; readonly id: string }
   /**
    * Answers a `hello` the server can't catch up (it pruned its log past `since`, or `since` is ahead of it), then
    * closes the socket: the client loads afresh, keeping its outbox, and reconnects.

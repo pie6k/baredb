@@ -1,4 +1,4 @@
-import { PROTOCOL_VERSION, type ForceSyncRequest, type LoadMode, type QueryRequest, type WireTransaction } from "@clientdb/core";
+import { InterestError, InterestMatcher, PROTOCOL_VERSION, type ForceSyncRequest, type Interest, type LoadMode, type QueryRequest, type WireTransaction } from "@clientdb/core";
 import { assertSecret, isLoadMode, mintSyncToken, requestToken, resolveSession, verifySyncToken, type Session, type SessionFn, type SyncTokenOptions } from "./auth";
 import { assertLoadAllowed, NotAllowedError, RequestError, Unavailable, type SyncEngine } from "./engine";
 
@@ -148,6 +148,7 @@ export interface PullRequestBody {
   readonly clientIds?: readonly string[];
   readonly pending?: readonly string[];
   readonly transactions?: readonly WireTransaction[];
+  readonly interest?: Interest;
 }
 
 /** Body of `POST …/partial`: the load keys a client read in one tick. */
@@ -265,6 +266,14 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
       const load = loadParameter(body.load ?? null);
       if (!load) return json({ t: "error", code: "Validation", message: 'load must be "lazy", "schema" or "all"' }, 400);
       assertLoadAllowed(session, load);
+      if (body.interest !== undefined) {
+        try {
+          new InterestMatcher(engine.schema, body.interest);
+        } catch (error) {
+          if (error instanceof InterestError) return json({ t: "error", code: "Validation", message: error.message }, 400);
+          throw error;
+        }
+      }
       return ndjson(
         engine
           .pull({
@@ -276,6 +285,7 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
             clientIds: body.clientIds,
             pending: body.pending,
             transactions: body.transactions,
+            interest: body.interest,
             sequenceInline: inline,
           })
           [Symbol.asyncIterator](),

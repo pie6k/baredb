@@ -2,6 +2,7 @@ import { hashString, resolveDefault, stableStringify, storageOf, type AnySchema,
 import {
   FORCE_SYNC_MAX_IDS,
   PROTOCOL_VERSION,
+  InterestMatcher,
   assertFieldValue,
   loadAllowed,
   isOrderable,
@@ -9,6 +10,7 @@ import {
   validateCondition,
   type ForceSyncRequest,
   type ForceSyncResult,
+  type Interest,
   type LoadKey,
   type LoadMode,
   type LoadResult,
@@ -841,6 +843,8 @@ export interface ConnectOptions {
   readonly load?: LoadMode;
   /** Further client ids whose transactions this connection relays (multi-tab leader). */
   readonly clientIds?: readonly string[];
+  /** The rows of lazy models the client keeps (`Hello.interest`): other row changes of those models aren't sent. */
+  readonly interest?: Interest;
   /**
    * The engine dropped the connection: a delivery or a write failed on a database error, so what it should have
    * sent is lost. Close the transport; the client reconnects, resumes from the last sync id it received and resends
@@ -865,6 +869,8 @@ export class Connection {
   /** The verified session; its claims and read-only flag change through `engine.updateSession`. */
   session: Session;
   readonly load: LoadMode;
+  /** Which row actions the client keeps (`setInterest`); null: every one it may read. */
+  interest: InterestMatcher | null = null;
 
   constructor(
     private readonly engine: SyncEngine,
@@ -960,6 +966,16 @@ export class Connection {
 
   settled() {
     return Promise.all([this.queue, this.mutations]).then(() => {});
+  }
+
+  /**
+   * Replaces the client's interest (the WebSocket `interest` message), in order with deliveries: the batches after it
+   * follow the new interest. Changes since `interest.from` (rows the client loaded at that position) up to what the
+   * connection already received are sent first. Throws `InterestError` for a malformed interest.
+   */
+  setInterest(interest: Interest): Promise<void> {
+    const matcher = new InterestMatcher(this.engine.schema, interest);
+    return this.enqueue(() => this.engine.applyInterest(this, matcher));
   }
 
   send(packet: SyncPacket) {
@@ -1426,8 +1442,13 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     }
     connection.cursor = batch.syncId;
     const own = batch.clientId !== null && connection.clientIds.has(batch.clientId) && batch.clientTransactionId;
+    const interest = connection.interest;
     if (!changes.length && !own) {
-      if (projection.actions(connection.groups).length) connection.send(projection.packet(connection.groups));
+      const actions = projection.actions(connection.groups);
+      const kept = interest ? actions.filter((action) => interest.matches(action)) : actions;
+      if (kept.length === actions.length) {
+        if (actions.length) connection.send(projection.packet(connection.groups));
+      } else if (kept.length) connection.send({ syncId: projection.position, actions: kept, confirmed: [] });
       return;
     }
     const out: SyncAction[] = [];
@@ -1439,13 +1460,33 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       removed.push(...delta.removed);
       out.push({ type: "groups", add: action.add, remove: action.remove });
     }
-    out.push(...projection.actions(connection.groups));
+    for (const action of projection.actions(connection.groups)) if (!interest || interest.matches(action)) out.push(action);
     const granted = added.length ? await this.grantedRows(connection.tenantId, added, connection.groups, connection.load) : null;
     if (granted) out.push(...granted.actions);
     if (removed.length) this.accessRemoved(connection.session, removed, "rules");
     if (out.length || own) {
       connection.send({ syncId: projection.position, actions: out, confirmed: own ? [batch.clientTransactionId!] : [], ...(granted?.covered.length ? { covered: granted.covered } : {}) });
     }
+  }
+
+  /** `Connection.setInterest`, inside the connection's delivery queue. */
+  async applyInterest(connection: Connection, matcher: InterestMatcher): Promise<void> {
+    const from = matcher.interest.from === undefined ? null : parsePosition(matcher.interest.from);
+    if (from === null && matcher.interest.from !== undefined) throw new ResetRequired("the interest's position is not one this server issued");
+    if (from && from.syncId < connection.cursor) {
+      const actions = await this.withTenant(
+        connection.tenantId,
+        async (client) => {
+          const problem = await this.resumeProblem(client, from, connection.cursor);
+          if (problem) throw new ResetRequired(problem);
+          const log = await this.logRange(client, connection.tenantId, from.syncId, connection.cursor, connection.groups, new Set());
+          return compactLog(this.schema, log.actions, connection.groups).filter((action) => action.type !== "invalidate" && matcher.matches(action));
+        },
+        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+      );
+      if (actions.length) connection.send({ syncId: null, actions, confirmed: [] });
+    }
+    connection.interest = matcher;
   }
 
   /**
@@ -1536,11 +1577,14 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     });
   }
 
-  /** Runs `fn` with a `RowLoader` for the session over one consistent read-only snapshot. */
-  async withLoader<T>(session: Session, fn: (loader: RowLoader) => Promise<T>): Promise<T> {
+  /** Runs `fn` with a `RowLoader` for the session over one consistent read-only snapshot, and the snapshot's log position. */
+  async withLoader<T>(session: Session, fn: (loader: RowLoader, position: string) => Promise<T>): Promise<T> {
     return this.withTenant(
       session.tenant,
-      async (client) => fn(this.rowLoader(client, session.tenant, await this.sessionGroups(session, client))),
+      async (client) => {
+        const { position } = await this.headPosition(client);
+        return fn(this.rowLoader(client, session.tenant, await this.sessionGroups(session, client)), position);
+      },
       "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
     );
   }
@@ -1713,6 +1757,9 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         const { head, position } = await this.headPosition(client);
         const since = options.since == null ? null : parsePosition(options.since);
         reset = options.since == null ? null : await this.resumeProblem(client, since, head);
+        const interest = options.interest ? new InterestMatcher(this.schema, options.interest) : null;
+        const from = since ? await this.interestFrom(client, interest, head) : null;
+        if (typeof from === "string") reset ??= from;
         if (reset) {
           await client.query("COMMIT");
           return;
@@ -1728,7 +1775,10 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
           knownGroups: options.since == null ? [] : (options.knownGroups ?? []),
           clientIds: connection.clientIds,
           pending: [],
+          interest,
+          from: typeof from === "number" ? from : null,
         });
+        connection.interest = interest;
         connection.cursor = head;
         await client.query("COMMIT");
         connection.send({ syncId: position, actions: caught.actions, confirmed: caught.confirmed, ...(caught.covered.length ? { covered: caught.covered } : {}) });
@@ -1751,7 +1801,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }
 
   /** The head (inside the caller's snapshot) and its position. */
-  private async headPosition(client: PoolClient): Promise<{ head: number; position: string }> {
+  private async headPosition(client: Queryable): Promise<{ head: number; position: string }> {
     const row = (await client.query(`SELECT h.head, l.nonce FROM clientdb_head h LEFT JOIN clientdb_log l ON l.sync_id = h.head WHERE h.id = 1`)).rows[0];
     const head = Number(row.head);
     return { head, position: formatPosition(head, row.nonce ?? "") };
@@ -1762,7 +1812,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
    * (inside the caller's snapshot, at `head`); otherwise why the client must load afresh. The log is a contiguous
    * range ending at `head`; `pruneLog` deletes from the oldest on and keeps the entry before the oldest it must keep.
    */
-  private async resumeProblem(client: PoolClient, since: { syncId: number; nonce: string } | null, head: number): Promise<string | null> {
+  private async resumeProblem(client: Queryable, since: { syncId: number; nonce: string } | null, head: number): Promise<string | null> {
     if (since === null) return "the client's position is not one this server issued";
     if (since.syncId > head) return "the client is ahead of the server log (restored from a backup?)";
     const oldest = (await client.query(`SELECT min(sync_id) AS oldest FROM clientdb_log`)).rows[0].oldest;
@@ -1789,6 +1839,10 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       knownGroups: readonly string[];
       clientIds: ReadonlySet<string>;
       pending: readonly string[];
+      /** The client's interest: row actions of the log range it doesn't keep are left out. */
+      interest?: InterestMatcher | null;
+      /** `Interest.from` (when before `since`): the log range starts there. */
+      from?: number | null;
     },
   ): Promise<{ actions: SyncAction[]; confirmed: string[]; covered: LoadKey[] }> {
     const tenantId = input.session.tenant;
@@ -1805,7 +1859,8 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     if (rulesLost.length) this.accessRemoved(input.session, rulesLost, "rules");
     const covered = granted ? [...granted.covered] : [];
     if (input.since === null) return { actions, confirmed: [], covered };
-    const log = await this.logRange(client, tenantId, input.since, input.head, current, input.clientIds);
+    const start = input.from != null && input.from < input.since ? input.from : input.since;
+    const log = await this.logRange(client, tenantId, start, input.head, current, input.clientIds);
     const confirmed = new Set<string>(log.confirmed);
     if (input.pending.length) {
       // Committed and already sequenced (no longer in the outbox): its effects are at or below head.
@@ -1816,8 +1871,20 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       );
       for (const row of done.rows) confirmed.add(row.client_transaction_id);
     }
-    actions.push(...compactLog(this.schema, log.actions, current));
+    const interest = input.interest;
+    for (const action of compactLog(this.schema, log.actions, current)) if (!interest || interest.matches(action)) actions.push(action);
     return { actions, confirmed: [...confirmed], covered };
+  }
+
+  /**
+   * `Interest.from` as a sync id to catch up from, null without one, or why the server can't catch the client up from
+   * it (the client loads afresh).
+   */
+  private async interestFrom(client: Queryable, interest: InterestMatcher | null, head: number): Promise<number | string | null> {
+    if (interest?.interest.from === undefined) return null;
+    const from = parsePosition(interest.interest.from);
+    const problem = await this.resumeProblem(client, from, head);
+    return problem ?? from!.syncId;
   }
 
   /**
@@ -1855,19 +1922,23 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     clientIds?: readonly string[];
     pending?: readonly string[];
     transactions?: readonly WireTransaction[];
+    /** `PullRequest.interest`: row changes of lazy models the client doesn't keep are left out. */
+    interest?: Interest;
     sequenceInline?: boolean;
     chunkSize?: number;
   }): AsyncGenerator<PullMessage> {
     const load = input.load ?? "schema";
     assertLoadAllowed(input.session, load);
     const rejected: TransactionRejection[] = [];
+    const interest = input.interest ? new InterestMatcher(this.schema, input.interest) : null;
     const clientIds = new Set([input.clientId, ...(input.clientIds ?? [])]);
     const since = parsePosition(input.since);
     if (input.transactions?.length) {
       // A client the server can't catch up loads afresh and sends again: refuse its transactions unapplied.
       const behind = await this.withTenant(input.session.tenant, async (client) => {
         const head = Number((await client.query(`SELECT head FROM clientdb_head WHERE id = 1`)).rows[0].head);
-        return this.resumeProblem(client, since, head);
+        const from = await this.interestFrom(client, interest, head);
+        return (await this.resumeProblem(client, since, head)) ?? (typeof from === "string" ? from : null);
       }, "BEGIN READ ONLY");
       if (behind) {
         yield { t: "reset", reason: behind };
@@ -1886,7 +1957,8 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
       await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [this.tenantScope(input.session.tenant)]);
       const { head, position } = await this.headPosition(client);
-      const reset = await this.resumeProblem(client, since, head);
+      const from = await this.interestFrom(client, interest, head);
+      const reset = (await this.resumeProblem(client, since, head)) ?? (typeof from === "string" ? from : null);
       if (reset || since === null) {
         await client.query("COMMIT");
         committed = true;
@@ -1896,7 +1968,18 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       const groups = await this.sessionGroups(input.session, client);
       yield { t: "meta", protocol: PROTOCOL_VERSION, syncId: position, groups, schemaHash: this.schema.hash, ...this.sessionState(input.session) };
       const pending = [...(input.pending ?? []), ...(input.transactions ?? []).map((tx) => tx.clientTransactionId)];
-      const { actions, confirmed, covered } = await this.catchUp(client, { session: input.session, load, since: since.syncId, head, groups, knownGroups: input.knownGroups, clientIds, pending });
+      const { actions, confirmed, covered } = await this.catchUp(client, {
+        session: input.session,
+        load,
+        since: since.syncId,
+        head,
+        groups,
+        knownGroups: input.knownGroups,
+        clientIds,
+        pending,
+        interest,
+        from: typeof from === "number" ? from : null,
+      });
       await client.query("COMMIT");
       committed = true;
       const size = input.chunkSize ?? 1000;
@@ -1945,9 +2028,9 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       throw new NotAllowedError("load", `this session loads lazily (load: "lazy" in session()), so it can't load every ${whole.model} at once: read rows by id, a unique field or a relation, or query`);
     }
     if (options.sequenceInline !== false) await this.sequenceNow();
-    return this.withLoader(session, async (loader) => {
+    return this.withLoader(session, async (loader, syncId) => {
       await loader.load(loads);
-      return loader.result();
+      return { ...loader.result(), syncId };
     });
   }
 
@@ -1960,9 +2043,9 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   async query(session: Session, request: QueryRequest, options: { sequenceInline?: boolean } = {}): Promise<QueryResult> {
     const query = this.checkQuery(request);
     if (options.sequenceInline !== false) await this.sequenceNow();
-    return this.withLoader(session, async (loader) => {
+    return this.withLoader(session, async (loader, syncId) => {
       const { ids, cursor } = await loader.query(request.model, query);
-      return { ...loader.result(), ids, cursor };
+      return { ...loader.result(), syncId, ids, cursor };
     });
   }
 

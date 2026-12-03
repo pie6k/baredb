@@ -1,4 +1,5 @@
 export * from "./protocol";
+export { InterestError, InterestMatcher, InterestSet, buildInterestFilter, earlierPosition, interestValue, loadInterestKey, positionSequence, wholeModelKey } from "./interest";
 export { CoreError, completeRow, completeUpdate, toRowArray, toRowObject, type CoreErrorCode, type ClientEnvironment } from "./rows";
 export {
   Replica,

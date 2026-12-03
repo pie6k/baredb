@@ -52,7 +52,7 @@ describePg("wire protocol v2 (spec/protocol.schema.json)", () => {
     expect(partial.actions[0]).toMatchObject({ type: "upsert", row: ["c1", ids.i1, "hi"] });
     expect(partial.covered).toEqual([{ model: "comment", field: "issueId", key: ids.i1 }]);
     // A lazy model loads only by its load keys (and wholly without a field).
-    expect(await engine.partial(bobSession, "comment", "body", "hi")).toEqual({ actions: [], covered: [] });
+    expect(await engine.partial(bobSession, "comment", "body", "hi")).toMatchObject({ actions: [], covered: [] });
     expect((await engine.partial(bobSession, "comment", null, undefined)).actions).toHaveLength(1);
 
     const packets: SyncPacket[] = [];
