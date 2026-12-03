@@ -1,5 +1,70 @@
 # @clientdb/client
 
+## 0.6.0
+
+### Minor Changes
+
+- ba09b8f: Force sync and load modes guarded by the server.
+  
+  **New**
+  
+  - `entity.forceSync()` and `db.<model>.forceSync(ids)` (up to 100 ids) read rows again from the database for the caller: the requested rows and their `eager: true` children as the viewer reads them now, applied as a revalidation of those rows (requested ids the answer doesn't return are dropped). They resolve once the rows are on the device, with `{ missing }`; a hidden row is reported missing, like a row that doesn't exist. Also `engine.forceSync(session, { model, ids })` and `POST …/force-sync`.
+  - `createDatabaseClient({ load: "all" })` downloads every model the session can read at startup (`"lazy"` and the default `"schema"` as before). Swift: `ClientDB.open(…, load: .all)`.
+  - `session()` returns `load` (`"lazy"`, `"schema"` by default, or `"all"`): the most its client may download. A `"lazy"` session gets no bootstrap rows and can't read a model whole, whatever its client asks for. And `forceSync: true` allows force sync (off by default). Both travel in sync tokens.
+  - Refusals answer 403 `{ code: "NotAllowed", permission }` (WebSocket close code 4403); the client throws `NotAllowedError` (a `SyncRequestError`), stops syncing on `permission: "load"` and `$ready()` rejects. Swift: `SyncError.notAllowed(permission:message:)`.
+  - `bootstrapRowWarning` names `load: "all"` bootstraps.
+  
+  **Breaking**
+  
+  - The protocol gains `load` in pulls and the WebSocket `hello`, `?load=all` on bootstraps, `POST /force-sync`, and the `NotAllowed` error. With `load: "lazy"`, tokens gained later no longer bring rows: the client loads what it reads again.
+  - `QueryError` is now `RequestError` (it also covers malformed force sync requests).
+  - `Session` (the engine's resolved session) has `load` and `forceSync`; build sessions with `createSession`.
+  - Storage factories receive `(schema, { load })`; IndexedDB refetches models a changed `load` holds differently.
+  - `createDatabaseClient({ load: "all", eviction })` throws: every model is held whole.
+  - Swift: the per-model `LoadMode` enum (`eager`, `lazy`) is now `ModelLoad`; `LoadMode` is the client's (`lazy`, `schema`, `all`), and `load: .eager` becomes `load: .schema`. `Replica(allLazy:)` is `Replica(load:)`, and `SyncTransport` gains `forceSync(_:)` and `bootstrap(models:load:)`.
+- e472362: Fixes for what the Screen Studio admin dashboard ran into.
+  
+  **New**
+  
+  - `where` takes `or`: alternatives of which at least one must hold, next to the field conditions that all must. It works in server queries, for example "name or email contains": `db.user.query({ where: { or: [{ name: { contains: text, mode: "insensitive" } }, { email: { contains: text, mode: "insensitive" } }] }, limit: 50 })`. It works the same in local reads. Each condition inside the alternatives must be allowed by the model's `query.fields`. The protocol's `QueryRequest.where` takes `{ or: [[…], […]] }` clauses. Swift: `.or([…], […])`.
+  - A named rule (`defineRule(…, { name })`, `$.named`) may reach the viewer in several ways, such as an owner column or a membership. Each way gets its own token kind, `name#1`, `name#2`, …, numbered by the shape of the path. A name that covers one way keeps its name.
+  
+  **Fixes**
+  
+  - `where({ id })` on a lazy model loads that row instead of the whole model. Before, it fetched every row the session could read. Swift: `where(\.id == …)`.
+  - `clientdb migrate <module>` loads app modules that use the path aliases of their nearest `tsconfig.json`, or extensionless imports. It loads them through tsx, which `@clientdb/server` now depends on.
+  - `clientdb migrate --dry-run` works on a database clientdb never ran on, including one whose clientdb tables an app migration created empty.
+  - `fromPrisma` refuses implicit many-to-many relations instead of dropping them silently. The error explains both ways out: make the join table an explicit model to sync it, or `omit` either list field to leave the relation out. `omit` takes those list fields, and only those relations.
+  
+  **Breaking**
+  
+  - `QueryRequest.where` is a list of `QueryClause`s (a condition, or `{ or }`). Swift: `QueryRequest(clauses:)`, and `QuerySpec.clauses` replaces `conditions`. `Predicate.condition` is now `Predicate.clause`.
+- ae21c0d: A new sync engine (wire protocol v3, `docs/sync-architecture.md`). Clients and servers of this version only talk to each other; stored client data from earlier versions is fetched again.
+  
+  **Setup without migrations.** The engine keeps its bookkeeping in its own Postgres schema, `clientdb`, and installs one capture trigger per synced table when it first starts (`createEngine({ setup: "auto" })`, the default). `npx clientdb setup <module>` does it from a deploy step, and `--print-sql` prints the SQL for a migration of your own (then use `setup: "verify"`, which refuses to serve until it matches). Nothing goes into `schema.prisma` anymore: `npx clientdb-prisma models` and `npx clientdb-prisma triggers` are gone, and so are the `Clientdb*` Prisma models, the `clientdb_*` tables and adopting existing rows. Every write to a synced table syncs (Prisma, raw SQL, other services, cascades); a statement over `bulkRows` rows (default 1,000) or a `TRUNCATE` is logged as one invalidation. `engine.changed()`, `engine.reconcile()`, `engine.resync()`, `engine.uncaptured()`, the `warnUntracked` handler option and `resyncInvalidateThreshold` are removed. A write sends `pg_notify` only when it finds the queue empty.
+  
+  **Access as tokens and an access plan.** Read rules compile into an access plan that the server sends to clients. Viewers hold tokens (`user|<id>`, `team.member|<teamId>`, `claim:staff|*`); a change is routed by the tokens its old and new values name and decided per recipient from the change itself. Clients evaluate the plan over what they hold, so rows readable through a parent (`$.canRead(row.parent)`) leave with it, and every answer ships the parents its rows need. `db.$groups` is now `db.$tokens`; the `onAccessRemoved` hook receives `tokens`.
+  
+  **Required relations a viewer may not read.** The engine warns at startup when the rules don't prove a required relation's target readable wherever its row is. `t.belongsTo(…).mayBeUnreadable()` (Prisma: `models.<Model>.relations.<relation>.mayBeUnreadable`) types it nullable on clients; the schema IR exports the flag.
+  
+  **Revalidation instead of reloads.** `POST …/revalidate` reads what a client holds again with per-item digests (unchanged items answer `same`). Clients revalidate after an invalidation, a gained token, a plan change (a deploy with new rules), or when the server pruned its log past them (the `revalidate` answer); `reset` is only for a server restored from a backup. Every answer carries the position it was read at, and clients apply it once their stream reached it.
+  
+  **Lazy clients receive only what they hold.** Lazy clients send their interest (rows and collections they hold); the server delivers changes of those only. Pulls name the interest by an order-independent hash and send only what changed (`interestHash`, `interestChange`; `interestUnknown` when the server lacks the set), so an idle pull stays small at any held-row count. Answers read behind the stream ask for a replay of what their rows received since.
+  
+  **Force sync** reads rows again from the database for the caller and applies them as a revalidation (`{ missing }`).
+  
+  **Swift**: `ClientDBCore` implements protocol v3 and passes every conformance vector; the client revalidates, sends interest by hash, and stores tokens and the plan (SQLite layout v3: older stored data is dropped and fetched again).
+
+### Patch Changes
+
+- e094901: The documentation now lives at [clientdb.com](https://clientdb.com): package homepages and README links point there.
+- Updated dependencies [e094901]
+- Updated dependencies [ba09b8f]
+- Updated dependencies [e472362]
+- Updated dependencies [ae21c0d]
+  - @clientdb/schema@0.6.0
+  - @clientdb/core@0.6.0
+
 ## 0.5.0
 
 ### Minor Changes
