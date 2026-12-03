@@ -406,6 +406,8 @@ export class ExternalTables implements Tables {
     }
     for (const [table, column] of [
       ["clientdb_log", "created_at"],
+      ["clientdb_head", "transactions_horizon"],
+      ["clientdb_transactions", "head"],
       [META, "field_readers"],
     ]) {
       const exists = await q.query(`SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2`, [table, column]);

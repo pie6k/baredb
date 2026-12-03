@@ -36,10 +36,12 @@ export function schemaDDL(schema: AnySchema): string[] {
     `CREATE TABLE IF NOT EXISTS clientdb_log (sync_id bigint PRIMARY KEY, tenant_id text NOT NULL, client_id text, client_transaction_id text, actions jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now())`,
     `ALTER TABLE clientdb_log ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now()`,
     `CREATE INDEX IF NOT EXISTS clientdb_log_tenant ON clientdb_log (tenant_id, sync_id)`,
-    `CREATE TABLE IF NOT EXISTS clientdb_head (id int PRIMARY KEY, head bigint NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS clientdb_head (id int PRIMARY KEY, head bigint NOT NULL, transactions_horizon bigint NOT NULL DEFAULT 0)`,
+    `ALTER TABLE clientdb_head ADD COLUMN IF NOT EXISTS transactions_horizon bigint NOT NULL DEFAULT 0`,
     `INSERT INTO clientdb_head (id, head) VALUES (1, 0) ON CONFLICT DO NOTHING`,
     `CREATE TABLE IF NOT EXISTS clientdb_group_touch (tenant_id text NOT NULL, group_key text NOT NULL, last_sync_id bigint NOT NULL, PRIMARY KEY (tenant_id, group_key))`,
-    `CREATE TABLE IF NOT EXISTS clientdb_transactions (tenant_id text NOT NULL, client_id text NOT NULL, client_transaction_id text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, client_id, client_transaction_id))`,
+    `CREATE TABLE IF NOT EXISTS clientdb_transactions (tenant_id text NOT NULL, client_id text NOT NULL, client_transaction_id text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), head bigint, PRIMARY KEY (tenant_id, client_id, client_transaction_id))`,
+    `ALTER TABLE clientdb_transactions ADD COLUMN IF NOT EXISTS head bigint`,
     `CREATE TABLE IF NOT EXISTS clientdb_viewer_groups (tenant_id text NOT NULL, viewer_id text NOT NULL, groups text[] NOT NULL, PRIMARY KEY (tenant_id, viewer_id))`,
   ];
   for (const meta of Object.values(schema.meta)) {

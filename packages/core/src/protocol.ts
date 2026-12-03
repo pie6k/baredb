@@ -20,6 +20,12 @@ export interface WireTransaction {
   readonly clientId: string;
   readonly clientTransactionId: string;
   readonly operations: readonly Operation[];
+  /**
+   * The sync id the sender had when it first sent the transaction (absent until then). The server applied it, if
+   * ever, at that position or later, so once it no longer keeps the transaction's id it can tell a resend it may
+   * have applied (refused as `Stale`) from one it never saw.
+   */
+  readonly base?: string;
 }
 
 /**
@@ -59,7 +65,7 @@ export type SyncAction =
   | { readonly type: "groups"; readonly add: readonly string[]; readonly remove: readonly string[] };
 
 /** `ReadOnly`: the session may not write (a read-only route or session, or an anonymous one); nothing was applied. */
-export type RejectionCode = "Forbidden" | "AccessLost" | "Conflict" | "Validation" | "SchemaOutdated" | "NotFound" | "ReadOnly";
+export type RejectionCode = "Forbidden" | "AccessLost" | "Conflict" | "Validation" | "SchemaOutdated" | "NotFound" | "ReadOnly" | "Stale";
 
 export interface TransactionRejection {
   readonly clientTransactionId: string;

@@ -67,11 +67,13 @@ it("validates retention periods", () => {
   expect(() => engine({ archived: 30 })).toThrow(`createEngine: retention.archived takes a period such as "30d" or "12h" (got 30)`);
   expect(() => engine({ archived: "0d" })).toThrow("createEngine: retention.archived must be longer than zero");
   expect(() => engine({ log: "0.5h" })).toThrow(`createEngine: retention.log must be at least "1h"`);
+  expect(() => engine({ log: "30d", transactions: "7d" })).toThrow("createEngine: retention.transactions must be at least retention.log");
+  expect(() => engine({ transactions: "7d" })).not.toThrow();
 });
 
 describePg("retention", () => {
-  it("prunes log entries and transaction ids older than retention.log, never the newest entry", async () => {
-    const env = await freshEngine(issuesSchema, issuesPermissions, { retention: { log: "1h" } });
+  it("prunes log entries older than retention.log (never the newest) and transaction ids older than retention.transactions", async () => {
+    const env = await freshEngine(issuesSchema, issuesPermissions, { retention: { log: "1h", transactions: "1h" } });
     cleanups.push(env.close);
     const { engine } = env;
     const ids = await seed(engine);
@@ -92,6 +94,11 @@ describePg("retention", () => {
     await engine.sequenceNow();
     await engine.prune();
     expect(await logIds(engine)).toEqual([await head(engine)]);
+    // Resends based before the pruned id's head may have been applied.
+    const horizon = Number((await engine.pool.query(`SELECT transactions_horizon FROM clientdb_head`)).rows[0].transactions_horizon);
+    expect(horizon).toBeGreaterThan(0);
+    expect(await engine.mutate({ session: createSession(ids.alice, { tenant }), clientId: "alice-client" }, { ...transaction, base: String(horizon - 1) })).toMatchObject({ ok: false, rejection: { code: "Stale" } });
+    expect(await engine.mutate({ session: createSession(ids.alice, { tenant }), clientId: "alice-client" }, { ...transaction, clientTransactionId: generateId(), base: String(horizon) })).toEqual({ ok: true });
   });
 
   it("prunes from start() in the background", async () => {

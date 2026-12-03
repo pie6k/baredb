@@ -891,7 +891,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   /** Wakeup hint after commits (out-of-band; a lost hint only adds poll latency). */
   wake() {
     if (!this.running) return;
-    if (this.leader && !this.pruning && Date.now() - this.lastPrune >= PRUNE_INTERVAL && (this.retention.log !== null || this.retention.archived !== null)) {
+    if (this.leader && !this.pruning && Date.now() - this.lastPrune >= PRUNE_INTERVAL && (this.retention.log !== null || this.retention.transactions !== null || this.retention.archived !== null)) {
       this.pruning = this.prune()
         .catch((error: Error) => console.warn("clientdb: pruning failed", error.message))
         .finally(() => {
@@ -1392,7 +1392,8 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   /**
    * HTTP pull (socket-free mode): optional pushes first, inline sequencing, then a streamed catch-up from
    * `since`. Messages: `meta`, `actions` chunks, `end` (with sync id, confirmations, rejections), or `reset`
-   * when the server can't catch the client up (see `ResetRequired`) and it must bootstrap again.
+   * when the server can't catch the client up (see `ResetRequired`) and it must bootstrap again; its pushes are
+   * then refused unapplied, to be sent again from the new position.
    */
   async *pull(input: {
     session: Session;
@@ -1407,6 +1408,17 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }): AsyncGenerator<PullMessage> {
     const rejected: TransactionRejection[] = [];
     const clientIds = new Set([input.clientId, ...(input.clientIds ?? [])]);
+    if (input.transactions?.length) {
+      // A client the server can't catch up loads afresh and sends again: refuse its transactions unapplied.
+      const behind = await this.withTenant(input.session.tenant, async (client) => {
+        const head = Number((await client.query(`SELECT head FROM clientdb_head WHERE id = 1`)).rows[0].head);
+        return this.resumeProblem(client, input.since, head);
+      }, "BEGIN READ ONLY");
+      if (behind) {
+        yield { t: "reset", reason: behind };
+        return;
+      }
+    }
     for (const tx of input.transactions ?? []) {
       clientIds.add(tx.clientId);
       const result = await this.mutate({ session: input.session, clientId: tx.clientId || input.clientId }, tx);
@@ -1562,10 +1574,20 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         await client.query(`SELECT set_config('clientdb.tenant', $1, true), set_config('clientdb.writer', 'engine', true)`, [session.tenant]);
         if (clientId && !system) {
           // Idempotency: a client resending after a reconnect must not apply a transaction twice.
-          const fresh = await client.query(`INSERT INTO clientdb_transactions (tenant_id, client_id, client_transaction_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING 1`, [session.tenant, clientId, tx.clientTransactionId]);
+          const fresh = await client.query(
+            `INSERT INTO clientdb_transactions (tenant_id, client_id, client_transaction_id, head) SELECT $1, $2, $3, head FROM clientdb_head WHERE id = 1 ON CONFLICT DO NOTHING RETURNING 1`,
+            [session.tenant, clientId, tx.clientTransactionId],
+          );
           if (fresh.rowCount === 0) {
             await client.query("ROLLBACK");
             return { ok: true, duplicate: true };
+          }
+          // Its id isn't kept: either it is new, or it was applied before `pruneTransactions` deleted it. Read after the insert,
+          // so a prune that deleted the id has committed its horizon too.
+          const horizon = Number((await client.query(`SELECT transactions_horizon FROM clientdb_head WHERE id = 1`)).rows[0].transactions_horizon);
+          if (horizon > 0 && (tx.base === undefined || Number(tx.base) < horizon)) {
+            await client.query("ROLLBACK");
+            return refuse("Stale", "the server may have applied this transaction already and no longer keeps its id (retention.transactions); it was not applied again", null);
           }
         }
         writer = new TxWriter(this, new PgAccess(client, this.schema, session.tenant, true, this.tables), session, system);
@@ -1697,7 +1719,8 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }
 
   /**
-   * Applies `retention`: deletes sync-log entries and transaction ids older than `retention.log`, and rows archived
+   * Applies `retention`: deletes sync-log entries older than `retention.log`, transaction ids older than
+   * `retention.transactions`, and rows archived
    * longer than `retention.archived` (system deletes that sync). `start()` runs it hourly and `clientdb migrate` on
    * every deploy; call it from a cron job on deployments without either.
    */
@@ -1707,7 +1730,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     const { log, archived } = this.retention;
     const publishedThrough = this.running ? this.lastPublished : null;
     const logEntries = log === null ? 0 : await pruneLog(this as unknown as SyncEngine, log, publishedThrough);
-    const transactions = log === null ? 0 : await pruneTransactions(this as unknown as SyncEngine, log);
+    const transactions = this.retention.transactions === null ? 0 : await pruneTransactions(this as unknown as SyncEngine, this.retention.transactions);
     const purged = archived === null ? { archived: {}, archivedKept: {} } : await purgeArchived(this as unknown as SyncEngine, archived);
     return { logEntries, transactions, ...purged };
   }

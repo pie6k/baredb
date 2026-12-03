@@ -51,8 +51,9 @@ model ClientdbLog {
 }
 
 model ClientdbHead {
-  id   Int    @id
-  head BigInt
+  id                  Int    @id
+  head                BigInt
+  transactionsHorizon BigInt @default(0) @map("transactions_horizon")
 
   @@map("clientdb_head")
 }
@@ -71,6 +72,7 @@ model ClientdbTransaction {
   clientId   String   @map("client_id")
   clientTransactionId String   @map("client_transaction_id")
   createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  head       BigInt?
 
   @@id([tenantId, clientId, clientTransactionId])
   @@map("clientdb_transactions")

@@ -117,6 +117,8 @@ export interface LocalTransaction {
   readonly mode: TransactionMode;
   undoable: boolean;
   sealed: boolean;
+  /** The sync id when it was first sent (`WireTransaction.base`); null until then. */
+  base: string | null;
 }
 
 export interface UndoEntry {
@@ -500,7 +502,7 @@ export class Replica {
 
   begin(id: string, mode: TransactionMode = "normal", clientId = this.clientId) {
     if (this.open) throw new CoreError("Validation", "A transaction is already open");
-    const tx: LocalTransaction = { id, clientId, operations: [], effects: new Map(), undo: [], draftRows: new Set(), mode, undoable: true, sealed: false };
+    const tx: LocalTransaction = { id, clientId, operations: [], effects: new Map(), undo: [], draftRows: new Set(), mode, undoable: true, sealed: false, base: null };
     this.open = tx;
     this.pending.push(tx);
   }
@@ -736,7 +738,30 @@ export class Replica {
 
   /** Sealed transactions not yet confirmed or rejected, in commit order. */
   outbox(): WireTransaction[] {
-    return this.unsettled().map((tx) => ({ clientId: tx.clientId, clientTransactionId: tx.id, operations: tx.operations }));
+    return this.unsettled().map((tx) => ({ clientId: tx.clientId, clientTransactionId: tx.id, operations: tx.operations, ...(tx.base === null ? {} : { base: tx.base }) }));
+  }
+
+  /**
+   * About to send the outbox: every transaction not sent before takes the current sync id as its `base`, or the base
+   * `storedBases` holds for it (another tab sent it). Returns the ids stamped with the current sync id (none while
+   * there is no sync id: nothing is sent before the first bootstrap).
+   */
+  stampBases(storedBases?: ReadonlyMap<string, string>): string[] {
+    if (this.syncId === null) return [];
+    const stamped: string[] = [];
+    for (const tx of this.unsettled()) {
+      if (tx.base !== null) continue;
+      const stored = storedBases?.get(tx.id);
+      tx.base = stored ?? this.syncId;
+      if (stored === undefined) stamped.push(tx.id);
+    }
+    return stamped;
+  }
+
+  /** The server refused, unapplied, the request that first sent these transactions: they count as never sent. */
+  unstampBases(transactionIds: Iterable<string>) {
+    const ids = new Set(transactionIds);
+    for (const tx of this.unsettled()) if (ids.has(tx.id)) tx.base = null;
   }
 
   get pendingCount(): number {
@@ -1351,8 +1376,9 @@ export class Replica {
     for (const g of state.groups) this.groups.add(g);
     this.syncId = state.syncId;
     for (const wire of state.outbox) {
+      let tx: LocalTransaction | null;
       try {
-        this.commit(wire.clientTransactionId, wire.operations, "replay", wire.clientId);
+        tx = this.commit(wire.clientTransactionId, wire.operations, "replay", wire.clientId);
       } catch {
         // An op that no longer applies locally (e.g. its row is gone) is still sent; the server decides.
         this.begin(wire.clientTransactionId, "replay", wire.clientId);
@@ -1363,8 +1389,9 @@ export class Replica {
             this.open!.operations.push(op);
           }
         }
-        this.seal();
+        tx = this.seal();
       }
+      if (tx) tx.base = wire.base ?? null;
     }
   }
 

@@ -48,7 +48,12 @@
     "WireTransaction": {
       "type": "object",
       "required": ["clientId", "clientTransactionId", "operations"],
-      "properties": { "clientId": { "type": "string" }, "clientTransactionId": { "type": "string" }, "operations": { "type": "array", "items": { "$ref": "#/$defs/Operation" } } },
+      "properties": {
+        "clientId": { "type": "string" },
+        "clientTransactionId": { "type": "string" },
+        "operations": { "type": "array", "items": { "$ref": "#/$defs/Operation" } },
+        "base": { "type": "string", "description": "The syncId the client had when it first tried to send the transaction; a client always sends it (absent: refused as Stale once the server pruned transaction ids)." }
+      },
       "additionalProperties": false
     },
     "SyncAction": {
@@ -74,7 +79,7 @@
       "required": ["clientTransactionId", "code", "message"],
       "properties": {
         "clientTransactionId": { "type": "string" },
-        "code": { "enum": ["Forbidden", "AccessLost", "Conflict", "Validation", "SchemaOutdated", "NotFound", "ReadOnly"] },
+        "code": { "enum": ["Forbidden", "AccessLost", "Conflict", "Validation", "SchemaOutdated", "NotFound", "ReadOnly", "Stale"] },
         "message": { "type": "string" }
       },
       "additionalProperties": false
