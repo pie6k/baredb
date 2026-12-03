@@ -67,35 +67,24 @@ describePg("migrations", () => {
     const env = await freshEngine(issuesSchema, issuesPermissions);
     cleanups.push(env.close);
     await seedIssues(env.engine, "plan", 2);
-    expect(await env.engine.migrationPlan()).toEqual({
-      firstRun: false,
-      pending: [],
-      changes: [],
-      refusal: null,
-      rerouted: [],
-      untracked: {},
-      viewersRecomputed: false,
-      resync: [],
-      triggers: { missing: [], unmapped: [] },
-      prune: null,
-    });
+    expect(await env.engine.migrationPlan()).toMatchObject({ firstRun: false, pending: [], changes: [], refusal: null, setup: [], planChanged: false });
 
     const changed = createSchema({ ...issuesModels, user: model({ name: t.string(), avatar: t.string().nullable() }, { load: "eager" }) }) as unknown as typeof issuesSchema;
     const permissions = definePermissions(changed, [defineModelRules(changed, "user", { read: (user, $) => user.id.is($.viewer.id) })], { strict: false });
     const { createEngine } = await import("@clientdb/server");
     const stored = async () => {
-      return (await env.pool.query(`SELECT snapshot, plan FROM clientdb_schema`)).rows;
+      return (await env.pool.query(`SELECT snapshot, plan FROM clientdb.plan`)).rows;
     };
     const before = await stored();
     const refused = await createEngine({ permissions, database: env.pool }).migrationPlan();
     expect(refused).toMatchObject({ changes: [{ kind: "addField", model: "user", field: "avatar" }], refusal: "Schema changed without a migration: addField user.avatar" });
-    expect(refused.rerouted).toEqual(expect.arrayContaining(["user", "issue"]));
+    expect(refused.planChanged).toBe(true);
 
-    const avatar = migration(1, { name: "avatar", sql: `ALTER TABLE m_user ADD COLUMN IF NOT EXISTS avatar text`, resync: ["user"] });
+    const avatar = migration(1, { name: "avatar", sql: `ALTER TABLE m_user ADD COLUMN IF NOT EXISTS avatar text` });
     const planned = await createEngine({ permissions, database: env.pool, migrations: [avatar], retention: { log: "1h" } }).migrationPlan();
-    expect(planned).toMatchObject({ pending: [{ version: 1, name: "avatar" }], refusal: null, resync: ["user"], prune: { logEntries: 0, transactions: 0 } });
+    expect(planned).toMatchObject({ pending: [{ version: 1, name: "avatar" }], refusal: null, planChanged: true, prune: { logEntries: 0, transactions: 0 } });
     expect(await stored()).toEqual(before);
-    expect((await env.pool.query(`SELECT count(*)::int AS n FROM clientdb_migrations`)).rows[0].n).toBe(0);
+    expect((await env.pool.query(`SELECT count(*)::int AS n FROM clientdb.migrations`)).rows[0].n).toBe(0);
     expect((await env.pool.query(`SELECT to_regclass('m_user') IS NOT NULL AS exists, (SELECT count(*)::int FROM information_schema.columns WHERE table_name = 'm_user' AND column_name = 'avatar') AS avatar`)).rows[0]).toEqual({ exists: true, avatar: 0 });
   });
 
@@ -115,53 +104,51 @@ describePg("migrations", () => {
       await env.pool.query(`DROP DATABASE IF EXISTS ${database} WITH (FORCE)`);
     });
     const untouched = createEngine({ permissions: issuesPermissions, database: pool, retention: { log: "1h", archived: "30d" } });
-    expect(await untouched.migrationPlan()).toMatchObject({ firstRun: true, refusal: null, prune: { logEntries: 0, transactions: 0, archived: {} } });
+    expect(await untouched.migrationPlan()).toMatchObject({ firstRun: true, refusal: null, prune: null });
 
-    // The engine's tables exist (an app's migration created them), but clientdb never wrote a row.
-    await untouched.install();
-    await pool.query(`DELETE FROM clientdb_head`);
-    expect(await untouched.migrationPlan()).toMatchObject({ firstRun: true, refusal: null, prune: { logEntries: 0, transactions: 0 } });
+    // The engine's tables exist (an app's migration created them), but clientdb never recorded a plan.
+    await untouched.setup();
+    await pool.query(`DELETE FROM clientdb.plan`);
+    expect(await untouched.migrationPlan()).toMatchObject({ firstRun: true, refusal: null, prune: null });
     await untouched.migrate();
     expect(await untouched.migrationPlan()).toMatchObject({ firstRun: false, refusal: null });
   });
 
-  it("bulk changes reach clients as per-row actions below the threshold and as an invalidation above it", async () => {
-    const env = await freshEngine(issuesSchema, issuesPermissions, { resyncInvalidateThreshold: 5 });
+  it("SQL writes reach clients as per-row actions up to bulkRows rows a statement, and as an invalidation above", async () => {
+    const env = await freshEngine(issuesSchema, issuesPermissions, { bulkRows: 5 });
     cleanups.push(env.close);
     const tenant = "bulk";
     const ids = await seedIssues(env.engine, tenant, 3);
     const bob = await connectClient(env.engine, { schema: issuesSchema, tenant: tenant, viewer: ids.bob });
+    /** Bulk invalidations (not the lazy-only ones of a viewer's new tokens). */
+    const invalidations = async () => {
+      return (await env.pool.query(`SELECT action FROM clientdb.log WHERE action->>'kind' = 'invalidate' AND NOT coalesce((action->>'lazyOnly')::boolean, false)`)).rows.map((row) => row.action);
+    };
 
     await env.pool.query(`UPDATE m_issue SET title = upper(title) WHERE tenant_id = $1`, [tenant]);
-    expect(await env.engine.resync("issue", { tenant })).toEqual({ rows: 3, mode: "rows" });
     await env.engine.idle();
+    await bob.db.$sync();
     expect(bob.db.issue.all.map((i) => i.title).sort()).toEqual(["ISSUE 0", "ISSUE 1", "ISSUE 2"]);
+    expect(await invalidations()).toEqual([]);
 
-    // Above the threshold: one invalidation; the client re-fetches and reconciles (deleted rows vanish).
-    for (let i = 0; i < 4; i++) {
-      const id = generateId();
-      await env.pool.query(`INSERT INTO m_issue (tenant_id, id, "teamId", title, hidden, "assigneeId", "updatedAt", "archivedAt", "archivedBy", _revision, _groups) VALUES ($1, $2, $3, $4, false, NULL, 0, NULL, NULL, 0, '{}')`, [tenant, id, ids.team, `Bulk ${i}`]);
-    }
+    // Above the threshold: one invalidation; the client revalidates (deleted rows vanish).
+    const bulk = Array.from({ length: 6 }, () => generateId());
+    await env.pool.query(
+      `INSERT INTO m_issue (tenant_id, id, "teamId", title, hidden, "assigneeId", "updatedAt", "archivedAt", "archivedBy") SELECT $1, id, $2, 'Bulk', false, NULL, 0, NULL, NULL FROM unnest($3::text[]) id`,
+      [tenant, ids.team, bulk],
+    );
     await env.pool.query(`DELETE FROM m_issue WHERE tenant_id = $1 AND id = $2`, [tenant, ids.issues[0]]);
-    expect(await env.engine.resync("issue", { tenant })).toMatchObject({ mode: "invalidate" });
     await env.engine.idle();
-    const start = Date.now();
-    while (bob.db.issue.count !== 6 && Date.now() - start < 3000) await new Promise((r) => setTimeout(r, 10));
-    expect(bob.db.issue.count).toBe(6);
+    await bob.db.$sync();
+    expect(await invalidations()).toEqual([expect.objectContaining({ models: ["issue", "comment"] })]);
+    expect(bob.db.issue.count).toBe(8);
     expect(bob.db.issue.get(ids.issues[0]!)).toBeUndefined();
 
-    // Without a model: every synced model.
-    await env.pool.query(`UPDATE m_team SET name = 'RENAMED' WHERE tenant_id = $1`, [tenant]);
-    expect(await env.engine.resync(undefined, { tenant })).toMatchObject({ mode: "invalidate" });
+    // TRUNCATE: a model-wide marker.
+    await env.pool.query(`TRUNCATE m_issue`);
     await env.engine.idle();
-    const renamed = Date.now();
-    while (bob.db.team.get(ids.team)?.name !== "RENAMED" && Date.now() - renamed < 3000) await new Promise((r) => setTimeout(r, 10));
-    expect(bob.db.team.get(ids.team)?.name).toBe("RENAMED");
-    // @ts-expect-error an unknown model is a runtime error too
-    await expect(env.engine.resync("nope")).rejects.toThrow(/Unknown model "nope"/);
-    // Engine-owned tables never hold untracked rows.
-    expect(await env.engine.untracked()).toEqual([]);
-    expect((await env.engine.migrate()).reconciled).toEqual({});
+    await bob.db.$sync();
+    expect(bob.db.issue.count).toBe(0);
   });
 
   it("agency 15: a permission-rule change re-routes rows online; reconnecting clients converge to the new rules", async () => {
@@ -194,9 +181,7 @@ describePg("migrations", () => {
     await env.engine.stop();
     const next = env.another(v2);
     const result = await next.migrate();
-    expect(result.rerouted).toContain("task");
-    // Only models whose routes (or the group kinds they use) changed are re-routed.
-    for (const untouched of ["member", "team", "teamMembership", "project", "clientOrg"]) expect(result.rerouted).not.toContain(untouched);
+    expect(result.planChanged).toBe(true);
     await next.start();
     await next.idle();
     for (const c of clients) await c.reconnect(next);
@@ -231,14 +216,14 @@ describePg("migrations", () => {
 
     // A deploy with changed rules: the new engine refuses until it is migrated.
     const changed = definePermissions(issuesSchema, [defineModelRules(issuesSchema, "user", { read: (user, $) => user.id.is($.viewer.id) })], { strict: false });
-    const next = env.another(changed);
+    const next = env.another(changed, { setup: "verify" });
     const errors: unknown[] = [];
     const original = console.error;
     console.error = (message: unknown) => void errors.push(message);
     try {
       const refused = await bootstrap(next);
       expect(refused.status).toBe(503);
-      expect(JSON.parse(refused.body)).toMatchObject({ code: "NotMigrated", message: expect.stringMatching(/permission rules changed .*engine\.migrate\(\)/) });
+      expect(JSON.parse(refused.body)).toMatchObject({ code: "NotMigrated", message: expect.stringMatching(/other permission rules/) });
       expect(String(errors[0])).toMatch(/refusing to serve clients/);
     } finally {
       console.error = original;

@@ -105,6 +105,8 @@ export async function setupDatabase(engine: SyncEngine, options: { printSql?: bo
         [engine.plan.hash, JSON.stringify(engine.plan), version, JSON.stringify(schemaSnapshot(engine.schema))],
       );
       if (planChanged) {
+        // Tokens computed under the old plan: a viewer's are stored again when it next connects.
+        await client.query(`DELETE FROM clientdb.viewer_tokens`);
         const head = await client.query(`UPDATE clientdb.head SET head = head + 1 WHERE id = 1 RETURNING head`);
         await client.query(`INSERT INTO clientdb.log (position, nonce, tenant_id, action) VALUES ($1, $2, '*', $3)`, [
           head.rows[0].head,

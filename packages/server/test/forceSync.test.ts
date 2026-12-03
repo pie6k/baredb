@@ -23,31 +23,40 @@ async function framecast() {
   const ada = await connectClient(engine, { viewer: ids.ada, load: "all" });
   const sam = await connectClient(engine, { viewer: ids.sam, claims: [$staff()], load: "lazy", sessionLoad: "lazy", forceSync: true });
   cleanups.push(olga.disconnect, ada.disconnect, sam.disconnect);
-  /** A backend endpoint that writes Postgres directly, so clientdb never hears of it. */
+  /** A backend write the capture triggers miss (`session_replication_role = replica`), so clientdb never hears of it. */
   const backendWrite = async (sql: string, params: unknown[]) => {
-    await pool.query(sql, params);
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SET LOCAL session_replication_role = replica");
+      await client.query(sql, params);
+      await client.query("COMMIT");
+    } finally {
+      client.release();
+    }
   };
   return { engine, ids, olga, ada, sam, backendWrite };
 }
 
 describePg("forceSync", () => {
-  it("sends a row a backend changed behind clientdb's back to every client that reads it", async () => {
+  it("revalidates the caller's rows a backend changed behind clientdb's back; other clients repair on their next revalidation", async () => {
     const { engine, ids, olga, sam, backendWrite } = await framecast();
     await backendWrite(`UPDATE m_payment SET status = 'refunded' WHERE id = $1`, [ids.personalJanuary]);
     await engine.idle();
     expect(olga.db.payment.get(ids.personalJanuary)?.status).toBe("paid");
 
     const outcome = await sam.db.subscription.forceSync([ids.personal]);
-    // Engine-owned tables keep no synced copy to compare with: the rows are sent again, and only access changes count as repaired.
-    expect(outcome).toEqual({ repaired: [], missing: [] });
+    expect(outcome).toEqual({ missing: [] });
     expect(sam.db.subscription.get(ids.personal)?.plan).toBe("pro");
     expect(sam.db.payment.get(ids.personalJanuary)?.status).toBe("refunded");
     expect(sam.db.payment.where({ subscriptionId: ids.personal }).status).toBe("complete");
     await engine.idle();
+    expect(olga.db.payment.get(ids.personalJanuary)?.status).toBe("paid");
+    await olga.db.$view.revalidateAll();
     expect(olga.db.payment.get(ids.personalJanuary)?.status).toBe("refunded");
   });
 
-  it("routes checked rows again: a subscription moved to another customer by SQL moves on every device", async () => {
+  it("reads the caller's roots again: a subscription moved to another customer by SQL moves on every device that revalidates", async () => {
     const { engine, ids, olga, ada, sam, backendWrite } = await framecast();
     await backendWrite(`UPDATE m_subscription SET "customerId" = $1 WHERE id = $2`, [ids.ada, ids.personal]);
     const customer = sam.db.user.get(ids.ada);
@@ -56,14 +65,10 @@ describePg("forceSync", () => {
 
     const outcome = await sam.db.subscription.forceSync([ids.personal]);
     expect(outcome.missing).toEqual([]);
-    expect(outcome.repaired).toEqual(
-      expect.arrayContaining([
-        { model: "subscription", id: ids.personal },
-        { model: "payment", id: ids.personalJanuary },
-        { model: "payment", id: ids.personalFebruary },
-      ]),
-    );
+    expect(sam.db.subscription.get(ids.personal)?.customerId).toBe(ids.ada);
     await engine.idle();
+    expect(olga.db.subscription.get(ids.personal)).toBeDefined();
+    await Promise.all([olga.db.$view.revalidateAll(), ada.db.$view.revalidateAll()]);
     expect(olga.db.subscription.get(ids.personal)).toBeUndefined();
     expect(olga.db.payment.get(ids.personalJanuary)).toBeUndefined();
     expect(ada.db.subscription.get(ids.personal)?.customerId).toBe(ids.ada);
@@ -90,7 +95,7 @@ describePg("forceSync", () => {
     const absent = await engine.forceSync(ada, { model: "subscription", ids: [missing] });
     const shape = (result: typeof hidden, id: string) => JSON.stringify(result).replaceAll(id, "<id>");
     expect(shape(hidden, ids.personal)).toBe(shape(absent, missing));
-    expect(hidden).toEqual({ actions: [], covered: [{ model: "subscription", field: "id", key: ids.personal }], repaired: [], missing: [ids.personal] });
+    expect(hidden).toMatchObject({ actions: [], covered: [{ model: "subscription", field: "id", key: ids.personal }], missing: [ids.personal] });
   });
 
   it("needs forceSync on the session, and takes at most 100 ids of one synced model", async () => {
@@ -130,7 +135,7 @@ describePg("forceSync", () => {
     await backendWrite(`UPDATE m_subscription SET seats = 5 WHERE id = $1`, [ids.personal]);
     await personal.forceSync();
     expect(personal.seats).toBe(5);
-    await engine.idle();
+    await olga.db.$view.revalidateAll();
     expect(olga.db.subscription.get(ids.personal)?.seats).toBe(5);
 
     await dashboardDb.$ready();
