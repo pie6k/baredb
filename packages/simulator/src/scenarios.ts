@@ -322,6 +322,41 @@ export const SCENARIOS: Readonly<Record<string, (variant: Variant) => void>> = {
     s.settle();
     s.check();
   },
+  /** Simulator finding: a key revalidation tells a row that moved to another covered key from one that is gone. */
+  keyRevalidationAfterMove(variant) {
+    const s = new Script({ team: [[{ t: "claim" }]], membership: [edge("teamId", "team")] }, { ...base, team: [team("t1", "u3"), team("t3", "u3")], membership: [{ id: "m0", teamId: "t3", userId: "u2" }] }, variant);
+    const lazy = s.client("u1", "lazy", true);
+    lazy.loadKey("membership", "teamId", "t3");
+    lazy.loadKey("membership", "teamId", "t1");
+    s.settle();
+    s.tx(["membership", "m0", { teamId: "t1" }]);
+    s.tx(["team", "t3", { plan: "pro" }]); // any access-irrelevant change of the old parent
+    s.drain();
+    // The old key is revalidated before the stream brings the move.
+    (lazy as unknown as { sendRevalidation(scope: unknown, full: boolean): void }).sendRevalidation({ models: [], keys: ["membership|teamId|t3"], ids: new Map() }, false);
+    while (lazy.processInbox());
+    s.settle();
+    s.check();
+  },
+  /** Simulator finding: an answer read before the viewer's tokens last changed is asked again, not applied. */
+  answerBeforeTokenLoss(variant) {
+    const s = new Script(
+      { team: [ownId("team")], membership: [edge("teamId", "team")] },
+      { ...base, team: [team("t1", "u3"), team("t3", "u3")], membership: [{ id: "m1", teamId: "t3", userId: "u1" }, { id: "m2", teamId: "t3", userId: "u2" }] },
+      variant,
+    );
+    const client = s.client("u1");
+    // A load is read now; before it lands the viewer loses the team, m2 moves away, and the viewer rejoins.
+    (client as unknown as { request(request: unknown): void }).request({ t: "token", token: "team|t3" });
+    s.tx(["membership", "m1", null]);
+    s.tx(["membership", "m2", { teamId: "t1" }]);
+    s.drain();
+    client.pull();
+    s.tx(["membership", "m9", { teamId: "t3", userId: "u1" }]);
+    s.drain();
+    s.settle();
+    s.check();
+  },
   /** Simulator finding: a lazy answer older than the stream position is caught up for its addresses. */
   lazyAnswerReplay(variant) {
     const s = new Script({ team: [own("ownerId")] }, { ...base, team: [team("t1", "u1")] }, variant);

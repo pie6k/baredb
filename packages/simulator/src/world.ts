@@ -7,6 +7,7 @@ import {
   emptyData,
   evaluate,
   holdsOwnFacts,
+  readers,
   rowTokens,
   viewerTokens,
   type Data,
@@ -52,6 +53,9 @@ export type Action =
       readonly next: Routing | null;
       /** The row as the drain read it (null: gone). */
       readonly content: Row | null;
+      /** Exactly who reads `content` at the drain (token alternatives), and who reads its restricted field. */
+      readonly readers: readonly (readonly string[])[];
+      readonly noteReaders: readonly (readonly string[])[];
       readonly tokens: readonly string[];
       readonly edgeKeys: readonly string[];
       readonly addresses: readonly string[];
@@ -259,7 +263,9 @@ export class World {
       for (const [model, writes] of byModel) {
         const tokens = new Set<string>();
         for (const write of writes) for (const token of [...rowTokens(this.plan.rules[model], write.old ?? null), ...rowTokens(this.plan.rules[model], write.row)]) tokens.add(token);
-        const entry: QueueEntry = { id: this.nextQueueId++, xid, committed: false, model, rowId: "*", old: null, next: null, bulk: { tokens: tokens.size > 6 ? null : [...tokens], viewers: model === "membership" || model === "share" || model === "user" } };
+        // Rows readable through edges have readers no token of their own names: the marker is model-wide.
+        const throughEdges = !this.flag("bulkOwnTokensOnly") && this.plan.rules[model].some((term) => term.some((atom) => atom.t === "edge"));
+        const entry: QueueEntry = { id: this.nextQueueId++, xid, committed: false, model, rowId: "*", old: null, next: null, bulk: { tokens: tokens.size > 6 || throughEdges ? null : [...tokens], viewers: model === "membership" || model === "share" || model === "user" } };
         txn.entries.push(entry);
         this.queue.push(entry);
       }
@@ -407,7 +413,9 @@ export class World {
       // Merged old values: deliver as if the oldest, but every old token set is a recipient (union).
       const old = c.oldExtra.length ? mergeOld(c.old, c.oldExtra) : c.old;
       const olds = this.flag("firstOldOnly") ? (c.old ? [c.old] : []) : [c.old, ...c.oldExtra].filter((routing): routing is Routing => routing !== null);
-      this.append({ type: "row", model: c.model, id: c.id, old, olds, next, content, tokens: [...tokens], edgeKeys: [...edgeKeys], addresses: [...addresses] });
+      const rowReaders = content ? readers(formula, this.plan, this.data, content) : [];
+      const noteReaders = content && c.model === "issue" ? readers(this.plan.noteRule, this.plan, this.data, content) : [];
+      this.append({ type: "row", model: c.model, id: c.id, old, olds, next, content, readers: rowReaders, noteReaders, tokens: [...tokens], edgeKeys: [...edgeKeys], addresses: [...addresses] });
       // An access change of a row with edge children: lazy clients revalidate covered keys of the models below it,
       // whose rows may have become visible or hidden through this row without changing themselves.
       const below = descendants(c.model);
@@ -511,15 +519,19 @@ export class World {
     return { t: "ok", messages, head: this.head };
   }
 
-  /** §5.4: upsert when visible under the action's own new state and now; delete only to plausible old holders. */
+  /**
+   * §5.4: an upsert when the row's own facts hold under the action's new state and the recipient (with its tokens as of
+   * this log position) is among the action's exact readers; a delete only to plausible old holders.
+   */
   private decide(action: Extract<Action, { type: "row" }>, walk: ReadonlySet<string>, now: ReadonlySet<string>, visibleNow: Visibility, pos: number): Message | null {
     const formula = this.plan.rules[action.model];
-    const current = this.data[action.model].get(action.id);
-    const vNow = !!current && visibleNow.rows[action.model].has(action.id);
+    const holds = (alternatives: readonly (readonly string[])[], tokens: ReadonlySet<string>) => alternatives.some((alternative) => alternative.every((token) => tokens.has(token)));
     const vNew = !!action.next && !!action.content && (this.flag("sendTimeOnly") || holdsOwnFacts(formula, action.next as Row, walk));
-    if (action.content && vNew && vNow) {
-      const row = this.project(action.model, action.content, visibleNow);
-      if (!visibleNow.rows[action.model].has(row.id)) throw new Violation(`I4: sent ${action.model}:${row.id} to a viewer who can't read it`);
+    const visible = this.flag("sendTimeVisibility") ? !!this.data[action.model].get(action.id) && visibleNow.rows[action.model].has(action.id) : holds(action.readers, walk);
+    if (action.content && vNew && visible) {
+      const noteVisible = this.flag("sendTimeVisibility") ? visibleNow.notes.has(action.id) : holds(action.noteReaders, walk);
+      const row = action.model === "issue" && !noteVisible ? { ...action.content, note: null } : action.content;
+      void now;
       return { t: "upsert", model: action.model, id: action.id, stamp: pos, row };
     }
     const vOld = action.olds.some((old) => holdsOwnFacts(formula, old as Row, walk));

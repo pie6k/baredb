@@ -7,12 +7,16 @@ import { SCENARIOS, runHistory, runScenario, type Variant } from "../src";
  * see the bug class each rule of docs/sync-architecture.md prevents.
  */
 
-function firstViolation(variant: Variant, seeds: number): string | null {
+/** Seeds of histories that once broke the design (each fixed by a rule of the spec): they must keep passing. */
+const REGRESSIONS = [77, 174, 502, 737, 1043, 1562, 1868, 1904, 1996, 3169, 3645, 7760, 9251, 15203, 23228, 33642, 45453, 46839, 121022, 142676, 524912, 710377, 1399151, 1459927, 1781479, 2300598, 4132302, 5219326, 6433944, 6955133, 595, 61656, 2123469, 2554001, 2627431, 2771822, 3172844, 4494790, 5737023, 6650198, 7719972, 7953034, 9212133];
+
+function firstViolation(variant: Variant, seeds: number | readonly number[]): string | null {
   for (const name of Object.keys(SCENARIOS)) {
     const error = runScenario(name, variant);
     if (error) return `${name}: ${error}`;
   }
-  for (let seed = 1; seed <= seeds; seed++) {
+  const list = typeof seeds === "number" ? Array.from({ length: seeds }, (_, index) => index + 1) : seeds;
+  for (const seed of list) {
     const result = runHistory({ seed, variant });
     if (!result.ok) return `seed ${seed}: ${result.error}`;
   }
@@ -33,23 +37,30 @@ describe("sync simulator", () => {
     expect(failures).toEqual([]);
   });
 
+  it("every history that once broke the design passes", () => {
+    expect(REGRESSIONS.map((seed) => runHistory({ seed })).filter((result) => !result.ok).map((result) => `seed ${result.seed}: ${result.error}`)).toEqual([]);
+  });
+
   // Each broken rule, alone or with the rule that backs it up, is caught within a small budget.
-  it.each<[Variant, number]>([
+  it.each<[Variant, number | readonly number[]]>([
     ["noTombstones", 200],
     ["noSubtreeOnAppear", 200],
     ["mergeAcrossTokens+firstOldOnly", 0],
-    ["noRoutingRefresh", 0],
+    ["noRoutingRefresh", [286224]],
     ["noReplaySince", 0],
     ["noLazyRevalidateOnGain", 1_000],
     ["greatestFixpoint", 2_000],
     ["applyStalePlanAnswers", 4_000],
     ["noLazyAccessInvalidation", 4_000],
-    ["sendTimeOnly+noRoutingRefresh", 0],
-    ["newFromCurrent+noRoutingRefresh", 0],
+    ["sendTimeOnly+noRoutingRefresh+sendTimeVisibility", 0],
+    ["newFromCurrent+noRoutingRefresh+sendTimeVisibility", 0],
     ["noConditionRefresh+noRoutingRefresh", 0],
     ["noKeyParentInterest+noLazyAccessInvalidation", 0],
     ["firstOldOnly", 0],
     ["staticInterest", 0],
+    ["applyPreTokenAnswers+noEvaluationTombstones", [73285]],
+    ["noEvaluationTombstones", [2771822]],
+    ["answersAheadOfStream", [2627431]],
   ])("catches the broken variant %s", (variant, seeds) => {
     expect(firstViolation(variant, seeds)).not.toBeNull();
   });

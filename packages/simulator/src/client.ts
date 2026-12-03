@@ -40,10 +40,17 @@ export class Client {
   private awaitingFull = false;
   /** Loads that arrived while a full revalidation was pending: re-requested once it lands. */
   private readonly deferred: Extract<Pending, { kind: "load" }>[] = [];
+  private readonly deferredScopes: Scope[] = [];
   /** Rows applied since the last evaluation: only these may be staged (kept while a missing parent is fetched). */
   private readonly received = new Set<string>();
   /** Staged rows and the parents they wait for. */
   private readonly staged = new Map<string, Set<string>>();
+  /** The stream position by which the client last saw its tokens change (answers read before it are stale). */
+  private tokensChangedAt = 0;
+  /** The stream position evaluation removals are tombstoned at (the head of the pull being applied). */
+  private evaluatedAt = 0;
+  /** Stamp of the last full revalidation: everything older is outdated as a whole. */
+  private baseline = 0;
   onLog: ((line: string) => void) | null = null;
 
   constructor(
@@ -96,12 +103,14 @@ export class Client {
       return true;
     }
     const changed = result.messages.length > 0 || result.head !== this.cursor;
+    this.evaluatedAt = this.cursor;
     this.onLog?.(`${this.name} pull ${this.cursor}→${result.head}: ${result.messages.map((m) => (m.t === "upsert" ? `+${m.model}:${m.id}@${m.stamp}${JSON.stringify(m.row)}` : m.t === "delete" ? `-${m.model}:${m.id}@${m.stamp}` : JSON.stringify(m))).join(" ")}`);
     const appeared: string[] = [];
     const gained: string[] = [];
     const invalidated: ModelName[] = [];
     let plan = false;
     for (const message of result.messages) {
+      if (message.t === "upsert" || message.t === "delete") this.evaluatedAt = message.stamp;
       switch (message.t) {
         case "upsert":
           if (this.applyRow(message.model, message.row, message.stamp, false, true)) appeared.push(k(message.model, message.id));
@@ -130,17 +139,29 @@ export class Client {
           break;
       }
     }
+    if (result.messages.some((message) => message.t === "tokens")) this.tokensChangedAt = result.head;
     this.cursor = result.head;
+    this.evaluatedAt = result.head;
     this.settle({ appeared, gained, invalidated, plan });
     return changed;
   }
 
   /** Applies one queued answer (loads and revalidations travel separately from the stream). */
   processInbox(): boolean {
-    const pending = this.inbox.shift();
+    // An answer read ahead of the stream waits until the stream reaches its stamp: applied earlier, it would hide
+    // the transitions the stream still has to deliver (a parent leaving, a condition changing).
+    const index = this.flag("answersAheadOfStream") ? 0 : this.inbox.findIndex((pending) => pending.result.stamp <= this.cursor || (pending.kind === "revalidate" && pending.full && this.awaitingFull));
+    if (index === -1) return false;
+    const [pending] = this.inbox.splice(index, 1);
     if (!pending) return false;
     this.onLog?.(`${this.name} answer ${pending.kind} ${pending.kind === "load" ? JSON.stringify(pending.request) : JSON.stringify(pending.scope.keys)} @${pending.result.stamp}: ${[pending.result, ...(pending.kind === "revalidate" ? pending.keyResults.values() : [])].flatMap((r) => r.rows.map((x) => `${x.model}:${x.row.id}`)).join(" ")}`);
     if (pending.kind === "load") {
+      if ((pending.result.stamp < this.tokensChangedAt || pending.result.stamp < this.baseline) && !this.flag("applyPreTokenAnswers")) {
+        // Read before the viewer's tokens last changed: rows it holds may have left (or entered) reach since, without
+        // actions this client could receive. Ask again.
+        this.request(pending.request, pending.key);
+        return true;
+      }
       if (pending.result.planVersion < this.planVersion || this.awaitingFull) {
         // Computed under an older access plan, or racing the full revalidation a new plan triggers: ask again.
         if (!this.flag("applyStalePlanAnswers")) {
@@ -169,7 +190,7 @@ export class Client {
   }
 
   idle(): boolean {
-    return this.inbox.length === 0 && !this.awaitingFull && this.deferred.length === 0;
+    return this.inbox.length === 0 && !this.awaitingFull && this.deferred.length === 0 && this.deferredScopes.length === 0;
   }
 
   /* ----------------------------------------------------------------------------------------------
@@ -277,10 +298,20 @@ export class Client {
     this.stage(visibility);
     for (const model of MODELS) for (const id of [...this.data[model].keys()]) {
       if (visibility.rows[model].has(id)) continue;
-      this.data[model].delete(id);
-      this.stamps.delete(k(model, id));
+      this.dropUnreadable(model, id);
     }
     for (const [id, row] of this.data.issue) if (row.note !== null && !visibility.notes.has(id)) this.data.issue.set(id, { ...row, note: null });
+  }
+
+  /**
+   * A row evaluation removed: unreadable as of the stream position just applied, so an answer read before that
+   * position can't bring it back (it may have been routed elsewhere since); later answers and actions can.
+   */
+  private dropUnreadable(model: ModelName, id: string) {
+    const key = k(model, id);
+    this.data[model].delete(id);
+    this.stamps.delete(key);
+    if (!this.flag("noEvaluationTombstones")) this.tombs.set(key, Math.max(this.evaluatedAt, this.cursor, this.tombs.get(key) ?? 0));
   }
 
   /**
@@ -305,8 +336,7 @@ export class Client {
     this.stage(visibility);
     for (const model of MODELS) for (const id of [...this.data[model].keys()]) {
       if (visibility.rows[model].has(id)) continue;
-      this.data[model].delete(id);
-      this.stamps.delete(k(model, id));
+      this.dropUnreadable(model, id);
     }
     for (const [id, row] of this.data.issue) if (row.note !== null && !visibility.notes.has(id)) this.data.issue.set(id, { ...row, note: null });
     // Staged rows: fetch their missing parents.
@@ -495,7 +525,22 @@ export class Client {
     this.sendRevalidation({ models: this.mode === "all" ? models : [], keys, ids }, false);
   }
 
-  private sendRevalidation(scope: Scope, full: boolean) {
+  private sendRevalidation(requested: Scope, full: boolean) {
+    // Held rows of each key are re-read by id too: a row the key no longer returns may have moved (still readable),
+    // not gone, and only an id answer can tell.
+    const ids = new Map<ModelName, string[]>([...requested.ids].map(([model, list]) => [model, [...list]]));
+    if (!this.flag("keyRemovalWithoutIds")) {
+      for (const key of requested.keys) {
+        const [model, field, value] = key.split("|") as [ModelName, string, string];
+        for (const row of this.data[model].values()) {
+          if (String(row[field]) !== value) continue;
+          const list = ids.get(model) ?? [];
+          if (!list.includes(row.id)) list.push(row.id);
+          ids.set(model, list);
+        }
+      }
+    }
+    const scope: Scope = { ...requested, ids };
     this.onLog?.(`${this.name} revalidate? keys=${JSON.stringify(scope.keys)} ids=${JSON.stringify([...scope.ids].filter(([, ids]) => ids.length))} models=${scope.models.length} full=${full}`);
     this.world.recomputeViewer(this.session.viewer);
     const result = this.world.load(this.session, scope.models.length ? { t: "all" } : { t: "ids", model: "user", ids: [] });
@@ -510,8 +555,13 @@ export class Client {
 
   private applyRevalidation(pending: Extract<Pending, { kind: "revalidate" }>) {
     const { scope, result } = pending;
-    if (result.planVersion < this.planVersion) {
-      // Computed under an access plan this client already moved past: ask again under the current one.
+    if (!pending.full && this.awaitingFull && !this.flag("applyPreTokenAnswers")) {
+      // A full revalidation is replacing everything: this partial one is asked again once it lands.
+      this.deferredScopes.push(scope);
+      return;
+    }
+    if (result.planVersion < this.planVersion || ((result.stamp < this.tokensChangedAt || result.stamp < this.baseline) && !this.flag("applyPreTokenAnswers"))) {
+      // Computed under an access plan this client already moved past, or before its tokens last changed: ask again.
       if (pending.full) {
         this.awaitingFull = false;
         this.requestFullRevalidation(true);
@@ -572,10 +622,12 @@ export class Client {
     // Tokens: the answer's set is the truth at `stamp`; later stream deltas follow it.
     const gained = stamp >= this.cursor ? [...result.tokens].filter((token) => !this.tokens.has(token)) : [];
     if (stamp >= this.cursor) this.tokens = new Set(result.tokens);
+    if (pending.full) this.baseline = Math.max(this.baseline, stamp);
     if (pending.full && this.awaitingFull) {
       this.awaitingFull = false;
       this.planVersion = Math.max(this.planVersion, result.planVersion);
       for (const load of this.deferred.splice(0)) this.request(load.request, load.key);
+      for (const deferred of this.deferredScopes.splice(0)) this.sendRevalidation(deferred, false);
       this.cursor = Math.max(this.cursor, stamp);
     }
     this.settle({ appeared, gained, invalidated: [], plan: false });

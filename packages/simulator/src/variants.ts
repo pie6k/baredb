@@ -44,7 +44,19 @@ export type Variant =
   /** Rows kept through a parent that isn't on the device fetch only the parent, not themselves (finding 10). */
   | "absentAlwaysPasses"
   /** A lazy pull's interest is fixed at its start (rows first delivered in it miss its later actions). */
-  | "staticInterest";
+  | "staticInterest"
+  /** Answers read before the client's tokens last changed are applied instead of re-requested. */
+  | "applyPreTokenAnswers"
+  /** A key revalidation removes held rows the key no longer returns without re-reading them by id. */
+  | "keyRemovalWithoutIds"
+  /** Rows removed by the client's evaluation leave no tombstone (a stale answer can bring them back). */
+  | "noEvaluationTombstones"
+  /** Bulk markers carry only the touched rows' own tokens, even for models readable through edges. */
+  | "bulkOwnTokensOnly"
+  /** Answers read ahead of the stream are applied before the stream catches up. */
+  | "answersAheadOfStream"
+  /** Not broken: decides visibility by a full evaluation at send time instead of the drain's exact readers. */
+  | "sendTimeVisibility";
 
 export const BROKEN_VARIANTS: readonly Exclude<Variant, "correct">[] = [
   "newFromCurrent",
@@ -66,4 +78,9 @@ export const BROKEN_VARIANTS: readonly Exclude<Variant, "correct">[] = [
   "batchTokenLoss",
   "absentAlwaysPasses",
   "staticInterest",
+  "applyPreTokenAnswers",
+  "keyRemovalWithoutIds",
+  "noEvaluationTombstones",
+  "bulkOwnTokensOnly",
+  "answersAheadOfStream",
 ];

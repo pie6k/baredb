@@ -201,6 +201,46 @@ export function effectiveTokens(plan: Plan, data: Data, model: ModelName, row: R
   return out;
 }
 
+/**
+ * Who reads a row, exactly, as of `data`: alternatives of token sets a viewer must all hold (one per term, edges
+ * expanded into the parent's readers). Computed once per action when the queue is drained; each recipient is then
+ * checked by subset, never by a database read at send time. Cycles through edges contribute nothing (least fixpoint).
+ */
+export function readers(formula: Formula, plan: Plan, data: Data, row: Row, path: Set<string> = new Set()): string[][] {
+  const out: string[][] = [];
+  for (const term of formula) {
+    let alternatives: string[][] = [[]];
+    for (const atom of term) {
+      if (atom.t === "local") {
+        if (row[atom.column] !== atom.value) alternatives = [];
+      } else if (atom.t === "edge" || atom.t === "parentCondition") {
+        const parentId = row[atom.column];
+        const parent = parentId == null ? undefined : data[atom.target].get(String(parentId));
+        if (!parent) alternatives = [];
+        else if (atom.t === "parentCondition") {
+          if (parent[atom.field] !== atom.value) alternatives = [];
+        } else {
+          const key = `${atom.target}:${parent.id}`;
+          if (path.has(key)) alternatives = [];
+          else {
+            path.add(key);
+            const above = readers(plan.rules[atom.target], plan, data, parent, path);
+            path.delete(key);
+            alternatives = alternatives.flatMap((alternative) => above.map((parentTokens) => [...alternative, ...parentTokens]));
+          }
+        }
+      } else {
+        const token = atomToken(atom, row);
+        alternatives = token ? alternatives.map((alternative) => [...alternative, token]) : [];
+      }
+      if (!alternatives.length) break;
+    }
+    out.push(...alternatives);
+  }
+  const unique = new Map(out.map((alternative) => [[...new Set(alternative)].sort().join(","), [...new Set(alternative)].sort()]));
+  return [...unique.values()];
+}
+
 /* ------------------------------------------------------------------------------------------------
  * Visibility (least fixpoint)
  * ---------------------------------------------------------------------------------------------- */
