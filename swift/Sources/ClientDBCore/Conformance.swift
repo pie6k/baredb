@@ -31,8 +31,9 @@ public enum Conformance {
   /// Replays a vector; returns the first mismatch, or nil when the implementation conforms.
   public static func check(vector: JSONValue, schema: Schema) throws -> Mismatch? {
     let replica = replica(for: vector, schema: schema)
+    var tickets: [Int] = []
     for (index, step) in (vector["steps"]?.arrayValue ?? []).enumerated() {
-      let actual = try runStep(replica, step)
+      let actual = try runStep(replica, step, tickets: &tickets)
       if let expected = step["expect"], expected != actual {
         return Mismatch(step: index, kind: step["do"]?.stringValue ?? "?", expected: expected, actual: actual)
       }
@@ -40,12 +41,13 @@ public enum Conformance {
     return nil
   }
 
-  /// Runs one step and returns what an implementation must observe afterwards.
-  public static func runStep(_ replica: Replica, _ step: JSONValue) throws -> JSONValue {
+  /// Runs one step and returns what an implementation must observe afterwards. `tickets`: the `beginLoad` tickets of
+  /// the loads in flight, oldest first (a `finishLoad` step answers the oldest).
+  public static func runStep(_ replica: Replica, _ step: JSONValue, tickets: inout [Int]) throws -> JSONValue {
     var error: JSONValue = .null
     var extra = Extra()
     do {
-      try perform(replica, step, &extra)
+      try perform(replica, step, &extra, &tickets)
     } catch let coreError as CoreError {
       error = .string(coreError.code.rawValue)
     }
@@ -58,7 +60,7 @@ public enum Conformance {
     var unloaded: Int?
   }
 
-  static func perform(_ replica: Replica, _ step: JSONValue, _ extra: inout Extra) throws {
+  static func perform(_ replica: Replica, _ step: JSONValue, _ extra: inout Extra, _ tickets: inout [Int]) throws {
     let model = step["model"]?.stringValue ?? ""
     let id = step["id"]?.stringValue ?? ""
     let transactionId = step["transactionId"]?.stringValue ?? ""
@@ -99,18 +101,18 @@ public enum Conformance {
       let opened = replica.beginUndoGroup()
       defer { if opened { replica.endUndoGroup() } }
       var ignored = Extra()
-      for inner in step["steps"]?.arrayValue ?? [] { try perform(replica, inner, &ignored) }
+      for inner in step["steps"]?.arrayValue ?? [] { try perform(replica, inner, &ignored, &tickets) }
     case "markCovered":
       replica.markCovered(model, step["field"]?.stringValue, step["key"] ?? .null)
     case "beginLoad":
-      replica.beginLoad()
+      tickets.append(replica.beginLoad())
     case "finishLoad":
+      guard !tickets.isEmpty else { throw CoreError(.validation, "finishLoad without a load in flight") }
       let result = step["result"] ?? .null
-      replica.finishLoad(result.isNull ? nil : try LoadResult(json: result))
+      replica.finishLoad(tickets.removeFirst(), result.isNull ? nil : try LoadResult(json: result))
     case "reload":
-      let generation = try replica.startReload(model)
-      replica.beginLoad()
-      replica.finishLoad(LoadResult(actions: try SyncPacket(json: step["packet"] ?? [:]).actions, covered: []))
+      let generation = try replica.startReload(model, replace: step["replace"]?.boolValue == true)
+      replica.finishLoad(replica.beginLoad(), LoadResult(actions: try SyncPacket(json: step["packet"] ?? [:]).actions, covered: []))
       try replica.finishReload(model, generation)
     case "load":
       var rows: [String: [WireRow]] = [:]

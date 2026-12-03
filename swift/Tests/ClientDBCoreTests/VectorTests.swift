@@ -96,12 +96,9 @@ struct LoadTrackingTests {
 
   @Test func dropsALoadsRowsUnlessAnotherLoadAPermanentCoverageOrAPendingWriteHoldsThem() throws {
     let replica = Replica(schema: try schemaCache.schema("agency.json"), clientId: "client", trackLoads: true)
-    replica.beginLoad()
-    let first = try #require(replica.finishLoad(LoadResult(actions: [upsert("c1"), upsert("c2")], covered: [LoadKey(model: "comment", field: "id", key: "c1")])))
-    replica.beginLoad()
-    let second = try #require(replica.finishLoad(LoadResult(actions: [upsert("c2"), upsert("c3")], covered: [])))
-    replica.beginLoad()
-    replica.finishLoad(LoadResult(actions: [upsert("c4")], covered: []))
+    let first = try #require(replica.finishLoad(replica.beginLoad(), LoadResult(actions: [upsert("c1"), upsert("c2")], covered: [LoadKey(model: "comment", field: "id", key: "c1")])))
+    let second = try #require(replica.finishLoad(replica.beginLoad(), LoadResult(actions: [upsert("c2"), upsert("c3")], covered: [])))
+    replica.finishLoad(replica.beginLoad(), LoadResult(actions: [upsert("c4")], covered: []))
     replica.markCovered("comment", "id", "c4")
     #expect(replica.rowCount == 4)
     #expect(replica.trackedLoad(first)?.keys == ["comment.id=c1"])
@@ -120,10 +117,8 @@ struct LoadTrackingTests {
 
   @Test func aRowReadMarksEveryLoadHoldingItAsUsed() throws {
     let replica = Replica(schema: try schemaCache.schema("agency.json"), clientId: "client", trackLoads: true)
-    replica.beginLoad()
-    let byTask = try #require(replica.finishLoad(LoadResult(actions: [upsert("c1")], covered: [LoadKey(model: "comment", field: "taskId", key: "t1")])))
-    replica.beginLoad()
-    let other = try #require(replica.finishLoad(LoadResult(actions: [upsert("c2", task: "t2")], covered: [])))
+    let byTask = try #require(replica.finishLoad(replica.beginLoad(), LoadResult(actions: [upsert("c1")], covered: [LoadKey(model: "comment", field: "taskId", key: "t1")])))
+    let other = try #require(replica.finishLoad(replica.beginLoad(), LoadResult(actions: [upsert("c2", task: "t2")], covered: [])))
     let row = try #require(replica.get("comment", "c1"))
     #expect(replica.loadsHolding(row) == [byTask])
     replica.touchRow(row)
@@ -145,5 +140,24 @@ struct RestrictedFieldTests {
     #expect(readable["key"] == "secret" && !readable.isHidden("key"))
     #expect(hidden["key"] == .null && hidden.isHidden("key"))
     #expect(!hidden.isHidden("plan"))
+  }
+}
+
+@Suite("Eviction of pending writes")
+struct EvictionTests {
+  @Test func rejectsUnsentTransactionsOnEvictedRowsAndLeavesSentOnesToTheServer() throws {
+    let replica = Replica(schema: try schemaCache.schema("issues.json"), clientId: "client")
+    replica.receive(SyncPacket(syncId: "1", actions: [.groups(add: ["g1", "g2"], remove: [])]))
+    replica.ingest("team", [["t1", "one", 1, ["g1"]], ["t2", "two", 1, ["g2"]]])
+    _ = try replica.commit("sent", [.update(model: "team", id: "t1", data: ["name": "sent edit"]), .update(model: "team", id: "t2", data: ["name": "kept"])])
+    _ = replica.stampBases()
+    _ = try replica.commit("unsent", [.update(model: "team", id: "t1", data: ["name": "unsent edit"])])
+    _ = replica.take()
+    replica.receive(SyncPacket(syncId: "2", actions: [.groups(add: [], remove: ["g1"])]))
+    let settled = replica.take().settled
+    #expect(settled.map(\.transactionId) == ["unsent"])
+    #expect(settled.first?.rejection?.code == "AccessLost")
+    #expect(replica.outbox().map(\.clientTransactionId) == ["sent"])
+    #expect(replica.get("team", "t2")?.data == ["t2", "kept"])
   }
 }

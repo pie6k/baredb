@@ -23,6 +23,8 @@ public final class RowState: Hashable {
   var draft: OrderedDictionary<Int, JSONValue>?
   /// Generation of the last model reload that saw this row.
   var seen = 0
+  /// The replica's server clock when the server last sent this row.
+  var stamp = 0
 
   init(table: Table, id: String, data: [JSONValue], base: [JSONValue]?, revision: Int, visible: Bool) {
     self.table = table
@@ -70,6 +72,8 @@ public final class Table {
   public let archivedAt: Int
   public internal(set) var visibleCount = 0
   var generation = 0
+  /// The generation of a reload that replaces the server's rows whatever their revisions (0: none).
+  var replacing = 0
 
   init(meta: ModelMeta) {
     self.meta = meta
@@ -285,6 +289,10 @@ public final class Replica {
   private var open: LocalTransaction?
   /// `model:id` → revision of the server delete.
   private var tombstones: [String: Int] = [:]
+  /// `model:id` → revision of a moved delete: older copies of the row may still be on their way.
+  private var moves: [String: Int] = [:]
+  /// Counts server inputs; a load answer drops only rows the server sent before the load was asked.
+  private var serverClock = 0
   /// Coverage key → the load it stands for.
   private var covered = OrderedDictionary<String, LoadKey>()
   /// Loads requested and not answered yet.
@@ -922,8 +930,18 @@ public final class Replica {
     keyHolders[coverageKey, default: []].insert(holder)
   }
 
-  /// The loads that are complete for a model (what a reload of a lazy model fetches again).
+  /// The loads that are complete for a model.
   public func coveredLoads(_ model: String) -> [LoadKey] { covered.values.filter { $0.model == model } }
+
+  /// What reloading a lazy model asks for: its coverage, and by id every held row no coverage includes.
+  public func reloadLoads(_ model: String) throws -> [LoadKey] {
+    var loads = coveredLoads(model)
+    let table = try self.table(model)
+    for row in table.rows.values {
+      if let base = row.base, !coversRow(table, base) { loads.append(LoadKey(model: model, field: "id", key: .string(row.id))) }
+    }
+    return loads
+  }
 
   private func dropCoverage() {
     for key in covered.keys { coverageChanged.insert(key) }
@@ -1046,23 +1064,33 @@ public final class Replica {
     rowHolders[row, default: []].insert(load)
   }
 
-  /// A load was requested; upserts of rows it may cover are kept aside until `finishLoad`.
-  public func beginLoad() { loadsInFlight += 1 }
+  /// A load was requested; upserts of rows it may cover are kept aside until `finishLoad`. Returns the ticket to
+  /// finish it with.
+  public func beginLoad() -> Int {
+    loadsInFlight += 1
+    return serverClock
+  }
 
   /// The answer to a load (`result`, with the requested load keys in its `covered`), or nil when it failed. Marks its
   /// load keys covered, applies its rows (a load's rows are always kept), then applies again the upserts ignored
-  /// meanwhile, which the new coverage may include. With `trackLoads`, returns the id of the tracked load it
-  /// recorded (`into`: add to that one while it exists).
+  /// meanwhile, which the new coverage may include. Held rows of a key it completes that it doesn't hold, and that
+  /// the server last sent before the load was asked (`ticket`), left that key or the viewer's reach: they are
+  /// dropped. With `trackLoads`, returns the id of the tracked load it recorded (`into`: add to that one while it exists).
   @discardableResult
-  public func finishLoad(_ result: LoadResult?, into: Int? = nil) -> Int? {
+  public func finishLoad(_ ticket: Int, _ result: LoadResult?, into: Int? = nil) -> Int? {
     var tracked: Int?
     if let result {
+      serverClock += 1
       let record = trackLoads ? recordLoad(into: into) : nil
       for load in result.covered { cover(load, holder: record) }
+      var answered = Set<RowState>()
       for action in result.actions {
         receiveAction(action, filter: false)
-        if let record, case .upsert(let model, let id, _, _, _, _) = action { hold(tableByName[model]?.rows[id], in: record) }
+        guard case .upsert(let model, let id, _, _, _, _) = action, let row = tableByName[model]?.rows[id] else { continue }
+        answered.insert(row)
+        if let record { hold(row, in: record) }
       }
+      for load in result.covered { dropMissing(load, answered: answered, ticket: ticket) }
       let ignored = ignoredUpserts
       ignoredUpserts = []
       for action in ignored { receiveAction(action, filter: true) }
@@ -1073,6 +1101,31 @@ public final class Replica {
     return tracked.flatMap { loads[$0] != nil ? $0 : nil }
   }
 
+  private func dropMissing(_ load: LoadKey, answered: Set<RowState>, ticket: Int) {
+    guard let table = tableByName[load.model] else { return }
+    var field = -1
+    if let name = load.field {
+      guard let index = table.meta.fieldIndex[name] else { return }
+      field = index
+    }
+    let candidates: [RowState]
+    if field == -1 {
+      candidates = Array(table.rows.values)
+    } else if field == 0 {
+      candidates = table.rows[load.key.stringValue ?? load.key.jsString].map { [$0] } ?? []
+    } else {
+      candidates = table.bucket(field, load.key) + table.rows.values.filter { $0.transactions != nil }
+    }
+    for row in candidates {
+      guard let base = row.base, row.stamp <= ticket, !answered.contains(row) else { continue }
+      if field != -1, base[field] != load.key { continue }
+      row.base = nil
+      row.revision = 0
+      persist(row)
+      recompute(row)
+    }
+  }
+
   // MARK: Server input
 
   /// Bulk rows from a bootstrap or local storage: `[...fields, revision, groups]`, then `fieldGroups` for models
@@ -1081,6 +1134,7 @@ public final class Replica {
   public func ingest(_ model: String, _ rows: [WireRow], persist shouldPersist: Bool = true) {
     guard let table = tableByName[model] else { return }
     let width = table.meta.fieldNames.count
+    serverClock += 1
     var added = false
     for wire in rows {
       var data = Array(wire.prefix(width))
@@ -1090,7 +1144,6 @@ public final class Replica {
       hideRestricted(table.meta, &data, rowFieldGroups)
       let id = data[0].stringValue ?? data[0].jsString
       if let existing = table.rows[id] {
-        existing.seen = table.generation
         if applyServer(existing, data, revision) {
           existing.groups = groups
           existing.fieldGroups = rowFieldGroups
@@ -1103,11 +1156,11 @@ public final class Replica {
         }
         continue
       }
-      if let tombstone = tombstones["\(model):\(id)"], tombstone >= revision { continue }
+      if superseded(model, id, revision) { continue }
       let row = newRow(table, id, data, base: data, revision: revision)
       row.groups = groups
       row.fieldGroups = rowFieldGroups
-      row.seen = table.generation
+      sighted(row)
       row.visible = true
       table.visibleCount += 1
       added = true
@@ -1136,14 +1189,35 @@ public final class Replica {
     recompute(row)
   }
 
+  /// Whether a server delete or move of an unknown row supersedes this copy of it.
+  private func superseded(_ model: String, _ id: String, _ revision: Int) -> Bool {
+    let key = "\(model):\(id)"
+    if let tombstone = tombstones[key], tombstone >= revision { return true }
+    if let moved = moves[key], moved > revision { return true }
+    return false
+  }
+
+  /// Marks a row the server sent; returns whether a replacing reload sees it for the first time (its copy wins
+  /// whatever the revisions).
+  @discardableResult
+  private func sighted(_ row: RowState) -> Bool {
+    let table = row.table
+    let replace = table.replacing != 0 && table.replacing == table.generation && row.seen != table.generation
+    row.seen = table.generation
+    row.stamp = serverClock
+    return replace
+  }
+
   private func applyServer(_ row: RowState, _ data: [JSONValue]?, _ revision: Int) -> Bool {
-    if revision <= row.revision { return false }
+    let replace = sighted(row)
+    if !replace, revision <= row.revision { return false }
     row.revision = revision
     row.base = data
     return true
   }
 
   public func receive(_ packet: SyncPacket) {
+    serverClock += 1
     var covered = packet.covered.isEmpty
     for action in packet.actions {
       if !covered, !action.isGroups {
@@ -1185,6 +1259,7 @@ public final class Replica {
       var data = row
       hideRestricted(table.meta, &data, actionFieldGroups)
       guard let existing = table.rows[id] else {
+        if superseded(model, id, revision) { return }
         if filter, isLazy(table.meta), !coversRow(table, data) {
           if loadsInFlight > 0 { ignoredUpserts.append(action) }
           return
@@ -1192,13 +1267,12 @@ public final class Replica {
         let created = newRow(table, id, data, base: data, revision: revision)
         created.groups = actionGroups
         created.fieldGroups = actionFieldGroups
-        created.seen = table.generation
+        sighted(created)
         persist(created)
         setVisible(created, data, true)
         archiveChildren(created)
         return
       }
-      existing.seen = table.generation
       if applyServer(existing, data, revision) {
         if let actionGroups { existing.groups = actionGroups }
         existing.fieldGroups = actionFieldGroups
@@ -1214,6 +1288,7 @@ public final class Replica {
       guard let table = tableByName[model] else { return }
       let row = table.rows[id]
       if moved {
+        moves["\(model):\(id)"] = max(revision, moves["\(model):\(id)"] ?? 0)
         if let row, revision > row.revision {
           row.base = nil
           row.revision = revision
@@ -1257,7 +1332,8 @@ public final class Replica {
         row.base = nil
         row.revision = 0
         persist(row)
-        for transaction in row.transactions ?? [] where transaction.sealed && transaction.mode != .preview {
+        // A sent transaction may already be applied: the server's answer settles it.
+        for transaction in row.transactions ?? [] where transaction.sealed && transaction.base == nil && transaction.mode != .preview {
           settle(
             transaction.id, TransactionRejection(clientTransactionId: transaction.id, code: "AccessLost", message: "Lost access to \(table.name) \(row.id)"))
         }
@@ -1294,16 +1370,26 @@ public final class Replica {
     settled.append(Settled(transactionId: transactionId, rejection: rejection))
   }
 
-  /// Starts re-fetching a model after `invalidate`; rows the reload doesn't see are dropped by `finishReload`.
-  public func startReload(_ model: String) throws -> Int {
+  /// Starts re-fetching a model after `invalidate`; rows the reload doesn't see are dropped by `finishReload`. With
+  /// `replace` (the server can't catch this replica up, and may have been restored from a backup), the first copy of
+  /// each row the reload sees replaces the held one whatever their revisions, and the model's deletes and moves are
+  /// forgotten.
+  public func startReload(_ model: String, replace: Bool = false) throws -> Int {
     let table = try self.table(model)
     table.generation += 1
+    if replace {
+      table.replacing = table.generation
+      let prefix = "\(model):"
+      tombstones = tombstones.filter { !$0.key.hasPrefix(prefix) }
+      moves = moves.filter { !$0.key.hasPrefix(prefix) }
+    }
     return table.generation
   }
 
   public func finishReload(_ model: String, _ generation: Int) throws {
     let table = try self.table(model)
     guard table.generation == generation else { return }
+    table.replacing = 0
     for row in table.rows.values {
       if row.base == nil || row.seen == generation { continue }
       row.base = nil
@@ -1359,6 +1445,7 @@ public final class Replica {
     groups.removeAll()
     syncId = nil
     tombstones = [:]
+    moves = [:]
     dropCoverage()
     loads = [:]
     rowHolders = [:]

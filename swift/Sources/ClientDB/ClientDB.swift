@@ -539,9 +539,12 @@ public final class ClientDB {
         for row in transactionRows.removeValue(forKey: settlement.transactionId) ?? [] { entities[row.model]?[row.id]?.value?._row.refreshStatus() }
         settledResults[settlement.transactionId] = .some(settlement.rejection)
         if settledResults.count > 1000, let oldest = settledResults.keys.first { settledResults[oldest] = nil }
-        for waiter in waiters.removeValue(forKey: settlement.transactionId) ?? [] {
+        let waiting = waiters.removeValue(forKey: settlement.transactionId) ?? []
+        for waiter in waiting {
           if let rejection = settlement.rejection { waiter.resume(throwing: rejection) } else { waiter.resume() }
         }
+        // The device refused it, never sent: report it even when nobody awaits it.
+        if waiting.isEmpty, let rejection = settlement.rejection, rejection.code == "AccessLost" { report(rejection) }
       }
       let ids = changes.settled.map(\.transactionId)
       enqueueStorage { try await $0.outboxDelete(ids) }
@@ -711,36 +714,37 @@ public final class ClientDB {
     guard let sync else { throw SyncError.notConnected }
     let clearsBefore = clears
     let accessChangesBefore = accessChanges
-    replica.beginLoad()
+    let ticket = replica.beginLoad()
     let result: LoadResult
     do {
       result = try await sync.partial(loads)
     } catch {
-      replica.finishLoad(nil)
+      replica.finishLoad(ticket, nil)
       flush()
       throw error
     }
     // An answer to a request made before the local data was cleared may hold another viewer's rows; one made
     // before the viewer's groups changed, rows it lost (or miss rows it gained): ask again.
     if clearsBefore == clears && accessChangesBefore != accessChanges {
-      replica.finishLoad(nil)
+      replica.finishLoad(ticket, nil)
       flush()
       return try await fetchLoads(loads)
     }
-    let load = replica.finishLoad(clearsBefore == clears ? LoadResult(actions: result.actions, covered: loads + result.covered) : nil)
+    let load = replica.finishLoad(ticket, clearsBefore == clears ? LoadResult(actions: result.actions, covered: loads + result.covered) : nil)
     evict(keeping: load)
     flush()
   }
 
   /// After an `invalidate`: fetches the model again and drops rows the server no longer returns. An eager model
-  /// reloads whole; a lazy one reloads only the loads that were complete.
-  func reloadModel(_ model: String) async {
+  /// reloads whole; a lazy one reloads the loads that were complete, and by id the rows it holds outside them.
+  /// `replace`: see `Replica.startReload`.
+  func reloadModel(_ model: String, replace: Bool = false) async {
     guard sync != nil, let meta = schema[model] else { return }
-    let loads = replica.isLazy(meta) ? replica.coveredLoads(model) : [.model(model)]
-    if loads.isEmpty { return }
     do {
-      let generation = try replica.startReload(model)
-      try await fetchLoads(loads)
+      let loads = replica.isLazy(meta) ? try replica.reloadLoads(model) : [.model(model)]
+      if loads.isEmpty && !replace { return }
+      let generation = try replica.startReload(model, replace: replace)
+      if !loads.isEmpty { try await fetchLoads(loads) }
       try replica.finishReload(model, generation)
       flush()
     } catch {
@@ -749,17 +753,18 @@ public final class ClientDB {
   }
 
   /// Replaces what the server sent before with what `bootstrap` delivers (the server can't catch this client up:
-  /// it pruned its log past our position, or was restored from a backup). Rows of the eager models it delivers
-  /// that it doesn't deliver again are dropped, lazy models reload their complete loads, and pending
-  /// transactions stay.
+  /// it pruned its log past our position, or was restored from a backup, so its revisions may be lower than the
+  /// held ones). Rows of the eager models it delivers that it doesn't deliver again are dropped, lazy models
+  /// reload, loads in flight are asked again, and pending transactions stay.
   func replaceServerState(_ bootstrap: () async throws -> Void) async throws {
     let models = schema.models.filter { !$0.serverOnly }
+    accessChanges += 1
     var generations: [(model: String, generation: Int)] = []
-    for meta in models where !replica.isLazy(meta) { generations.append((meta.name, try replica.startReload(meta.name))) }
+    for meta in models where !replica.isLazy(meta) { generations.append((meta.name, try replica.startReload(meta.name, replace: true))) }
     try await bootstrap()
     for (model, generation) in generations { try replica.finishReload(model, generation) }
     flush()
-    for meta in models where replica.isLazy(meta) { await reloadModel(meta.name) }
+    for meta in models where replica.isLazy(meta) { await reloadModel(meta.name, replace: true) }
   }
 
   // MARK: Server queries
@@ -781,21 +786,21 @@ public final class ClientDB {
     guard let sync else { throw SyncError.notConnected }
     let clearsBefore = clears
     let accessChangesBefore = accessChanges
-    replica.beginLoad()
+    let ticket = replica.beginLoad()
     let result: QueryResult
     do {
       result = try await sync.query(request)
     } catch {
-      replica.finishLoad(nil)
+      replica.finishLoad(ticket, nil)
       flush()
       throw error
     }
     if clearsBefore == clears && accessChangesBefore != accessChanges {
-      replica.finishLoad(nil)
+      replica.finishLoad(ticket, nil)
       flush()
       return try await runQuery(request, into: into)
     }
-    let load = replica.finishLoad(clearsBefore == clears ? result.load : nil, into: into)
+    let load = replica.finishLoad(ticket, clearsBefore == clears ? result.load : nil, into: into)
     evict(keeping: load)
     flush()
     return (result, load)
