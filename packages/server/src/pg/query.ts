@@ -1,9 +1,9 @@
-import { isTextKind, type QueryCondition, type QueryCursor, type QueryOrder } from "@clientdb/core";
+import { isAlternatives, isTextKind, type QueryClause, type QueryCondition, type QueryCursor, type QueryOrder } from "@clientdb/core";
 import type { FieldKind, ModelMeta } from "@clientdb/schema";
 
 /** One page of a server query, as the tables run it: conditions, order, the position to continue after, and a row limit. */
 export interface TableQuery {
-  readonly where: readonly QueryCondition[];
+  readonly where: readonly QueryClause[];
   readonly orderBy: QueryOrder | null;
   readonly after: QueryCursor | null;
   readonly limit: number;
@@ -43,37 +43,39 @@ export function compileQuery(columns: QueryColumns, query: TableQuery, params: u
   const ordered = (field: string) => (isTextKind(kindOf(field)) ? `(${columns.column(field)})::text COLLATE "C"` : columns.column(field));
   const orderedParameter = (field: string, value: unknown) => (isTextKind(kindOf(field)) ? `$${params.push(String(value))}::text COLLATE "C"` : parameter(field, value));
 
-  const where: string[] = [];
-  for (const condition of query.where) {
+  const conditionSql = (condition: QueryCondition): string => {
     const { field, op, value } = condition;
     const column = columns.column(field);
     switch (op) {
       case "is":
-        where.push(value === null ? `${column} IS NULL` : `${column} = ${parameter(field, value)}`);
-        break;
+        return value === null ? `${column} IS NULL` : `${column} = ${parameter(field, value)}`;
       case "in": {
         const values = value as readonly unknown[];
         const present = values.filter((item) => item !== null);
         const parts = present.length ? [`${column} = ANY($${params.push(present.map((item) => columns.value(field, item)))}::${columns.type(field)}[])`] : [];
         if (present.length < values.length) parts.push(`${column} IS NULL`);
-        where.push(parts.length ? `(${parts.join(" OR ")})` : "FALSE");
-        break;
+        return parts.length ? `(${parts.join(" OR ")})` : "FALSE";
       }
       case "gt":
       case "gte":
       case "lt":
       case "lte": {
         const operator = op === "gt" ? ">" : op === "gte" ? ">=" : op === "lt" ? "<" : "<=";
-        where.push(`${ordered(field)} ${operator} ${orderedParameter(field, value)}`);
-        break;
+        return `${ordered(field)} ${operator} ${orderedParameter(field, value)}`;
       }
       default: {
         const insensitive = condition.mode === "insensitive";
         const text = insensitive ? String(value).toLowerCase() : String(value);
         const subject = insensitive ? `lower((${column})::text)` : `(${column})::text`;
-        where.push(`${subject} LIKE $${params.push(likePattern(op, text))} ESCAPE '\\'`);
+        return `${subject} LIKE $${params.push(likePattern(op, text))} ESCAPE '\\'`;
       }
     }
+  };
+  const where: string[] = [];
+  for (const clause of query.where) {
+    if (!isAlternatives(clause)) where.push(conditionSql(clause));
+    else if (clause.or.length === 0) where.push("FALSE");
+    else where.push(`(${clause.or.map((alternative) => (alternative.length ? `(${alternative.map(conditionSql).join(" AND ")})` : "TRUE")).join(" OR ")})`);
   }
 
   const id = ordered("id");

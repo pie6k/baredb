@@ -6,13 +6,15 @@ import {
   loadAllowed,
   isOrderable,
   isWritableValue,
-  validateCondition,
+  clauseConditions,
+  validateClause,
   type ForceSyncRequest,
   type ForceSyncResult,
   type LoadKey,
   type LoadMode,
   type LoadResult,
   type Operation,
+  type QueryClause,
   type QueryRequest,
   type QueryResult,
   type RejectionCode,
@@ -2066,12 +2068,15 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     if (!Number.isInteger(limit) || limit < 1) throw new RequestError("Validation", `limit must be a positive integer`);
     if (limit > rules.maxLimit) throw new RequestError("Validation", `limit ${limit} is over ${model}'s query.maxLimit (${rules.maxLimit})`);
     if (!Array.isArray(where)) throw new RequestError("Validation", "where must be a list of conditions");
-    for (const condition of where) {
+    const clauses: readonly QueryClause[] = where;
+    for (const clause of clauses) {
       try {
-        validateCondition(meta, condition);
+        validateClause(meta, clause);
       } catch (error) {
         throw new RequestError("Validation", error instanceof Error ? error.message : String(error));
       }
+    }
+    for (const condition of clauseConditions(clauses)) {
       const allowed = rules.fields[condition.field];
       if (!allowed) throw new RequestError("Forbidden", `${model}.${condition.field} isn't queryable: list it in ${model}'s query.fields`);
       if (!allowed.includes(condition.op)) throw new RequestError("Forbidden", `"${condition.op}" on ${model}.${condition.field} isn't allowed: its query.fields allow ${allowed.map((op) => `"${op}"`).join(", ")}`);
@@ -2091,7 +2096,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         throw new RequestError("Validation", error instanceof Error ? error.message : String(error));
       }
     }
-    return { where, orderBy: orderBy ?? null, after: after ?? null, limit };
+    return { where: clauses, orderBy: orderBy ?? null, after: after ?? null, limit };
   }
 
 

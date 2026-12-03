@@ -1,4 +1,4 @@
-import { compareFieldValues, parseWhere, rowMatcher, type QueryCondition, type RowState, type Table } from "@clientdb/core";
+import { compareFieldValues, isAlternatives, parseWhere, rowMatcher, type QueryClause, type RowState, type Table } from "@clientdb/core";
 import type { FieldKind } from "@clientdb/schema";
 import type { ReactiveAtom, ReactiveComputed, Reactivity } from "./reactivity";
 import type { Collection, CollectionStatus, Filter, SortKey } from "./types";
@@ -21,7 +21,7 @@ export interface QuerySpec {
   /** Source bucket: an equality on an indexed field (a relation's inverse, or the first indexed `where`). */
   readonly bucket: { readonly field: number; readonly key: unknown } | null;
   /** The other `where` conditions. */
-  readonly conditions: readonly QueryCondition[];
+  readonly conditions: readonly QueryClause[];
   readonly sort: readonly { readonly field: number; readonly desc: boolean }[];
   readonly limit: number | null;
   readonly archived: "exclude" | "include" | "only";
@@ -36,11 +36,15 @@ export function specKey(spec: QuerySpec): string {
  * or when it is a load key and the current bucket isn't: on a lazy model, the read then loads by it instead of
  * loading the whole model.
  */
-export function narrowSpec(table: Table, spec: QuerySpec, conditions: readonly QueryCondition[]): QuerySpec {
+export function narrowSpec(table: Table, spec: QuerySpec, conditions: readonly QueryClause[]): QuerySpec {
   const meta = table.meta;
   let { bucket } = spec;
   const rest = [...spec.conditions];
   for (const condition of conditions) {
+    if (isAlternatives(condition)) {
+      rest.push(condition);
+      continue;
+    }
     const field = meta.fieldIndex[condition.field]!;
     const better = !bucket || (meta.loadKeys.includes(condition.field) && !meta.loadKeys.includes(meta.fieldNames[bucket.field]!));
     if (condition.op === "is" && (field === 0 || table.indexes.has(field)) && better) {

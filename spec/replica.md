@@ -204,7 +204,7 @@ Step kinds: `ingest`, `commit` (with optional mode), `draft`, `revertDraft`, `di
 
 ## 9. Predicates (`where`)
 
-One evaluator decides which rows match a `where`, for local collections, for the local half of server queries, and as the reference the server's SQL agrees with. A `where` object becomes a list of conditions `{ field, op, value, mode? }`, all of which must hold:
+One evaluator decides which rows match a `where`, for local collections, for the local half of server queries, and as the reference the server's SQL agrees with. A `where` object becomes a list of clauses, all of which must hold: conditions `{ field, op, value, mode? }`, and for its `or` key (a list of `where` objects without `or`) one clause `{ or: [conditions…] }` that holds when every condition of at least one alternative does (`or: []` holds for nothing).
 
 - a value → `is`; a list → `in`; an object → one condition per operator (`{ gte: 2, lt: 5 }`), with `mode` applying to its text operators.
 - Supported operators per field kind: JSON none; boolean `is`, `in`; number, timestamp and decimal also `gt`, `gte`, `lt`, `lte`; text kinds (`id`, `string`, `uuid`, `enum`) also `contains`, `startsWith`, `endsWith`. An unknown field, an unsupported operator, a value of the wrong type, or `mode` on anything but a text operator is a `Validation` error.

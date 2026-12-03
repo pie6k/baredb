@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import Ajv2020 from "ajv/dist/2020.js";
 import { afterEach, expect, it } from "vitest";
-import { compareFieldValues, rowMatcher, type LoadKey, type QueryCondition, type QueryOrder, type QueryRequest, type QueryResult } from "@clientdb/core";
+import { compareFieldValues, rowMatcher, type LoadKey, type QueryClause, type QueryCondition, type QueryOrder, type QueryRequest, type QueryResult } from "@clientdb/core";
 import { createDatabaseClient } from "@clientdb/client";
 import { createSchema, generateId, model, t } from "@clientdb/schema";
 import { connectClient, createFetchHandler, createSession, defineModelRules, definePermissions, RequestError, type SyncEngine } from "@clientdb/server";
@@ -66,12 +66,12 @@ async function shop() {
   return { engine: env.engine, viewer, ids, orders };
 }
 
-const request = (where: QueryCondition[], orderBy: QueryOrder | null, limit: number, after: QueryRequest["after"] = null): QueryRequest => {
+const request = (where: QueryClause[], orderBy: QueryOrder | null, limit: number, after: QueryRequest["after"] = null): QueryRequest => {
   return { model: "customer", where, orderBy, limit, after };
 };
 
 /** Every page of a query, following cursors. */
-async function allPages(engine: SyncEngine, viewer: string, where: QueryCondition[], orderBy: QueryOrder | null, limit: number) {
+async function allPages(engine: SyncEngine, viewer: string, where: QueryClause[], orderBy: QueryOrder | null, limit: number) {
   const ids: string[] = [];
   let after: QueryRequest["after"] = null;
   let pages = 0;
@@ -85,7 +85,7 @@ async function allPages(engine: SyncEngine, viewer: string, where: QueryConditio
 }
 
 /** The same query evaluated on the client's evaluator over the seeded rows the viewer may read. */
-function locally(ids: Record<string, string>, where: QueryCondition[], orderBy: QueryOrder | null) {
+function locally(ids: Record<string, string>, where: QueryClause[], orderBy: QueryOrder | null) {
   const meta = shopSchema.meta.customer!;
   const matches = rowMatcher(meta, where);
   const rows = seed.filter((row) => !row.hidden).map((row) => ({ id: ids[row.key]!, data: meta.fieldNames.map((field) => (field === "id" ? ids[row.key] : (row as Record<string, unknown>)[field])) }));
@@ -117,6 +117,7 @@ describePg("server queries", () => {
     const where: QueryCondition[] = [{ field: "name", op: "contains", value: "ann", mode: "insensitive" }];
     const first = await engine.query(createSession(viewer), request(where, ["name", "asc"], 2));
     check("QueryRequest", request(where, ["name", "asc"], 2, first.cursor));
+    check("QueryRequest", request([{ or: [[{ field: "name", op: "is", value: "Ann" }], []] }], null, 2));
     check("QueryResult", first);
     expect(first.ids).toEqual([ids.annabel, ids.ann]);
     expect(first.cursor).toEqual({ value: "Ann", id: ids.ann });
@@ -137,8 +138,13 @@ describePg("server queries", () => {
 
   it("matches text, ranges and lists exactly like the client's evaluator, in every order, across pages", async () => {
     const { engine, viewer, ids } = await shop();
-    const conditions: QueryCondition[][] = [
+    const conditions: QueryClause[][] = [
       [],
+      [{ or: [[{ field: "name", op: "contains", value: "ann", mode: "insensitive" }], [{ field: "email", op: "endsWith", value: "@other.org" }]] }],
+      [{ or: [[{ field: "name", op: "startsWith", value: "A" }, { field: "revenue", op: "gte", value: 50 }], [{ field: "revenue", op: "in", value: [null] }]] }],
+      [{ field: "email", op: "endsWith", value: "@acme.com" }, { or: [[{ field: "name", op: "contains", value: "%" }], [{ field: "name", op: "is", value: "Zed" }]] }],
+      [{ or: [] }],
+      [{ or: [[]] }],
       [{ field: "name", op: "contains", value: "ann" }],
       [{ field: "name", op: "contains", value: "ANN", mode: "insensitive" }],
       [{ field: "name", op: "startsWith", value: "50%" }],
@@ -187,6 +193,12 @@ describePg("server queries", () => {
     expect(await post(request([], null, 6))).toMatchObject({ status: 400, body: { code: "Validation", message: "limit 6 is over customer's query.maxLimit (5)" } });
     expect(await post(request([{ field: "revenue", op: "gte", value: "a lot" }], null, 5))).toMatchObject({ status: 400, body: { code: "Validation" } });
     expect(await post(request([], ["name", "sideways" as "asc"], 5))).toMatchObject({ status: 400, body: { code: "Validation" } });
+    // Every condition inside alternatives is held to the same rules.
+    expect(await post(request([{ or: [[{ field: "email", op: "contains", value: "a" }], [{ field: "hidden", op: "is", value: false }]] }], null, 5))).toMatchObject({
+      status: 403,
+      body: { code: "Forbidden", message: expect.stringContaining("customer.hidden isn't queryable") },
+    });
+    expect(await post(request([{ or: [{ field: "email", op: "is", value: "a" }] } as never], null, 5))).toMatchObject({ status: 400, body: { code: "Validation" } });
     await expect(engine.query(createSession(viewer), request([{ field: "name", op: "contains", value: "a", mode: "insensitive" }], null, 0))).rejects.toThrow(RequestError);
   });
 
@@ -206,6 +218,12 @@ describePg("server queries", () => {
     await search.preload();
     expect(search.all.map((row) => row.id)).toEqual([ids.ann, ids.zed]);
     expect(search.hasMore).toBe(true);
+
+    // "Name or email contains": one query, with alternatives.
+    const either = db.customer.query({ where: { or: [{ name: { contains: "zed", mode: "insensitive" } }, { email: { endsWith: "@other.org" } }] }, orderBy: ["name", "asc"], limit: 5 });
+    await either.preload();
+    expect(either.all.map((row) => row.name)).toEqual(["ANNABEL", "Zed"]);
+    expect(db.customer.where({ or: [{ name: "Zed" }, { name: "ANNABEL" }] }).count).toBe(2);
 
     const refused = db.customer.query({ where: { email: { startsWith: "ann" } }, limit: 2 });
     await expect(refused.preload()).rejects.toThrow('query failed: 403 Forbidden: "startsWith" on customer.email isn\'t allowed');

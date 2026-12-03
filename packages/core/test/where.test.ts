@@ -32,6 +32,26 @@ describe("where: one evaluator for local reads and server queries", () => {
     expect(operatorsFor("boolean")).toEqual(["is", "in"]);
   });
 
+  it("or: alternatives, at least one of which holds, next to field conditions that all hold", () => {
+    const clauses = parseWhere(meta, { active: true, or: [{ email: { endsWith: "@acme.com" } }, { nickname: "ann", revenue: { gte: 10 } }] });
+    expect(clauses).toEqual([
+      { field: "active", op: "is", value: true },
+      { or: [[{ field: "email", op: "endsWith", value: "@acme.com" }], [{ field: "nickname", op: "is", value: "ann" }, { field: "revenue", op: "gte", value: 10 }]] },
+    ]);
+    const matches = rowMatcher(meta, clauses);
+    const customer = (email: string, nickname: string | null, revenue: number | null, active: boolean) => {
+      return row({ id: "c1", email, nickname, revenue, active });
+    };
+    expect(matches(customer("x@acme.com", null, null, true))).toBe(true);
+    expect(matches(customer("x@other.org", "ann", 12, true))).toBe(true);
+    expect(matches(customer("x@other.org", "ann", 5, true))).toBe(false);
+    expect(matches(customer("x@acme.com", null, null, false))).toBe(false);
+    expect(rowMatcher(meta, [{ or: [] }])(customer("x@acme.com", null, null, true))).toBe(false);
+    expect(() => parseWhere(meta, { or: [{ or: [] }] })).toThrow('"or" on customer can\'t hold another "or"');
+    expect(() => parseWhere(meta, { or: { email: "a" } })).toThrow('"or" on customer takes a list of where objects');
+    expect(() => parseWhere(meta, { or: [{ nope: 1 }] })).toThrow('Unknown field "nope" on customer');
+  });
+
   it("text operators match literally (% and _ are ordinary characters), insensitive lowercases both sides", () => {
     const matches = (condition: QueryCondition, value: string | null) => conditionMatcher(condition, "string")(value);
     expect(matches({ field: "email", op: "contains", value: "50%" }, "save 50%_now")).toBe(true);

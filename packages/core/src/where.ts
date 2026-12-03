@@ -1,5 +1,5 @@
 import type { FieldConfig, FieldKind, ModelMeta } from "@clientdb/schema";
-import type { QueryCondition, WhereOperator } from "./protocol";
+import type { QueryAlternatives, QueryClause, QueryCondition, WhereOperator } from "./protocol";
 import { CoreError } from "./rows";
 
 /**
@@ -78,11 +78,45 @@ export function validateCondition(meta: ModelMeta, condition: QueryCondition) {
   } else assertFieldValue(meta, field, value, op === "is");
 }
 
+export function isAlternatives(clause: QueryClause): clause is QueryAlternatives {
+  return "or" in clause;
+}
+
+/** The conditions of the clauses, those inside alternatives included. */
+export function clauseConditions(clauses: readonly QueryClause[]): QueryCondition[] {
+  return clauses.flatMap((clause) => (isAlternatives(clause) ? clause.or.flat() : [clause]));
+}
+
+/** Throws `Validation` unless the clause is a valid condition, or alternatives (a list of condition lists) of valid ones. */
+export function validateClause(meta: ModelMeta, clause: QueryClause) {
+  if (typeof clause !== "object" || clause === null) throw new CoreError("Validation", `A where clause on ${meta.name} must be a condition or { or: [...] }`);
+  if (!isAlternatives(clause)) return validateCondition(meta, clause);
+  if (!Array.isArray(clause.or) || clause.or.some((alternative) => !Array.isArray(alternative))) {
+    throw new CoreError("Validation", `"or" on ${meta.name} takes a list of alternatives, each a list of conditions`);
+  }
+  for (const alternative of clause.or) for (const condition of alternative) validateCondition(meta, condition);
+}
+
 /**
- * A `where` object as conditions: `{ email: "ann@example.com" }` (is), `{ role: ["owner", "admin"] }` (in), or
- * operators `{ amount: { gte: 10, lt: 100 } }`, `{ email: { contains: "ann", mode: "insensitive" } }`.
+ * A `where` object as clauses: `{ email: "ann@example.com" }` (is), `{ role: ["owner", "admin"] }` (in), operators
+ * `{ amount: { gte: 10, lt: 100 } }`, `{ email: { contains: "ann", mode: "insensitive" } }`, and alternatives
+ * `{ or: [{ email: { contains: "ann" } }, { name: { contains: "ann" } }] }` (one level: no `or` inside an `or`).
  */
-export function parseWhere(meta: ModelMeta, where: Readonly<Record<string, unknown>>): QueryCondition[] {
+export function parseWhere(meta: ModelMeta, where: Readonly<Record<string, unknown>>): QueryClause[] {
+  const { or, ...fields } = where;
+  const clauses: QueryClause[] = parseFields(meta, fields);
+  if (or === undefined) return clauses;
+  if (!Array.isArray(or)) throw new CoreError("Validation", `"or" on ${meta.name} takes a list of where objects`);
+  const alternatives = or.map((alternative: unknown) => {
+    if (typeof alternative !== "object" || alternative === null || Array.isArray(alternative)) throw new CoreError("Validation", `"or" on ${meta.name} takes a list of where objects`);
+    if ("or" in alternative) throw new CoreError("Validation", `"or" on ${meta.name} can't hold another "or"`);
+    return parseFields(meta, alternative as Readonly<Record<string, unknown>>);
+  });
+  clauses.push({ or: alternatives });
+  return clauses;
+}
+
+function parseFields(meta: ModelMeta, where: Readonly<Record<string, unknown>>): QueryCondition[] {
   const conditions: QueryCondition[] = [];
   for (const [field, value] of Object.entries(where)) {
     if (value === undefined) continue;
@@ -162,12 +196,17 @@ export function conditionMatcher(condition: QueryCondition, kind: FieldKind): (v
   }
 }
 
-/** All conditions as one test of a row (field values in schema order). */
-export function rowMatcher(meta: ModelMeta, conditions: readonly QueryCondition[]): (data: readonly unknown[]) => boolean {
-  const tests = conditions.map((condition) => {
+/** All clauses as one test of a row (field values in schema order): every condition, and one alternative of each `or`. */
+export function rowMatcher(meta: ModelMeta, clauses: readonly QueryClause[]): (data: readonly unknown[]) => boolean {
+  const conditionTest = (condition: QueryCondition) => {
     const field = meta.fieldIndex[condition.field]!;
     const test = conditionMatcher(condition, meta.fields[condition.field]!.kind);
     return (data: readonly unknown[]) => test(data[field]);
+  };
+  const tests = clauses.map((clause): ((data: readonly unknown[]) => boolean) => {
+    if (!isAlternatives(clause)) return conditionTest(clause);
+    const alternatives = clause.or.map((alternative) => alternative.map(conditionTest));
+    return (data) => alternatives.some((alternative) => alternative.every((test) => test(data)));
   });
   return (data) => tests.every((test) => test(data));
 }

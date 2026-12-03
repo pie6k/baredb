@@ -158,6 +158,14 @@ export interface QueryCondition {
   readonly mode?: "insensitive";
 }
 
+/** Alternatives of a `where`: at least one of the lists holds (each list: all of its conditions). */
+export interface QueryAlternatives {
+  readonly or: readonly (readonly QueryCondition[])[];
+}
+
+/** One clause of a `where`: a condition, or alternatives. A `where` holds when every clause does. */
+export type QueryClause = QueryCondition | QueryAlternatives;
+
 export type QueryOrder = readonly [field: string, direction: "asc" | "desc"];
 
 /** A position in a query's order: the order field's value (null without `orderBy`) and the id of the last row of a page. */
@@ -169,7 +177,7 @@ export interface QueryCursor {
 /** Body of `POST …/query`: one page of the rows of `model` matching every condition, in order. */
 export interface QueryRequest {
   readonly model: string;
-  readonly where: readonly QueryCondition[];
+  readonly where: readonly QueryClause[];
   /** Ties (and queries without `orderBy`) are ordered by id. */
   readonly orderBy: QueryOrder | null;
   readonly limit: number;

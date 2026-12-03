@@ -141,7 +141,13 @@ export type FieldFilter<V> =
   | ([Exclude<V, null>] extends [boolean] ? never : [Exclude<V, null>] extends [string] ? RangeFilter<Exclude<V, null>> & TextFilter : RangeFilter<Exclude<V, null>>);
 
 /** Conditions on fields, all of which must hold: `{ status: "open", amount: { gte: 10 }, email: { endsWith: "@acme.com" } }`. */
-export type Where<E> = { readonly [K in SortKey<E>]?: FieldFilter<E[K]> };
+export type FieldConditions<E> = { readonly [K in SortKey<E>]?: FieldFilter<E[K]> };
+
+/**
+ * Field conditions, all of which must hold, and `or`: alternatives of which at least one must hold
+ * (`{ plan: "pro", or: [{ email: { contains: text } }, { name: { contains: text } }] }`).
+ */
+export type Where<E> = FieldConditions<E> & { readonly or?: readonly FieldConditions<E>[] };
 
 /** Field conditions (incremental), or a predicate (re-run on every change). */
 export type Filter<E> = Where<E> | ((entity: E) => boolean);

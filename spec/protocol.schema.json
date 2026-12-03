@@ -236,7 +236,21 @@
       "required": ["model", "where", "orderBy", "limit", "after"],
       "properties": {
         "model": { "type": "string" },
-        "where": { "type": "array", "items": { "$ref": "#/$defs/QueryCondition" } },
+        "where": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              { "$ref": "#/$defs/QueryCondition" },
+              {
+                "type": "object",
+                "description": "Alternatives: at least one list holds (each list: all its conditions). No alternatives inside alternatives.",
+                "required": ["or"],
+                "properties": { "or": { "type": "array", "items": { "type": "array", "items": { "$ref": "#/$defs/QueryCondition" } } } },
+                "additionalProperties": false
+              }
+            ]
+          }
+        },
         "orderBy": { "oneOf": [{ "type": "null" }, { "type": "array", "prefixItems": [{ "type": "string" }, { "enum": ["asc", "desc"] }], "minItems": 2, "maxItems": 2 }] },
         "limit": { "type": "integer", "minimum": 1 },
         "after": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/QueryCursor" }] }
