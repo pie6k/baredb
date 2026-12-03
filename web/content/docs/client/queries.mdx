@@ -46,11 +46,17 @@ const recent = db.todo
   .all; // live, maintained incrementally while observed
 
 const releaseTodos = db.todo.where({ title: { contains: "release", mode: "insensitive" } }).all;
+
+const needsAttention = db.todo.where({
+  done: false,
+  or: [{ title: { startsWith: "[urgent]" } }, { createdAt: { lt: Date.now() - 30 * 24 * 3600_000 } }],
+}).all;
 ```
 
 - A value means equality; an array means "any of".
 - `gt`, `gte`, `lt` and `lte` compare numbers, timestamps and text. Timestamps are numbers: milliseconds since 1970.
 - `contains`, `startsWith` and `endsWith` match text; `mode: "insensitive"` ignores case.
+- `or` takes alternatives: at least one of them must hold, next to the other conditions, which all must. Alternatives hold field conditions only (no `or` inside an `or`).
 - `orderBy` takes a field name or a function, and a direction (`"asc"` by default). Without `orderBy`, the order is unspecified.
 - A predicate is allowed too, but it re-runs on every change instead of being maintained incrementally:
 
@@ -215,7 +221,21 @@ The server's answer is merged with what's already on the device, in order, cut t
 | `"partial"` | the server hasn't answered (or failed); matching rows already on the device are shown |
 | `"complete"` | the server answered; the result stays live with local changes, and `results.refresh()` asks again for rows that only started matching on the server |
 
-`query` takes the same `where` as local reads, an `orderBy` of one field and a direction (ties are ordered by id), and a `limit` per page. `loadMore()` loads the next page and `preload()` asks without reading the result; both resolve when the rows are on the device.
+`query` takes the same `where` as local reads, `or` included, an `orderBy` of one field and a direction (ties are ordered by id), and a `limit` per page. A search box over two fields is one query:
+
+```ts title="src/app/admin/userSearch.ts"
+import { adminDb } from "@/sync/adminDb";
+
+export function searchUsers(text: string) {
+  return adminDb.user.query({
+    where: { or: [{ email: { contains: text, mode: "insensitive" } }, { name: { contains: text, mode: "insensitive" } }] },
+    orderBy: ["email", "asc"],
+    limit: 50,
+  });
+}
+```
+
+Every field an alternative uses must be listed in the model's `query.fields`, as for any condition. `loadMore()` loads the next page and `preload()` asks without reading the result; both resolve when the rows are on the device.
 
 A model can only be queried when its rules say which fields and operators `where` may use, and the largest page. Results are still limited to rows the viewer may read:
 

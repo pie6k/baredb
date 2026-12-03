@@ -114,7 +114,7 @@ struct TodosView: View {
 More in the [Swift guide](https://clientdblib.vercel.app/docs/swift):
 
 - Queries chain and stay current as data changes: `db.todos.where(\.done == false).sorted(by: \.createdAt).limit(20)`, relations like `project.todos`, and `db.live(Query<Todo>.where(\.projectId == id))` for a query built elsewhere.
-- Server queries search rows that aren't on the device: `db.todos.query(where: .contains(\.title, "launch", caseInsensitive: true), sortedBy: \.createdAt, .descending, limit: 20)` returns a `ServerQuery` with `rows`, `status`, `hasMore`, `loadMore()` and `refresh()`. The model's `query` rules on the server say which fields and operators are allowed.
+- Server queries search rows that aren't on the device: `db.todos.query(where: .contains(\.title, "launch", caseInsensitive: true), sortedBy: \.createdAt, .descending, limit: 20)` returns a `ServerQuery` with `rows`, `status`, `hasMore`, `loadMore()` and `refresh()`. The model's `query` rules on the server say which fields and operators are allowed. Alternatives: `.or([.contains(\.name, text, caseInsensitive: true)], [.contains(\.email, text, caseInsensitive: true)])`.
 - Writes: `create`, `update`, `archive`, `delete`, `db.transaction { … }` for several changes saved together, and `db.undo()`.
 - Cascades follow the schema's `onDelete`: deleting a team deletes the rows whose relation to it says `cascade` (`onDelete: Cascade` in `schema.prisma`), and undo restores them; `setNull` references are cleared and `restrict` ones refuse the delete. A row counts as archived (`isArchived`, hidden by default) while any row it cascades from is archived.
 - Forms: `todo.edit { … }` keeps unsaved edits on top of the row, then `save()` or `revert()`.
