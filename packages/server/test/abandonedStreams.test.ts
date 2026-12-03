@@ -20,7 +20,7 @@ describePg("abandoned streams", () => {
     await engine.systemWrite([{ type: "create", model: "user", id: viewer, data: { id: viewer, name: "Ann" } }]);
     await engine.idle();
     const session = createSession(viewer);
-    const streams = [() => engine.bootstrap(session, { sequenceInline: false }), () => engine.pull({ session, clientId: "ann", since: "0", knownGroups: [], sequenceInline: false })];
+    const streams = [() => engine.bootstrap(session, { sequenceInline: false }), () => engine.pull({ session, clientId: "ann", since: "0", knownTokens: [], sequenceInline: false })];
     for (const open of streams) {
       const connect = vi.spyOn(pool, "connect");
       const stream = open();

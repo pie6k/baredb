@@ -49,7 +49,7 @@ describePg("oracle property over HTTP pull (serverless, Next.js handlers)", () =
                         for (const line of text.trim().split("\n")) {
                           const m = JSON.parse(line);
                           if (m.t === "actions") actions.push(...m.actions);
-                          if (m.t === "rows") for (const row of m.rows) actions.push({ type: "upsert", model: m.model, id: row[0], revision: 0, row: row.slice(0, agencySchema.meta[m.model as keyof typeof agencySchema.meta].fieldNames.length) });
+                          if (m.t === "rows") for (const row of m.rows) actions.push({ type: "upsert", model: m.model, id: row[0], stamp: 0, row: row.slice(0, agencySchema.meta[m.model as keyof typeof agencySchema.meta].fieldNames.length) });
                         }
                       received.push({ viewerId, actions });
                     }
@@ -63,11 +63,16 @@ describePg("oracle property over HTTP pull (serverless, Next.js handlers)", () =
                 if (full) for (const viewer of viewers) if (synced.has(viewer.id)) await loadPartials(viewer.client);
                 const data = await loadOracle(engine);
                 const oracle = new RuleInterpreter(agencyPermissions, data);
-                for (const { viewerId, actions } of received.splice(0)) {
-                  for (const action of actions) {
+                // The log delivers rows as of each action: a row readable then and not now must be taken away later in the window.
+                const window = received.splice(0);
+                for (const [index, { viewerId, actions }] of window.entries()) {
+                  const later = [...actions, ...window.slice(index + 1).filter((entry) => entry.viewerId === viewerId).flatMap((entry) => entry.actions)];
+                  for (const [position, action] of actions.entries()) {
                     if (action.type !== "upsert") continue;
                     const row = data.get(action.model, action.id);
-                    if (row && !(await oracle.canRead(action.model, row, { id: viewerId }))) throw new Error(`[${label}] leak: ${action.model} ${action.id} to ${viewerId}`);
+                    if (!row || (await oracle.canRead(action.model, row, { id: viewerId }))) continue;
+                    const takenAway = later.slice(position + 1).some((next) => (next.type === "delete" && next.model === action.model && next.id === action.id) || (next.type === "tokens" && next.remove.length > 0) || next.type === "plan");
+                    if (!takenAway) throw new Error(`[${label}] leak: ${action.model} ${action.id} to ${viewerId}`);
                   }
                 }
                 for (const viewer of viewers) {

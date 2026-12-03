@@ -111,45 +111,58 @@ export class PredicateCompiler {
   }
 
   private term(model: string, term: Term, alias: string, context: PredicateContext, path: readonly string[], scope: string | null): string {
+    if (scope !== null) return this.scopedTerm(model, term, alias, context, path, scope);
     const sql = this.tables.sql(model);
     const parts: string[] = [];
-    const scoped = scope !== null;
-    const tokenAtom = term.atoms.find((atom) => isTokenAtom(atom));
     for (const atom of term.atoms) {
       switch (atom.t) {
         case "local":
           parts.push(this.condition(atom.condition, sql, alias, context));
           break;
         case "deny":
-          if (!scoped) parts.push(`NOT COALESCE(${this.tokenRef(atom.token, sql, alias, context.tokens, context)}, FALSE)`);
+          parts.push(`NOT COALESCE(${this.tokenRef(atom.token, sql, alias, context.tokens, context)}, FALSE)`);
           break;
         case "edge": {
-          if (scoped && tokenAtom) break;
-          const parent = this.tables.sql(atom.model);
           if (path.includes(atom.model)) {
             parts.push("FALSE");
             break;
           }
-          const p = `p${++aliases}`;
-          const conditions = term.atoms
-            .filter((other): other is Extract<Atom, { t: "parent" }> => other.t === "parent" && other.relation === atom.relation)
-            .map((other) => this.condition(other.condition, parent, p, context));
-          parts.push(
-            `EXISTS (SELECT 1 FROM ${parent.table} ${p} WHERE ${parent.idEquals(p, `(${sql.column(atom.column, alias)})::text`)} AND ${this.tenant(parent, p, context)} AND (${this.modelPredicate(atom.model, p, context, [...path, atom.model], scope)})${conditions.map((condition) => ` AND ${condition}`).join("")})`,
-          );
+          parts.push(this.parentHolds(model, term, atom, alias, context, path, null));
           break;
         }
         case "parent":
           // With its edge (the compiler requires one in the term).
           break;
         default:
-          if (scoped) {
-            if (atom === tokenAtom) parts.push(this.namesToken(atom, sql, alias, scope, context));
-          } else parts.push(this.tokenRef(atom as TokenRef | Extract<Atom, { t: "public" | "authenticated" }>, sql, alias, context.tokens, context));
+          parts.push(this.tokenRef(atom as TokenRef | Extract<Atom, { t: "public" | "authenticated" }>, sql, alias, context.tokens, context));
       }
     }
-    if (scoped && !tokenAtom && !term.atoms.some((atom) => atom.t === "edge")) return "FALSE";
     return parts.length ? parts.join(" AND ") : "TRUE";
+  }
+
+  /**
+   * A term in a token's scope: its local conditions hold, and one of its token atoms names the token or one of its
+   * parents is in scope. Wider than `effectiveTokens` for terms with several token atoms (gaining any of them can make
+   * the row readable); `tokenScope` intersects it with what the viewer reads.
+   */
+  private scopedTerm(model: string, term: Term, alias: string, context: PredicateContext, path: readonly string[], scope: string): string {
+    const sql = this.tables.sql(model);
+    const ways: string[] = [];
+    for (const atom of term.atoms) {
+      if (isTokenAtom(atom)) ways.push(this.namesToken(atom, sql, alias, scope, context));
+      else if (atom.t === "edge" && !path.includes(atom.model)) ways.push(this.parentHolds(model, term, atom, alias, context, path, scope));
+    }
+    return ways.length ? `${this.localConditions(term, sql, alias, context)} AND (${ways.join(" OR ")})` : "FALSE";
+  }
+
+  private parentHolds(model: string, term: Term, atom: Extract<Atom, { t: "edge" }>, alias: string, context: PredicateContext, path: readonly string[], scope: string | null): string {
+    const sql = this.tables.sql(model);
+    const parent = this.tables.sql(atom.model);
+    const p = `p${++aliases}`;
+    const conditions = term.atoms
+      .filter((other): other is Extract<Atom, { t: "parent" }> => other.t === "parent" && other.relation === atom.relation)
+      .map((other) => this.condition(other.condition, parent, p, context));
+    return `EXISTS (SELECT 1 FROM ${parent.table} ${p} WHERE ${parent.idEquals(p, `(${sql.column(atom.column, alias)})::text`)} AND ${this.tenant(parent, p, context)} AND (${this.modelPredicate(atom.model, p, context, [...path, atom.model], scope)})${conditions.map((condition) => ` AND ${condition}`).join("")})`;
   }
 
   /** Whether the atom names exactly `token` for the row. */

@@ -186,7 +186,8 @@ export interface DatabaseApi<S extends AnySchema, M = {}> {
   /**
    * Pushes pending writes and brings this device up to date with everything the server committed before the
    * call: resolves after a pull that started after it (with a pull in flight, the next one; calls made meanwhile
-   * share it). With a live socket, a barrier on the socket instead of a pull. Follower tabs ask the leader.
+   * share it), and after the revalidations and loads it started are answered (rows a gained token grants). With a
+   * live socket, a barrier on the socket instead of a pull. Follower tabs ask the leader.
    */
   $sync(): Promise<void>;
   /** Drops the WebSocket and reconnects immediately. */
@@ -1500,7 +1501,10 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
     $markCovered: (model: string, field: string | null, key: unknown) => view.markCovered(model, field, key),
     $flush: () => view.flush(),
     $ready: () => current()?.ready() ?? Promise.resolve(),
-    $sync: () => current()?.sync() ?? Promise.resolve(),
+    $sync: async () => {
+      await current()?.sync();
+      await view.settled();
+    },
     $action: async <T>(fn: () => T | Promise<T>, actionOptions: ActionOptions<S, M> = {}): Promise<T> => {
       const { optimistic } = actionOptions;
       const preview = optimistic

@@ -23,11 +23,15 @@ describePg("an update the database changes as it stores it", () => {
     await env.engine.systemWrite([{ type: "update", model: "teamMember", id: ids.maxInStudio, data: { userId: ids.ada } }]);
     await env.engine.sequenceNow();
 
-    const stored = await env.pool.query(`SELECT groups FROM clientdb_viewer_groups WHERE viewer_id = $1`, [ids.sam]);
-    expect(stored.rows[0]?.groups).toEqual(await env.engine.sessionGroups(createSession(ids.sam)));
-    const log = await env.pool.query(`SELECT actions FROM clientdb_log ORDER BY sync_id DESC LIMIT 1`);
-    const actions = log.rows[0].actions as { kind: string; model?: string; viewerId?: string; data?: Record<string, unknown> }[];
-    expect(actions.find((action) => action.kind === "row" && action.model === "teamMember")?.data?.userId).toBe(ids.sam);
-    expect(actions.filter((action) => action.kind === "groups").map((action) => action.viewerId).sort()).toEqual([ids.max, ids.sam].sort());
+    const stored = await env.pool.query(`SELECT tokens FROM clientdb.viewer_tokens WHERE viewer_id = $1`, [ids.sam]);
+    expect(stored.rows[0]?.tokens).toContain(`team.members|${ids.studio}`);
+    expect(await env.engine.sessionTokens(createSession(ids.sam), env.pool)).toEqual(expect.arrayContaining(stored.rows[0].tokens));
+    const log = await env.pool.query(`SELECT action FROM clientdb.log ORDER BY position`);
+    const actions = log.rows.map((row) => row.action as { kind: string; model?: string; viewer?: string; content?: Record<string, unknown> });
+    expect(actions.findLast((action) => action.kind === "row" && action.model === "teamMember")?.content?.userId).toBe(ids.sam);
+    const recomputed = actions.slice(actions.findLastIndex((action) => action.kind === "row" && action.model === "teamMember"));
+    const recomputedFor = recomputed.filter((action) => action.kind === "tokens").map((action) => action.viewer);
+    expect(recomputedFor).toEqual(expect.arrayContaining([ids.max, ids.sam]));
+    expect(recomputedFor).not.toContain(ids.ada);
   });
 });

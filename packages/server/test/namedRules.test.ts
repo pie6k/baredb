@@ -65,7 +65,7 @@ describePg("a named rule over two access paths", () => {
       { type: "create", model: "teamMember", id: ids.maxInStudio, data: { id: ids.maxInStudio, teamId: ids.studio, userId: ids.max } },
       { type: "create", model: "project", id: ids.roadmap, data: { id: ids.roadmap, teamId: ids.studio, title: "Roadmap" } },
     ]);
-    expect([...env.engine.plan.kinds.keys()].filter((kind) => kind.startsWith("team.access")).sort()).toEqual(["team.access#1", "team.access#2"]);
+    expect([...env.engine.compiled.kinds.keys()].filter((kind) => kind.startsWith("team.access")).sort()).toEqual(["team.access#1", "team.access#2"]);
     const olga = await connectClient(env.engine, { viewer: ids.olga });
     const max = await connectClient(env.engine, { viewer: ids.max });
     const ada = await connectClient(env.engine, { viewer: ids.ada });

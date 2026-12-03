@@ -24,9 +24,17 @@ async function framecast() {
   return { ...env, ids };
 }
 
-async function connects(engine: SyncEngine, viewer: string, since: string | null = null) {
+async function connects(engine: SyncEngine, viewer: string, since: string | null = null, known?: SyncPacket[]) {
   const packets: SyncPacket[] = [];
-  const connection = await engine.connect({ session: createSession(viewer), clientId: "olga", send: (packet) => packets.push(packet), since });
+  const planHash = known?.flatMap((packet) => packet.actions).findLast((action) => action.type === "plan");
+  const connection = await engine.connect({
+    session: createSession(viewer),
+    clientId: "olga",
+    send: (packet) => packets.push(packet),
+    since,
+    knownTokens: known ? tokensIn(known) : [],
+    planHash: planHash?.type === "plan" ? planHash.hash : null,
+  });
   cleanups.push(() => connection.close());
   return { connection, packets };
 }
@@ -41,24 +49,40 @@ const until = async (predicate: () => boolean, timeoutMs = 5000) => {
 
 const lastSyncId = (packets: readonly SyncPacket[]) => packets.filter((packet) => packet.syncId !== null).at(-1)!.syncId!;
 
+const tokensIn = (packets: readonly SyncPacket[]) => {
+  const tokens = new Set<string>();
+  for (const action of packets.flatMap((packet) => packet.actions)) {
+    if (action.type !== "tokens") continue;
+    for (const token of action.add) tokens.add(token);
+    for (const token of action.remove) tokens.delete(token);
+  }
+  return [...tokens];
+};
+
 const pullMessages = async (engine: SyncEngine, viewer: string, since: string) => {
   const messages: { t: string }[] = [];
-  for await (const message of engine.pull({ session: createSession(viewer), clientId: "olga", since, knownGroups: [] })) messages.push(message);
+  for await (const message of engine.pull({ session: createSession(viewer), clientId: "olga", since, knownTokens: [] })) messages.push(message);
   return messages;
 };
 
-/** Copies every table (and the revision sequence) aside, as a backup would. */
+/** Copies the app's tables and the engine's schema aside, as a backup would; restoring fires no capture triggers. */
 async function backUp(pool: pg.Pool) {
-  const tables = (await pool.query(`SELECT tablename FROM pg_tables WHERE schemaname = 'public'`)).rows.map((row) => row.tablename as string);
+  const tables = (await pool.query(`SELECT schemaname, tablename FROM pg_tables WHERE schemaname IN ('public', 'clientdb')`)).rows.map((row) => `"${row.schemaname}"."${row.tablename}"`);
   await pool.query(`CREATE SCHEMA backup`);
-  for (const table of tables) await pool.query(`CREATE TABLE backup."${table}" AS SELECT * FROM public."${table}"`);
-  const revision = (await pool.query(`SELECT last_value FROM clientdb_revision`)).rows[0].last_value;
+  const copies = tables.map((table, index) => [table, `backup.t${index}`] as const);
+  for (const [table, copy] of copies) await pool.query(`CREATE TABLE ${copy} AS SELECT * FROM ${table}`);
   return async () => {
-    for (const table of tables) {
-      await pool.query(`DELETE FROM public."${table}"`);
-      await pool.query(`INSERT INTO public."${table}" SELECT * FROM backup."${table}"`);
+    const client = await pool.connect();
+    try {
+      await client.query(`SET session_replication_role = replica`);
+      for (const [table, copy] of copies) {
+        await client.query(`DELETE FROM ${table}`);
+        await client.query(`INSERT INTO ${table} SELECT * FROM ${copy}`);
+      }
+    } finally {
+      await client.query(`RESET session_replication_role`);
+      client.release();
     }
-    await pool.query(`SELECT setval('clientdb_revision', $1)`, [revision]);
   };
 }
 
@@ -67,7 +91,7 @@ describePg("a server restored from a backup", () => {
     const { engine, ids, pool } = await framecast();
     const first = await connects(engine, ids.olga);
     const atBackup = lastSyncId(first.packets);
-    const backupHead = Number((await pool.query(`SELECT head FROM clientdb_head WHERE id = 1`)).rows[0].head);
+    const backupHead = Number((await pool.query(`SELECT head FROM clientdb.head WHERE id = 1`)).rows[0].head);
 
     await engine.systemWrite([{ type: "update", model: "user", id: ids.olga, data: { name: "After the backup" } }]);
     await engine.sequenceNow();
@@ -76,8 +100,8 @@ describePg("a server restored from a backup", () => {
     expect(pastBackup).not.toBe(atBackup);
 
     // The restore: the log and head go back to the backup, and the restored server writes on from there.
-    await pool.query(`DELETE FROM clientdb_log WHERE sync_id > $1`, [backupHead]);
-    await pool.query(`UPDATE clientdb_head SET head = $1 WHERE id = 1`, [backupHead]);
+    await pool.query(`DELETE FROM clientdb.log WHERE position > $1`, [backupHead]);
+    await pool.query(`UPDATE clientdb.head SET head = $1 WHERE id = 1`, [backupHead]);
     await engine.systemWrite([{ type: "update", model: "team", id: ids.studio, data: { name: "Written after the restore" } }]);
     await engine.sequenceNow();
 
@@ -85,7 +109,7 @@ describePg("a server restored from a backup", () => {
     await expect(connects(engine, ids.olga, pastBackup)).rejects.toThrow(/restored/);
     expect((await pullMessages(engine, ids.olga, pastBackup)).map((message) => message.t)).toEqual(["reset"]);
 
-    const before = await connects(engine, ids.olga, atBackup);
+    const before = await connects(engine, ids.olga, atBackup, first.packets);
     expect(before.packets[0]!.actions.some((action) => action.type === "upsert" && action.model === "team" && action.id === ids.studio)).toBe(true);
   });
 

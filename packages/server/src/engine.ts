@@ -811,6 +811,8 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   private wakeRequested = false;
   private timer: ReturnType<typeof setInterval> | null = null;
   private lastPublished = 0;
+  /** The nonce of the entry at `lastPublished` (null: not known), to notice a log restored from a backup. */
+  private lastPublishedNonce: string | null = null;
   /** `eager: true` relations by parent model. */
   private readonly eagerChildren = new Map<string, EagerChild[]>();
   /** Viewers (`tenant\0viewer`) already warned about a large bootstrap. */
@@ -1039,8 +1041,9 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     // fallback for notifications lost with a dropped connection, and for a queue that filled while a drain ran.
     this.leaseClient.on("notification", this.notified);
     await this.leaseClient.query(this.leader ? "LISTEN clientdb_changes; LISTEN clientdb_log" : "LISTEN clientdb_log");
-    const head = await this.pool.query(`SELECT head FROM clientdb.head WHERE id = 1`);
+    const head = await this.pool.query(`SELECT head, (SELECT nonce FROM clientdb.log WHERE position = head) AS nonce FROM clientdb.head WHERE id = 1`);
     this.lastPublished = Number(head.rows[0]?.head ?? 0);
+    this.lastPublishedNonce = head.rows[0]?.nonce ?? null;
     this.timer = setInterval(() => this.wake(), 250);
   }
 
@@ -1142,6 +1145,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         client.release();
       }
       // Entries drained by other processes come between: those follow the log in order.
+      if (result.entries.length && result.entries[0]!.position <= this.lastPublished) this.rewind(result.entries[0]!.position - 1);
       if (result.entries.length && result.entries[0]!.position === this.lastPublished + 1) this.publish(result.entries);
       return result.taken;
     }
@@ -1153,6 +1157,11 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }
 
   private async followPass(): Promise<number> {
+    if (this.lastPublishedNonce !== null) {
+      const published = await this.pool.query(`SELECT head, (SELECT nonce FROM clientdb.log WHERE position = $1) AS nonce FROM clientdb.head WHERE id = 1`, [this.lastPublished]);
+      const row = published.rows[0];
+      if (row && row.nonce !== this.lastPublishedNonce) this.rewind(Math.min(Number(row.head), this.lastPublished - 1));
+    }
     const result = await this.pool.query(
       `SELECT position, nonce, tenant_id, action, (SELECT nonce FROM clientdb.log WHERE position = $1) AS published_nonce FROM clientdb.log WHERE position > $1 ORDER BY position LIMIT ${FOLLOW_BATCH}`,
       [this.lastPublished],
@@ -1176,6 +1185,17 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     return result.rows.length;
   }
 
+  /**
+   * The log holds other entries than this process published at or below `lastPublished`: the database was restored
+   * from a backup. Connections past `position` are past the backup and start over when they reconnect.
+   */
+  private rewind(position: number) {
+    this.recentLog.clear();
+    for (const connection of this.connections) if (connection.cursor > position) connection.drop(new Error("the server log was restored from a backup past this connection's position"));
+    this.lastPublished = position;
+    this.lastPublishedNonce = null;
+  }
+
   private publish(entries: readonly LogEntry[]) {
     const fresh = entries.filter((entry) => entry.position > this.lastPublished);
     if (!fresh.length) return;
@@ -1184,6 +1204,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     const recipients = new Set<Connection>();
     for (const entry of fresh) {
       this.lastPublished = entry.position;
+      this.lastPublishedNonce = entry.nonce;
       this.recentLog.append(entry);
       if (entry.action.kind === "tokens") for (const connection of this.fanout.viewerConnections(entry.tenantId, entry.action.viewer)) connection.expectTokens(entry.action.add);
       this.fanout.recipients(entry, recipients);

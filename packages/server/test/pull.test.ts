@@ -96,7 +96,7 @@ describePg("socket-free sync (HTTP pull/push, Next.js route handlers)", () => {
     const bobPush = await route.POST(req("push", { method: "POST", token: ids.bob, body: JSON.stringify({ clientId: "bob-client", transactions: [forbidden] }) }));
     expect((await bobPush.json()).results[0]).toMatchObject({ status: "rejected", rejection: { code: "Forbidden" } });
 
-    const pull = await route.POST(req("pull", { method: "POST", body: JSON.stringify({ protocol: 2, clientId: "next-client", since, knownGroups: lines[0].groups, pending: [update.clientTransactionId] }) }));
+    const pull = await route.POST(req("pull", { method: "POST", body: JSON.stringify({ protocol: 3, clientId: "next-client", since, knownTokens: lines[0].tokens, planHash: lines[0].planHash, pending: [update.clientTransactionId] }) }));
     const messages = (await pull.text()).trim().split("\n").map((l) => JSON.parse(l));
     expect(messages.map((m) => m.t)).toEqual(["meta", "actions", "end"]);
     expect(messages[1].actions.some((a: { type: string; row?: unknown[] }) => a.type === "upsert" && a.row?.[issuesSchema.meta.issue.fieldIndex.title!] === "From a route handler")).toBe(true);
@@ -159,19 +159,19 @@ describePg("socket-free sync (HTTP pull/push, Next.js route handlers)", () => {
     const transactions = Array.from({ length: 200 }, (_, i) => tx(`client-${i % 7}`, [{ type: "update", model: "issue", id: ids.i1, data: { title: `concurrent ${i}`, updatedAt: i } }]));
     await Promise.all(transactions.map((t, i) => instances[i % instances.length]!.push({ session: createSession(ids.alice, { tenant }), clientId: t.clientId, transactions: [t] })));
     await Promise.all(instances.map((e) => e.sequenceNow()));
-    expect((await env.pool.query(`SELECT count(*)::int AS n FROM clientdb_outbox`)).rows[0].n).toBe(0);
-    const log = await env.pool.query(`SELECT sync_id, client_id, client_transaction_id FROM clientdb_log ORDER BY sync_id`);
-    const syncIds = log.rows.map((r) => Number(r.sync_id));
-    expect(syncIds).toEqual(Array.from({ length: syncIds.length }, (_, i) => syncIds[0]! + i));
-    const logged = log.rows.filter((r) => r.client_id).map((r) => r.client_transaction_id);
+    expect((await env.pool.query(`SELECT count(*)::int AS n FROM clientdb.changes`)).rows[0].n).toBe(0);
+    const log = await env.pool.query(`SELECT position, action FROM clientdb.log ORDER BY position`);
+    const positions = log.rows.map((r) => Number(r.position));
+    expect(positions).toEqual(Array.from({ length: positions.length }, (_, i) => positions[0]! + i));
+    const logged = log.rows.filter((r) => r.action.kind === "confirm").map((r) => r.action.transactionId);
     expect(new Set(logged).size).toBe(logged.length);
     expect(logged.sort()).toEqual(transactions.map((t) => t.clientTransactionId).sort());
-    // The final title is the last committed write, and a pull agrees with the table.
+    // The final title is the last committed write, and a bootstrap agrees with the table.
     const row = await env.pool.query(`SELECT title FROM m_issue WHERE id = $1`, [ids.i1]);
     const pulled = [];
-    for await (const m of instances[0]!.pull({ session: createSession(ids.bob, { tenant }), clientId: "x", since: "0", knownGroups: [] })) pulled.push(m);
-    const upsert = pulled.flatMap((m) => (m.t === "actions" ? m.actions : [])).find((a) => a.type === "upsert" && a.id === ids.i1);
-    expect(upsert && upsert.type === "upsert" && upsert.row[issuesSchema.meta.issue.fieldIndex.title!]).toBe(row.rows[0].title);
+    for await (const m of instances[0]!.bootstrap(createSession(ids.bob, { tenant }))) pulled.push(m);
+    const issue = pulled.flatMap((m) => (m.t === "rows" && m.model === "issue" ? m.rows : [])).find((values) => values[0] === ids.i1);
+    expect(issue?.[issuesSchema.meta.issue.fieldIndex.title!]).toBe(row.rows[0].title);
   });
 
   it("WebSocket clients on a long-running engine see writes pushed through serverless instances", async () => {
