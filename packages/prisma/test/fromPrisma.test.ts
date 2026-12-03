@@ -1,6 +1,7 @@
 import { expectTypeOf } from "expect-type";
 import { describe, expect, it } from "vitest";
-import { storageOf, type ClientRow, type Insert, type Row } from "@clientdb/schema";
+import { exportSchema, storageOf, type ClientRow, type Insert, type Row } from "@clientdb/schema";
+import type { EntitiesOf } from "@clientdb/client";
 import { fromPrisma, prismaMapping, type FromPrismaOptions } from "@clientdb/prisma";
 import { prismaModels as datamodel } from "./sharekit/generated/clientdb";
 import { invoices, ledger } from "./invoices";
@@ -168,9 +169,9 @@ describe("fromPrisma (ShareKit schema)", () => {
   });
 
   it("refuses owned and onDelete in relation options, in types and at runtime", () => {
-    // @ts-expect-error unknown option "owned" (relations take eager)
+    // @ts-expect-error unknown option "owned" (relations take eager and mayBeUnreadable)
     expect(() => fromPrisma(datamodel, { omit: SECRETS, notSecret: NOT_SECRET, models: { UploadFile: { relations: { upload: { owned: true } } } } })).toThrow(
-      'models.UploadFile.relations.upload: unknown option "owned" (relations take eager)',
+      'models.UploadFile.relations.upload: unknown option "owned" (relations take eager and mayBeUnreadable)',
     );
     // @ts-expect-error unknown option "onDelete": it comes from schema.prisma
     expect(() => fromPrisma(datamodel, { omit: SECRETS, notSecret: NOT_SECRET, models: { Upload: { relations: { link: { onDelete: "restrict" } } } } })).toThrow('unknown option "onDelete"');
@@ -242,6 +243,16 @@ describe("fromPrisma models", () => {
     expect(meta.team.inverse.members).toMatchObject({ source: "teamMember", fk: "teamId", onDelete: "cascade" });
   });
 
+  it("takes mayBeUnreadable on required relations: the relation is marked, exported, and typed nullable on clients", () => {
+    const schema = fromPrisma(datamodel, { ...base, models: { TeamMember: { relations: { team: { mayBeUnreadable: true }, user: { eager: true, mayBeUnreadable: true } } } } });
+    expect(schema.meta.teamMember.forward.team).toMatchObject({ mayBeUnreadable: true, nullable: false, eager: false });
+    expect(schema.meta.teamMember.forward.user).toMatchObject({ mayBeUnreadable: true, eager: true });
+    expect(schema.meta.uploadFile.forward.upload?.mayBeUnreadable).not.toBe(true);
+    expect(JSON.stringify(exportSchema(schema))).toContain('"mayBeUnreadable":true');
+    type Member = EntitiesOf<typeof schema>["TeamMember"];
+    expectTypeOf<Member["team"]>().toEqualTypeOf<EntitiesOf<typeof schema>["Team"] | null>();
+  });
+
   it("refuses unknown and excluded models, in types and at runtime", () => {
     // @ts-expect-error "Nope" is not a Prisma model
     expect(() => fromPrisma(datamodel, { ...base, models: { Nope: { load: "eager" } } })).toThrow('models: "Nope" is not a Prisma model');
@@ -293,7 +304,7 @@ describe("fromPrisma models", () => {
     expect(() => fromPrisma(datamodel, { ...base, models: { TeamMember: { relations: { teamId: { eager: true } } } } })).toThrow('TeamMember has no relation "teamId"');
     // @ts-expect-error TeamMember.user points at User, which is excluded
     expect(() => fromPrisma(datamodel, { ...base, exclude: ["User"], models: { TeamMember: { relations: { user: { eager: true } } } } })).toThrow("TeamMember.user points at User, which is excluded");
-    // @ts-expect-error relations take eager
+    // @ts-expect-error relations take eager and mayBeUnreadable
     expect(() => fromPrisma(datamodel, { ...base, models: { TeamMember: { relations: { team: { inverse: "people" } } } } })).toThrow('unknown option "inverse"');
   });
 

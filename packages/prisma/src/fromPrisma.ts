@@ -147,7 +147,7 @@ type RelationCheck<D extends PrismaDatamodel, O, N extends string, R extends str
 
 /** Unknown keys in the options of relation `R` (inferred options skip excess property checks). */
 type ForeignKeyRelationCheck<Options> = {
-  readonly [K in keyof Options]: K extends keyof PrismaRelationOptions ? Options[K] : `unknown option "${K & string}" (relations take eager)`;
+  readonly [K in keyof Options]: K extends keyof PrismaRelationOptions ? Options[K] : `unknown option "${K & string}" (relations take eager and mayBeUnreadable)`;
 };
 
 type ArchiveColumn<M extends PrismaModel, Name extends string, Type extends string> = Extract<
@@ -282,13 +282,15 @@ export type PrismaSchema<D extends PrismaDatamodel, O = {}> = Schema<ModelsFor<D
 type PrismaDefault = { readonly kind: "now" } | { readonly kind: "uuid" } | { readonly kind: "generated" } | { readonly kind: "value"; readonly value: unknown };
 
 const GENERATED_DEFAULTS: readonly string[] = ["autoincrement", "sequence", "dbgenerated"] satisfies readonly GeneratedDefault[];
-const TOP_LEVEL_OPTIONS = new Set(["exclude", "include", "serverOnly", "omit", "notSecret", "viewer", "models"]);
-const MODEL_OPTIONS = new Set(["load", "id", "restricted", "relations", "archivable"]);
+/** Every option of each level, checked against its type (a missing or unknown key is a type error). */
+const optionKeys = <T>(keys: Record<keyof T, true>) => new Set(Object.keys(keys));
+const TOP_LEVEL_OPTIONS = optionKeys<FromPrismaOptions<PrismaDatamodel>>({ exclude: true, include: true, serverOnly: true, omit: true, notSecret: true, viewer: true, models: true });
+const MODEL_OPTIONS = optionKeys<PrismaModelOptions>({ load: true, id: true, restricted: true, relations: true, archivable: true });
 const ARCHIVE_COLUMNS = [
   ["archivedAt", "DateTime"],
   ["archivedBy", "String"],
 ] as const;
-const RELATION_OPTIONS = new Set(["eager"]);
+const RELATION_OPTIONS = optionKeys<PrismaRelationOptions>({ eager: true, mayBeUnreadable: true });
 
 /** The name of a `@default(fn())`, or null for literal defaults. */
 function defaultFunction(field: PrismaField): string | null {
@@ -574,7 +576,7 @@ function relationsOf(prismaModel: PrismaModel, kept: readonly PrismaModel[], set
       throw new Error(`${option}: ${prismaModel.name}.${name} doesn't hold the foreign key${holder ? `: set its options on ${holder}` : ""}`);
     }
     if (!kept.some((candidate) => candidate.name === field.type)) throw new Error(`${option}: ${prismaModel.name}.${name} points at ${field.type}, which is excluded`);
-    for (const key of Object.keys(relationOptions ?? {})) if (!RELATION_OPTIONS.has(key)) throw new Error(`${option}.${name}: unknown option "${key}" (relations take eager)`);
+    for (const key of Object.keys(relationOptions ?? {})) if (!RELATION_OPTIONS.has(key)) throw new Error(`${option}.${name}: unknown option "${key}" (relations take eager and mayBeUnreadable)`);
   }
   const relations = new Map<string, PrismaRelation>();
   for (const field of prismaModel.fields) {
