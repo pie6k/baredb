@@ -1802,13 +1802,16 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   async captureDrift(q: Queryable = this.pool): Promise<{ missing: string[]; unmapped: string[] }> {
     if (this.tables.kind !== "external") return { missing: [], unmapped: [] };
     const models = (this.tables as ExternalTables).mapping.models;
-    const captured = new Set(
-      (await q.query(`SELECT DISTINCT tgrelid::regclass::text AS t FROM pg_trigger WHERE tgname = 'clientdb_capture_update' AND NOT tgisinternal`)).rows.map((r) => String(r.t).replace(/^"|"$/g, "")),
-    );
+    const triggers = (await q.query(`SELECT tgrelid::regclass::text AS t, tgname FROM pg_trigger WHERE tgname LIKE 'clientdb\\_capture\\_%' AND NOT tgisinternal`)).rows.map((r) => ({
+      table: String(r.t).replace(/^"|"$/g, ""),
+      name: String(r.tgname),
+    }));
+    // Triggers from before TRUNCATE was captured count as missing: re-applying the current ones fixes both.
+    const captured = new Set(triggers.filter((trigger) => trigger.name === "clientdb_capture_truncate").map((trigger) => trigger.table));
     const mappedTables = new Set(Object.values(models).map((model) => model.table));
     return {
       missing: Object.keys(models).filter((model) => !captured.has(models[model]!.table)),
-      unmapped: [...captured].filter((table) => !mappedTables.has(table)).sort(),
+      unmapped: [...new Set(triggers.map((trigger) => trigger.table))].filter((table) => !mappedTables.has(table)).sort(),
     };
   }
 

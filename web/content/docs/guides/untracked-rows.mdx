@@ -23,7 +23,7 @@ npx prisma migrate dev
 
 `triggers` reads your schema module (`--export name` if the schema isn't exported as `schema`) and covers every model it syncs, `serverOnly` ones included, since rules read those. It also drops the triggers of tables that no longer sync.
 
-From then on, every insert, update and delete on a synced table records the changed ids in a queue, in the same transaction as the write. The engine drains the queue on the next pull or push (or right away when `engine.start()` runs), reads the rows, and syncs them like writes from browsers. Your write code needs no clientdb calls:
+From then on, every insert, update, delete and truncate on a synced table records the changed ids in a queue, in the same transaction as the write. The engine drains the queue on the next pull or push (or right away when `engine.start()` runs), reads the rows, and syncs them like writes from browsers. Your write code needs no clientdb calls:
 
 ```ts title="src/app/projects/actions.ts"
 "use server";
@@ -34,7 +34,7 @@ export async function addTodo(projectId: string, authorId: string, title: string
 }
 ```
 
-- **Catches everything:** Prisma Client (nested writes and `createMany`/`updateMany`/`deleteMany` included), raw SQL, other services, and rows Postgres changed by cascade (`ON DELETE CASCADE`, `SET NULL`).
+- **Catches everything:** Prisma Client (nested writes and `createMany`/`updateMany`/`deleteMany` included), raw SQL, other services, `TRUNCATE`, updates that change a row's id, and rows Postgres or your own triggers changed in turn (`ON DELETE CASCADE`, `SET NULL`), including after writes from browsers.
 - **Atomic:** the queue entry commits or rolls back with your write.
 - **Same treatment as browser writes:** the rows reach every user who may see them, and the access changes they cause are applied.
 - **Run the command again when you add or remove a synced model**, into a new migration. Prisma ignores triggers, so `prisma migrate diff` reports no drift.

@@ -1,5 +1,5 @@
 /** A Prisma datamodel (as the generator emits it) with database-generated, decimal and unique columns. */
-const scalar = {
+export const scalar = {
   kind: "scalar",
   isList: false,
   isRequired: true,

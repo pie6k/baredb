@@ -198,7 +198,7 @@ describe("fromPrisma (ShareKit schema)", () => {
 
   it("generates capture triggers for every app table (composite keys joined with |), skipping engine tables", () => {
     const sql = prismaTriggersSql(datamodel);
-    expect(sql).toContain(`CREATE TRIGGER clientdb_capture_update AFTER UPDATE ON "UploadLink" REFERENCING NEW TABLE AS clientdb_new`);
+    expect(sql).toContain(`CREATE TRIGGER clientdb_capture_update AFTER UPDATE ON "UploadLink" REFERENCING OLD TABLE AS clientdb_old NEW TABLE AS clientdb_new`);
     expect(sql).toContain(`SELECT 'uploadLinkSubscriber', "linkId"::text || '|' || "memberId"::text FROM clientdb_new`);
     expect(sql).toContain(`IF current_setting('clientdb.writer', true) = 'engine' THEN RETURN NULL; END IF;`);
     expect(sql).not.toContain("clientdb_outbox");
@@ -207,7 +207,7 @@ describe("fromPrisma (ShareKit schema)", () => {
   it("generates capture triggers for the models of a schema (serverOnly ones too), dropping them from other tables", () => {
     const schema = fromPrisma(datamodel, { omit: SECRETS, notSecret: NOT_SECRET, serverOnly: ["TeamInvite"], exclude: ["Notification"] });
     const sql = schemaTriggersSql(schema);
-    expect(sql).toContain(`CREATE TRIGGER clientdb_capture_update AFTER UPDATE ON "UploadLink" REFERENCING NEW TABLE AS clientdb_new`);
+    expect(sql).toContain(`CREATE TRIGGER clientdb_capture_update AFTER UPDATE ON "UploadLink" REFERENCING OLD TABLE AS clientdb_old NEW TABLE AS clientdb_new`);
     expect(sql).toContain(`SELECT 'uploadLinkSubscriber', "linkId"::text || '|' || "memberId"::text FROM clientdb_new`);
     expect(sql).toContain(`CREATE TRIGGER clientdb_capture_update AFTER UPDATE ON "TeamInvite"`);
     expect(sql).not.toContain(`ON "Notification"`);
