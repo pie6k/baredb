@@ -17,7 +17,7 @@ const isMember = defineRule(schema, "team", (row, $) => row.memberships.some((me
 const permissions = definePermissions(schema, [
   defineModelRules(schema, "user", { read: (_row, $) => $.authenticated }),
   defineModelRules(schema, "team", { read: (row, $) => $.anyOf({ member: isMember(row), staff: $staff }) }),
-  defineModelRules(schema, "membership", { read: (row, $) => $.canRead(row.team, { except: ["staff"] }) }),
+  defineModelRules(schema, "membership", { read: (row, $) => isMember(row.team) }),
   defineModelRules(schema, "task", { read: (row, $) => $.canRead(row.team), create: { when: (row) => isMember(row.team) } }),
 ]);
 

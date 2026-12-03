@@ -223,6 +223,8 @@ class Compiler {
         return except.has(expr.name) ? FALSE : rec(expr.item);
       case "cmp":
         return expr.ref.root === "row" ? { ...expr, ref: { ...expr.ref, rels: [...prefix, ...expr.ref.rels] } } : expr;
+      case "explicit":
+        return expr.ref ? { ...expr, ref: { ...expr.ref, rels: [...prefix, ...expr.ref.rels] } } : expr;
       case "some":
         // `where` is relative to the child row, so no prefix inside it; nested canRead there is expanded relative to the child.
         return { ...expr, rels: [...prefix, ...expr.rels], where: this.expand(expr.where, this.schema.meta[this.targetOf(model, expr.rels)]!.inverse[expr.inverse]!.source, [], new Set(), depth) };
@@ -231,7 +233,7 @@ class Compiler {
         const target = this.targetOf(model, expr.rels);
         const rule = this.permissions.read[target];
         if (!rule) return FALSE;
-        return this.expand(rule, target, [...prefix, ...expr.rels], new Set([...except, ...expr.except]), depth + 1);
+        return this.expand(rule, target, [...prefix, ...expr.rels], except, depth + 1);
       }
       default:
         return expr;
@@ -649,7 +651,7 @@ export function compileAccess(permissions: Permissions<any>): AccessPlan {
   for (const [model, rule] of Object.entries(permissions.read)) {
     const meta = permissions.schema.meta[model]!;
     // Restricted fields are routed by the row's own field rules.
-    if (meta.restrictedFields.length || rule.t !== "canRead" || rule.except.length || rule.rels.length !== 1) continue;
+    if (meta.restrictedFields.length || rule.t !== "canRead" || rule.rels.length !== 1) continue;
     const parent = meta.forward[rule.rels[0]!]!;
     if (!permissions.read[parent.target]) continue;
     inherit[model] = { parent: parent.target, fk: parent.fk };

@@ -162,7 +162,7 @@ export const attachmentRules = defineModelRules(schema, "attachment", {
 });
 ```
 
-When the parent is hidden or moved, its children follow it, re-tagged in bulk. Use `$.canRead(comment.issue, { except: ["hidden"] })` to reuse a rule without some labeled branches (here, the admins-only branch of the issue rule); such a rule is routed row by row instead of re-tagged in bulk.
+When the parent is hidden or moved, its children follow it, re-tagged in bulk. `$.canRead` always uses the parent's whole read rule; to allow only some of its branches, write those branches in the child's rule.
 
 ## Users who share a team
 

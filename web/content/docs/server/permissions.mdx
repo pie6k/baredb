@@ -279,7 +279,6 @@ Fully typed through your relations:
 | `$.authenticated` | every signed-in viewer |
 | `$.public` | everyone, anonymous visitors included |
 | `$.canRead(row.relation)` | the related row's own read rule: `$.canRead(comment.todo)`. Works in read and write rules; see [below](#reading-like-the-parent) |
-| `$.canRead(row.relation, { except: ["admin"] })` | that read rule without some labeled branches or named rules |
 | `defineRule(schema, "project", (project, $) => { … }, { name })` | a reusable condition, called as `isMember(todo.project)` |
 | `$.named("project.member", condition)` | gives a condition a stable, readable id, as `defineRule`'s `name` does |
 | `$.viewer.row.field` | the viewer's own fields: `$.viewer.row.email.is("…")` |
@@ -304,7 +303,7 @@ read: (comment, $) => {
 },
 ```
 
-The engine stores such rows with their parent's access. When the parent's access changes, for example when a todo with 2,000 comments becomes private, the children are re-tagged in bulk, one `UPDATE … RETURNING` per level, and users who lose the todo lose its comments with it. A child with [restricted fields](#restricted-fields), a rule with `except`, or a rule that adds conditions (`$.and($.canRead(comment.todo), …)`) still works; its rows are routed one by one instead.
+The engine stores such rows with their parent's access. When the parent's access changes, for example when a todo with 2,000 comments becomes private, the children are re-tagged in bulk, one `UPDATE … RETURNING` per level, and users who lose the todo lose its comments with it. A child with [restricted fields](#restricted-fields) or a rule that adds conditions (`$.and($.canRead(comment.todo), …)`) still works; its rows are routed one by one instead.
 
 `$.canRead` is independent of [`onDelete: "cascade"`](/docs/schema#cascading-relations): a cascading child needs a read rule like any other model, and a child that doesn't cascade can read like its parent too.
 

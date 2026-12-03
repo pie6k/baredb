@@ -51,50 +51,22 @@ function compileEachModel(permissions: Permissions<any>): Record<string, unknown
   );
 }
 
-const TEAMMATES = /read rule of "user": .*reaches the viewer through more than one relation.*explicit group/;
-
 describe("compilePlan: the repo's permission fixtures", () => {
-  const fixtures: Record<string, { permissions: Permissions<any>; failing: Record<string, RegExp>; first: RegExp }> = {
-    issues: { permissions: issuesPermissions, failing: { user: TEAMMATES }, first: TEAMMATES },
-    benchServer: { permissions: benchServerPermissions(), failing: { user: TEAMMATES }, first: TEAMMATES },
-    scale: { permissions: scalePermissions, failing: { user: TEAMMATES }, first: TEAMMATES },
-    sharekit: {
-      permissions: sharekitPermissions,
-      failing: { user: TEAMMATES, uploadLinkSubscriber: /∃link\.team\.members\(userId=viewer\.id\) reaches the viewer through more than one relation.*\$\.canRead\(row\.link\)/ },
-      first: TEAMMATES,
-    },
-    framecast: {
-      permissions: framecastPermissions,
-      failing: { user: TEAMMATES, license: /field rule of "license\.key": subscription\.customerId=viewer\.id reads the parent "subscription" without \$\.canRead\(row\.subscription\)/ },
-      first: TEAMMATES,
-    },
-    ...Object.fromEntries(
-      [false, true].map((restrictedVisibleToTeam) => [
-        restrictedVisibleToTeam ? "agencyV2" : "agency",
-        {
-          permissions: makeAgencyPermissions({ restrictedVisibleToTeam }),
-          failing: {
-            member: /read rule of "member": ∃teamMemberships\(∃team\.projects.* reaches the viewer through more than one relation/,
-            project: /read rule of "project": ∃shares\(∃org\.guests\(id=viewer\.id\)\) reaches the viewer through more than one relation/,
-            projectShare: /\$\.canRead\(row\.project, \{ except: \["public"\] \}\) isn't an edge/,
-            task: /\$\.canRead\(row\.project, \{ except: \["org\.guest", "public"\] \}\) isn't an edge/,
-            taskWatcher: /\$\.canRead\(row\.task, \{ except: \["org\.guest", "public"\] \}\) isn't an edge/,
-            comment: /\$\.canRead\(row\.task, \{ except: \["org\.guest", "public"\] \}\) isn't an edge/,
-            timeEntry: /∃task\.project\.team\.memberships\(memberId=viewer\.id ∧ role="lead"\) reaches the viewer through more than one relation.*\$\.canRead\(row\.task\)/,
-          },
-          first: /read rule of "member"/,
-        },
-      ]),
-    ),
+  const fixtures: Record<string, Permissions<any>> = {
+    issues: issuesPermissions,
+    benchServer: benchServerPermissions(),
+    scale: scalePermissions,
+    sharekit: sharekitPermissions,
+    framecast: framecastPermissions,
+    agency: makeAgencyPermissions(),
+    agencyV2: makeAgencyPermissions({ restrictedVisibleToTeam: true }),
   };
 
-  it.each(Object.keys(fixtures))("%s: models compile or fail as recorded", (name) => {
-    const { permissions, failing, first } = fixtures[name]!;
+  it.each(Object.keys(fixtures))("%s: every model compiles", (name) => {
+    const permissions = fixtures[name]!;
     const outcomes = compileEachModel(permissions);
-    const failed = Object.entries(outcomes).filter(([, outcome]) => typeof outcome === "string");
-    expect(Object.fromEntries(failed.map(([model]) => [model, true]))).toEqual(Object.fromEntries(Object.keys(failing).map((model) => [model, true])));
-    for (const [model, message] of failed) expect(message).toMatch(failing[model]!);
-    expect(() => compilePlan(permissions.schema, permissions)).toThrow(first);
+    expect(Object.entries(outcomes).filter(([, outcome]) => typeof outcome === "string")).toEqual([]);
+    expect(() => compilePlan(permissions.schema, permissions)).not.toThrow();
     expect(outcomes).toMatchSnapshot();
   });
 
@@ -119,6 +91,30 @@ describe("compilePlan: the repo's permission fixtures", () => {
     }
     expect(await viewerTokens(compiled, permissions, data, { id: null })).toEqual(["public|*"]);
     expect(await viewerTokens(compiled, permissions, data, { id: "u1" })).toEqual(["authenticated|*", "public|*", "team.admin|t1", "team.member|t1", "team.member|t2", "user|u1"]);
+  });
+
+  it("gives viewers a token for every user they share a team with", async () => {
+    const compiled = compilePlan(issuesSchema, issuesPermissions);
+    const teammate = [...compiled.kinds.values()].find((kind) => kind.anchor.t === "composed")!;
+    expect(teammate.anchor).toEqual({ t: "composed", source: "teamMember", fk: "userId", via: "teamId", inner: "team.member", filter: null });
+    expect(compiled.plan.models.user!.read.flatMap((term) => term.atoms)).toContainEqual({ t: "id", kind: teammate.id });
+    const data = new MemoryData();
+    for (const id of ["u1", "u2", "u3"]) data.put("user", { id, name: id });
+    for (const id of ["t1", "t2"]) data.put("team", { id, name: id });
+    data.put("teamMember", { id: "m1", userId: "u1", teamId: "t1", role: "admin" });
+    data.put("teamMember", { id: "m2", userId: "u1", teamId: "t2", role: "member" });
+    data.put("teamMember", { id: "m3", userId: "u2", teamId: "t2", role: "admin" });
+    const teammates = async (viewer: string) =>
+      (await viewerTokens(compiled, issuesPermissions, data, { id: viewer })).filter((token) => token.startsWith(`${teammate.id}|`)).map((token) => token.slice(teammate.id.length + 1));
+    expect(await teammates("u1")).toEqual(["u1", "u2"]);
+    expect(await teammates("u2")).toEqual(["u1", "u2"]);
+    expect(await teammates("u3")).toEqual([]);
+    const interpreter = new RuleInterpreter(issuesPermissions, data);
+    const source: AccessRowSource = { rows: (name) => data.all(name), get: (name, id) => data.get(name, id) ?? undefined };
+    for (const viewer of ["u1", "u2", "u3"]) {
+      const evaluation = evaluateRows(compiled.plan, source, { id: viewer, tokens: new Set(await viewerTokens(compiled, issuesPermissions, data, { id: viewer })) });
+      for (const user of data.all("user")) expect(evaluation.rows.user!.has(user.id as string)).toBe(await interpreter.canRead("user", user, { id: viewer }));
+    }
   });
 });
 
@@ -254,8 +250,22 @@ describe("compilePlan", () => {
     expect(checked).toBe(150 * 3 * 24);
   });
 
+  const build = (sets: RuleSet<Schema>[]) => compilePlan(schema, definePermissions(schema, sets, { strict: false, groups: { orgAdmins } }));
+
+  it("compiles row.parent.field.is($.viewer.id) without an edge to a viewer-side kind on the row's own foreign key", () => {
+    const compiled = build([rules("project", { read: (row, $) => row.team.ownerId.is($.viewer.id) })]);
+    expect(compiled.plan.models.project!.read[0]!.atoms).toEqual([{ t: "fkToken", kind: "team.ownerId", column: "teamId" }]);
+    expect(compiled.kinds.get("team.ownerId")!.anchor).toEqual({ t: "members", source: "team", fk: "id", viewerField: "ownerId", filter: null });
+    expect(compiled.membershipSources).toContainEqual({ model: "team", viewerField: "ownerId", fields: new Set(["id", "ownerId"]) });
+  });
+
+  it("compiles a membership reached through another membership (teammates) to a composed viewer-side kind", () => {
+    const compiled = build([rules("user", { read: (row) => row.memberships.some((m) => isMember(m.team)) })]);
+    expect(compiled.plan.models.user!.read[0]!.atoms).toEqual([{ t: "id", kind: "user.memberships(team.member)" }]);
+    expect(compiled.kinds.get("user.memberships(team.member)")!.anchor).toEqual({ t: "composed", source: "member", fk: "userId", via: "teamId", inner: "team.member", filter: null });
+  });
+
   describe("rejects rules outside the plan, naming the fix", () => {
-    const build = (sets: RuleSet<Schema>[]) => compilePlan(schema, definePermissions(schema, sets, { strict: false, groups: { orgAdmins } }));
     const reject = (sets: RuleSet<Schema>[], message: RegExp) => {
       expect(() => build(sets)).toThrow(AccessCompileError);
       expect(() => build(sets)).toThrow(message);
@@ -265,8 +275,9 @@ describe("compilePlan", () => {
       reject([rules("task", { read: (row, $) => $.canRead(row.project.team) })], /read rule of "task": \$\.canRead\(row\.project\.team\) reads through 2 relations; an edge is one hop\. Use \$\.canRead\(row\.project\) and give "project" a read rule that reads \.team \(\$\.canRead\(project\.team\)\)/);
     });
 
-    it("a canRead with except", () => {
-      reject([rules("member", { read: (row, $) => $.canRead(row.team, { except: ["x"] }) })], /\$\.canRead\(row\.team, \{ except: \["x"\] \}\) isn't an edge: an edge is the parent's whole read rule/);
+    it("a canRead with except, which the rule language no longer has", () => {
+      // @ts-expect-error $.canRead takes the row only
+      expect(() => build([rules("member", { read: (row, $) => $.canRead(row.team, { except: ["x"] }) })])).toThrow(/\$\.canRead\(row, \{ except \}\) was removed.*Write the branches you allow explicitly/);
     });
 
     it("a path past the row's parent", () => {
@@ -274,7 +285,6 @@ describe("compilePlan", () => {
     });
 
     it("a parent condition without an edge to the parent in the same term", () => {
-      reject([rules("project", { read: (row, $) => row.team.ownerId.is($.viewer.id) })], /read rule of "project": team\.ownerId=viewer\.id reads the parent "team" without \$\.canRead\(row\.team\) in the same branch; .* add it: \$\.and\(\$\.canRead\(row\.team\), …\)/);
       reject([rules("project", { read: (row, $) => $.or($.canRead(row.team), $.and($.authenticated, row.team.plan.is("pro"))) })], /team\.plan="pro" reads the parent "team" without \$\.canRead\(row\.team\)/);
       expect(() => build([rules("project", { read: (row, $) => $.and($.canRead(row.team), row.team.plan.is("pro")) })])).not.toThrow();
       expect(build([rules("project", { read: (row, $) => $.and($.authenticated, row.team.id.is("t1")) })]).plan.models.project!.read[0]!.atoms).toEqual([{ t: "authenticated" }, { t: "local", condition: { t: "eq", field: "teamId", value: "t1" } }]);
@@ -288,7 +298,10 @@ describe("compilePlan", () => {
 
     it("some() deeper than one relation", () => {
       reject([rules("task", { read: (row, $) => row.project.team.members.some((m) => m.userId.is($.viewer.id)) })], /∃project\.team\.members\(userId=viewer\.id\) reaches the viewer through more than one relation.*Read it through the parent instead: \$\.canRead\(row\.project\), with the membership in "project"'s read rule/);
-      reject([rules("user", { read: (row) => row.memberships.some((m) => isMember(m.team)) })], /∃memberships\(team\.member:∃team\.members\(userId=viewer\.id\)\) reaches the viewer through more than one relation.*explicit group instead: \$\.group\(name, row\.id\)/);
+      reject(
+        [rules("org", { read: (row, $) => row.teams.some((t) => t.members.some((m) => m.user.memberships.some((x) => x.userId.is($.viewer.id)))) })],
+        /∃members\(∃user\.memberships\(userId=viewer\.id\)\) reaches the viewer through more than one relation.*explicit group instead: \$\.group\(name, row\.id\)/,
+      );
     });
 
     it("some() over related rows that names no viewer", () => {

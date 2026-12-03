@@ -5,17 +5,20 @@ exports[`access compiler > explains the plan 1`] = `
   ws.staff  ←  viewer  when viewer.status="active" ∧ viewer.role∈["owner","admin","staff"]
   user[viewer.status="active"]  ←  user  when viewer.status="active"
   org.guest  ←  member{id=viewer} → clientOrg(orgId)  when viewer.status="active"
+  member.guest  ←  explicit
   ws.admin  ←  viewer  when viewer.status="active" ∧ viewer.role∈["owner","admin"]
   team.member  ←  teamMembership{memberId=viewer} → team(teamId)  when viewer.status="active"
   public  ←  public
-  team.lead  ←  teamMembership{memberId=viewer, role="lead"} → team(teamId)  when viewer.status="active"
+  project.team  ←  explicit
+  task.lead  ←  explicit
   task.watcher  ←  taskWatcher{memberId=viewer} → task(taskId)  when viewer.status="active"
+  task.team  ←  explicit
 
 routing (row → groups)
   member  →  ws.staff(*)
   member  →  user[viewer.status="active"](id)
   member  →  org.guest(org)
-  member  →  org.guest(teamMemberships[*].team.projects[*].shares[*].org)
+  member  →  member.guest(id)
   memberPrivate  →  user[viewer.status="active"](memberId)
   memberPrivate  →  ws.admin(*)
   clientOrg  →  ws.staff(*)
@@ -31,74 +34,82 @@ routing (row → groups)
   project  →  ws.admin(*)
   project  →  org.guest(shares[*].org)
   project  →  public(*)  if publicLink=true
-  projectShare  →  ws.staff(*)  if project.team.visibility="open"
-  projectShare  →  team.member(project.team)
   projectShare  →  ws.admin(*)
+  projectShare  →  project.team(projectId)
   projectShare  →  org.guest(project.shares[*].org)
-  task  →  ws.staff(*)  if sensitivity="normal" ∧ project.team.visibility="open"
-  task  →  team.member(project.team)  if sensitivity="normal"
   task  →  ws.admin(*)  if sensitivity="normal"
+  task  →  project.team(projectId)  if sensitivity="normal"
+  task  →  ws.staff(*)  if sensitivity="normal" ∧ clientVisible=true ∧ project.team.visibility="open"
+  task  →  team.member(project.team)  if sensitivity="normal" ∧ clientVisible=true
   task  →  org.guest(project.shares[*].org)  if sensitivity="normal" ∧ clientVisible=true
   task  →  public(*)  if sensitivity="normal" ∧ clientVisible=true ∧ project.publicLink=true
-  task  →  team.lead(project.team)  if sensitivity="restricted"
+  task  →  task.lead(id)  if sensitivity="restricted"
   task  →  user[viewer.status="active"](assigneeId)  if sensitivity="restricted"
   task  →  task.watcher(id)  if sensitivity="restricted"
   task  →  ws.admin(*)  if sensitivity≠"normal"
-  taskWatcher  →  ws.staff(*)  if task.sensitivity="normal" ∧ task.project.team.visibility="open"
-  taskWatcher  →  team.member(task.project.team)  if task.sensitivity="normal"
-  taskWatcher  →  ws.admin(*)  if task.sensitivity="normal"
-  taskWatcher  →  team.lead(task.project.team)  if task.sensitivity="restricted"
-  taskWatcher  →  user[viewer.status="active"](task.assigneeId)  if task.sensitivity="restricted"
-  taskWatcher  →  task.watcher(task)  if task.sensitivity="restricted"
-  taskWatcher  →  ws.admin(*)  if task.sensitivity≠"normal"
-  comment  →  ws.staff(*)  if internal≠true ∧ task.sensitivity="normal" ∧ task.project.team.visibility="open"
-  comment  →  team.member(task.project.team)  if internal≠true ∧ task.sensitivity="normal"
+  taskWatcher  →  project.team(task.projectId)  if task.sensitivity="normal" ∧ task.sensitivity≠"normal"
+  taskWatcher  →  ws.staff(*)  if task.sensitivity="normal" ∧ task.clientVisible=true ∧ task.project.team.visibility="open" ∧ task.sensitivity≠"normal"
+  taskWatcher  →  team.member(task.project.team)  if task.sensitivity="normal" ∧ task.clientVisible=true ∧ task.sensitivity≠"normal"
+  taskWatcher  →  org.guest(task.project.shares[*].org)  if task.sensitivity="normal" ∧ task.clientVisible=true ∧ task.sensitivity≠"normal"
+  taskWatcher  →  public(*)  if task.sensitivity="normal" ∧ task.clientVisible=true ∧ task.project.publicLink=true ∧ task.sensitivity≠"normal"
+  taskWatcher  →  task.lead(task.id)  if task.sensitivity="restricted" ∧ task.sensitivity≠"normal"
+  taskWatcher  →  user[viewer.status="active"](task.assigneeId)  if task.sensitivity="restricted" ∧ task.sensitivity≠"normal"
+  taskWatcher  →  task.watcher(task)  if task.sensitivity="restricted" ∧ task.sensitivity≠"normal"
+  taskWatcher  →  ws.admin(*)
+  taskWatcher  →  task.team(taskId)
   comment  →  ws.admin(*)  if internal≠true ∧ task.sensitivity="normal"
+  comment  →  project.team(task.projectId)  if internal≠true ∧ task.sensitivity="normal"
+  comment  →  ws.staff(*)  if internal≠true ∧ task.sensitivity="normal" ∧ task.clientVisible=true ∧ task.project.team.visibility="open"
+  comment  →  team.member(task.project.team)  if internal≠true ∧ task.sensitivity="normal" ∧ task.clientVisible=true
   comment  →  org.guest(task.project.shares[*].org)  if internal≠true ∧ task.sensitivity="normal" ∧ task.clientVisible=true
   comment  →  public(*)  if internal≠true ∧ task.sensitivity="normal" ∧ task.clientVisible=true ∧ task.project.publicLink=true
-  comment  →  team.lead(task.project.team)  if internal≠true ∧ task.sensitivity="restricted"
+  comment  →  task.lead(task.id)  if internal≠true ∧ task.sensitivity="restricted"
   comment  →  user[viewer.status="active"](task.assigneeId)  if internal≠true ∧ task.sensitivity="restricted"
   comment  →  task.watcher(task)  if internal≠true ∧ task.sensitivity="restricted"
   comment  →  ws.admin(*)  if internal≠true ∧ task.sensitivity≠"normal"
-  comment  →  ws.staff(*)  if internal=true ∧ task.sensitivity="normal" ∧ task.project.team.visibility="open"
-  comment  →  team.member(task.project.team)  if internal=true ∧ task.sensitivity="normal"
-  comment  →  ws.admin(*)  if internal=true ∧ task.sensitivity="normal"
-  comment  →  team.lead(task.project.team)  if internal=true ∧ task.sensitivity="restricted"
-  comment  →  user[viewer.status="active"](task.assigneeId)  if internal=true ∧ task.sensitivity="restricted"
-  comment  →  task.watcher(task)  if internal=true ∧ task.sensitivity="restricted"
-  comment  →  ws.admin(*)  if internal=true ∧ task.sensitivity≠"normal"
-  attachment  →  ws.staff(*)  if comment.internal≠true ∧ comment.task.sensitivity="normal" ∧ comment.task.project.team.visibility="open"
-  attachment  →  team.member(comment.task.project.team)  if comment.internal≠true ∧ comment.task.sensitivity="normal"
+  comment  →  project.team(task.projectId)  if internal=true ∧ task.sensitivity="normal" ∧ task.sensitivity≠"normal"
+  comment  →  ws.staff(*)  if internal=true ∧ task.sensitivity="normal" ∧ task.clientVisible=true ∧ task.project.team.visibility="open" ∧ task.sensitivity≠"normal"
+  comment  →  team.member(task.project.team)  if internal=true ∧ task.sensitivity="normal" ∧ task.clientVisible=true ∧ task.sensitivity≠"normal"
+  comment  →  org.guest(task.project.shares[*].org)  if internal=true ∧ task.sensitivity="normal" ∧ task.clientVisible=true ∧ task.sensitivity≠"normal"
+  comment  →  public(*)  if internal=true ∧ task.sensitivity="normal" ∧ task.clientVisible=true ∧ task.project.publicLink=true ∧ task.sensitivity≠"normal"
+  comment  →  task.lead(task.id)  if internal=true ∧ task.sensitivity="restricted" ∧ task.sensitivity≠"normal"
+  comment  →  user[viewer.status="active"](task.assigneeId)  if internal=true ∧ task.sensitivity="restricted" ∧ task.sensitivity≠"normal"
+  comment  →  task.watcher(task)  if internal=true ∧ task.sensitivity="restricted" ∧ task.sensitivity≠"normal"
+  comment  →  ws.admin(*)  if internal=true
+  comment  →  task.team(taskId)  if internal=true
   attachment  →  ws.admin(*)  if comment.internal≠true ∧ comment.task.sensitivity="normal"
+  attachment  →  project.team(comment.task.projectId)  if comment.internal≠true ∧ comment.task.sensitivity="normal"
+  attachment  →  ws.staff(*)  if comment.internal≠true ∧ comment.task.sensitivity="normal" ∧ comment.task.clientVisible=true ∧ comment.task.project.team.visibility="open"
+  attachment  →  team.member(comment.task.project.team)  if comment.internal≠true ∧ comment.task.sensitivity="normal" ∧ comment.task.clientVisible=true
   attachment  →  org.guest(comment.task.project.shares[*].org)  if comment.internal≠true ∧ comment.task.sensitivity="normal" ∧ comment.task.clientVisible=true
   attachment  →  public(*)  if comment.internal≠true ∧ comment.task.sensitivity="normal" ∧ comment.task.clientVisible=true ∧ comment.task.project.publicLink=true
-  attachment  →  team.lead(comment.task.project.team)  if comment.internal≠true ∧ comment.task.sensitivity="restricted"
+  attachment  →  task.lead(comment.task.id)  if comment.internal≠true ∧ comment.task.sensitivity="restricted"
   attachment  →  user[viewer.status="active"](comment.task.assigneeId)  if comment.internal≠true ∧ comment.task.sensitivity="restricted"
   attachment  →  task.watcher(comment.task)  if comment.internal≠true ∧ comment.task.sensitivity="restricted"
   attachment  →  ws.admin(*)  if comment.internal≠true ∧ comment.task.sensitivity≠"normal"
-  attachment  →  ws.staff(*)  if comment.internal=true ∧ comment.task.sensitivity="normal" ∧ comment.task.project.team.visibility="open"
-  attachment  →  team.member(comment.task.project.team)  if comment.internal=true ∧ comment.task.sensitivity="normal"
-  attachment  →  ws.admin(*)  if comment.internal=true ∧ comment.task.sensitivity="normal"
-  attachment  →  team.lead(comment.task.project.team)  if comment.internal=true ∧ comment.task.sensitivity="restricted"
-  attachment  →  user[viewer.status="active"](comment.task.assigneeId)  if comment.internal=true ∧ comment.task.sensitivity="restricted"
-  attachment  →  task.watcher(comment.task)  if comment.internal=true ∧ comment.task.sensitivity="restricted"
-  attachment  →  ws.admin(*)  if comment.internal=true ∧ comment.task.sensitivity≠"normal"
+  attachment  →  project.team(comment.task.projectId)  if comment.internal=true ∧ comment.task.sensitivity="normal" ∧ comment.task.sensitivity≠"normal"
+  attachment  →  ws.staff(*)  if comment.internal=true ∧ comment.task.sensitivity="normal" ∧ comment.task.clientVisible=true ∧ comment.task.project.team.visibility="open" ∧ comment.task.sensitivity≠"normal"
+  attachment  →  team.member(comment.task.project.team)  if comment.internal=true ∧ comment.task.sensitivity="normal" ∧ comment.task.clientVisible=true ∧ comment.task.sensitivity≠"normal"
+  attachment  →  org.guest(comment.task.project.shares[*].org)  if comment.internal=true ∧ comment.task.sensitivity="normal" ∧ comment.task.clientVisible=true ∧ comment.task.sensitivity≠"normal"
+  attachment  →  public(*)  if comment.internal=true ∧ comment.task.sensitivity="normal" ∧ comment.task.clientVisible=true ∧ comment.task.project.publicLink=true ∧ comment.task.sensitivity≠"normal"
+  attachment  →  task.lead(comment.task.id)  if comment.internal=true ∧ comment.task.sensitivity="restricted" ∧ comment.task.sensitivity≠"normal"
+  attachment  →  user[viewer.status="active"](comment.task.assigneeId)  if comment.internal=true ∧ comment.task.sensitivity="restricted" ∧ comment.task.sensitivity≠"normal"
+  attachment  →  task.watcher(comment.task)  if comment.internal=true ∧ comment.task.sensitivity="restricted" ∧ comment.task.sensitivity≠"normal"
+  attachment  →  ws.admin(*)  if comment.internal=true
+  attachment  →  task.team(comment.taskId)  if comment.internal=true
   timeEntry  →  user[viewer.status="active"](memberId)
-  timeEntry  →  team.lead(task.project.team)
+  timeEntry  →  task.lead(taskId)
   timeEntry  →  ws.admin(*)
   timeRate  →  ws.admin(*)
 
 membership sources
   member.{id,orgId} → G actions for viewer id
-  teamMembership.{memberId,teamId,role} → G actions for viewer memberId
+  teamMembership.{memberId,teamId} → G actions for viewer memberId
   taskWatcher.{memberId,taskId} → G actions for viewer memberId
   viewer row.{status,role} → G actions for that viewer
 
 re-route watches
   member.{id,orgId} → member (self)
-  teamMembership.{memberId,teamId} → member via ^memberId
-  project.{teamId} → member via ^teamId → teamMembership.teamId → ^memberId
-  projectShare.{projectId,orgId} → member via ^projectId → ^teamId → teamMembership.teamId → ^memberId
   memberPrivate.{memberId} → memberPrivate (self)
   team.{visibility} → team (self)
   teamMembership.{teamId} → teamMembership (self)
@@ -107,29 +118,26 @@ re-route watches
   team.{visibility} → project via project.teamId
   projectShare.{projectId,orgId} → project via ^projectId
   projectShare.{projectId} → projectShare (self)
-  project.{teamId} → projectShare via projectShare.projectId
-  team.{visibility} → projectShare via project.teamId → projectShare.projectId
   projectShare.{projectId,orgId} → projectShare via ^projectId → projectShare.projectId
-  task.{sensitivity,projectId,clientVisible,assigneeId} → task (self)
+  task.{sensitivity,projectId,clientVisible,id,assigneeId} → task (self)
   project.{teamId,publicLink} → task via task.projectId
   team.{visibility} → task via project.teamId → task.projectId
   projectShare.{projectId,orgId} → task via ^projectId → task.projectId
   taskWatcher.{taskId} → taskWatcher (self)
-  task.{sensitivity,projectId,clientVisible,assigneeId} → taskWatcher via taskWatcher.taskId
-  project.{teamId} → taskWatcher via task.projectId → taskWatcher.taskId
+  task.{sensitivity,projectId,clientVisible,id,assigneeId} → taskWatcher via taskWatcher.taskId
+  project.{teamId,publicLink} → taskWatcher via task.projectId → taskWatcher.taskId
   team.{visibility} → taskWatcher via project.teamId → task.projectId → taskWatcher.taskId
+  projectShare.{projectId,orgId} → taskWatcher via ^projectId → task.projectId → taskWatcher.taskId
   comment.{internal,taskId} → comment (self)
-  task.{sensitivity,projectId,clientVisible,assigneeId} → comment via comment.taskId
+  task.{sensitivity,projectId,clientVisible,id,assigneeId} → comment via comment.taskId
   project.{teamId,publicLink} → comment via task.projectId → comment.taskId
   team.{visibility} → comment via project.teamId → task.projectId → comment.taskId
   projectShare.{projectId,orgId} → comment via ^projectId → task.projectId → comment.taskId
   attachment.{commentId} → attachment (self)
   comment.{internal,taskId} → attachment via attachment.commentId
-  task.{sensitivity,projectId,clientVisible,assigneeId} → attachment via comment.taskId → attachment.commentId
+  task.{sensitivity,projectId,clientVisible,id,assigneeId} → attachment via comment.taskId → attachment.commentId
   project.{teamId,publicLink} → attachment via task.projectId → comment.taskId → attachment.commentId
   team.{visibility} → attachment via project.teamId → task.projectId → comment.taskId → attachment.commentId
   projectShare.{projectId,orgId} → attachment via ^projectId → task.projectId → comment.taskId → attachment.commentId
-  timeEntry.{memberId,taskId} → timeEntry (self)
-  task.{projectId} → timeEntry via timeEntry.taskId
-  project.{teamId} → timeEntry via task.projectId → timeEntry.taskId"
+  timeEntry.{memberId,taskId} → timeEntry (self)"
 `;

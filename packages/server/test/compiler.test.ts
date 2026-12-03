@@ -25,9 +25,10 @@ describe("access compiler", () => {
 
   it("derives the expected group kinds for the agency domain", () => {
     expect([...plan.kinds.keys()].sort()).toEqual(
-      ["org.guest", "public", "task.watcher", "team.lead", "team.member", "user[viewer.status=\"active\"]", "ws.admin", "ws.staff"].sort(),
+      ["member.guest", "org.guest", "project.team", "public", "task.lead", "task.team", "task.watcher", "team.member", "user[viewer.status=\"active\"]", "ws.admin", "ws.staff"].sort(),
     );
-    expect(plan.kinds.get("team.lead")!.anchor).toMatchObject({ t: "members", anchorModel: "team", source: "teamMembership", viewerField: "memberId" });
+    expect(plan.kinds.get("team.member")!.anchor).toMatchObject({ t: "members", anchorModel: "team", source: "teamMembership", viewerField: "memberId" });
+    expect(plan.kinds.get("task.lead")!.anchor).toEqual({ t: "explicit", name: "task.lead" });
     expect(plan.membershipSources.map((s) => s.model).sort()).toEqual(["member", "taskWatcher", "teamMembership"]);
     expect([...plan.viewerFields].sort()).toEqual(["role", "status"]);
     expect(plan.usesPublic).toBe(true);
@@ -44,8 +45,8 @@ describe("access compiler", () => {
 
   it("explains the plan", () => {
     const text = plan.explain();
-    expect(text).toContain("task  →  team.lead(project.team)  if sensitivity=\"restricted\"");
-    expect(text).toContain("teamMembership.{memberId,teamId,role} → G actions for viewer memberId");
+    expect(text).toContain("task  →  task.lead(id)  if sensitivity=\"restricted\"");
+    expect(text).toContain("teamMembership.{memberId,teamId} → G actions for viewer memberId");
     expect(text).toMatchSnapshot();
   });
 
@@ -163,15 +164,16 @@ describe("access compiler", () => {
     expect(() => definePermissions(issuesSchema, base)).toThrow(/no read rule for comment/);
     expect(() => definePermissions(issuesSchema, [...base, rules("comment", { create: { when: (comment, $) => $.canRead(comment.issue) } })])).toThrow(/no read rule for comment/);
     const withComment = definePermissions(issuesSchema, [...base, rules("comment", { read: (comment, $) => $.canRead(comment.issue), create: { when: (comment, $) => $.canRead(comment.issue) } })]);
-    expect(withComment.read.comment).toEqual({ t: "canRead", rels: ["issue"], except: [] });
-    expect(withComment.rule("comment", "create")).toEqual({ t: "canRead", rels: ["issue"], except: [] });
+    expect(withComment.read.comment).toEqual({ t: "canRead", rels: ["issue"] });
+    expect(withComment.rule("comment", "create")).toEqual({ t: "canRead", rels: ["issue"] });
     const plan = compileAccess(withComment);
     expect(plan.inherit).toEqual({ teamMember: { parent: "team", fk: "teamId" }, issue: { parent: "team", fk: "teamId" }, comment: { parent: "issue", fk: "issueId" } });
     // Anything more than exactly $.canRead(parent) is routed by the row's own rules.
     const anyIssue = rules("issue", { read: (_issue, $) => $.authenticated });
     const filtered = definePermissions(issuesSchema, [...base.slice(0, 3), anyIssue, rules("comment", { read: (comment, $) => $.and($.canRead(comment.issue), comment.body.is("public")) })]);
     expect(compileAccess(filtered).inherit.comment).toBeUndefined();
-    expect(compileAccess(definePermissions(issuesSchema, [...base, rules("comment", { read: (comment, $) => $.canRead(comment.issue, { except: ["x"] }) })])).inherit.comment).toBeUndefined();
+    // @ts-expect-error except was removed: a parent's read rule is used whole
+    expect(() => definePermissions(issuesSchema, [...base, rules("comment", { read: (comment, $) => $.canRead(comment.issue, { except: ["x"] }) })])).toThrow(/except.*removed.*Write the branches you allow explicitly/);
   });
 
   it("$.canRead takes rows of the rule only", () => {
@@ -192,7 +194,7 @@ describe("access compiler", () => {
     expect(kinds(named)).toEqual(["team.member"]);
   });
 
-  it("$.anyOf labels branches: explain shows them, $.canRead(row, { except }) drops them, and they never name a group", async () => {
+  it("$.anyOf labels branches: explain shows them, and they never name a group", async () => {
     const permissions = define([
       rules("user", { read: (u, $) => u.id.is($.viewer.id) }),
       rules("team", {
@@ -205,7 +207,7 @@ describe("access compiler", () => {
       }),
       rules("teamMember", {
         read: (member, $) => {
-          return $.canRead(member.team, { except: ["author"] });
+          return member.team.members.some((m) => m.userId.is($.viewer.id));
         },
       }),
       rules("issue", {
@@ -265,8 +267,8 @@ describe("access compiler", () => {
           return $.anyOf({ member: team.members.some((member) => member.userId.is($.viewer.id)), staff: $staff });
         },
       }),
-      rules("teamMember", { read: (member, $) => $.canRead(member.team, { except: ["staff"] }) }),
-      rules("issue", { read: (issue, $) => $.or($.canRead(issue.team, { except: ["staff"] }), $.and($staff, $.not(issue.hidden))) }),
+      rules("teamMember", { read: (member, $) => member.team.members.some((m) => m.userId.is($.viewer.id)) }),
+      rules("issue", { read: (issue, $) => $.or(issue.team.members.some((m) => m.userId.is($.viewer.id)), $.and($staff, $.not(issue.hidden))) }),
     ]);
     const plan = compileAccess(permissions);
     expect(plan.kinds.get("claim:staff")?.anchor).toEqual({ t: "claim", name: "staff" });

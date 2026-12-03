@@ -498,7 +498,7 @@ export const refundRules = defineModelRules(schema, "refund", {
 
 - `read: { when, fields }` is the form for a model with restricted fields: the row reaches a viewer when `when` holds, and each restricted field only when its own rule holds too. Every restricted field needs a rule, and only restricted fields take one.
 - A restricted field can't be used in `query.fields`: a server query could otherwise reveal it.
-- `$.canRead(license.subscription)` holds when the viewer may read the related row under its own model's read rule. It works in write rules too, and `$.canRead(row, { except: ["staff"] })` leaves out labeled branches of that rule. A read rule that is exactly `$.canRead(parent)`, like the member, device, payment and refund rules here, gives rows their parent's access, and when that access changes they are re-tagged in bulk.
+- `$.canRead(license.subscription)` holds when the viewer may read the related row under its own model's read rule. It works in write rules too, and always means the related model's whole read rule. A read rule that is exactly `$.canRead(parent)`, like the member, device, payment and refund rules here, gives rows their parent's access, and when that access changes they are re-tagged in bulk.
 - Every synced model needs a read rule, `onDelete: "cascade"` children included: nothing is readable implicitly, and outside production a model without one is an error at startup.
 
 ```ts title="src/sync/permissions/index.ts"

@@ -40,9 +40,9 @@ const workPermissions = definePermissions(workSchema, [
       return $.anyOf({ member: isMember(row), staff: $staff });
     },
   }),
-  defineModelRules(workSchema, "membership", { read: (row, $) => $.canRead(row.team, { except: ["staff"] }) }),
+  defineModelRules(workSchema, "membership", { read: (row, $) => isMember(row.team) }),
   defineModelRules(workSchema, "project", {
-    read: (row, $) => $.or($.canRead(row.team, { except: ["staff"] }), $.and($staff, $.not(row.secret))),
+    read: (row, $) => $.or(isMember(row.team), $.and($staff, $.not(row.secret))),
     update: { when: (row) => isMember(row.team), fields: ["name"] },
   }),
   defineModelRules(workSchema, "task", { read: (row, $) => $.canRead(row.project) }),

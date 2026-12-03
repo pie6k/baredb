@@ -20,7 +20,6 @@ export interface Viewer {
 interface Ctx {
   readonly model: string;
   readonly row: RowObject;
-  readonly except: ReadonlySet<string>;
   readonly depth: number;
 }
 
@@ -41,18 +40,18 @@ export class RuleInterpreter {
   async canRead(model: string, row: RowObject, viewer: Viewer): Promise<boolean> {
     const rule = this.permissions.read[model];
     if (!rule) return false;
-    return this.eval(rule, viewer, { model, row, except: new Set(), depth: 0 });
+    return this.eval(rule, viewer, { model, row, depth: 0 });
   }
 
   /** Whether the viewer reads a restricted field of the row: the row's read rule and the field's rule hold. */
   async canReadField(model: string, field: string, row: RowObject, viewer: Viewer): Promise<boolean> {
     const rule = this.permissions.fieldRead[model]?.[field];
     if (!rule || !(await this.canRead(model, row, viewer))) return false;
-    return this.eval(rule, viewer, { model, row, except: new Set(), depth: 0 });
+    return this.eval(rule, viewer, { model, row, depth: 0 });
   }
 
   async check(expr: Expr, model: string, row: RowObject, viewer: Viewer): Promise<boolean> {
-    return this.eval(expr, viewer, { model, row, except: new Set(), depth: 0 });
+    return this.eval(expr, viewer, { model, row, depth: 0 });
   }
 
   private async walk(model: string, row: RowObject | null, rels: readonly string[]): Promise<{ model: string; row: RowObject | null }> {
@@ -107,7 +106,6 @@ export class RuleInterpreter {
         return !(await this.eval(expr.item, viewer, ctx));
       case "named":
       case "label":
-        if (ctx.except.has(expr.name)) return false;
         return this.eval(expr.item, viewer, ctx);
       case "cmp": {
         const resolved = await this.resolve(expr.ref, viewer, ctx);
@@ -127,7 +125,7 @@ export class RuleInterpreter {
         const inverse = this.schema.meta[parent.model]!.inverse[expr.inverse]!;
         const children = await this.db.find(inverse.source, inverse.fk, parent.row.id);
         for (const child of children) {
-          if (await this.eval(expr.where, viewer, { model: inverse.source, row: child, except: new Set(), depth: ctx.depth })) return true;
+          if (await this.eval(expr.where, viewer, { model: inverse.source, row: child, depth: ctx.depth })) return true;
         }
         return false;
       }
@@ -150,7 +148,7 @@ export class RuleInterpreter {
         if (!target.row) return false;
         const rule = this.permissions.read[target.model];
         if (!rule) return false;
-        return this.eval(rule, viewer, { model: target.model, row: target.row, except: new Set([...ctx.except, ...expr.except]), depth: ctx.depth + 1 });
+        return this.eval(rule, viewer, { model: target.model, row: target.row, depth: ctx.depth + 1 });
       }
     }
   }

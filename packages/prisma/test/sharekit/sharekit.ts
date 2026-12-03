@@ -48,7 +48,7 @@ export const sharekitPermissions = definePermissions(sharekitSchema, [
     delete: { when: (l) => isAdmin(l.team) },
   }),
   defineModelRules(sharekitSchema, "uploadLinkSubscriber", {
-    read: (s) => isMember(s.link.team),
+    read: (s, $) => $.canRead(s.link),
     create: { when: (s, $) => $.and(s.member.userId.is($.viewer.id), isMember(s.link.team)) },
     delete: { when: (s, $) => s.member.userId.is($.viewer.id) },
   }),

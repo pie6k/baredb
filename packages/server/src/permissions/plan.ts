@@ -1,7 +1,7 @@
 import { accessPlan, sessionTokens, token, type AccessPlan, type Atom, type Cond, type ModelAccess, type Scalar, type Term, type TokenRef } from "@clientdb/core";
 import { stableStringify, type AnySchema } from "@clientdb/schema";
-import { AccessCompileError, describe, type GroupAnchor, type GroupKind, type MembershipSource } from "./compile";
-import { RuleInterpreter, type DataAccess } from "./interpret";
+import { AccessCompileError, describe, type MembershipSource } from "./compile";
+import { RuleInterpreter, type DataAccess, type RowObject } from "./interpret";
 import type { Expr, PathRef, Permissions, Value } from "./ir";
 
 /**
@@ -9,10 +9,31 @@ import type { Expr, PathRef, Permissions, Value } from "./ir";
  * with `$.canRead` kept as an edge to the parent, and viewer-side kinds (memberships, `defineRule` groups, explicit
  * groups, conditions on the viewer's row) whose tokens the server computes per viewer with `viewerTokens`.
  */
+/** Where a viewer-side kind's tokens come from. */
+export type ViewerKindAnchor =
+  /** `${kind}|*` when the viewer's own row passes `viewerFilter`. */
+  | { readonly t: "viewer" }
+  /** The anchors `definePermissions(…, { groups })[name].members(viewer)` returns. */
+  | { readonly t: "explicit"; readonly name: string }
+  /** `${kind}|${row[fk]}` for every `source` row whose `viewerField` is the viewer and that passes `filter`. */
+  | { readonly t: "members"; readonly source: string; readonly fk: string; readonly viewerField: string; readonly filter: Expr | null }
+  /**
+   * `${kind}|${row[fk]}` for every `source` row passing `filter` whose `via` column (or id) names a token of kind
+   * `inner` the viewer holds: the viewer reaches the anchor through a membership it shares (teammates).
+   */
+  | { readonly t: "composed"; readonly source: string; readonly fk: string; readonly via: string; readonly inner: string; readonly filter: Expr | null };
+
+export interface ViewerKind {
+  readonly id: string;
+  readonly anchor: ViewerKindAnchor;
+  /** A condition on the viewer's own row that must also hold (e.g. `status = active`). */
+  readonly viewerFilter: Expr | null;
+}
+
 export interface CompiledAccess {
   readonly plan: AccessPlan;
   /** Viewer-side kinds by id: a viewer holding `${id}|${anchor}` reads rows naming that token. */
-  readonly kinds: ReadonlyMap<string, GroupKind>;
+  readonly kinds: ReadonlyMap<string, ViewerKind>;
   /** Rows that grant viewer-side tokens: a change to `fields` recomputes the tokens of the viewer in `viewerField`. */
   readonly membershipSources: readonly MembershipSource[];
   /** Viewer-row fields that viewer-side kinds read. */
@@ -69,7 +90,7 @@ function namedWrap(literal: Literal): Expr {
 }
 
 class PlanCompiler {
-  private readonly kinds = new Map<string, { kind: GroupKind; structure: string }>();
+  private readonly kinds = new Map<string, { kind: ViewerKind; structure: string }>();
   /** A rule name → the provisional kind id of each access path it names (see `finishNames`). */
   private readonly named = new Map<string, Map<string, string>>();
   private readonly membership = new Map<string, MembershipSource>();
@@ -104,8 +125,11 @@ class PlanCompiler {
         { read: access.read.map(renameTerm), fields: Object.fromEntries(Object.entries(access.fields).map(([field, terms]) => [field, terms.map(renameTerm)])) },
       ]),
     );
-    const kinds = new Map<string, GroupKind>();
-    for (const { kind } of this.kinds.values()) kinds.set(rename(kind.id), { ...kind, id: rename(kind.id) });
+    const kinds = new Map<string, ViewerKind>();
+    for (const { kind } of this.kinds.values()) {
+      const anchor = kind.anchor.t === "composed" ? { ...kind.anchor, inner: rename(kind.anchor.inner) } : kind.anchor;
+      kinds.set(rename(kind.id), { ...kind, id: rename(kind.id), anchor });
+    }
     return { plan: accessPlan(final), kinds, membershipSources: [...this.membership.values()], viewerFields: this.viewerFields };
   }
 
@@ -176,7 +200,6 @@ class PlanCompiler {
         if (negated) throw notError(label, expr);
         if (expr.rels.length === 0) {
           if (isReadRule) throw new AccessCompileError(`${label}: $.canRead(row) inside the row's own read rule refers to itself; remove it`);
-          if (expr.except.length) throw new AccessCompileError(`${label}: $.canRead(row, { except }) isn't supported in a field rule; repeat the read rule's branches you want instead`);
           const own = this.permissions.read[model];
           return own ? recurse(own) : [];
         }
@@ -192,7 +215,7 @@ class PlanCompiler {
     const meta = this.schema.meta[model]!;
     const atoms: Atom[] = [];
     const viewerFilters: Expr[] = [];
-    const parents: { relation: string; expr: Expr }[] = [];
+    const parents: { relation: string; expr: Extract<Expr, { t: "cmp" }>; atom: Atom; names: readonly string[] }[] = [];
     let positive = false;
     let denies = false;
 
@@ -242,11 +265,6 @@ class PlanCompiler {
               `${label}: $.canRead(row.${expr.rels.join(".")}) reads through ${expr.rels.length} relations; an edge is one hop. Use $.canRead(row.${expr.rels[0]}) and give "${via}" a read rule that reads ${expr.rels.slice(1).map((rel) => `.${rel}`).join("")} ($.canRead(${via}.${expr.rels[1]}))`,
             );
           }
-          if (expr.except.length) {
-            throw new AccessCompileError(
-              `${label}: $.canRead(row.${expr.rels[0]}, { except: [${expr.except.map((name) => JSON.stringify(name)).join(", ")}] }) isn't an edge: an edge is the parent's whole read rule. Drop except, or repeat the parent's other branches here as conditions on this row`,
-            );
-          }
           const relation = meta.forward[expr.rels[0]!];
           if (!relation) throw new AccessCompileError(`Unknown relation "${expr.rels[0]}" on ${model}`);
           atoms.push({ t: "edge", relation: relation.name, column: relation.fk, model: relation.target });
@@ -270,8 +288,9 @@ class PlanCompiler {
             const target = this.targetOf(model, ref.rels);
             this.checkUnrestricted(target, ref.field, label, expr);
             const relation = meta.forward[ref.rels[0]!]!;
-            atoms.push({ t: "parent", relation: relation.name, column: relation.fk, model: relation.target, condition: this.condition(expr, ref.field, label) });
-            parents.push({ relation: relation.name, expr });
+            const atom: Atom = { t: "parent", relation: relation.name, column: relation.fk, model: relation.target, condition: this.condition(expr, ref.field, label) };
+            atoms.push(atom);
+            parents.push({ relation: relation.name, expr, atom, names: literal.names });
             break;
           }
           this.checkUnrestricted(model, ref.field, label, expr);
@@ -290,11 +309,16 @@ class PlanCompiler {
     }
 
     for (const parent of parents) {
-      if (!atoms.some((atom) => atom.t === "edge" && atom.relation === parent.relation)) {
-        throw new AccessCompileError(
-          `${label}: ${describe(parent.expr)} reads the parent "${parent.relation}" without $.canRead(row.${parent.relation}) in the same branch; the client checks it against its copy of the parent, so add it: $.and($.canRead(row.${parent.relation}), …)`,
-        );
+      if (atoms.some((atom) => atom.t === "edge" && atom.relation === parent.relation)) continue;
+      if (parent.expr.op === "eq" && isViewerId(parent.expr.value)) {
+        // `row.team.ownerId.is($.viewer.id)` without canRead(row.team): the viewer holds the ids of the teams it owns.
+        atoms[atoms.indexOf(parent.atom)] = this.parentViewerAtom(model, parent.relation, this.ownRef(model, parent.expr.ref).field, parent.names);
+        positive = true;
+        continue;
       }
+      throw new AccessCompileError(
+        `${label}: ${describe(parent.expr)} reads the parent "${parent.relation}" without $.canRead(row.${parent.relation}) in the same branch; the client checks it against its copy of the parent, so add it: $.and($.canRead(row.${parent.relation}), …)`,
+      );
     }
     if (viewerFilters.length) {
       const filter = and(viewerFilters);
@@ -362,7 +386,7 @@ class PlanCompiler {
    * anchored at the row's id or its foreign key. Conditions on the viewer's row go to `viewerFilters`. Null when the
    * membership can never hold.
    */
-  private membershipAtom(model: string, expr: Extract<Expr, { t: "some" }>, names: readonly string[], label: string, viewerFilters: Expr[]): TokenRef | null {
+  private membershipAtom(model: string, expr: Extract<Expr, { t: "some" }>, names: readonly string[], label: string, viewerFilters: Expr[], nested = false): TokenRef | null {
     const deeper = () =>
       new AccessCompileError(
         `${label}: ${describe(expr)} reaches the viewer through more than one relation; some() must name the viewer's id on rows of an inverse relation of the row or of its parent (row.members.some(m => m.userId.is($.viewer.id)), isMember(row.team)). ` +
@@ -377,6 +401,10 @@ class PlanCompiler {
     if (conjuncts.length === 0) return null;
     const literals = conjuncts[0]!;
     const direct = literals.find((literal) => literal.expr.t === "cmp" && literal.expr.ref.root === "row" && literal.expr.ref.rels.length === 0 && literal.expr.op === "eq" && isViewerId(literal.expr.value));
+    const inner = literals.filter((literal) => literal.expr.t === "some" && hasViewer(literal.expr.where));
+    if (!direct && inner.length === 1 && !nested && (inner[0]!.expr as Extract<Expr, { t: "some" }>).rels.length <= 1) {
+      return this.composedAtom(model, expr, parentModel, inverse, literals, inner[0]!, names, label, viewerFilters);
+    }
     if (!direct) {
       if (literals.some((literal) => hasViewer(literal.expr))) throw deeper();
       throw new AccessCompileError(
@@ -399,25 +427,75 @@ class PlanCompiler {
       filters.push(item);
     }
     const viewerField = (direct.expr as Extract<Expr, { t: "cmp" }>).ref.field;
-    const anchor: Extract<GroupAnchor, { t: "members" }> = {
-      t: "members",
-      anchorModel: parentModel,
-      inverse: expr.inverse,
-      source: inverse.source,
-      fk: inverse.fk,
-      viewerField,
-      filter: filters.length ? and(filters) : null,
-    };
+    const anchor: Extract<ViewerKindAnchor, { t: "members" }> = { t: "members", source: inverse.source, fk: inverse.fk, viewerField, filter: filters.length ? and(filters) : null };
     this.addMembershipSource(anchor);
     const allNames = [...names, ...direct.names];
     const name = allNames.length ? allNames[allNames.length - 1]! : null;
-    const description = `${anchor.anchorModel}.${anchor.inverse}${anchor.filter ? `{${describe(anchor.filter)}}` : ""}`;
+    const description = `${parentModel}.${expr.inverse}${anchor.filter ? `{${describe(anchor.filter)}}` : ""}`;
     const kind = this.registerKind({ id: description, anchor, viewerFilter: null }, stableStringify(anchor), name);
     if (!expr.rels.length) return { t: "id", kind };
     return { t: "fkToken", kind, column: this.schema.meta[model]!.forward[expr.rels[0]!]!.fk };
   }
 
-  private addMembershipSource(anchor: Extract<GroupAnchor, { t: "members" }>) {
+  /**
+   * `row(.rel).inverse.some(child => membership(child(.rel)))`: the viewer reaches the row through a membership it
+   * shares, e.g. teammates (`user.memberships.some(m => isMember(m.team))`). Only one level: the inner membership
+   * names the viewer directly.
+   */
+  private composedAtom(
+    model: string,
+    expr: Extract<Expr, { t: "some" }>,
+    parentModel: string,
+    inverse: { readonly source: string; readonly fk: string },
+    literals: readonly Literal[],
+    innerLiteral: Literal,
+    names: readonly string[],
+    label: string,
+    viewerFilters: Expr[],
+  ): TokenRef | null {
+    const innerExpr = innerLiteral.expr as Extract<Expr, { t: "some" }>;
+    const inner = this.membershipAtom(inverse.source, innerExpr, innerLiteral.names, label, viewerFilters, true);
+    if (!inner) return null;
+    if (inner.t !== "id" && inner.t !== "fkToken") throw new AccessCompileError(`${label}: ${describe(expr)} can't be computed for the viewer`);
+    const filters: Expr[] = [];
+    for (const literal of literals) {
+      if (literal === innerLiteral) continue;
+      const item = literal.expr;
+      if (item.t === "cmp" && item.ref.root === "viewer") {
+        if (item.ref.rels.length || isViewerId(item.value)) throw new AccessCompileError(`${label}: conditions on the viewer must compare the viewer's own fields to literals (${describe(item)})`);
+        viewerFilters.push(item);
+        this.viewerFields.add(item.ref.field);
+        continue;
+      }
+      if (item.t !== "cmp" || item.ref.rels.length || hasViewer(item)) throw new AccessCompileError(`${label}: ${describe(expr)} may only filter ${inverse.source} rows by their own fields (${describe(item)})`);
+      filters.push(item);
+    }
+    const anchor: Extract<ViewerKindAnchor, { t: "composed" }> = {
+      t: "composed",
+      source: inverse.source,
+      fk: inverse.fk,
+      via: inner.t === "id" ? "id" : inner.column,
+      inner: inner.kind,
+      filter: filters.length ? and(filters) : null,
+    };
+    const name = names.length ? names[names.length - 1]! : null;
+    const description = `${parentModel}.${expr.inverse}(${inner.kind})${anchor.filter ? `{${describe(anchor.filter)}}` : ""}`;
+    const kind = this.registerKind({ id: description, anchor, viewerFilter: null }, stableStringify(anchor), name);
+    if (!expr.rels.length) return { t: "id", kind };
+    return { t: "fkToken", kind, column: this.schema.meta[model]!.forward[expr.rels[0]!]!.fk };
+  }
+
+  /** `row.rel.field.is($.viewer.id)` outside `$.canRead(row.rel)`: the viewer holds the ids of `rel` rows naming it. */
+  private parentViewerAtom(model: string, relationName: string, field: string, names: readonly string[]): TokenRef {
+    const relation = this.schema.meta[model]!.forward[relationName]!;
+    const anchor: Extract<ViewerKindAnchor, { t: "members" }> = { t: "members", source: relation.target, fk: "id", viewerField: field, filter: null };
+    this.addMembershipSource(anchor);
+    const name = names.length ? names[names.length - 1]! : null;
+    const kind = this.registerKind({ id: `${relation.target}.${field}`, anchor, viewerFilter: null }, stableStringify(anchor), name);
+    return { t: "fkToken", kind, column: relation.fk };
+  }
+
+  private addMembershipSource(anchor: Extract<ViewerKindAnchor, { t: "members" }>) {
     const key = `${anchor.source}.${anchor.viewerField}`;
     const source = this.membership.get(key) ?? { model: anchor.source, viewerField: anchor.viewerField, fields: new Set<string>() };
     const fields = source.fields as Set<string>;
@@ -432,7 +510,7 @@ class PlanCompiler {
    * (`defineRule(…, { name })`, `$.named`) takes the name; one name standing for several access paths gets the path's
    * number in the order of the paths' structures (`team.access#1`), as group kinds do.
    */
-  private registerKind(kind: GroupKind, structure: string, name: string | null): string {
+  private registerKind(kind: ViewerKind, structure: string, name: string | null): string {
     let id = kind.id;
     if (name !== null) {
       let paths = this.named.get(name);
@@ -451,6 +529,10 @@ class PlanCompiler {
     for (const [name, paths] of this.named) {
       const structures = [...paths.keys()].sort();
       structures.forEach((structure, index) => renamed.set(paths.get(structure)!, structures.length === 1 ? name : `${name}#${index + 1}`));
+    }
+    for (const [id, { kind }] of this.kinds) {
+      const inner = kind.anchor.t === "composed" ? kind.anchor.inner : null;
+      if (inner !== null && !renamed.has(id) && renamed.has(inner)) renamed.set(id, id.replace(inner, renamed.get(inner)!));
     }
     const ids = new Set<string>();
     for (const id of this.kinds.keys()) {
@@ -500,25 +582,56 @@ export async function viewerTokens(
   if (viewer.id === null || !viewerRow) return [...out].sort();
   const interpreter = new RuleInterpreter(permissions, db);
   const session = { id: viewer.id };
-  for (const kind of compiled.kinds.values()) {
+  const counts = new Map<string, number>();
+  const add = (kind: string, anchor: unknown) => {
+    const before = out.size;
+    out.add(token(kind, anchor));
+    if (out.size !== before) counts.set(kind, (counts.get(kind) ?? 0) + 1);
+  };
+  // Composed kinds read the tokens of their inner kind, so they come last.
+  const ordered = [...compiled.kinds.values()].sort((a, b) => Number(a.anchor.t === "composed") - Number(b.anchor.t === "composed"));
+  for (const kind of ordered) {
     if (kind.viewerFilter && !(await interpreter.check(kind.viewerFilter, permissions.viewerModel, viewerRow, session))) continue;
     switch (kind.anchor.t) {
       case "viewer":
-        out.add(token(kind.id, "*"));
+        add(kind.id, "*");
         break;
       case "explicit":
-        for (const anchor of await permissions.groups[kind.anchor.name]!.members(viewer.id, db)) out.add(token(kind.id, anchor));
+        for (const anchor of await permissions.groups[kind.anchor.name]!.members(viewer.id, db)) add(kind.id, anchor);
         break;
       case "members": {
         const anchor = kind.anchor;
         for (const row of await db.find(anchor.source, anchor.viewerField, viewer.id)) {
           if (anchor.filter && !(await interpreter.check(anchor.filter, anchor.source, row, session))) continue;
           const id = row[anchor.fk];
-          if (id != null) out.add(token(kind.id, id));
+          if (id != null) add(kind.id, id);
+        }
+        break;
+      }
+      case "composed": {
+        const anchor = kind.anchor;
+        const prefix = `${anchor.inner}|`;
+        const inner = [...out].filter((held) => held.startsWith(prefix)).map((held) => held.slice(prefix.length));
+        for (const value of inner) {
+          const rows = anchor.via === "id" ? [await db.get(anchor.source, value)].filter((row): row is RowObject => row !== null) : await db.find(anchor.source, anchor.via, value);
+          for (const row of rows) {
+            if (anchor.filter && !(await interpreter.check(anchor.filter, anchor.source, row, session))) continue;
+            const id = row[anchor.fk];
+            if (id != null) add(kind.id, id);
+          }
         }
         break;
       }
     }
   }
+  for (const [kind, count] of counts) {
+    if (count > LARGE_KIND && !warnedKinds.has(kind)) {
+      warnedKinds.add(kind);
+      console.warn(`clientdb: viewer ${viewer.id} holds ${count} "${kind}" tokens (over ${LARGE_KIND}); every change to this kind's sources recomputes them. Consider a coarser rule (e.g. a shared team token).`);
+    }
+  }
   return [...out].sort();
 }
+
+const LARGE_KIND = 10_000;
+const warnedKinds = new Set<string>();

@@ -42,13 +42,13 @@ export type Expr =
   | { readonly t: "cmp"; readonly ref: PathRef; readonly op: "eq" | "ne" | "in" | "nin"; readonly value: Value | readonly unknown[] }
   /** `∃ child ∈ (row.rels…).inverse : where(child)` */
   | { readonly t: "some"; readonly rels: readonly string[]; readonly inverse: string; readonly where: Expr }
-  /** The read rule of the model reached by `rels`, optionally without some named branches. */
-  | { readonly t: "canRead"; readonly rels: readonly string[]; readonly except: readonly string[] }
-  /** Names a branch so its group kind is stable and it can be excluded via `$.canRead(row, { except })`. */
+  /** The read rule of the model reached by `rels`. */
+  | { readonly t: "canRead"; readonly rels: readonly string[] }
+  /** Names a branch so its viewer-side kind is stable. */
   | { readonly t: "named"; readonly name: string; readonly item: Expr }
   /**
-   * A branch label from `$.anyOf({ label: … })`: shown in `explain()` and rejections, excludable with
-   * `$.canRead(row, { except })`, but never a group-kind name (the same label may appear in many models).
+   * A branch label from `$.anyOf({ label: … })`: shown in `explain()` and rejections, but never a viewer-side kind
+   * name (the same label may appear in many models).
    */
   | { readonly t: "label"; readonly name: string; readonly item: Expr }
   /** Membership in an explicitly defined group (escape hatch), anchored at `ref` (or global when null). */
@@ -309,7 +309,7 @@ export interface PermissionHelpers<S extends AnySchema, V extends string = Viewe
   not(item: Condition): ExprNode;
   /**
    * Labeled branches, at least one of which holds. A branch is a condition or a list of conditions that
-   * must all hold. Labels appear in `explain()` and rejections and work with `$.canRead(row, { except })`.
+   * must all hold. Labels appear in `explain()` and rejections.
    *
    * ```ts
    * $.anyOf({ author: todo.authorId.is($.viewer.id), team: [todo.isPrivate.is(false), isMember(todo.project)] })
@@ -323,14 +323,13 @@ export interface PermissionHelpers<S extends AnySchema, V extends string = Viewe
    * `$.and($.authenticated, todo.isPrivate.is(false))`; the condition alone is a compile error.
    */
   readonly authenticated: ExprNode;
-  /** Names a condition: a stable, readable group id, excludable with `$.canRead(row, { except })`. */
+  /** Names a condition: a stable, readable id for the viewer-side kind it compiles to. */
   named(name: string, item: Condition): ExprNode;
   /**
    * The viewer may read `row` under its model's read rule: `$.canRead(comment.todo)` makes a comment readable
-   * whenever its todo is. `except` leaves out branches of that rule by their `$.anyOf` label or `$.named` name.
-   * A read rule that is exactly `$.canRead(row.parent)` gives rows their parent's groups, re-tagged in bulk.
+   * whenever its todo is: the whole read rule of the parent, one relation away.
    */
-  canRead(row: AnyRowRef, options?: { readonly except?: readonly string[] }): ExprNode;
+  canRead(row: AnyRowRef): ExprNode;
   /** Membership in an explicit group (the `groups` option of `definePermissions`), anchored at a field of the row or global. */
   group(name: string, anchor?: FieldRef<string> | FieldRef<string | null>): ExprNode;
 }
@@ -380,12 +379,15 @@ function helpersFor<S extends AnySchema>(schema: S, caller: string): PermissionH
     public: node({ t: "public" }),
     authenticated: node({ t: "authenticated" }),
     named: (name, item) => node({ t: "named", name, item: toExpr(item) }),
-    canRead: (row, options) => {
+    canRead: (row: AnyRowRef, ...rest: unknown[]) => {
+      if (rest.length) {
+        throw new Error("$.canRead(row, { except }) was removed: a parent's read rule is used whole. Write the branches you allow explicitly, e.g. $.or($.and($.canRead(row.project), …), …)");
+      }
       const origin = originOf(row);
       if (!origin) throw new Error("$.canRead takes a row from a rule, like $.canRead(comment.todo)");
       if (origin.schema !== schema) throw new Error("$.canRead: the row is from a different schema; build every rule from the schema passed to definePermissions");
       if (origin.root !== "row") throw new Error("$.canRead takes the rule's row or a row related to it, not $.viewer.row");
-      return node({ t: "canRead", rels: origin.rels, except: [...(options?.except ?? [])] });
+      return node({ t: "canRead", rels: origin.rels });
     },
     group: (name, anchor) => {
       const ref = anchor ? (toExpr(anchor as unknown as ExprNode) as Extract<Expr, { t: "cmp" }>).ref : null;

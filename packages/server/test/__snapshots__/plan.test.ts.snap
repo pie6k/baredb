@@ -1,6 +1,6 @@
 // Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
 
-exports[`compilePlan: the repo's permission fixtures > agency: models compile or fail as recorded 1`] = `
+exports[`compilePlan: the repo's permission fixtures > agency: every model compiles 1`] = `
 {
   "attachment": {
     "fields": {},
@@ -44,8 +44,142 @@ exports[`compilePlan: the repo's permission fixtures > agency: models compile or
       },
     ],
   },
-  "comment": "AccessCompileError: read rule of "comment": $.canRead(row.task, { except: ["org.guest", "public"] }) isn't an edge: an edge is the parent's whole read rule. Drop except, or repeat the parent's other branches here as conditions on this row",
-  "member": "AccessCompileError: read rule of "member": ∃teamMemberships(∃team.projects(∃shares(∃org.guests(id=viewer.id)))) reaches the viewer through more than one relation; some() must name the viewer's id on rows of an inverse relation of the row or of its parent (row.members.some(m => m.userId.is($.viewer.id)), isMember(row.team)). Compute the membership in an explicit group instead: $.group(name, row.id) with definePermissions(schema, rules, { groups })",
+  "comment": {
+    "fields": {},
+    "read": [
+      {
+        "atoms": [
+          {
+            "condition": {
+              "field": "internal",
+              "t": "ne",
+              "value": true,
+            },
+            "t": "local",
+          },
+          {
+            "column": "taskId",
+            "model": "task",
+            "relation": "task",
+            "t": "edge",
+          },
+        ],
+      },
+      {
+        "atoms": [
+          {
+            "condition": {
+              "field": "internal",
+              "t": "eq",
+              "value": true,
+            },
+            "t": "local",
+          },
+          {
+            "column": "taskId",
+            "model": "task",
+            "relation": "task",
+            "t": "edge",
+          },
+          {
+            "column": "taskId",
+            "condition": {
+              "field": "sensitivity",
+              "t": "ne",
+              "value": "normal",
+            },
+            "model": "task",
+            "relation": "task",
+            "t": "parent",
+          },
+        ],
+      },
+      {
+        "atoms": [
+          {
+            "condition": {
+              "field": "internal",
+              "t": "eq",
+              "value": true,
+            },
+            "t": "local",
+          },
+          {
+            "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin"]]",
+            "t": "global",
+          },
+        ],
+        "name": "ws.admin",
+      },
+      {
+        "atoms": [
+          {
+            "condition": {
+              "field": "internal",
+              "t": "eq",
+              "value": true,
+            },
+            "t": "local",
+          },
+          {
+            "column": "taskId",
+            "kind": "task.team",
+            "t": "fkToken",
+          },
+        ],
+      },
+    ],
+  },
+  "member": {
+    "fields": {},
+    "read": [
+      {
+        "atoms": [
+          {
+            "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin","staff"]]",
+            "t": "global",
+          },
+        ],
+        "name": "ws.staff",
+      },
+      {
+        "atoms": [
+          {
+            "column": "id",
+            "kind": "user",
+            "t": "token",
+          },
+          {
+            "kind": "viewer[viewer.status="active"]",
+            "t": "global",
+          },
+        ],
+      },
+      {
+        "atoms": [
+          {
+            "column": "orgId",
+            "kind": "org.guest",
+            "t": "fkToken",
+          },
+          {
+            "kind": "viewer[viewer.status="active"]",
+            "t": "global",
+          },
+        ],
+        "name": "org.guest",
+      },
+      {
+        "atoms": [
+          {
+            "kind": "member.guest",
+            "t": "id",
+          },
+        ],
+        "name": "org.guest",
+      },
+    ],
+  },
   "memberPrivate": {
     "fields": {},
     "read": [
@@ -73,10 +207,272 @@ exports[`compilePlan: the repo's permission fixtures > agency: models compile or
       },
     ],
   },
-  "project": "AccessCompileError: read rule of "project": ∃shares(∃org.guests(id=viewer.id)) reaches the viewer through more than one relation; some() must name the viewer's id on rows of an inverse relation of the row or of its parent (row.members.some(m => m.userId.is($.viewer.id)), isMember(row.team)). Compute the membership in an explicit group instead: $.group(name, row.id) with definePermissions(schema, rules, { groups })",
-  "projectShare": "AccessCompileError: read rule of "projectShare": $.canRead(row.project, { except: ["public"] }) isn't an edge: an edge is the parent's whole read rule. Drop except, or repeat the parent's other branches here as conditions on this row",
-  "task": "AccessCompileError: read rule of "task": $.canRead(row.project, { except: ["org.guest", "public"] }) isn't an edge: an edge is the parent's whole read rule. Drop except, or repeat the parent's other branches here as conditions on this row",
-  "taskWatcher": "AccessCompileError: read rule of "taskWatcher": $.canRead(row.task, { except: ["org.guest", "public"] }) isn't an edge: an edge is the parent's whole read rule. Drop except, or repeat the parent's other branches here as conditions on this row",
+  "project": {
+    "fields": {},
+    "read": [
+      {
+        "atoms": [
+          {
+            "column": "teamId",
+            "model": "team",
+            "relation": "team",
+            "t": "edge",
+          },
+        ],
+      },
+      {
+        "atoms": [
+          {
+            "kind": "org.guest",
+            "t": "id",
+          },
+          {
+            "kind": "viewer[viewer.status="active"]",
+            "t": "global",
+          },
+        ],
+        "name": "org.guest",
+      },
+      {
+        "atoms": [
+          {
+            "condition": {
+              "field": "publicLink",
+              "t": "eq",
+              "value": true,
+            },
+            "t": "local",
+          },
+          {
+            "t": "public",
+          },
+        ],
+        "name": "public",
+      },
+    ],
+  },
+  "projectShare": {
+    "fields": {},
+    "read": [
+      {
+        "atoms": [
+          {
+            "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin"]]",
+            "t": "global",
+          },
+        ],
+        "name": "ws.admin",
+      },
+      {
+        "atoms": [
+          {
+            "column": "projectId",
+            "kind": "project.team",
+            "t": "fkToken",
+          },
+        ],
+      },
+      {
+        "atoms": [
+          {
+            "column": "projectId",
+            "kind": "org.guest",
+            "t": "fkToken",
+          },
+          {
+            "kind": "viewer[viewer.status="active"]",
+            "t": "global",
+          },
+        ],
+        "name": "org.guest",
+      },
+    ],
+  },
+  "task": {
+    "fields": {},
+    "read": [
+      {
+        "atoms": [
+          {
+            "condition": {
+              "field": "sensitivity",
+              "t": "eq",
+              "value": "normal",
+            },
+            "t": "local",
+          },
+          {
+            "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin"]]",
+            "t": "global",
+          },
+        ],
+        "name": "ws.admin",
+      },
+      {
+        "atoms": [
+          {
+            "condition": {
+              "field": "sensitivity",
+              "t": "eq",
+              "value": "normal",
+            },
+            "t": "local",
+          },
+          {
+            "column": "projectId",
+            "kind": "project.team",
+            "t": "fkToken",
+          },
+        ],
+      },
+      {
+        "atoms": [
+          {
+            "condition": {
+              "field": "sensitivity",
+              "t": "eq",
+              "value": "normal",
+            },
+            "t": "local",
+          },
+          {
+            "condition": {
+              "field": "clientVisible",
+              "t": "eq",
+              "value": true,
+            },
+            "t": "local",
+          },
+          {
+            "column": "projectId",
+            "model": "project",
+            "relation": "project",
+            "t": "edge",
+          },
+        ],
+      },
+      {
+        "atoms": [
+          {
+            "condition": {
+              "field": "sensitivity",
+              "t": "eq",
+              "value": "restricted",
+            },
+            "t": "local",
+          },
+          {
+            "kind": "task.lead",
+            "t": "id",
+          },
+        ],
+        "name": "team.lead",
+      },
+      {
+        "atoms": [
+          {
+            "condition": {
+              "field": "sensitivity",
+              "t": "eq",
+              "value": "restricted",
+            },
+            "t": "local",
+          },
+          {
+            "column": "assigneeId",
+            "kind": "user",
+            "t": "token",
+          },
+          {
+            "kind": "viewer[viewer.status="active"]",
+            "t": "global",
+          },
+        ],
+      },
+      {
+        "atoms": [
+          {
+            "condition": {
+              "field": "sensitivity",
+              "t": "eq",
+              "value": "restricted",
+            },
+            "t": "local",
+          },
+          {
+            "kind": "task.watcher",
+            "t": "id",
+          },
+          {
+            "kind": "viewer[viewer.status="active"]",
+            "t": "global",
+          },
+        ],
+        "name": "task.watcher",
+      },
+      {
+        "atoms": [
+          {
+            "condition": {
+              "field": "sensitivity",
+              "t": "ne",
+              "value": "normal",
+            },
+            "t": "local",
+          },
+          {
+            "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin"]]",
+            "t": "global",
+          },
+        ],
+        "name": "ws.admin",
+      },
+    ],
+  },
+  "taskWatcher": {
+    "fields": {},
+    "read": [
+      {
+        "atoms": [
+          {
+            "column": "taskId",
+            "model": "task",
+            "relation": "task",
+            "t": "edge",
+          },
+          {
+            "column": "taskId",
+            "condition": {
+              "field": "sensitivity",
+              "t": "ne",
+              "value": "normal",
+            },
+            "model": "task",
+            "relation": "task",
+            "t": "parent",
+          },
+        ],
+      },
+      {
+        "atoms": [
+          {
+            "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin"]]",
+            "t": "global",
+          },
+        ],
+        "name": "ws.admin",
+      },
+      {
+        "atoms": [
+          {
+            "column": "taskId",
+            "kind": "task.team",
+            "t": "fkToken",
+          },
+        ],
+      },
+    ],
+  },
   "team": {
     "fields": {},
     "read": [
@@ -136,7 +532,43 @@ exports[`compilePlan: the repo's permission fixtures > agency: models compile or
       },
     ],
   },
-  "timeEntry": "AccessCompileError: read rule of "timeEntry": ∃task.project.team.memberships(memberId=viewer.id ∧ role="lead") reaches the viewer through more than one relation; some() must name the viewer's id on rows of an inverse relation of the row or of its parent (row.members.some(m => m.userId.is($.viewer.id)), isMember(row.team)). Read it through the parent instead: $.canRead(row.task), with the membership in "task"'s read rule",
+  "timeEntry": {
+    "fields": {},
+    "read": [
+      {
+        "atoms": [
+          {
+            "column": "memberId",
+            "kind": "user",
+            "t": "token",
+          },
+          {
+            "kind": "viewer[viewer.status="active"]",
+            "t": "global",
+          },
+        ],
+      },
+      {
+        "atoms": [
+          {
+            "column": "taskId",
+            "kind": "task.lead",
+            "t": "fkToken",
+          },
+        ],
+        "name": "team.lead",
+      },
+      {
+        "atoms": [
+          {
+            "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin"]]",
+            "t": "global",
+          },
+        ],
+        "name": "ws.admin",
+      },
+    ],
+  },
   "timeRate": {
     "fields": {},
     "read": [
@@ -154,7 +586,7 @@ exports[`compilePlan: the repo's permission fixtures > agency: models compile or
 }
 `;
 
-exports[`compilePlan: the repo's permission fixtures > agencyV2: models compile or fail as recorded 1`] = `
+exports[`compilePlan: the repo's permission fixtures > agencyV2: every model compiles 1`] = `
 {
   "attachment": {
     "fields": {},
@@ -198,8 +630,142 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: models compile 
       },
     ],
   },
-  "comment": "AccessCompileError: read rule of "comment": $.canRead(row.task, { except: ["org.guest", "public"] }) isn't an edge: an edge is the parent's whole read rule. Drop except, or repeat the parent's other branches here as conditions on this row",
-  "member": "AccessCompileError: read rule of "member": ∃teamMemberships(∃team.projects(∃shares(∃org.guests(id=viewer.id)))) reaches the viewer through more than one relation; some() must name the viewer's id on rows of an inverse relation of the row or of its parent (row.members.some(m => m.userId.is($.viewer.id)), isMember(row.team)). Compute the membership in an explicit group instead: $.group(name, row.id) with definePermissions(schema, rules, { groups })",
+  "comment": {
+    "fields": {},
+    "read": [
+      {
+        "atoms": [
+          {
+            "condition": {
+              "field": "internal",
+              "t": "ne",
+              "value": true,
+            },
+            "t": "local",
+          },
+          {
+            "column": "taskId",
+            "model": "task",
+            "relation": "task",
+            "t": "edge",
+          },
+        ],
+      },
+      {
+        "atoms": [
+          {
+            "condition": {
+              "field": "internal",
+              "t": "eq",
+              "value": true,
+            },
+            "t": "local",
+          },
+          {
+            "column": "taskId",
+            "model": "task",
+            "relation": "task",
+            "t": "edge",
+          },
+          {
+            "column": "taskId",
+            "condition": {
+              "field": "sensitivity",
+              "t": "ne",
+              "value": "normal",
+            },
+            "model": "task",
+            "relation": "task",
+            "t": "parent",
+          },
+        ],
+      },
+      {
+        "atoms": [
+          {
+            "condition": {
+              "field": "internal",
+              "t": "eq",
+              "value": true,
+            },
+            "t": "local",
+          },
+          {
+            "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin"]]",
+            "t": "global",
+          },
+        ],
+        "name": "ws.admin",
+      },
+      {
+        "atoms": [
+          {
+            "condition": {
+              "field": "internal",
+              "t": "eq",
+              "value": true,
+            },
+            "t": "local",
+          },
+          {
+            "column": "taskId",
+            "kind": "task.team",
+            "t": "fkToken",
+          },
+        ],
+      },
+    ],
+  },
+  "member": {
+    "fields": {},
+    "read": [
+      {
+        "atoms": [
+          {
+            "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin","staff"]]",
+            "t": "global",
+          },
+        ],
+        "name": "ws.staff",
+      },
+      {
+        "atoms": [
+          {
+            "column": "id",
+            "kind": "user",
+            "t": "token",
+          },
+          {
+            "kind": "viewer[viewer.status="active"]",
+            "t": "global",
+          },
+        ],
+      },
+      {
+        "atoms": [
+          {
+            "column": "orgId",
+            "kind": "org.guest",
+            "t": "fkToken",
+          },
+          {
+            "kind": "viewer[viewer.status="active"]",
+            "t": "global",
+          },
+        ],
+        "name": "org.guest",
+      },
+      {
+        "atoms": [
+          {
+            "kind": "member.guest",
+            "t": "id",
+          },
+        ],
+        "name": "org.guest",
+      },
+    ],
+  },
   "memberPrivate": {
     "fields": {},
     "read": [
@@ -227,10 +793,272 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: models compile 
       },
     ],
   },
-  "project": "AccessCompileError: read rule of "project": ∃shares(∃org.guests(id=viewer.id)) reaches the viewer through more than one relation; some() must name the viewer's id on rows of an inverse relation of the row or of its parent (row.members.some(m => m.userId.is($.viewer.id)), isMember(row.team)). Compute the membership in an explicit group instead: $.group(name, row.id) with definePermissions(schema, rules, { groups })",
-  "projectShare": "AccessCompileError: read rule of "projectShare": $.canRead(row.project, { except: ["public"] }) isn't an edge: an edge is the parent's whole read rule. Drop except, or repeat the parent's other branches here as conditions on this row",
-  "task": "AccessCompileError: read rule of "task": $.canRead(row.project, { except: ["org.guest", "public"] }) isn't an edge: an edge is the parent's whole read rule. Drop except, or repeat the parent's other branches here as conditions on this row",
-  "taskWatcher": "AccessCompileError: read rule of "taskWatcher": $.canRead(row.task, { except: ["org.guest", "public"] }) isn't an edge: an edge is the parent's whole read rule. Drop except, or repeat the parent's other branches here as conditions on this row",
+  "project": {
+    "fields": {},
+    "read": [
+      {
+        "atoms": [
+          {
+            "column": "teamId",
+            "model": "team",
+            "relation": "team",
+            "t": "edge",
+          },
+        ],
+      },
+      {
+        "atoms": [
+          {
+            "kind": "org.guest",
+            "t": "id",
+          },
+          {
+            "kind": "viewer[viewer.status="active"]",
+            "t": "global",
+          },
+        ],
+        "name": "org.guest",
+      },
+      {
+        "atoms": [
+          {
+            "condition": {
+              "field": "publicLink",
+              "t": "eq",
+              "value": true,
+            },
+            "t": "local",
+          },
+          {
+            "t": "public",
+          },
+        ],
+        "name": "public",
+      },
+    ],
+  },
+  "projectShare": {
+    "fields": {},
+    "read": [
+      {
+        "atoms": [
+          {
+            "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin"]]",
+            "t": "global",
+          },
+        ],
+        "name": "ws.admin",
+      },
+      {
+        "atoms": [
+          {
+            "column": "projectId",
+            "kind": "project.team",
+            "t": "fkToken",
+          },
+        ],
+      },
+      {
+        "atoms": [
+          {
+            "column": "projectId",
+            "kind": "org.guest",
+            "t": "fkToken",
+          },
+          {
+            "kind": "viewer[viewer.status="active"]",
+            "t": "global",
+          },
+        ],
+        "name": "org.guest",
+      },
+    ],
+  },
+  "task": {
+    "fields": {},
+    "read": [
+      {
+        "atoms": [
+          {
+            "condition": {
+              "field": "sensitivity",
+              "t": "eq",
+              "value": "normal",
+            },
+            "t": "local",
+          },
+          {
+            "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin"]]",
+            "t": "global",
+          },
+        ],
+        "name": "ws.admin",
+      },
+      {
+        "atoms": [
+          {
+            "condition": {
+              "field": "sensitivity",
+              "t": "eq",
+              "value": "normal",
+            },
+            "t": "local",
+          },
+          {
+            "column": "projectId",
+            "kind": "project.team",
+            "t": "fkToken",
+          },
+        ],
+      },
+      {
+        "atoms": [
+          {
+            "condition": {
+              "field": "sensitivity",
+              "t": "eq",
+              "value": "normal",
+            },
+            "t": "local",
+          },
+          {
+            "condition": {
+              "field": "clientVisible",
+              "t": "eq",
+              "value": true,
+            },
+            "t": "local",
+          },
+          {
+            "column": "projectId",
+            "model": "project",
+            "relation": "project",
+            "t": "edge",
+          },
+        ],
+      },
+      {
+        "atoms": [
+          {
+            "condition": {
+              "field": "sensitivity",
+              "t": "eq",
+              "value": "restricted",
+            },
+            "t": "local",
+          },
+          {
+            "kind": "task.member",
+            "t": "id",
+          },
+        ],
+        "name": "team.member",
+      },
+      {
+        "atoms": [
+          {
+            "condition": {
+              "field": "sensitivity",
+              "t": "eq",
+              "value": "restricted",
+            },
+            "t": "local",
+          },
+          {
+            "column": "assigneeId",
+            "kind": "user",
+            "t": "token",
+          },
+          {
+            "kind": "viewer[viewer.status="active"]",
+            "t": "global",
+          },
+        ],
+      },
+      {
+        "atoms": [
+          {
+            "condition": {
+              "field": "sensitivity",
+              "t": "eq",
+              "value": "restricted",
+            },
+            "t": "local",
+          },
+          {
+            "kind": "task.watcher",
+            "t": "id",
+          },
+          {
+            "kind": "viewer[viewer.status="active"]",
+            "t": "global",
+          },
+        ],
+        "name": "task.watcher",
+      },
+      {
+        "atoms": [
+          {
+            "condition": {
+              "field": "sensitivity",
+              "t": "ne",
+              "value": "normal",
+            },
+            "t": "local",
+          },
+          {
+            "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin"]]",
+            "t": "global",
+          },
+        ],
+        "name": "ws.admin",
+      },
+    ],
+  },
+  "taskWatcher": {
+    "fields": {},
+    "read": [
+      {
+        "atoms": [
+          {
+            "column": "taskId",
+            "model": "task",
+            "relation": "task",
+            "t": "edge",
+          },
+          {
+            "column": "taskId",
+            "condition": {
+              "field": "sensitivity",
+              "t": "ne",
+              "value": "normal",
+            },
+            "model": "task",
+            "relation": "task",
+            "t": "parent",
+          },
+        ],
+      },
+      {
+        "atoms": [
+          {
+            "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin"]]",
+            "t": "global",
+          },
+        ],
+        "name": "ws.admin",
+      },
+      {
+        "atoms": [
+          {
+            "column": "taskId",
+            "kind": "task.team",
+            "t": "fkToken",
+          },
+        ],
+      },
+    ],
+  },
   "team": {
     "fields": {},
     "read": [
@@ -290,7 +1118,43 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: models compile 
       },
     ],
   },
-  "timeEntry": "AccessCompileError: read rule of "timeEntry": ∃task.project.team.memberships(memberId=viewer.id ∧ role="lead") reaches the viewer through more than one relation; some() must name the viewer's id on rows of an inverse relation of the row or of its parent (row.members.some(m => m.userId.is($.viewer.id)), isMember(row.team)). Read it through the parent instead: $.canRead(row.task), with the membership in "task"'s read rule",
+  "timeEntry": {
+    "fields": {},
+    "read": [
+      {
+        "atoms": [
+          {
+            "column": "memberId",
+            "kind": "user",
+            "t": "token",
+          },
+          {
+            "kind": "viewer[viewer.status="active"]",
+            "t": "global",
+          },
+        ],
+      },
+      {
+        "atoms": [
+          {
+            "column": "taskId",
+            "kind": "task.lead",
+            "t": "fkToken",
+          },
+        ],
+        "name": "team.lead",
+      },
+      {
+        "atoms": [
+          {
+            "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin"]]",
+            "t": "global",
+          },
+        ],
+        "name": "ws.admin",
+      },
+    ],
+  },
   "timeRate": {
     "fields": {},
     "read": [
@@ -308,7 +1172,7 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: models compile 
 }
 `;
 
-exports[`compilePlan: the repo's permission fixtures > benchServer: models compile or fail as recorded 1`] = `
+exports[`compilePlan: the repo's permission fixtures > benchServer: every model compiles 1`] = `
 {
   "comment": {
     "fields": {},
@@ -395,11 +1259,32 @@ exports[`compilePlan: the repo's permission fixtures > benchServer: models compi
       },
     ],
   },
-  "user": "AccessCompileError: read rule of "user": ∃memberships(team.member:∃team.members(userId=viewer.id)) reaches the viewer through more than one relation; some() must name the viewer's id on rows of an inverse relation of the row or of its parent (row.members.some(m => m.userId.is($.viewer.id)), isMember(row.team)). Compute the membership in an explicit group instead: $.group(name, row.id) with definePermissions(schema, rules, { groups })",
+  "user": {
+    "fields": {},
+    "read": [
+      {
+        "atoms": [
+          {
+            "column": "id",
+            "kind": "user",
+            "t": "token",
+          },
+        ],
+      },
+      {
+        "atoms": [
+          {
+            "kind": "user.memberships(team.member)",
+            "t": "id",
+          },
+        ],
+      },
+    ],
+  },
 }
 `;
 
-exports[`compilePlan: the repo's permission fixtures > framecast: models compile or fail as recorded 1`] = `
+exports[`compilePlan: the repo's permission fixtures > framecast: every model compiles 1`] = `
 {
   "device": {
     "fields": {},
@@ -416,7 +1301,64 @@ exports[`compilePlan: the repo's permission fixtures > framecast: models compile
       },
     ],
   },
-  "license": "AccessCompileError: field rule of "license.key": subscription.customerId=viewer.id reads the parent "subscription" without $.canRead(row.subscription) in the same branch; the client checks it against its copy of the parent, so add it: $.and($.canRead(row.subscription), …)",
+  "license": {
+    "fields": {
+      "key": [
+        {
+          "atoms": [
+            {
+              "column": "subscriptionId",
+              "kind": "subscription.customerId",
+              "t": "fkToken",
+            },
+          ],
+          "name": "customer",
+        },
+        {
+          "atoms": [
+            {
+              "column": "assigneeId",
+              "kind": "user",
+              "t": "token",
+            },
+          ],
+          "name": "assignee",
+        },
+        {
+          "atoms": [
+            {
+              "name": "staff",
+              "t": "claim",
+            },
+          ],
+          "name": "staff",
+        },
+      ],
+    },
+    "read": [
+      {
+        "atoms": [
+          {
+            "column": "subscriptionId",
+            "model": "subscription",
+            "relation": "subscription",
+            "t": "edge",
+          },
+        ],
+        "name": "subscription",
+      },
+      {
+        "atoms": [
+          {
+            "column": "assigneeId",
+            "kind": "user",
+            "t": "token",
+          },
+        ],
+        "name": "assignee",
+      },
+    ],
+  },
   "payment": {
     "fields": {},
     "read": [
@@ -516,11 +1458,43 @@ exports[`compilePlan: the repo's permission fixtures > framecast: models compile
       },
     ],
   },
-  "user": "AccessCompileError: read rule of "user": ∃memberships(∃team.members(userId=viewer.id)) reaches the viewer through more than one relation; some() must name the viewer's id on rows of an inverse relation of the row or of its parent (row.members.some(m => m.userId.is($.viewer.id)), isMember(row.team)). Compute the membership in an explicit group instead: $.group(name, row.id) with definePermissions(schema, rules, { groups })",
+  "user": {
+    "fields": {},
+    "read": [
+      {
+        "atoms": [
+          {
+            "column": "id",
+            "kind": "user",
+            "t": "token",
+          },
+        ],
+        "name": "self",
+      },
+      {
+        "atoms": [
+          {
+            "kind": "user.memberships(team.members)",
+            "t": "id",
+          },
+        ],
+        "name": "teammate",
+      },
+      {
+        "atoms": [
+          {
+            "name": "staff",
+            "t": "claim",
+          },
+        ],
+        "name": "staff",
+      },
+    ],
+  },
 }
 `;
 
-exports[`compilePlan: the repo's permission fixtures > issues: models compile or fail as recorded 1`] = `
+exports[`compilePlan: the repo's permission fixtures > issues: every model compiles 1`] = `
 {
   "comment": {
     "fields": {},
@@ -607,11 +1581,32 @@ exports[`compilePlan: the repo's permission fixtures > issues: models compile or
       },
     ],
   },
-  "user": "AccessCompileError: read rule of "user": ∃memberships(team.member:∃team.members(userId=viewer.id)) reaches the viewer through more than one relation; some() must name the viewer's id on rows of an inverse relation of the row or of its parent (row.members.some(m => m.userId.is($.viewer.id)), isMember(row.team)). Compute the membership in an explicit group instead: $.group(name, row.id) with definePermissions(schema, rules, { groups })",
+  "user": {
+    "fields": {},
+    "read": [
+      {
+        "atoms": [
+          {
+            "column": "id",
+            "kind": "user",
+            "t": "token",
+          },
+        ],
+      },
+      {
+        "atoms": [
+          {
+            "kind": "user.memberships(team.member)",
+            "t": "id",
+          },
+        ],
+      },
+    ],
+  },
 }
 `;
 
-exports[`compilePlan: the repo's permission fixtures > scale: models compile or fail as recorded 1`] = `
+exports[`compilePlan: the repo's permission fixtures > scale: every model compiles 1`] = `
 {
   "comment": {
     "fields": {},
@@ -672,11 +1667,32 @@ exports[`compilePlan: the repo's permission fixtures > scale: models compile or 
       },
     ],
   },
-  "user": "AccessCompileError: read rule of "user": ∃memberships(team.member:∃team.members(userId=viewer.id)) reaches the viewer through more than one relation; some() must name the viewer's id on rows of an inverse relation of the row or of its parent (row.members.some(m => m.userId.is($.viewer.id)), isMember(row.team)). Compute the membership in an explicit group instead: $.group(name, row.id) with definePermissions(schema, rules, { groups })",
+  "user": {
+    "fields": {},
+    "read": [
+      {
+        "atoms": [
+          {
+            "column": "id",
+            "kind": "user",
+            "t": "token",
+          },
+        ],
+      },
+      {
+        "atoms": [
+          {
+            "kind": "user.memberships(team.member)",
+            "t": "id",
+          },
+        ],
+      },
+    ],
+  },
 }
 `;
 
-exports[`compilePlan: the repo's permission fixtures > sharekit: models compile or fail as recorded 1`] = `
+exports[`compilePlan: the repo's permission fixtures > sharekit: every model compiles 1`] = `
 {
   "notification": {
     "fields": {},
@@ -823,7 +1839,42 @@ exports[`compilePlan: the repo's permission fixtures > sharekit: models compile 
       },
     ],
   },
-  "uploadLinkSubscriber": "AccessCompileError: read rule of "uploadLinkSubscriber": ∃link.team.members(userId=viewer.id) reaches the viewer through more than one relation; some() must name the viewer's id on rows of an inverse relation of the row or of its parent (row.members.some(m => m.userId.is($.viewer.id)), isMember(row.team)). Read it through the parent instead: $.canRead(row.link), with the membership in "uploadLink"'s read rule",
-  "user": "AccessCompileError: read rule of "user": ∃teamMemberships(team.member:∃team.members(userId=viewer.id)) reaches the viewer through more than one relation; some() must name the viewer's id on rows of an inverse relation of the row or of its parent (row.members.some(m => m.userId.is($.viewer.id)), isMember(row.team)). Compute the membership in an explicit group instead: $.group(name, row.id) with definePermissions(schema, rules, { groups })",
+  "uploadLinkSubscriber": {
+    "fields": {},
+    "read": [
+      {
+        "atoms": [
+          {
+            "column": "linkId",
+            "model": "uploadLink",
+            "relation": "link",
+            "t": "edge",
+          },
+        ],
+      },
+    ],
+  },
+  "user": {
+    "fields": {},
+    "read": [
+      {
+        "atoms": [
+          {
+            "column": "id",
+            "kind": "user",
+            "t": "token",
+          },
+        ],
+      },
+      {
+        "atoms": [
+          {
+            "kind": "user.teamMemberships(team.member)",
+            "t": "id",
+          },
+        ],
+      },
+    ],
+  },
 }
 `;
