@@ -182,6 +182,8 @@ interface Atom {
 class Compiler {
   readonly kinds = new Map<string, GroupKind>();
   private readonly kindStructure = new Map<string, string>();
+  /** A rule name → the provisional kind id of each access path it names (see `finishNames`). */
+  private readonly named = new Map<string, Map<string, string>>();
   readonly routes: Record<string, Route[]> = {};
   readonly fieldRoutes: Record<string, Record<string, Route[]>> = {};
   readonly watches: Watch[] = [];
@@ -287,6 +289,41 @@ class Compiler {
         if (negated) throw new AccessCompileError(`A read rule can't require a claim to be missing (${describe(expr)}): a session only ever gains rows through its claims`);
         return [[{ expr, names }]];
     }
+  }
+
+  /**
+   * A kind named by a rule (`defineRule(…, { name })`, `$.named`). One name may stand for several access paths (an
+   * owner column or a membership): each path gets its own group, named once every rule is compiled (`finishNames`).
+   */
+  private registerNamed(name: string, anchor: GroupAnchor, viewerFilter: Expr | null, structure: string): string {
+    let paths = this.named.get(name);
+    if (!paths) this.named.set(name, (paths = new Map()));
+    const provisional = paths.get(structure) ?? `${name}\u0000${structure}`;
+    paths.set(structure, provisional);
+    return this.registerKind({ id: provisional, anchor, viewerFilter }, structure);
+  }
+
+  /**
+   * Gives named kinds their group names: the rule's name when it names one access path, else the name with the
+   * path's number in the order of the paths' structures (`team.access#1`, `team.access#2`), so the names don't depend
+   * on the order rules are compiled in.
+   */
+  finishNames() {
+    const renamed = new Map<string, string>();
+    for (const [name, paths] of this.named) {
+      const structures = [...paths.keys()].sort();
+      structures.forEach((structure, index) => renamed.set(paths.get(structure)!, structures.length === 1 ? name : `${name}#${index + 1}`));
+    }
+    const kinds = [...this.kinds.values()];
+    this.kinds.clear();
+    for (const kind of kinds) {
+      const id = renamed.get(kind.id) ?? kind.id;
+      if (this.kinds.has(id)) throw new AccessCompileError(`Group name "${id}" names a rule and another access path; rename the rule`);
+      this.kinds.set(id, id === kind.id ? kind : { ...kind, id });
+    }
+    const rename = (routes: Route[]) => routes.map((route) => (renamed.has(route.kind) ? { ...route, kind: renamed.get(route.kind)! } : route));
+    for (const [model, routes] of Object.entries(this.routes)) this.routes[model] = rename(routes);
+    for (const fields of Object.values(this.fieldRoutes)) for (const [field, routes] of Object.entries(fields)) fields[field] = rename(routes);
   }
 
   private registerKind(kind: GroupKind, structure: string): string {
@@ -464,7 +501,7 @@ class Compiler {
       const structure = `${anchorDescription(anchor)}${viewerFilter ? `[${describe(viewerFilter)}]` : ""}`;
       // One group per claim, whatever names the branch carries: sessions are granted it by name.
       const name = anchor.t === "claim" ? structure : classified.names.length ? classified.names[classified.names.length - 1]! : structure;
-      const kind = this.registerKind({ id: name, anchor, viewerFilter }, structure);
+      const kind = anchor.t === "claim" || anchor.t === "explicit" || name === structure ? this.registerKind({ id: name, anchor, viewerFilter }, structure) : this.registerNamed(name, anchor, viewerFilter, structure);
       if (anchor.t === "members") this.addMembershipSource(anchor);
       const userField = classified.terminal.t === "user" ? classified.terminal.field : classified.terminal.t === "explicit" ? classified.terminal.field : null;
       const route: Route = { kind, guard: classified.guard.length ? and(classified.guard) : null, steps: classified.steps, userField };
@@ -602,6 +639,7 @@ function stepsDescription(steps: readonly AnchorStep[]): string {
 export function compileAccess(permissions: Permissions<any>): AccessPlan {
   const compiler = new Compiler(permissions.schema, permissions);
   for (const model of Object.keys(permissions.schema.meta)) compiler.compileModel(model);
+  compiler.finishNames();
   const kinds = compiler.kinds;
   const routes = compiler.routes;
   const fieldRoutes = compiler.fieldRoutes;

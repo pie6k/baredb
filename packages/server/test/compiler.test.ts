@@ -66,10 +66,10 @@ describe("access compiler", () => {
     expect(() =>
       build([rules("issue", { read: (i, $) => $.or(i.assigneeId.is($.viewer.id), $.not(i.team.members.some((m) => m.userId.is($.viewer.id)))) })]),
     ).toThrow(/whole rule/);
-    // Same name for different access paths.
-    expect(() =>
-      build([rules("issue", { read: (i, $) => $.or($.named("x", i.assigneeId.is($.viewer.id)), $.named("x", i.team.members.some((m) => m.userId.is($.viewer.id)))) })]),
-    ).toThrow(/two different access paths/);
+    // One name for different access paths: one group per path, numbered in the order of their structures.
+    const both = build([rules("issue", { read: (i, $) => $.or($.named("x", i.assigneeId.is($.viewer.id)), $.named("x", i.team.members.some((m) => m.userId.is($.viewer.id)))) })]);
+    expect([...both.kinds.keys()].sort()).toEqual(["x#1", "x#2"]);
+    expect(both.routes.issue!.map((route) => route.kind).sort()).toEqual(["x#1", "x#2"]);
   });
 
   it("combines rule sets and refuses two rule sets for one model or pieces from another schema", () => {

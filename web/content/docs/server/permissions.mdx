@@ -86,6 +86,8 @@ export const projectRules = defineModelRules(schema, "project", {
 });
 ```
 
+A named condition may reach the viewer in several ways, such as the project's owner column or a membership: `$.or(project.ownerId.is($.viewer.id), isMember(project))` under `{ name: "project.access" }`. Each way gets its own group, `project.access#1` and `project.access#2`, numbered by the shape of the path, not by the order of your rules.
+
 Other models import the conditions they need:
 
 ```ts title="src/sync/permissions/todo.ts"
