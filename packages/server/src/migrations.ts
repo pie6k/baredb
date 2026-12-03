@@ -40,7 +40,7 @@ export interface MigrationPlan {
   readonly changes: readonly SchemaChange[];
   /** Why `migrate()` would refuse to run, or null. */
   readonly refusal: string | null;
-  /** What setup would repair: schema `clientdb` and the capture triggers. */
+  /** The tables whose capture triggers setup would install or replace. */
   readonly setup: readonly string[];
   /** Whether the access plan the database serves would change. */
   readonly planChanged: boolean;
@@ -154,7 +154,7 @@ export async function planMigrations(engine: SyncEngine, migrations: readonly Mi
         pending: pending.map((candidate) => ({ version: candidate.version, name: candidate.name ?? null })),
         changes,
         refusal: refusal(engine, stored, pending.length > 0),
-        setup: setup.filter((statement) => statement.startsWith("CREATE TRIGGER") || statement.startsWith("DROP TRIGGER")),
+        setup: [...new Set(setup.flatMap((statement) => (statement.startsWith("CREATE TRIGGER") ? [/ ON (\S+) /.exec(statement)![1]!] : [])))],
         planChanged: installed && stored.hash !== engine.plan.hash,
         prune: installed ? await prunable(engine, engine.retention) : null,
       };

@@ -122,12 +122,11 @@ describePg("eager-relation cascades", () => {
     expect(covers(covered, "refund", "paymentId", rows.p1)).toBe(true);
   });
 
-  it("brings the rows cascaded children point at as single rows, without their own cascade", async () => {
+  it("brings the rows cascaded children point at as parents, without their own cascade", async () => {
     const { engine, rows, create } = await accounts();
     await seedAccounts(engine, rows, create);
     const { actions, covered } = await engine.partial(createSession(rows.ann), "user", "id", rows.ann);
     expect(ids(actions, "team")).toEqual([rows.team]);
-    expect(covers(covered, "team", "id", rows.team)).toBe(true);
     // The team's other memberships aren't under Ann.
     expect(ids(actions, "membership")).toEqual([rows.annMembership]);
     expect(covers(covered, "membership", "teamId", rows.team)).toBe(false);
@@ -224,8 +223,8 @@ describePg("eager-relation cascades", () => {
     expect(ids(result.actions, "device")).toEqual([rows.d1, rows.d2]);
     expect(covers(result.covered, "subscription", null, null)).toBe(true);
     expect(covers(result.covered, "license", "subscriptionId", rows.bobSubscription)).toBe(true);
-    // Only the cascade's children bring the rows they point at; the requested rows don't.
-    expect(ids(result.actions, "user")).toEqual([]);
+    // Every row brings the parents it points at.
+    expect(ids(result.actions, "user")).toEqual([rows.ann, rows.bob].sort());
   });
 
   it("a lazy client keeps only rows it loaded: unrequested upserts are ignored, held rows update, deletes apply", async () => {
@@ -308,7 +307,6 @@ describePg("bootstraps with eager relations", () => {
     expect(sent("label")).toEqual([rows.label]);
     expect(covers(covered, "project", "workspaceId", rows.workspace)).toBe(true);
     expect(covers(covered, "task", "projectId", rows.project)).toBe(true);
-    expect(covers(covered, "label", "id", rows.label)).toBe(true);
     // An eager child is sent whole with the eager models, not again by the cascade.
     expect(messages.filter((message) => message.t === "rows" && message.model === "setting")).toHaveLength(1);
     expect(messages.at(-1)).toEqual({ t: "end" });

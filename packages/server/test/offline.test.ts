@@ -247,7 +247,7 @@ describePg("IndexedDB persistence and multi-tab", () => {
     expect(third.user.get(ids.bob)?.name).toBe("Bob");
   });
 
-  it("followers take the leader's fresh load after the server lost their position", async () => {
+  it("followers take the leader's revalidation after the server pruned past their position", async () => {
     const { client, engine, tenant } = await boot();
     const multiTab = { name: `tabs-${generateId()}`, locks: createMemoryLocks() };
     const leader = client(ids.bob, { multiTab, realtime: false });
@@ -260,7 +260,7 @@ describePg("IndexedDB persistence and multi-tab", () => {
     // Deleted while nobody pulled, and the log pruned past both tabs' position.
     await engine.systemWrite([{ type: "delete", model: "issue", id: ids.i1 }], { tenant });
     await engine.idle();
-    await engine.pool.query(`DELETE FROM clientdb_log WHERE sync_id < (SELECT head FROM clientdb_head WHERE id = 1)`);
+    await engine.pool.query(`DELETE FROM clientdb.log WHERE position < (SELECT head FROM clientdb.head WHERE id = 1)`);
 
     await follower.$sync();
     await until(() => leader.issue.get(ids.i1) === undefined);

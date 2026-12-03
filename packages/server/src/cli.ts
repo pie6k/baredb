@@ -73,7 +73,7 @@ function describePlan(plan: MigrationPlan): string[] {
     ...(plan.firstRun ? ["first run"] : []),
     `would apply ${list(plan.pending.map((migration) => (migration.name ? `${migration.version} (${migration.name})` : String(migration.version))))}`,
     `schema changes ${list(changes)}`,
-    ...(plan.setup.length ? [`would set up ${list(plan.setup)}`] : []),
+    ...(plan.setup.length ? [`would install capture triggers on ${list(plan.setup)}`] : []),
     ...(plan.planChanged ? ["access plan would change (clients revalidate)"] : []),
     ...(plan.prune ? [`would prune ${describePrune(plan.prune).join(", ")}`] : []),
   ];

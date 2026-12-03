@@ -53,7 +53,7 @@ describePg("load modes guarded by the session", () => {
     await expect(engine.connect({ session: staff, clientId: "c", send: () => {} })).rejects.toThrow(ServerNotAllowedError);
   });
 
-  it("newly granted groups bring the rows of the client's mode: every model for all, none for lazy", async () => {
+  it("newly granted tokens bring the rows of the client's mode: every model for all, none for lazy", async () => {
     const { engine, ids } = await framecast();
     const all = await connectClient(engine, { viewer: ids.ada, load: "all" });
     const lazy = await connectClient(engine, { viewer: ids.ada, load: "lazy" });
@@ -64,15 +64,15 @@ describePg("load modes guarded by the session", () => {
     expect(all.db.payment.where({ subscriptionId: ids.adaPlan }).count).toBe(1);
     expect(all.db.payment.where({ subscriptionId: ids.adaPlan }).status).toBe("complete");
 
-    // Ada joins Studio: her groups grow, and Studio's team plan with its payments becomes readable.
+    // Ada joins Studio: her tokens grow, and Studio's team plan with its payments becomes readable.
     await engine.systemWrite([{ type: "create", model: "teamMember", id: "ada-in-studio", data: { id: "ada-in-studio", teamId: ids.studio, userId: ids.ada, role: "admin" } }]);
     await engine.idle();
     expect(all.db.subscription.get(ids.studioPlan)).toBeDefined();
     expect(all.db.payment.where({ subscriptionId: ids.studioPlan }).count).toBe(2);
     expect(all.db.payment.where({ subscriptionId: ids.studioPlan }).status).toBe("complete");
-    // A lazy connection hears of its new groups and loads Studio's rows when they are read: only rows the write
-    // itself changed reach it, never the rows its new groups make readable.
-    expect(received).toContain("groups");
+    // A lazy connection hears of its new tokens and loads Studio's rows when they are read: only rows the write
+    // itself changed reach it, never the rows its new tokens make readable.
+    expect(received).toContain("tokens");
     expect(received).not.toContain("upsert payment");
     expect(received).not.toContain("upsert subscription");
   });
@@ -128,7 +128,7 @@ describePg("load modes over HTTP and WebSockets", () => {
     const pull = await fetch(`${url}/pull`, {
       method: "POST",
       headers: { ...headers, "content-type": "application/json" },
-      body: JSON.stringify({ protocol: 2, clientId: "c", since: "0", knownGroups: [] }),
+      body: JSON.stringify({ protocol: 3, clientId: "c", since: "0", knownTokens: [], planHash: null }),
     });
     expect(await pull.json()).toMatchObject({ code: "NotAllowed", permission: "load" });
     const forceSync = await fetch(`${url}/force-sync`, {
@@ -169,7 +169,7 @@ describePg("load modes over HTTP and WebSockets", () => {
     const closed = new Promise<number>((resolve) => socket.addEventListener("close", (event) => resolve(event.code)));
     socket.addEventListener("message", (event) => messages.push(JSON.parse(String(event.data))));
     await new Promise((resolve) => socket.addEventListener("open", resolve));
-    socket.send(JSON.stringify({ t: "hello", protocol: 2, clientId: "c", since: null, knownGroups: [], load: "all" }));
+    socket.send(JSON.stringify({ t: "hello", protocol: 3, clientId: "c", since: null, knownTokens: [], planHash: null, load: "all" }));
     expect(await closed).toBe(4403);
     expect(messages.find((message) => message.t === "error")).toMatchObject({ code: "NotAllowed", permission: "load" });
   });

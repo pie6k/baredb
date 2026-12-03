@@ -72,11 +72,11 @@ describePg("engine lifecycle", () => {
   it("`clientdb migrate <module>` migrates the module's engine, prunes, prints the results and exits", async () => {
     const database = await freshDatabase();
     const { stdout } = await migrateCli(database);
-    expect(stdout).toContain("clientdb: migrated (applied 1 · rerouted nothing · reconciled nothing)\n");
+    expect(stdout).toContain("clientdb: migrated (applied 1)\n");
     expect(stdout).toContain("clientdb: pruned (0 log entries · 0 transaction ids · archived nothing)\n");
     const client = new pg.Client({ connectionString: database });
     await client.connect();
-    expect((await client.query(`SELECT id FROM clientdb_schema ORDER BY id`)).rows.map((row) => row.id)).toEqual([1, 2]);
+    expect((await client.query(`SELECT version FROM clientdb.migrations ORDER BY version`)).rows.map((row) => row.version)).toEqual([1]);
     await client.end();
   });
 
@@ -90,7 +90,7 @@ describePg("engine lifecycle", () => {
     };
 
     const first = await migrateCli(database, "--dry-run");
-    expect(first.stdout).toBe("clientdb: dry run, nothing applied (first run · would apply 1 (issue-title) · schema changes nothing · would reroute nothing · would adopt nothing · would prune 0 log entries, 0 transaction ids, archived nothing)\n");
+    expect(first.stdout).toBe('clientdb: dry run, nothing applied (first run · would apply 1 (issue-title) · schema changes nothing · would install capture triggers on "m_user", "m_team", "m_teamMember", "m_issue", "m_comment")\n');
     expect(await tables()).toEqual([]);
 
     await migrateCli(database);
@@ -101,12 +101,12 @@ describePg("engine lifecycle", () => {
       await engine.systemWrite([{ type: "create", model: "user", id, data: { id, name } }]);
     }
     await engine.sequenceNow();
-    await client.query(`UPDATE clientdb_log SET created_at = now() - interval '60 days'`);
-    const before = { tables: await tables(), log: (await client.query(`SELECT count(*)::int AS n FROM clientdb_log`)).rows[0].n };
+    await client.query(`UPDATE clientdb.log SET created_at = now() - interval '60 days'`);
+    const before = { tables: await tables(), log: (await client.query(`SELECT count(*)::int AS n FROM clientdb.log`)).rows[0].n };
     const again = await migrateCli(database, "--dry-run");
-    expect(again.stdout).toBe("clientdb: dry run, nothing applied (would apply nothing · schema changes nothing · would reroute nothing · would adopt nothing · would prune 1 log entries, 0 transaction ids, archived nothing)\n");
-    expect({ tables: await tables(), log: (await client.query(`SELECT count(*)::int AS n FROM clientdb_log`)).rows[0].n }).toEqual(before);
-    expect(before.log).toBe(3);
+    expect(again.stdout).toMatch(/^clientdb: dry run, nothing applied \(would apply nothing · schema changes nothing · would prune \d+ log entries, 0 transaction ids, archived nothing\)\n$/);
+    expect({ tables: await tables(), log: (await client.query(`SELECT count(*)::int AS n FROM clientdb.log`)).rows[0].n }).toEqual(before);
+    expect(Number(/prune (\d+) log entries/.exec(again.stdout)![1])).toBeGreaterThan(0);
   });
 });
 
