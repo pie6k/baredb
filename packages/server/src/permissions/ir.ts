@@ -44,11 +44,11 @@ export type Expr =
   | { readonly t: "some"; readonly rels: readonly string[]; readonly inverse: string; readonly where: Expr }
   /** The read rule of the model reached by `rels`, optionally without some named branches. */
   | { readonly t: "canRead"; readonly rels: readonly string[]; readonly except: readonly string[] }
-  /** Names a branch so its group kind is stable and it can be excluded via `canRead({ except })`. */
+  /** Names a branch so its group kind is stable and it can be excluded via `$.canRead(row, { except })`. */
   | { readonly t: "named"; readonly name: string; readonly item: Expr }
   /**
    * A branch label from `$.anyOf({ label: … })`: shown in `explain()` and rejections, excludable with
-   * `canRead({ except })`, but never a group-kind name (the same label may appear in many models).
+   * `$.canRead(row, { except })`, but never a group-kind name (the same label may appear in many models).
    */
   | { readonly t: "label"; readonly name: string; readonly item: Expr }
   /** Membership in an explicitly defined group (escape hatch), anchored at `ref` (or global when null). */
@@ -78,6 +78,7 @@ function node(expr: Expr): ExprNode {
  * ---------------------------------------------------------------------------------------------- */
 
 declare const viewerIdBrand: unique symbol;
+declare const rowModel: unique symbol;
 export interface ViewerIdRef {
   readonly [viewerIdBrand]: true;
 }
@@ -107,9 +108,11 @@ export type RowRef<S extends AnySchema, N extends string> = {
 } & {
   readonly [R in keyof InverseRelations<S, N>]: InverseRelations<S, N>[R] extends { source: infer T extends string } ? CollectionRef<S, T> : never;
 } & {
-  /** This row is visible to the viewer under its own model's read rule. */
-  canRead(options?: { except?: readonly string[] }): ExprNode;
+  readonly [rowModel]: N;
 };
+
+/** A row a rule reaches: the rule's own row, a related row (`comment.todo`) or a row inside `some()`. */
+export type AnyRowRef = { readonly [rowModel]: string };
 
 export interface Viewer<S extends AnySchema, V extends string> {
   readonly id: ViewerIdRef;
@@ -142,22 +145,24 @@ const ROW_ORIGIN = Symbol.for("clientdb.rowOrigin");
 interface RowOrigin {
   readonly schema: AnySchema;
   readonly model: string;
+  readonly root: "row" | "viewer";
+  readonly rels: readonly string[];
+}
+
+function originOf(row: unknown): RowOrigin | undefined {
+  return typeof row === "object" && row !== null ? (row as Record<symbol, RowOrigin | undefined>)[ROW_ORIGIN] : undefined;
 }
 
 export function rowRef(schema: AnySchema, model: string, root: "row" | "viewer", rels: readonly string[] = []): unknown {
   const meta = schema.meta[model];
   if (!meta) throw new Error(`Unknown model "${model}"`);
-  const origin: RowOrigin = { schema, model };
+  const origin: RowOrigin = { schema, model, root, rels };
   return new Proxy(
     {},
     {
       get(_target, prop) {
         if (prop === ROW_ORIGIN) return origin;
         if (typeof prop !== "string") return undefined;
-        if (prop === "canRead") {
-          if (root !== "row") throw new Error("canRead() is not available on the viewer row");
-          return (options?: { except?: readonly string[] }) => node({ t: "canRead", rels, except: options?.except ?? [] });
-        }
         if (prop in meta.fields) return fieldRef({ root, rels, field: prop });
         const forward = meta.forward[prop];
         if (forward) return rowRef(schema, forward.target, root, [...rels, prop]);
@@ -304,7 +309,7 @@ export interface PermissionHelpers<S extends AnySchema, V extends string = Viewe
   not(item: Condition): ExprNode;
   /**
    * Labeled branches, at least one of which holds. A branch is a condition or a list of conditions that
-   * must all hold. Labels appear in `explain()` and rejections and work with `canRead({ except })`.
+   * must all hold. Labels appear in `explain()` and rejections and work with `$.canRead(row, { except })`.
    *
    * ```ts
    * $.anyOf({ author: todo.authorId.is($.viewer.id), team: [todo.isPrivate.is(false), isMember(todo.project)] })
@@ -318,8 +323,14 @@ export interface PermissionHelpers<S extends AnySchema, V extends string = Viewe
    * `$.and($.authenticated, todo.isPrivate.is(false))`; the condition alone is a compile error.
    */
   readonly authenticated: ExprNode;
-  /** Names a condition: a stable, readable group id, excludable with `canRead({ except })`. */
+  /** Names a condition: a stable, readable group id, excludable with `$.canRead(row, { except })`. */
   named(name: string, item: Condition): ExprNode;
+  /**
+   * The viewer may read `row` under its model's read rule: `$.canRead(comment.todo)` makes a comment readable
+   * whenever its todo is. `except` leaves out branches of that rule by their `$.anyOf` label or `$.named` name.
+   * A read rule that is exactly `$.canRead(row.parent)` gives rows their parent's groups, re-tagged in bulk.
+   */
+  canRead(row: AnyRowRef, options?: { readonly except?: readonly string[] }): ExprNode;
   /** Membership in an explicit group (the `groups` option of `definePermissions`), anchored at a field of the row or global. */
   group(name: string, anchor?: FieldRef<string> | FieldRef<string | null>): ExprNode;
 }
@@ -369,6 +380,13 @@ function helpersFor<S extends AnySchema>(schema: S, caller: string): PermissionH
     public: node({ t: "public" }),
     authenticated: node({ t: "authenticated" }),
     named: (name, item) => node({ t: "named", name, item: toExpr(item) }),
+    canRead: (row, options) => {
+      const origin = originOf(row);
+      if (!origin) throw new Error("$.canRead takes a row from a rule, like $.canRead(comment.todo)");
+      if (origin.schema !== schema) throw new Error("$.canRead: the row is from a different schema; build every rule from the schema passed to definePermissions");
+      if (origin.root !== "row") throw new Error("$.canRead takes the rule's row or a row related to it, not $.viewer.row");
+      return node({ t: "canRead", rels: origin.rels, except: [...(options?.except ?? [])] });
+    },
     group: (name, anchor) => {
       const ref = anchor ? (toExpr(anchor as unknown as ExprNode) as Extract<Expr, { t: "cmp" }>).ref : null;
       return node({ t: "explicit", name, ref });
@@ -424,7 +442,7 @@ export function defineRule<S extends AnySchema, N extends ModelNames<S>>(
   const name = options?.name;
   const label = name ? `"${name}"` : `on "${model}"`;
   return (row) => {
-    const origin = (row as unknown as Record<symbol, RowOrigin | undefined>)[ROW_ORIGIN];
+    const origin = originOf(row);
     if (!origin) throw new Error(`defineRule ${label}: call it with a row from a rule, like isMember(todo.team)`);
     if (origin.schema !== schema) throw new Error(`defineRule ${label}: called with a row from a different schema; build every rule from the schema passed to definePermissions`);
     if (origin.model !== model) throw new Error(`defineRule ${label}: expects a "${model}" row, got a "${origin.model}" row`);
@@ -494,11 +512,9 @@ function isRuleSet(value: unknown): value is RuleSet<AnySchema> {
  * export const permissions = definePermissions(schema, modelRules);
  * ```
  *
- * An owned child (`owned: true` relation) without a read rule is readable exactly when its owner is
- * (`owner.canRead()`); its writes still need rules.
- *
- * `strict` (default: on outside production) makes any other model without rules an error; mark models that
- * never sync `serverOnly: true` in the schema. Without strict, models without rules simply never sync.
+ * `strict` (default: on outside production) makes any synced model without a read rule an error: nothing is
+ * readable implicitly (`read: (comment, $) => $.canRead(comment.todo)` reads like the todo); mark models that
+ * never sync `serverOnly: true` in the schema. Without strict, models without a read rule simply never sync.
  * `groups` defines the explicit groups `$.group(name)` refers to.
  */
 export function definePermissions<S extends AnySchema>(
@@ -555,16 +571,6 @@ export function definePermissions<S extends AnySchema>(
     if (perms.query) queries[model] = queryRules(schema.meta[model]!, perms.query as unknown as ModelQueryRules);
   }
 
-  // An owned child without a read rule is readable exactly when its owner is (once the owner is readable).
-  for (let added = true; added; ) {
-    added = false;
-    for (const meta of Object.values(schema.meta)) {
-      if (meta.serverOnly || !meta.owner || read[meta.name] || !read[meta.owner.target]) continue;
-      read[meta.name] = { t: "canRead", rels: [meta.owner.name], except: [] };
-      added = true;
-    }
-  }
-
   for (const expr of [...Object.values(read), ...Object.values(fieldRead).flatMap((fields) => Object.values(fields)), ...Object.values(writes).flatMap((rules) => Object.values(rules)), ...Object.values(updates).flatMap((groups) => groups.map((group) => group.when))]) {
     for (const name of explicitGroups(expr, new Set())) {
       if (!groups[name]) throw new Error(`definePermissions: unknown explicit group "${name}" in $.group(); define it with definePermissions(schema, rules, { groups: { ${name}: { members, affects } } })`);
@@ -573,11 +579,11 @@ export function definePermissions<S extends AnySchema>(
 
   const production = typeof process !== "undefined" && process.env?.NODE_ENV === "production";
   if (options.strict ?? !production) {
-    const missing = Object.values(schema.meta).filter((meta) => !meta.serverOnly && !declared.has(meta.name) && !read[meta.name]).map((meta) => meta.name);
+    const missing = Object.values(schema.meta).filter((meta) => !meta.serverOnly && !read[meta.name]).map((meta) => meta.name);
     if (missing.length) {
       throw new Error(
-        `definePermissions: no rules for ${missing.join(", ")}. Add defineModelRules(schema, "${missing[0]}", { read: … }) to sync it, or mark it \`serverOnly: true\` in the schema (\`serverOnly: [...]\` in fromPrisma) to keep it off clients. ` +
-          `(Checked outside production; pass { strict: false } to let models without rules silently not sync.)`,
+        `definePermissions: no read rule for ${missing.join(", ")}. Add defineModelRules(schema, "${missing[0]}", { read: … }) to sync it (\`read: (row, $) => $.canRead(row.parent)\` to make it readable whenever its parent is), or mark it \`serverOnly: true\` in the schema (\`serverOnly: [...]\` in fromPrisma) to keep it off clients. ` +
+          `(Checked outside production; pass { strict: false } to let models without a read rule silently not sync.)`,
       );
     }
     for (const meta of Object.values(schema.meta)) {

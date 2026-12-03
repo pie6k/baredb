@@ -213,7 +213,7 @@ export interface EngineOptions<S extends AnySchema = AnySchema> {
    * set for its transaction (`clientdb.tenant`). Run the engine as a non-superuser role (superusers bypass RLS).
    */
   readonly rowLevelSecurity?: boolean;
-  /** @internal Benchmarks: `false` re-routes owned children per row instead of set-based (default true). */
+  /** @internal Benchmarks: `false` re-routes rows whose read rule is `$.canRead(row.parent)` per row instead of set-based (default true). */
   readonly bulkInherit?: boolean;
   /** Bulk changes above this many rows (per tenant and model) emit one invalidation instead of per-row actions. */
   readonly resyncInvalidateThreshold?: number;
@@ -505,7 +505,7 @@ class TxWriter {
           if (relation.target !== m) continue;
           for (const child of await this.db.find(childMeta.name, relation.fk, row.id)) {
             if (visited.has(`${childMeta.name}:${child.id}`)) continue;
-            if (relation.owned || relation.onDelete === "cascade") {
+            if (relation.onDelete === "cascade") {
               const childStored = await this.db.getStored(childMeta.name, child.id as string, true);
               if (childStored) await visit(childMeta.name, childStored.row, childStored.groups);
             } else if (relation.onDelete === "setNull") {
@@ -631,8 +631,9 @@ class TxWriter {
         return;
       }
       const parent = inherit[model];
+      const parentId = parent ? stored.row[parent.fk] : null;
       const routing: Routing = parent
-        ? { groups: (await this.db.getStored(parent.parent, stored.row[parent.fk] as string, false))?.groups ?? [], fieldReaders: {} }
+        ? { groups: parentId == null ? [] : ((await this.db.getStored(parent.parent, String(parentId), false))?.groups ?? []), fieldReaders: {} }
         : await this.router.route(model, stored.row);
       if (!this.written.has(`${model}:${id}`) && sameRouting(routing, stored)) return;
       const [revision] = await this.db.nextRevisions(1);
@@ -641,7 +642,7 @@ class TxWriter {
       actions.push(upsertAction(model, id, revision!, stored.row, routing, stored.groups));
       if (!sameGroups(routing.groups, stored.groups)) await this.cascadeInherit(model, [id], routing.groups, inherit, actions, emitted);
     };
-    // Rows routed by their own rules first; pure-inherit rows then read their (already updated) owner.
+    // Rows routed by their own rules first; pure-inherit rows then read their (already updated) parent.
     for (const [model, ids] of targets) if (!inherit[model]) for (const id of ids) await reroute(model, id);
     for (const [model, ids] of targets) if (inherit[model]) for (const id of ids) await reroute(model, id);
     for (const viewerId of [...viewers].sort()) {

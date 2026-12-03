@@ -24,7 +24,7 @@ const user = model({ name: t.string() }, { load: "eager" });
 const team = model({ name: t.string() }, { load: "eager" });
 const teamMember = model(
   {
-    team: t.belongsTo("team", { inverse: "members", owned: true }),
+    team: t.belongsTo("team", { inverse: "members", onDelete: "cascade" }),
     user: t.belongsTo("user", { inverse: "memberships" }),
     role: t.enum(["admin", "billing", "member"]),
   },
@@ -36,14 +36,14 @@ const subscription = model(
 );
 const license = model(
   {
-    subscription: t.belongsTo("subscription", { inverse: "licenses", owned: true, eager: true }),
+    subscription: t.belongsTo("subscription", { inverse: "licenses", onDelete: "cascade", eager: true }),
     assignee: t.belongsTo("user", { inverse: "licenses" }).nullable(),
     key: t.string().unique().restricted(),
     maxDevices: t.number().default(2),
   },
   { load: "eager" },
 );
-const device = model({ license: t.belongsTo("license", { inverse: "devices", owned: true }), name: t.string() }, { load: "eager" });
+const device = model({ license: t.belongsTo("license", { inverse: "devices", onDelete: "cascade" }), name: t.string() }, { load: "eager" });
 const receipt = model({
   subscription: t.belongsTo("subscription", { inverse: "receipts", eager: true }),
   total: t.number(),
@@ -58,18 +58,20 @@ const canManageBilling = defineRule(billingSchema, "subscription", (row, $) => $
 const billingPermissions = definePermissions(billingSchema, [
   defineModelRules(billingSchema, "user", { read: (_row, $) => $.authenticated }),
   defineModelRules(billingSchema, "team", { read: (row, $) => $.or(isTeamAdmin(row), row.members.some((member) => member.userId.is($.viewer.id))) }),
+  defineModelRules(billingSchema, "teamMember", { read: (row, $) => $.canRead(row.team) }),
   defineModelRules(billingSchema, "subscription", { read: (row, $) => $.or(canManageBilling(row), $staff) }),
   defineModelRules(billingSchema, "license", {
     read: {
-      when: (row, $) => $.anyOf({ subscription: row.subscription.canRead(), assignee: row.assigneeId.is($.viewer.id) }),
+      when: (row, $) => $.anyOf({ subscription: $.canRead(row.subscription), assignee: row.assigneeId.is($.viewer.id) }),
       fields: {
         key: (row, $) => $.anyOf({ customer: row.subscription.customerId.is($.viewer.id), assignee: row.assigneeId.is($.viewer.id), billing: isBilling(row.subscription.team), staff: $staff }),
       },
     },
     update: { when: (row) => canManageBilling(row.subscription), fields: ["assigneeId", "key"] },
   }),
+  defineModelRules(billingSchema, "device", { read: (row, $) => $.canRead(row.license) }),
   defineModelRules(billingSchema, "receipt", {
-    read: { when: (row) => row.subscription.canRead(), fields: { cardLast4: (row, $) => row.subscription.customerId.is($.viewer.id) } },
+    read: { when: (row, $) => $.canRead(row.subscription), fields: { cardLast4: (row, $) => row.subscription.customerId.is($.viewer.id) } },
     query: { fields: { total: ["gte"] }, maxLimit: 10 },
   }),
 ]);
@@ -174,7 +176,7 @@ describePg("restricted fields", () => {
     await expect(engine.query(createSession(ids.cara), { ...request, orderBy: ["cardLast4", "asc"] })).rejects.toThrow("receipt.cardLast4 is restricted, so queries can't order by it");
   });
 
-  it("masks live updates and pulls, and hands owned children the row's groups only", async () => {
+  it("masks live updates and pulls, and hands rows whose read rule is $.canRead(license) the row's groups only", async () => {
     const engine = await billing();
     const packets = { adam: [] as SyncPacket[], cara: [] as SyncPacket[] };
     await engine.connect({ session: createSession(ids.adam), clientId: "adam", send: (packet) => packets.adam.push(packet) });
@@ -258,11 +260,13 @@ describe("restricted field rules", () => {
     defineModelRules(restrictedOnly, "user", { read: (_row, $) => $.authenticated }),
     defineModelRules(restrictedOnly, "team", { read: (_row, $) => $.authenticated }),
     defineModelRules(restrictedOnly, "subscription", { read: (row, $) => row.customerId.is($.viewer.id) }),
+    defineModelRules(restrictedOnly, "teamMember", { read: (row, $) => $.canRead(row.team) }),
+    defineModelRules(restrictedOnly, "device", { read: (row, $) => $.canRead(row.license) }),
   ];
-  const receiptRules = defineModelRules(restrictedOnly, "receipt", { read: { when: (row) => row.subscription.canRead(), fields: { cardLast4: (row, $) => row.subscription.customerId.is($.viewer.id) } } });
+  const receiptRules = defineModelRules(restrictedOnly, "receipt", { read: { when: (row, $) => $.canRead(row.subscription), fields: { cardLast4: (row, $) => row.subscription.customerId.is($.viewer.id) } } });
 
   it("requires a field rule for every restricted field in strict mode", () => {
-    const withoutKeyRule = [...base, receiptRules, defineModelRules(restrictedOnly, "license", { read: (row) => row.subscription.canRead() })];
+    const withoutKeyRule = [...base, receiptRules, defineModelRules(restrictedOnly, "license", { read: (row, $) => $.canRead(row.subscription) })];
     expect(() => definePermissions(restrictedOnly, withoutKeyRule)).toThrow(
       'definePermissions: license.key is restricted but no field rule says who reads it: read: { when, fields: { key: (row, $) => … } } in defineModelRules(schema, "license", …)',
     );
@@ -275,7 +279,7 @@ describe("restricted field rules", () => {
       ...base,
       receiptRules,
       // @ts-expect-error maxDevices isn't restricted
-      defineModelRules(restrictedOnly, "license", { read: { when: (row) => row.subscription.canRead(), fields: { key: (row) => row.subscription.canRead(), maxDevices: (row) => row.subscription.canRead() } } }),
+      defineModelRules(restrictedOnly, "license", { read: { when: (row, $) => $.canRead(row.subscription), fields: { key: (row, $) => $.canRead(row.subscription), maxDevices: (row, $) => $.canRead(row.subscription) } } }),
     ];
     expect(() => definePermissions(restrictedOnly, rules)).toThrow(`defineModelRules(schema, "license", { read }): "maxDevices" isn't restricted; only fields declared with .restricted() take a field rule`);
   });
@@ -289,9 +293,9 @@ describe("restricted field rules", () => {
   it("keeps restricted fields out of query rules", () => {
     const rules = [
       ...base,
-      defineModelRules(restrictedOnly, "license", { read: { when: (row) => row.subscription.canRead(), fields: { key: (row) => row.subscription.canRead() } } }),
+      defineModelRules(restrictedOnly, "license", { read: { when: (row, $) => $.canRead(row.subscription), fields: { key: (row, $) => $.canRead(row.subscription) } } }),
       defineModelRules(restrictedOnly, "receipt", {
-        read: { when: (row) => row.subscription.canRead(), fields: { cardLast4: (row, $) => row.subscription.customerId.is($.viewer.id) } },
+        read: { when: (row, $) => $.canRead(row.subscription), fields: { cardLast4: (row, $) => row.subscription.customerId.is($.viewer.id) } },
         // @ts-expect-error cardLast4 is restricted
         query: { fields: { cardLast4: ["is"] }, maxLimit: 10 },
       }),
@@ -304,7 +308,7 @@ describe("restricted field rules", () => {
     expect(Object.keys(plan.fieldRoutes)).toEqual(["license", "receipt"]);
     expect(Object.keys(plan.fieldRoutes.license!)).toEqual(["key"]);
     expect(plan.explain()).toContain("license.key  →  claim:staff(*)");
-    // A model with restricted fields routes its own rows, so it never just inherits its owner's groups.
+    // A model with restricted fields routes its own rows, so it never just inherits its parent's groups.
     expect(plan.inherit.license).toBeUndefined();
     expect(plan.inherit.device).toEqual({ parent: "license", fk: "licenseId" });
   });
@@ -315,7 +319,7 @@ describe("restricted field rules", () => {
     expect(licenseIR.fields.find((field) => field.name === "key")).toMatchObject({ restricted: true, unique: true });
     expect(licenseIR.fields.find((field) => field.name === "maxDevices")).not.toHaveProperty("restricted");
     expect(licenseIR.loadKeys).not.toContain("key");
-    const open = createSchema({ user, team, teamMember, subscription, license: model({ subscription: t.belongsTo("subscription", { inverse: "licenses", owned: true }), key: t.string() }), device, receipt });
-    expect(open.meta.license.hash).not.toBe(createSchema({ user, team, teamMember, subscription, license: model({ subscription: t.belongsTo("subscription", { inverse: "licenses", owned: true }), key: t.string().restricted() }), device, receipt }).meta.license.hash);
+    const open = createSchema({ user, team, teamMember, subscription, license: model({ subscription: t.belongsTo("subscription", { inverse: "licenses", onDelete: "cascade" }), key: t.string() }), device, receipt });
+    expect(open.meta.license.hash).not.toBe(createSchema({ user, team, teamMember, subscription, license: model({ subscription: t.belongsTo("subscription", { inverse: "licenses", onDelete: "cascade" }), key: t.string().restricted() }), device, receipt }).meta.license.hash);
   });
 });

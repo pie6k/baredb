@@ -32,7 +32,7 @@ const permissions = definePermissions(issuesSchema, [
       { when: (i) => isAdmin(i.team), fields: ["hidden"] },
     ],
   }),
-  defineModelRules(issuesSchema, "comment", { read: (c) => c.issue.canRead() }),
+  defineModelRules(issuesSchema, "comment", { read: (c, $) => $.canRead(c.issue) }),
 ]);
 
 const percentile = (values: number[], p: number) => {

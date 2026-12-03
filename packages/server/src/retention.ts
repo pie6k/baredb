@@ -129,7 +129,7 @@ export async function pruneTransactions(engine: SyncEngine, ageMs: number): Prom
 }
 
 /**
- * Deletes rows of archivable models archived more than `ageMs` ago, as system writes: owned children go with them
+ * Deletes rows of archivable models archived more than `ageMs` ago, as system writes: rows that reference them with `onDelete: "cascade"` go with them
  * and clients receive the deletes. A row a restricting relation still points at stays (`kept`).
  */
 export async function purgeArchived(engine: SyncEngine, ageMs: number): Promise<{ archived: Record<string, number>; archivedKept: Record<string, number> }> {

@@ -207,7 +207,7 @@ describePg("retention", () => {
     expect(rows.rows[0].n).toBe(1);
   });
 
-  it("deletes rows archived longer than retention.archived, with their owned children, and the deletes sync", async () => {
+  it("deletes rows archived longer than retention.archived, with the rows that cascade from them, and the deletes sync", async () => {
     const env = await freshEngine(issuesSchema, issuesPermissions, { retention: { archived: "1d" } });
     cleanups.push(env.close);
     const { engine } = env;

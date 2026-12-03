@@ -33,7 +33,7 @@ describe("access compiler", () => {
     expect(plan.usesPublic).toBe(true);
   });
 
-  it("detects pure-inherit owned models for set-based re-tagging", () => {
+  it("detects models whose read rule is exactly $.canRead(parent) for set-based re-tagging", () => {
     expect(plan.inherit).toEqual({ attachment: { parent: "comment", fk: "commentId" }, teamMembership: { parent: "team", fk: "teamId" } });
   });
 
@@ -112,7 +112,7 @@ describe("access compiler", () => {
     // A barrel module: other exports (conditions, helpers) are ignored.
     const module = { isUser, userRules };
     expect(() => definePermissions(issuesSchema, module)).toThrow(
-      /no rules for team, teamMember, issue, comment\. Add defineModelRules\(schema, "team", \{ read: … \}\) to sync it, or mark it `serverOnly: true`/,
+      /no read rule for team, teamMember, issue, comment\. Add defineModelRules\(schema, "team", \{ read: … \}\) to sync it \(`read: \(row, \$\) => \$\.canRead\(row\.parent\)` to make it readable whenever its parent is\), or mark it `serverOnly: true`/,
     );
     const permissions = definePermissions(issuesSchema, module, { strict: false });
     expect(permissions.viewerModel).toBe("user");
@@ -152,23 +152,35 @@ describe("access compiler", () => {
     expect(() => defineModelRules(s, "membership", { read: (_row, $) => $.authenticated })).toThrow(/serverOnly in the schema/);
   });
 
-  it("gives owned children without a read rule their owner's read access, set-based", () => {
+  it("compiles a read rule that is exactly $.canRead(parent) to its parent's groups, set-based, and never grants reads implicitly", () => {
     const base = [
       rules("user", { read: (u, $) => u.id.is($.viewer.id) }),
       rules("team", { read: (t, $) => t.members.some((m) => m.userId.is($.viewer.id)) }),
-      rules("teamMember", { read: (m) => m.team.canRead() }),
+      rules("teamMember", { read: (m, $) => $.canRead(m.team) }),
+      rules("issue", { read: (i, $) => $.canRead(i.team) }),
     ];
-    // comment has no rule set at all: strict mode doesn't ask for one once issue is readable.
-    const withIssue = definePermissions(issuesSchema, [...base, rules("issue", { read: (i) => i.team.canRead() })]);
-    expect(withIssue.read.comment).toEqual({ t: "canRead", rels: ["issue"], except: [] });
-    expect(withIssue.rule("comment", "create")).toBeNull();
-    expect(compileAccess(withIssue).inherit.comment).toEqual({ parent: "issue", fk: "issueId" });
-    // A rule set without `read` gets the default too; an explicit read rule wins.
+    // comment cascades from issue, yet without a read rule strict mode refuses it.
+    expect(() => definePermissions(issuesSchema, base)).toThrow(/no read rule for comment/);
+    expect(() => definePermissions(issuesSchema, [...base, rules("comment", { create: { when: (comment, $) => $.canRead(comment.issue) } })])).toThrow(/no read rule for comment/);
+    const withComment = definePermissions(issuesSchema, [...base, rules("comment", { read: (comment, $) => $.canRead(comment.issue), create: { when: (comment, $) => $.canRead(comment.issue) } })]);
+    expect(withComment.read.comment).toEqual({ t: "canRead", rels: ["issue"], except: [] });
+    expect(withComment.rule("comment", "create")).toEqual({ t: "canRead", rels: ["issue"], except: [] });
+    const plan = compileAccess(withComment);
+    expect(plan.inherit).toEqual({ teamMember: { parent: "team", fk: "teamId" }, issue: { parent: "team", fk: "teamId" }, comment: { parent: "issue", fk: "issueId" } });
+    // Anything more than exactly $.canRead(parent) is routed by the row's own rules.
     const anyIssue = rules("issue", { read: (_issue, $) => $.authenticated });
-    expect(definePermissions(issuesSchema, [...base, anyIssue, rules("comment", { create: { when: (_comment, $) => $.authenticated } })]).read.comment).toMatchObject({ t: "canRead" });
-    expect(definePermissions(issuesSchema, [...base, anyIssue, rules("comment", { read: () => false })]).read.comment).toEqual({ t: "false" });
-    // No default while the owner itself isn't readable.
-    expect(() => definePermissions(issuesSchema, base)).toThrow(/no rules for issue, comment/);
+    const filtered = definePermissions(issuesSchema, [...base.slice(0, 3), anyIssue, rules("comment", { read: (comment, $) => $.and($.canRead(comment.issue), comment.body.is("public")) })]);
+    expect(compileAccess(filtered).inherit.comment).toBeUndefined();
+    expect(compileAccess(definePermissions(issuesSchema, [...base, rules("comment", { read: (comment, $) => $.canRead(comment.issue, { except: ["x"] }) })])).inherit.comment).toBeUndefined();
+  });
+
+  it("$.canRead takes rows of the rule only", () => {
+    expect(() => definePermissions(issuesSchema, [rules("user", { read: (_u, $) => $.canRead({} as never) })], { strict: false })).toThrow("$.canRead takes a row from a rule, like $.canRead(comment.todo)");
+    expect(() => definePermissions(issuesSchema, [rules("user", { read: (_u, $) => $.canRead($.viewer.row) })], { strict: false })).toThrow(/not \$\.viewer\.row/);
+    // @ts-expect-error the method form is gone: $.canRead(member.team)
+    expect(() => definePermissions(issuesSchema, [rules("teamMember", { read: (member) => member.team.canRead() })], { strict: false })).toThrow();
+    // @ts-expect-error $.canRead takes a row, not a field
+    expect(() => definePermissions(issuesSchema, [rules("teamMember", { read: (member, $) => $.canRead(member.teamId) })], { strict: false })).toThrow();
   });
 
   it("defineRule needs no name: unnamed conditions get a derived group id, named ones the given id", () => {
@@ -180,7 +192,7 @@ describe("access compiler", () => {
     expect(kinds(named)).toEqual(["team.member"]);
   });
 
-  it("$.anyOf labels branches: explain shows them, canRead({ except }) drops them, and they never name a group", async () => {
+  it("$.anyOf labels branches: explain shows them, $.canRead(row, { except }) drops them, and they never name a group", async () => {
     const permissions = define([
       rules("user", { read: (u, $) => u.id.is($.viewer.id) }),
       rules("team", {
@@ -192,8 +204,8 @@ describe("access compiler", () => {
         },
       }),
       rules("teamMember", {
-        read: (member) => {
-          return member.team.canRead({ except: ["author"] });
+        read: (member, $) => {
+          return $.canRead(member.team, { except: ["author"] });
         },
       }),
       rules("issue", {
@@ -253,8 +265,8 @@ describe("access compiler", () => {
           return $.anyOf({ member: team.members.some((member) => member.userId.is($.viewer.id)), staff: $staff });
         },
       }),
-      rules("teamMember", { read: (member) => member.team.canRead({ except: ["staff"] }) }),
-      rules("issue", { read: (issue, $) => $.or(issue.team.canRead({ except: ["staff"] }), $.and($staff, $.not(issue.hidden))) }),
+      rules("teamMember", { read: (member, $) => $.canRead(member.team, { except: ["staff"] }) }),
+      rules("issue", { read: (issue, $) => $.or($.canRead(issue.team, { except: ["staff"] }), $.and($staff, $.not(issue.hidden))) }),
     ]);
     const plan = compileAccess(permissions);
     expect(plan.kinds.get("claim:staff")?.anchor).toEqual({ t: "claim", name: "staff" });

@@ -17,7 +17,7 @@ const teamMember = model(
 const doc = model({ team: t.belongsTo("team", { inverse: "docs" }), title: t.string(), audited: t.boolean().default(false) }, { load: "eager" });
 const docBlock = model(
   {
-    doc: t.belongsTo("doc", { inverse: "blocks", owned: true }),
+    doc: t.belongsTo("doc", { inverse: "blocks", onDelete: "cascade" }),
     user: t.belongsTo("user", { inverse: "blocks" }),
   },
   { load: "eager" },
@@ -37,7 +37,7 @@ const permissions = definePermissions(
       read: (d, $) => $.and($.not(d.blocks.some((b) => b.userId.is($.viewer.id))), $.or(memberOf(d.team), $.and(d.audited, $.group("auditors")))),
       update: { when: (d) => memberOf(d.team), fields: ["title", "audited"] },
     }),
-    defineModelRules(docsSchema, "docBlock", { read: (b) => b.doc.canRead(), create: { when: (b) => memberOf(b.doc.team) }, delete: { when: (b) => memberOf(b.doc.team) } }),
+    defineModelRules(docsSchema, "docBlock", { read: (b, $) => $.canRead(b.doc), create: { when: (b) => memberOf(b.doc.team) }, delete: { when: (b) => memberOf(b.doc.team) } }),
   ],
   {
     groups: {

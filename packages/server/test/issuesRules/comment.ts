@@ -1,16 +1,18 @@
 import { issuesSchema } from "@clientdb/fixtures";
 import { defineModelRules } from "@clientdb/server";
 
-// comment is owned by issue: without a read rule it is readable exactly when its issue is.
 export const commentRules = defineModelRules(issuesSchema, "comment", {
+  read: (comment, $) => {
+    return $.canRead(comment.issue);
+  },
   create: {
-    when: (comment) => {
-      return comment.issue.canRead();
+    when: (comment, $) => {
+      return $.canRead(comment.issue);
     },
   },
   delete: {
-    when: (comment) => {
-      return comment.issue.canRead();
+    when: (comment, $) => {
+      return $.canRead(comment.issue);
     },
   },
 });

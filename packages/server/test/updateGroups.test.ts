@@ -20,7 +20,7 @@ const team = model(
 );
 const teamMember = model(
   {
-    team: t.belongsTo("team", { inverse: "members", owned: true }),
+    team: t.belongsTo("team", { inverse: "members", onDelete: "cascade" }),
     user: t.belongsTo("user", { inverse: "memberships" }),
     role: t.enum(["owner", "admin", "member"]).default("member"),
   },
@@ -68,6 +68,9 @@ const teamPermissions = definePermissions(teamSchema, [
     ],
   }),
   defineModelRules(teamSchema, "teamMember", {
+    read: (member, $) => {
+      return $.canRead(member.team);
+    },
     update: {
       when: (member) => {
         return isTeamAdmin(member.team);

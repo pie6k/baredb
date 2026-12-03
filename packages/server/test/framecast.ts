@@ -9,7 +9,7 @@ const user = model({ email: t.string().unique(), name: t.string() }, { load: "ea
 const team = model({ name: t.string(), slug: t.string().unique() }, { load: "eager" });
 const teamMember = model(
   {
-    team: t.belongsTo("team", { inverse: "members", owned: true }),
+    team: t.belongsTo("team", { inverse: "members", onDelete: "cascade" }),
     user: t.belongsTo("user", { inverse: "memberships", eager: true }),
     role: t.enum(["owner", "admin", "member"]).default("member"),
   },
@@ -26,7 +26,7 @@ const subscription = model(
 );
 const license = model(
   {
-    subscription: t.belongsTo("subscription", { inverse: "licenses", owned: true, eager: true }),
+    subscription: t.belongsTo("subscription", { inverse: "licenses", onDelete: "cascade", eager: true }),
     assignee: t.belongsTo("user", { inverse: "licenses" }).nullable(),
     key: t.string().unique().restricted(),
   },
@@ -34,7 +34,7 @@ const license = model(
 );
 const device = model(
   {
-    license: t.belongsTo("license", { inverse: "devices", owned: true, eager: true }),
+    license: t.belongsTo("license", { inverse: "devices", onDelete: "cascade", eager: true }),
     user: t.belongsTo("user", { inverse: "devices" }),
     name: t.string(),
   },
@@ -47,7 +47,7 @@ const payment = model({
   paidAt: t.timestamp(),
 });
 const refund = model({
-  payment: t.belongsTo("payment", { inverse: "refunds", owned: true, eager: true }),
+  payment: t.belongsTo("payment", { inverse: "refunds", onDelete: "cascade", eager: true }),
   issuedBy: t.belongsTo("user", { inverse: "issuedRefunds" }),
   amount: t.decimal(),
 });
@@ -100,6 +100,9 @@ export const framecastPermissions = definePermissions(framecastSchema, [
     },
   }),
   defineModelRules(framecastSchema, "teamMember", {
+    read: (row, $) => {
+      return $.canRead(row.team);
+    },
     update: {
       when: (row) => {
         return isTeamAdmin(row.team);
@@ -121,7 +124,7 @@ export const framecastPermissions = definePermissions(framecastSchema, [
   defineModelRules(framecastSchema, "license", {
     read: {
       when: (row, $) => {
-        return $.anyOf({ subscription: row.subscription.canRead(), assignee: row.assigneeId.is($.viewer.id) });
+        return $.anyOf({ subscription: $.canRead(row.subscription), assignee: row.assigneeId.is($.viewer.id) });
       },
       fields: {
         key: (row, $) => {
@@ -131,6 +134,9 @@ export const framecastPermissions = definePermissions(framecastSchema, [
     },
   }),
   defineModelRules(framecastSchema, "device", {
+    read: (row, $) => {
+      return $.canRead(row.license);
+    },
     create: {
       when: (row, $) => {
         return row.userId.is($.viewer.id);
@@ -149,8 +155,13 @@ export const framecastPermissions = definePermissions(framecastSchema, [
     },
   }),
   defineModelRules(framecastSchema, "payment", {
-    read: (row) => {
-      return row.subscription.canRead();
+    read: (row, $) => {
+      return $.canRead(row.subscription);
+    },
+  }),
+  defineModelRules(framecastSchema, "refund", {
+    read: (row, $) => {
+      return $.canRead(row.payment);
     },
   }),
 ]);

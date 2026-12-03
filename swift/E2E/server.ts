@@ -31,8 +31,9 @@ const url = new URL(PG_URL);
 url.pathname = `/${name}`;
 const pool = new pg.Pool({ connectionString: url.toString(), max: 8 });
 const commentRules = defineModelRules(issuesSchema, "comment", {
-  create: { when: (comment) => comment.issue.canRead() },
-  delete: { when: (comment) => comment.issue.canRead() },
+  read: (comment, $) => $.canRead(comment.issue),
+  create: { when: (comment, $) => $.canRead(comment.issue) },
+  delete: { when: (comment, $) => $.canRead(comment.issue) },
   query: { fields: { body: ["is", "contains", "startsWith"], issueId: ["is"] }, maxLimit: 50 },
 });
 const permissions = definePermissions(issuesSchema, [userRules, teamRules, teamMemberRules, issueRules, commentRules]);

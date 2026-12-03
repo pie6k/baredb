@@ -6,9 +6,9 @@ import { createEngine, defineModelRules, definePermissions } from "@clientdb/ser
 const permissions = definePermissions(issuesSchema, [
   defineModelRules(issuesSchema, "user", { read: (_user, $) => $.authenticated }),
   defineModelRules(issuesSchema, "team", { read: (team, $) => team.members.some((member) => member.userId.is($.viewer.id)) }),
-  defineModelRules(issuesSchema, "teamMember", { read: (member) => member.team.canRead() }),
-  defineModelRules(issuesSchema, "issue", { read: (issue) => issue.team.canRead() }),
-  // comment is owned by issue, so it needs no read rule: it is readable exactly when its issue is.
+  defineModelRules(issuesSchema, "teamMember", { read: (member, $) => $.canRead(member.team) }),
+  defineModelRules(issuesSchema, "issue", { read: (issue, $) => $.canRead(issue.team) }),
+  defineModelRules(issuesSchema, "comment", { read: (comment, $) => $.canRead(comment.issue) }),
 ]);
 const engine = createEngine({ schema: issuesSchema, permissions, database: process.env.DATABASE_URL });
 

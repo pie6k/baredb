@@ -72,8 +72,8 @@ export interface AccessPlan {
   readonly viewerFields: ReadonlySet<string>;
   readonly usesPublic: boolean;
   /**
-   * Owned models whose read rule is exactly `owner.canRead()`: their groups always equal their owner's,
-   * so the engine re-tags them set-based when the owner's groups change.
+   * Models whose read rule is exactly `$.canRead(row.parent)`: their groups always equal their parent's, so the
+   * engine re-tags them set-based when the parent's groups change.
    */
   readonly inherit: Readonly<Record<string, { readonly parent: string; readonly fk: string }>>;
   explain(): string;
@@ -583,10 +583,12 @@ export function compileAccess(permissions: Permissions<any>): AccessPlan {
   const membershipSources = [...compiler.membership.values()];
   const inherit: Record<string, { parent: string; fk: string }> = {};
   for (const [model, rule] of Object.entries(permissions.read)) {
-    const owner = permissions.schema.meta[model]?.owner;
+    const meta = permissions.schema.meta[model]!;
     // Restricted fields are routed by the row's own field rules.
-    if (!owner || permissions.schema.meta[model]!.restrictedFields.length || rule.t !== "canRead" || rule.except.length || rule.rels.length !== 1 || rule.rels[0] !== owner.name) continue;
-    inherit[model] = { parent: owner.target, fk: owner.fk };
+    if (meta.restrictedFields.length || rule.t !== "canRead" || rule.except.length || rule.rels.length !== 1) continue;
+    const parent = meta.forward[rule.rels[0]!]!;
+    if (!permissions.read[parent.target]) continue;
+    inherit[model] = { parent: parent.target, fk: parent.fk };
   }
   return {
     inherit,
