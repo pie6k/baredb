@@ -16,6 +16,7 @@ async function framecast() {
   const env = await freshEngine(framecastSchema, framecastPermissions);
   cleanups.push(env.close);
   const ids = await seedFramecast(env.engine);
+  await env.engine.idle();
   return { engine: env.engine, ids };
 }
 

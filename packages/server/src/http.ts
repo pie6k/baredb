@@ -434,7 +434,11 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
           ws.close(1011, "server error, reconnect");
           return;
         }
-        if (connection.session !== current) await engine.updateSession(connection, current);
+        if (connection.session !== current) {
+          const refusal = loadRefusal(current, connection.load);
+          if (refusal) return refuse(refusal);
+          await engine.updateSession(connection, current);
+        }
         for (const queued of pending.splice(0)) handle(connection, queued);
         return;
       }

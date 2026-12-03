@@ -18,6 +18,7 @@ async function framecast() {
   cleanups.push(env.close);
   const { engine, pool } = env;
   const ids = await seedFramecast(engine);
+  await engine.idle();
   const olga = await connectClient(engine, { viewer: ids.olga, load: "all" });
   const ada = await connectClient(engine, { viewer: ids.ada, load: "all" });
   const sam = await connectClient(engine, { viewer: ids.sam, claims: [$staff()], load: "lazy", sessionLoad: "lazy", forceSync: true });
