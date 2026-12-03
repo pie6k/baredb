@@ -68,7 +68,7 @@ export function ArchiveButton({ project }: { project: Project }) {
 
 - Default collections hide archived rows: `db.project.all` leaves them out, `db.project.archived.all` lists only them, `db.project.includeArchived().all` both.
 - Archived rows keep syncing, so "Restore" works on every device. A row counts as archived while any row it cascades from (`onDelete: Cascade` in `schema.prisma`, `onDelete: "cascade"` in a TypeScript schema) is, so a project's todos and their comments are hidden with it.
-- `archivedBy` is the id of the user who archived the row, set by the server from the session.
+- `archivedBy` is the id of the user who archived the row, and `archivedAt` the server's time; the server sets both from the session and its own clock, whatever the device sent, so retention can't be tricked into deleting a row early. A device that creates or restores a row already archived needs the `archive` rule as well as `create`.
 - Archiving is undoable like any change, and Prisma writes to `archivedAt` sync like any other column.
 
 ### Deleting archived rows after a while

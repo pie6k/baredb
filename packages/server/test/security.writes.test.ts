@@ -87,4 +87,34 @@ describePg("write path security", () => {
     const stored = await pool.query(`SELECT seats, plan FROM m_subscription WHERE id = $1`, [ids.subscription]);
     expect(stored.rows[0]).toEqual({ seats: 5, plan: "pro" });
   });
+
+  it("stamps archives with the server's clock, so archiving can't backdate a row into the retention purge", async () => {
+    const { engine, pool } = await framecastEngine({ retention: { archived: "1d" } });
+    const before = Date.now();
+    expect(await write(engine, ids.cara, { type: "archive", model: "subscription", id: ids.subscription, archivedAt: 0, archivedBy: ids.adam })).toMatchObject({ status: "ok" });
+    const created = generateId();
+    const createdArchived = await write(engine, ids.cara, {
+      type: "create",
+      model: "subscription",
+      id: created,
+      data: { customerId: ids.cara, plan: "free", seats: 1, invoiceCode: "INV-3", note: null, archivedAt: 0, archivedBy: ids.adam },
+    });
+    expect(createdArchived).toMatchObject({ status: "ok" });
+    const stored = await pool.query(`SELECT id, "archivedAt", "archivedBy" FROM m_subscription WHERE id = ANY($1)`, [[ids.subscription, created]]);
+    for (const row of stored.rows) {
+      expect(row.archivedAt).toBeGreaterThanOrEqual(before);
+      expect(row.archivedBy).toBe(ids.cara);
+    }
+    expect((await engine.prune()).archived).toEqual({});
+  });
+
+  it("checks the archive rule when a create (or restore) arrives archived", async () => {
+    const { engine } = await framecastEngine();
+    const data = { customerId: ids.cara, plan: "free", seats: 1, invoiceCode: "INV-4", note: "locked" };
+    const archived = await write(engine, ids.cara, { type: "create", model: "subscription", id: generateId(), data: { ...data, archivedAt: Date.now(), archivedBy: ids.cara } });
+    expect(archived).toMatchObject({ status: "rejected", rejection: { code: "Forbidden", message: expect.stringMatching(/archive subscription/) } });
+    const restored = await write(engine, ids.cara, { type: "restore", rows: [{ model: "subscription", data: { ...data, id: generateId(), archivedAt: Date.now(), archivedBy: ids.cara } }] });
+    expect(restored).toMatchObject({ status: "rejected", rejection: { code: "Forbidden" } });
+    expect(await write(engine, ids.cara, { type: "create", model: "subscription", id: generateId(), data })).toMatchObject({ status: "ok" });
+  });
 });

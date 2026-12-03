@@ -430,7 +430,8 @@ class TxWriter {
       case "unarchive": {
         const meta = this.assertModel(op.model);
         if (!meta.archivable) throw new Rejection("Validation", `${op.model} is not archivable`);
-        const patch = op.type === "archive" ? { archivedAt: op.archivedAt, archivedBy: this.system ? op.archivedBy : this.viewerId } : { archivedAt: null, archivedBy: null };
+        // Retention purges rows by `archivedAt`: a client-chosen time would turn archiving into deleting.
+        const patch = op.type === "archive" ? (this.system ? { archivedAt: op.archivedAt, archivedBy: op.archivedBy } : { archivedAt: Date.now(), archivedBy: this.viewerId }) : { archivedAt: null, archivedBy: null };
         return this.update(op.model, op.id, patch, op.type);
       }
       case "delete":
@@ -461,6 +462,11 @@ class TxWriter {
       else throw new Rejection("Validation", `Missing field "${name}" on ${model}`);
       if (!config.generated) this.assertWritable(meta, name, row[name]);
     }
+    const archived = meta.archivable && !this.system && row.archivedAt !== null;
+    if (meta.archivable && !this.system) {
+      row.archivedAt = archived ? Date.now() : null;
+      row.archivedBy = archived ? this.viewerId : null;
+    }
     if (meta.idFrom) {
       const derived = meta.idFrom.map((f) => String(row[f])).join("|");
       if (data.id !== undefined && data.id !== derived) throw new Rejection("Validation", `${model} id must be ${meta.idFrom.join(" | ")}`);
@@ -470,6 +476,7 @@ class TxWriter {
     // way whether or not they can read the row holding it.
     this.checkEnforced(model, row, Object.keys(this.engine.permissions.enforced(model)));
     await this.allow(model, "create", row);
+    if (archived) await this.allow(model, "archive", row);
     await this.validate(model, "create", null, row);
     if (await this.db.getStored(model, row.id as string, false)) throw new Rejection("Conflict", `${model} ${row.id} already exists`);
     const [revision] = await this.db.nextRevisions(1);

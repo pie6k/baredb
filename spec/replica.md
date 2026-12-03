@@ -60,7 +60,7 @@ A transaction is `{ id, clientId, operations }` (the creating client; transactio
 - **create(model, id, data):** `data` must hold every field (shells complete inserts first, §4.1), otherwise `Validation`. If a visible row with this id exists → `Conflict`. Effect: `create(row)`. Undo step: delete the row.
 - **restore(rows):** each row gets effect `create(row)`. Undo step per row: delete it.
 - **update(model, id, data):** the row must be visible, otherwise `NotFound`. Unknown fields, `id`, fields listed in `idFrom`, or generated fields → `Validation`. Effect: `set(fields)`. Undo step: `update(before, after)`, where `before` is the replay without draft.
-- **archive / unarchive:** the row must be visible and the model archivable (`Validation` otherwise). Effect: set `archivedAt`/`archivedBy` (null for unarchive). Undo step:
+- **archive / unarchive:** the row must be visible and the model archivable (`Validation` otherwise). Effect: set `archivedAt`/`archivedBy` (null for unarchive). The server stamps a client's archive, and a client's create or restore of an archived row, with its own clock and the session's viewer, so the replica's values are replaced when the row comes back. Undo step:
   - if the row was archived before: `archive(previous archivedAt, archivedBy)`;
   - else, for archive: `unarchive`;
   - else (unarchiving a row that wasn't archived): none.
