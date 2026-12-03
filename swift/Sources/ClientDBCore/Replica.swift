@@ -951,9 +951,11 @@ public final class Replica {
     for id in ids { loads[id]?.lastUsed = usage }
   }
 
-  /// Whether evicting the load could remove the row: the load delivered it, or completed a coverage that includes it.
-  public func loadHolds(_ load: TrackedLoad, _ row: RowState) -> Bool {
-    load.rows.contains(row) || rowCoverageKeys(row.table, row.data).contains { load.keys.contains($0) }
+  /// The tracked loads whose eviction could remove the row: they delivered it, or completed a coverage that includes it.
+  public func loadsHolding(_ row: RowState) -> Set<Int> {
+    var ids = rowHolders[row] ?? []
+    for coverageKey in rowCoverageKeys(row.table, row.data) { ids.formUnion(keyHolders[coverageKey] ?? []) }
+    return ids
   }
 
   /// Drops least recently used loads, one at a time, until at most `maxRows` rows are held, skipping those `keep`

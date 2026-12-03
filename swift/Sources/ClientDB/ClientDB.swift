@@ -799,11 +799,14 @@ public final class ClientDB {
         heldCoverage.insert(coverage.coverageKey)
       }
     }
-    let heldRows = entities.values.flatMap { $0.values.compactMap { $0.value?._row.state } }
+    // A held live query holds the entities it shows, so they are among the held entities.
+    var heldLoads = Set<Int>()
+    for byId in entities.values {
+      for weak in byId.values { if let row = weak.value?._row.state { heldLoads.formUnion(replica.loadsHolding(row)) } }
+    }
     // Queries are interned weakly, so an evicted load belongs to no query anyone holds: nothing to reset.
     _ = replica.evict(maxRows: maxRows) { load in
-      load.id == justApplied || heldPages.contains(load.id) || !load.keys.isDisjoint(with: heldCoverage)
-        || heldRows.contains { replica.loadHolds(load, $0) }
+      load.id == justApplied || heldPages.contains(load.id) || !load.keys.isDisjoint(with: heldCoverage) || heldLoads.contains(load.id)
     }
   }
 }

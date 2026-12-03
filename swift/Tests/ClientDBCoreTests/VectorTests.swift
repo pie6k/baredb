@@ -125,8 +125,7 @@ struct LoadTrackingTests {
     replica.beginLoad()
     let other = try #require(replica.finishLoad(LoadResult(actions: [upsert("c2", task: "t2")], covered: [])))
     let row = try #require(replica.get("comment", "c1"))
-    #expect(replica.loadHolds(try #require(replica.trackedLoad(byTask)), row))
-    #expect(!replica.loadHolds(try #require(replica.trackedLoad(other)), row))
+    #expect(replica.loadsHolding(row) == [byTask])
     replica.touchRow(row)
     #expect(replica.evict(maxRows: 1) { _ in false } == [other])
   }
