@@ -211,6 +211,8 @@ export interface RevalidateResult {
   /** Sent when the request's plan hash differs. */
   readonly plan?: AccessPlan;
   readonly items: readonly RevalidateAnswer[];
+  /** Load keys the eager-relation cascades of the answers delivered completely (absent: none). */
+  readonly covered?: readonly LoadKey[];
 }
 
 export type WhereOperator = "is" | "in" | "gt" | "gte" | "lt" | "lte" | "contains" | "startsWith" | "endsWith";

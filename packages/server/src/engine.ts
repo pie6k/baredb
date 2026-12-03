@@ -1796,16 +1796,24 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       const answers: RevalidateAnswer[] = [];
       for (const [index, item] of items.entries()) {
         const from = reader.rows.length;
+        const coveredFrom = reader.covered.length;
         let removed: string[] | undefined;
         if ("key" in item) await reader.load([item.key]);
         else if ("ids" in item) removed = await reader.ids(item.ids.model, item.ids.ids);
-        else if ("token" in item) await reader.tokenScope(item.token, item.models);
-        else await reader.subtree(item.subtree.model, item.subtree.id, item.models);
+        else {
+          if ("token" in item) await reader.tokenScope(item.token, item.models);
+          else await reader.subtree(item.subtree.model, item.subtree.id, item.models);
+          // Rows a token grants (or a subtree brings) come with their eager-relation cascade, as a bootstrap's do.
+          const roots = new Map<string, string[]>();
+          for (const read of reader.rows.slice(from)) roots.set(read.model, [...(roots.get(read.model) ?? []), String(read.row.id)]);
+          await reader.cascade([...roots].map(([model, ids]) => ({ model, ids })));
+        }
         const own = reader.rows.length;
         const digest = request.digests?.[String(index)];
         const model = "key" in item ? item.key.model : "ids" in item ? item.ids.model : null;
         if (digest !== undefined && model !== null && digest === this.digest(reader.rows.slice(from, own).filter((read) => read.model === model))) {
           reader.forget(from);
+          reader.covered.splice(coveredFrom);
           answers.push({ same: true });
           continue;
         }
@@ -1813,7 +1821,8 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         answers.push({ actions: reader.actionsFrom(from), ...(removed?.length ? { removed } : {}) });
       }
       const plan = request.planHash !== undefined && request.planHash !== this.plan.hash ? { plan: this.plan } : {};
-      return { stamp: reader.options.stamp, syncId: position, tokens: [...reader.options.tokens].sort(), planHash: this.plan.hash, ...plan, items: answers };
+      const covered = reader.covered.length ? { covered: reader.covered } : {};
+      return { stamp: reader.options.stamp, syncId: position, tokens: [...reader.options.tokens].sort(), planHash: this.plan.hash, ...plan, items: answers, ...covered };
     });
   }
 

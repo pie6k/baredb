@@ -1900,6 +1900,7 @@ export class Replica {
       }
       this.takeAnswer(answer.actions, stamp, requested, returned, appeared, rows);
     });
+    for (const load of result.covered ?? []) if (this.tables[load.model] && this.isLazy(this.tables[load.model]!.meta)) this.cover(load.model, load.field, load.key, null);
     this.replaySince(stamp, result.tokens, keys, rows);
     this.refreshIfTokensGrew(result.tokens, keys);
     for (const item of record.items) {

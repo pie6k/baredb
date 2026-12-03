@@ -2,7 +2,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { WebSocket as NodeWebSocket } from "ws";
 import { afterEach, expect, it } from "vitest";
-import { PROTOCOL_VERSION, type StreamMessage, type WireTransaction } from "@clientdb/core";
+import { PROTOCOL_VERSION, type StreamMessage, type SyncAction, type WireTransaction } from "@clientdb/core";
 import { createDatabaseClient, ReadOnlyError } from "@clientdb/client";
 import { createSchema, declareClaim, generateId, model, t } from "@clientdb/schema";
 import {
@@ -148,21 +148,21 @@ describePg("claims", () => {
     expect(notGranted.db.team.count).toBe(1);
   });
 
-  it("travel in meta, and the session's groups include them on every request", async () => {
+  it("travel in meta, and the session's tokens include them on every request", async () => {
     const engine = await work();
     let staff = true;
     const handler = createFetchHandler(engine, { session: () => ({ viewer: ids.ann, claims: [$staff(staff)] }) });
     const granted = await lines(await handler(new Request("http://app/api/sync/bootstrap")));
     expect(granted[0]).toMatchObject({ t: "meta", viewer: { model: "user", id: ids.ann }, claims: ["staff"], readOnly: false });
-    expect((granted[0] as Extract<StreamMessage, { t: "meta" }>).groups).toContain("claim:staff|*");
+    expect((granted[0] as Extract<StreamMessage, { t: "meta" }>).tokens).toContain("claim:staff|*");
     expect(granted.some((message) => message.t === "rows" && message.model === "team" && message.rows.length === 2)).toBe(true);
     staff = false;
     const plain = await lines(await handler(new Request("http://app/api/sync/bootstrap")));
     expect(plain[0]).toMatchObject({ t: "meta", claims: [] });
-    expect((plain[0] as Extract<StreamMessage, { t: "meta" }>).groups).not.toContain("claim:staff|*");
+    expect((plain[0] as Extract<StreamMessage, { t: "meta" }>).tokens).not.toContain("claim:staff|*");
   });
 
-  it("losing one evicts the rows only it granted and tells onAccessRemoved which groups, without row data", async () => {
+  it("losing one evicts the rows only it granted and tells onAccessRemoved which tokens, without row data", async () => {
     const removed: AccessRemovedEvent[] = [];
     const engine = await work({ onAccessRemoved: (event) => void removed.push(event) });
     const client = await connectClient(engine, { viewer: ids.ann, schema: workSchema, claims: [$staff()] });
@@ -173,8 +173,8 @@ describePg("claims", () => {
     expect(client.db.$view.replica.tables.task!.rows.has(ids.taskB)).toBe(false);
     expect(client.db.project.get(ids.projectA)?.name).toBe("Site");
     expect(removed).toHaveLength(1);
-    expect(Object.keys(removed[0]!).sort()).toEqual(["groups", "reason", "session"]);
-    expect(removed[0]).toMatchObject({ groups: ["claim:staff|*"], reason: "claim", session: { viewer: ids.ann, claims: [] } });
+    expect(Object.keys(removed[0]!).sort()).toEqual(["reason", "session", "tokens"]);
+    expect(removed[0]).toMatchObject({ tokens: ["claim:staff|*"], reason: "claim", session: { viewer: ids.ann, claims: [] } });
 
     // Granted again: the rows come back with their cascade.
     await client.setSession({ claims: [$staff()] });
@@ -184,13 +184,13 @@ describePg("claims", () => {
   });
 });
 
-describePg("groups that change", () => {
+describePg("tokens that change", () => {
   it("rows newly visible through a membership arrive with their cascade, live and on pull", async () => {
     const removed: AccessRemovedEvent[] = [];
     const engine = await work({ onAccessRemoved: (event) => void removed.push(event) });
     const session = createSession(ids.ann);
     let meta: Extract<StreamMessage, { t: "meta" }> | undefined;
-    for await (const message of engine.pull({ session, clientId: "puller", since: "0", knownGroups: [] })) if (message.t === "meta") meta = message;
+    for await (const message of engine.bootstrap(session)) if (message.t === "meta") meta = message;
 
     const client = await connectClient(engine, { viewer: ids.ann, schema: workSchema });
     const annInB = generateId();
@@ -201,20 +201,23 @@ describePg("groups that change", () => {
     expect(client.db.project.get(ids.secretB)!.tasks.all.map((row) => row.title)).toEqual(["S1"]);
 
     const pulled: StreamMessage[] = [];
-    for await (const message of engine.pull({ session, clientId: "puller", since: meta!.syncId, knownGroups: meta!.groups })) pulled.push(message);
-    const actions = pulled.filter((message) => message.t === "actions");
-    expect(actions[0]!.covered).toContainEqual({ model: "task", field: "projectId", key: ids.secretB });
-    expect(actions.flatMap((message) => message.actions).some((action) => action.type === "upsert" && action.id === ids.secretTask)).toBe(true);
+    for await (const message of engine.pull({ session, clientId: "puller", since: meta!.syncId, knownTokens: meta!.tokens, planHash: meta!.planHash })) pulled.push(message);
+    // A pulling client learns the token; it asks for the rows the token grants (a token revalidation).
+    const gained = pulled.flatMap((message) => (message.t === "actions" ? message.actions : [])).find((action) => action.type === "tokens" && action.add.length);
+    expect(gained).toBeDefined();
+    const granted = await engine.revalidate(session, { items: [{ token: (gained as Extract<SyncAction, { type: "tokens" }>).add[0]!, models: ["team", "membership", "project", "task"] }] });
+    const answer = granted.items[0]!;
+    expect("actions" in answer && answer.actions.some((action) => action.type === "upsert" && action.id === ids.secretTask)).toBe(true);
 
     await engine.systemWrite([{ type: "delete", model: "membership", id: annInB }]);
     await engine.idle();
     await until(() => client.db.project.get(ids.secretB) === undefined);
     await until(() => removed.length > 0);
     expect(removed[0]).toMatchObject({ reason: "rules", session: { viewer: ids.ann } });
-    expect(removed[0]!.groups.length).toBeGreaterThan(0);
+    expect(removed[0]!.tokens.length).toBeGreaterThan(0);
   });
 
-  it("server queries and lazy loads answered under the old groups revalidate", async () => {
+  it("server queries and lazy loads answered under the old tokens revalidate", async () => {
     const engine = await work();
     const client = await connectClient(engine, { viewer: ids.ann, schema: workSchema });
     const { db } = client;
@@ -231,13 +234,11 @@ describePg("groups that change", () => {
     const tasks = db.project.get(ids.projectA)!.tasks;
     expect(tasks.status).toBe("complete");
 
-    // Removed: what was loaded under the old groups reads as incomplete and loads again.
+    // Removed: the query is asked again; the project's tasks never depended on the claim and stay complete.
     await client.setSession({ claims: [] });
     expect(search.status).toBe("partial");
-    expect(tasks.status).not.toBe("complete");
+    expect(tasks.status).toBe("complete");
     await until(() => search.status === "complete");
-    void tasks.all;
-    await until(() => tasks.status === "complete");
     expect(search.all.map((row) => row.title)).toEqual(["Ann's todo"]);
     expect(tasks.count).toBe(2);
   });
@@ -258,11 +259,12 @@ describePg("read-only sessions", () => {
     expect(pushed.results[0]).toMatchObject({ status: "rejected", rejection: { code: "ReadOnly" } });
 
     const transaction = update("project", ids.projectA, { name: "Pulled" });
-    const pulled = await lines(await post("pull", { clientId: "c1", since: "0", knownGroups: [], transactions: [transaction] }));
+    const pulled = await lines(await post("pull", { clientId: "c1", since: "0", knownTokens: [], transactions: [transaction] }));
     expect(pulled.at(-1)).toMatchObject({ t: "end", confirmed: [], rejected: [{ clientTransactionId: transaction.clientTransactionId, code: "ReadOnly" }] });
 
     const partial = (await (await post("partial", { loads: [{ model: "task", field: "projectId", key: ids.projectB }] })).json()) as { actions: unknown[] };
-    expect(partial.actions).toHaveLength(1);
+    // The task, and the project and team it can't be read without.
+    expect(partial.actions).toHaveLength(3);
     const query = (await (await post("query", { model: "note", where: [{ field: "title", op: "contains", value: "o" }], orderBy: null, limit: 5, after: null })).json()) as { ids: string[] };
     expect(query.ids).toHaveLength(3);
 

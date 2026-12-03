@@ -771,6 +771,11 @@
         "items": {
           "type": "array",
           "items": { "$ref": "#/$defs/RevalidateAnswer" }
+        },
+        "covered": {
+          "description": "Load keys the eager-relation cascades of the answers delivered completely.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/LoadKey" }
         }
       },
       "additionalProperties": false

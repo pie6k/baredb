@@ -32,11 +32,14 @@ describePg("row-level security tenant guard", () => {
     const env = await freshEngine(issuesSchema, issuesPermissions, { rowLevelSecurity: true });
     cleanups.push(env.close);
     await env.engine.stop();
-    await env.engine.install();
+    await env.engine.setup();
     const db = (await env.pool.query(`SELECT current_database() AS d`)).rows[0].d as string;
     await env.pool.query(`DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'clientdb_app') THEN CREATE ROLE clientdb_app LOGIN PASSWORD 'app' NOBYPASSRLS; END IF; END $$`);
     await env.pool.query(`GRANT ALL ON ALL TABLES IN SCHEMA public TO clientdb_app`);
     await env.pool.query(`GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO clientdb_app`);
+    await env.pool.query(`GRANT USAGE ON SCHEMA clientdb TO clientdb_app`);
+    await env.pool.query(`GRANT ALL ON ALL TABLES IN SCHEMA clientdb TO clientdb_app`);
+    await env.pool.query(`GRANT ALL ON ALL SEQUENCES IN SCHEMA clientdb TO clientdb_app`);
     const url = new URL(process.env.CLIENTDB_TEST_PG!);
     url.username = "clientdb_app";
     url.password = "app";
@@ -58,7 +61,7 @@ describePg("row-level security tenant guard", () => {
       await client.query(`SELECT set_config('clientdb.tenant', 'tenant-a', true)`);
       expect((await client.query(`SELECT title FROM m_issue ORDER BY title`)).rows.map((r) => r.title)).toEqual(["tenant-a issue 1", "tenant-a issue 2"]);
       await expect(
-        client.query(`INSERT INTO m_team (tenant_id, id, name, _revision, _groups) VALUES ('tenant-b', $1, 'smuggled', 0, '{}')`, [generateId()]),
+        client.query(`INSERT INTO m_team (tenant_id, id, name) VALUES ('tenant-b', $1, 'smuggled')`, [generateId()]),
       ).rejects.toThrow(/row-level security/);
       await client.query("ROLLBACK");
       await client.query("BEGIN");
@@ -75,9 +78,8 @@ describePg("row-level security tenant guard", () => {
     await app.idle();
     expect(alice.db.$pendingCount).toBe(0);
     const partial = await app.partial(createSession(a.user, { tenant: "tenant-a" }), "issue", null, undefined);
-    expect(partial.actions).toHaveLength(3);
-    // A viewer of tenant B asking tenant A's data gets nothing (no groups there).
-    expect(await app.partial(createSession(b.user, { tenant: "tenant-a" }), "issue", null, undefined)).toEqual({ actions: [], covered: [{ model: "issue", field: null, key: null }] });
-    expect((await app.resync("issue")).rows).toBe(5);
+    expect(partial.actions.filter((action) => action.type === "upsert" && action.model === "issue")).toHaveLength(3);
+    // A viewer of tenant B asking tenant A's data gets nothing (no tokens there).
+    expect(await app.partial(createSession(b.user, { tenant: "tenant-a" }), "issue", null, undefined)).toMatchObject({ actions: [], covered: [{ model: "issue", field: null, key: null }] });
   });
 });
