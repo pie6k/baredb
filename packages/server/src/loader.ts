@@ -77,7 +77,7 @@ export class Reader {
   }
 
   /** Readable rows of `model` where `where(alias, params)` holds, in `order`, at most `limit`. */
-  async select(model: string, where: ((alias: string, params: unknown[]) => string) | null, options: { orderBy?: string; limit?: number; scope?: string } = {}): Promise<ReadRow[]> {
+  async select(model: string, where: ((alias: string, params: unknown[]) => string) | null, options: { orderBy?: string; limit?: number; scope?: string; gained?: readonly string[] } = {}): Promise<ReadRow[]> {
     const { predicates, tables, schema } = this.options;
     if (!predicates.syncs(model)) return [];
     const sql = tables.sql(model);
@@ -87,7 +87,7 @@ export class Reader {
     const readable = meta.restrictedFields.map((field, index) => `(${predicates.fieldReadable(model, field, "t", context)}) AS "__readable_${index}"`);
     const conditions = [
       predicates.tenant(sql, "t", context),
-      options.scope ? predicates.tokenScope(model, "t", options.scope, context) : predicates.readable(model, "t", context),
+      options.scope ? predicates.tokenScope(model, "t", options.scope, context, options.gained ?? null) : predicates.readable(model, "t", context),
       ...(where ? [where("t", params)] : []),
     ];
     const statement = `SELECT ${sql.selectList("t")}${readable.length ? `, ${readable.join(", ")}` : ""} FROM ${sql.table} t WHERE ${conditions.map((condition) => `(${condition})`).join(" AND ")}${options.orderBy ? ` ORDER BY ${options.orderBy}` : ""}${options.limit === undefined ? "" : ` LIMIT ${Math.max(0, Math.floor(options.limit))}`}`;
@@ -181,8 +181,9 @@ export class Reader {
   }
 
   /** Readable rows of `models` whose effective tokens include `token` (what gaining it grants). */
-  async tokenScope(token: string, models: readonly string[]): Promise<void> {
-    for (const model of models) for (const read of await this.select(model, null, { scope: token })) this.deliver(read);
+  /** What `token` newly grants among `models` (see `PredicateCompiler.tokenScope`), gained together with `alsoGained`. */
+  async tokenScope(token: string, models: readonly string[], alsoGained: readonly string[]): Promise<void> {
+    for (const model of models) for (const read of await this.select(model, null, { scope: token, gained: [token, ...alsoGained] })) this.deliver(read);
   }
 
   /** Readable rows of `models` below the row through foreign keys, transitively (the row itself included). */
@@ -201,7 +202,9 @@ export class Reader {
             if (seen.has(key)) continue;
             seen.add(key);
             this.deliver(read);
-            next.set(child, [...(next.get(child) ?? []), String(read.row.id)]);
+            const ids = next.get(child);
+            if (ids) ids.push(String(read.row.id));
+            else next.set(child, [String(read.row.id)]);
           }
         }
       }

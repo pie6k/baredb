@@ -712,7 +712,8 @@
           "required": ["token", "models"],
           "properties": {
             "token": { "type": "string" },
-            "models": { "type": "array", "items": { "type": "string" } }
+            "models": { "type": "array", "items": { "type": "string" } },
+            "alsoGained": { "type": "array", "items": { "type": "string" } }
           },
           "additionalProperties": false
         },

@@ -339,16 +339,16 @@ export interface EvaluateOptions {
   readonly knownAbsent?: (model: string, id: string, childModel: string, childId: string) => boolean;
 }
 
-type Outcome = "pass" | "pending" | "fail";
+export type Outcome = "pass" | "pending" | "fail";
 
-interface Evaluation {
+export interface Evaluation {
   readonly source: AccessRowSource;
   readonly viewer: AccessViewer;
   readonly visible: Readonly<Record<string, Set<string>>>;
   readonly options: EvaluateOptions;
 }
 
-function termOutcome(term: Term, model: string, row: AccessRow, evaluation: Evaluation, pendingRows?: ReadonlySet<string>): Outcome {
+export function termOutcome(term: Term, model: string, row: AccessRow, evaluation: Evaluation, pendingRows?: ReadonlySet<string>): Outcome {
   const { source, viewer, visible, options } = evaluation;
   let pending = false;
   for (const atom of term.atoms) {
@@ -389,12 +389,16 @@ function termOutcome(term: Term, model: string, row: AccessRow, evaluation: Eval
   return pending ? "pending" : "pass";
 }
 
-function best(outcomes: readonly Outcome[]): Outcome {
+export function best(outcomes: readonly Outcome[]): Outcome {
   if (outcomes.includes("pass")) return "pass";
   return outcomes.includes("pending") ? "pending" : "fail";
 }
 
-/** The rows and restricted fields a viewer reads in `source`, as the least fixpoint of the plan's terms. */
+/**
+ * The rows and restricted fields a viewer reads in `source`, as the least fixpoint of the plan's terms: a row is
+ * visible once a term passes or is pending, and a pending row becomes certain once a term passes (whatever order the
+ * rows are visited in).
+ */
 export function evaluateRows(plan: AccessPlan, source: AccessRowSource, viewer: AccessViewer, options: EvaluateOptions = {}): AccessEvaluation {
   const models = Object.keys(plan.models);
   const rows = Object.fromEntries(models.map((model) => [model, new Set<string>()])) as Record<string, Set<string>>;
@@ -405,11 +409,14 @@ export function evaluateRows(plan: AccessPlan, source: AccessRowSource, viewer: 
     changed = false;
     for (const model of models) for (const row of source.rows(model)) {
       const id = String(row.id);
-      if (rows[model]!.has(id)) continue;
+      const key = `${model}:${id}`;
+      const visible = rows[model]!.has(id);
+      if (visible && !pending.has(key)) continue;
       const outcome = best(plan.models[model]!.read.map((term) => termOutcome(term, model, row, evaluation, pending)));
-      if (outcome === "fail") continue;
+      if (outcome === "fail" || (visible && outcome === "pending")) continue;
       rows[model]!.add(id);
-      if (outcome === "pending") pending.add(`${model}:${id}`);
+      if (outcome === "pending") pending.add(key);
+      else pending.delete(key);
       changed = true;
     }
   }

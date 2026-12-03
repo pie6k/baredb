@@ -85,7 +85,8 @@ export interface Session {
 
 export type LoadRequest =
   | { readonly t: "all" }
-  | { readonly t: "token"; readonly token: string }
+  /** What the token newly grants: rows (or the restricted field) unreadable without it and `alsoGained`. */
+  | { readonly t: "token"; readonly token: string; readonly alsoGained?: readonly string[] }
   | { readonly t: "subtree"; readonly model: ModelName; readonly id: string }
   | { readonly t: "key"; readonly model: ModelName; readonly field: string; readonly value: string }
   | { readonly t: "ids"; readonly model: ModelName; readonly ids: readonly string[] };
@@ -560,9 +561,13 @@ export class World {
       case "all":
         for (const model of MODELS) for (const row of this.data[model].values()) add(model, row);
         break;
-      case "token":
-        for (const model of MODELS) for (const row of this.data[model].values()) if (effectiveTokens(this.plan, this.data, model, row).has(request.token)) add(model, row);
+      case "token": {
+        const gained = new Set([request.token, ...(request.alsoGained ?? [])]);
+        const before = this.visibility(new Set([...tokens].filter((token) => !gained.has(token))));
+        const granted = (model: ModelName, row: Row) => !before.rows[model].has(row.id) || (model === "issue" && visibility.notes.has(row.id) && !before.notes.has(row.id));
+        for (const model of MODELS) for (const row of this.data[model].values()) if (effectiveTokens(this.plan, this.data, model, row).has(request.token) && granted(model, row)) add(model, row);
         break;
+      }
       case "subtree": {
         const roots = new Set([key(request.model, request.id)]);
         let grew = true;

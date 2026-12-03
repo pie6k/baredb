@@ -368,7 +368,7 @@ export class Client {
     }
     if (events.invalidated.length) this.requestRevalidation([...new Set(events.invalidated)]);
     for (const token of events.gained) {
-      if (this.mode === "all") this.request({ t: "token", token });
+      if (this.mode === "all") this.request({ t: "token", token, alsoGained: events.gained.filter((other) => other !== token) });
       else if (!this.flag("noLazyRevalidateOnGain")) this.requestRevalidation(MODELS);
     }
     for (const appeared of new Set(events.appeared)) {

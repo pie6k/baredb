@@ -13,6 +13,7 @@ export default defineConfig({
   },
   test: {
     testTimeout: 30_000,
+    setupFiles: ["vitest.setup.ts"],
     projects: [
       { extends: true, test: { name: "all", include: ["packages/*/test/**/*.test.{ts,tsx}"] } },
       // Reactivity conformance: the whole client suite again on the MobX adapter.

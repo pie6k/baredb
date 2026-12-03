@@ -2024,11 +2024,15 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         if ("key" in item) await reader.load([item.key]);
         else if ("ids" in item) removed = await reader.ids(item.ids.model, item.ids.ids);
         else {
-          if ("token" in item) await reader.tokenScope(item.token, item.models);
+          if ("token" in item) await reader.tokenScope(item.token, item.models, item.alsoGained ?? []);
           else await reader.subtree(item.subtree.model, item.subtree.id, item.models);
           // Rows a token grants (or a subtree brings) come with their eager-relation cascade, as a bootstrap's do.
           const roots = new Map<string, string[]>();
-          for (const read of reader.rows.slice(from)) roots.set(read.model, [...(roots.get(read.model) ?? []), String(read.row.id)]);
+          for (const read of reader.rows.slice(from)) {
+            const ids = roots.get(read.model);
+            if (ids) ids.push(String(read.row.id));
+            else roots.set(read.model, [String(read.row.id)]);
+          }
           await reader.cascade([...roots].map(([model, ids]) => ({ model, ids })));
         }
         const own = reader.rows.length;
@@ -2076,6 +2080,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string")) throw new RequestError("Validation", "ids must be a list of row ids");
       } else if ("token" in item) {
         if (typeof item.token !== "string") throw new RequestError("Validation", "token must be a string");
+        if (item.alsoGained !== undefined && (!Array.isArray(item.alsoGained) || item.alsoGained.some((token) => typeof token !== "string"))) throw new RequestError("Validation", "alsoGained must be a list of tokens");
         models(item.models);
         if (session.load === "lazy") throw new NotAllowedError("load", `this session loads lazily (load: "lazy" in session()), so it can't load what a token grants at once`);
       } else if ("subtree" in item) {

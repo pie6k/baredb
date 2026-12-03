@@ -271,11 +271,14 @@ func evaluateRows(_ plan: AccessPlan, _ source: AccessRowSource, viewerId: Strin
     for model in models {
       for row in source.rows(model) {
         let id = rowId(row)
-        if rows[model]!.contains(id) { continue }
+        let key = "\(model):\(id)"
+        let visible = rows[model]!.contains(id)
+        // A pending row becomes certain once a term passes, whatever order rows are visited in.
+        if visible && !pending.contains(key) { continue }
         let result = best(plan.models[model]!.read.map { outcome($0, model, row, checkPending: true) })
-        if result == .fail { continue }
+        if result == .fail || (visible && result == .pending) { continue }
         rows[model]!.insert(id)
-        if result == .pending { pending.insert("\(model):\(id)") }
+        if result == .pending { pending.insert(key) } else { pending.remove(key) }
         changed = true
       }
     }

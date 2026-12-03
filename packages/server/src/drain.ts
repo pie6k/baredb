@@ -233,7 +233,11 @@ export async function drain(context: DrainContext, client: PoolClient, batchSize
   for (const [tenantId, list] of byTenant) {
     const access = accessFor(tenantId);
     const byModel = new Map<string, string[]>();
-    for (const change of list) byModel.set(change.model, [...(byModel.get(change.model) ?? []), change.id]);
+    for (const change of list) {
+      const ids = byModel.get(change.model);
+      if (ids) ids.push(change.id);
+      else byModel.set(change.model, [change.id]);
+    }
     for (const [model, ids] of byModel) await access.prefetch(model, ids);
     const walked: { model: string; row: RowObject }[] = [];
     for (const change of list) {

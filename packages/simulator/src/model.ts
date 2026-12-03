@@ -318,12 +318,16 @@ export function evaluate(plan: Plan, data: Data, tokens: ReadonlySet<string>, op
     while (changed) {
       changed = false;
       for (const model of MODELS) for (const row of data[model].values()) {
-        if (rows[model].has(row.id)) continue;
+        const key = `${model}:${row.id}`;
+        const visible = rows[model].has(row.id);
+        // A pending row becomes certain once a term passes, whatever order rows are visited in.
+        if (visible && !pending.has(key)) continue;
         currentModel = model;
         const outcome = best(plan.rules[model].map((term) => termOutcome(term, row, data, tokens, rows, options, pending)));
-        if (outcome === "fail") continue;
+        if (outcome === "fail" || (visible && outcome === "pending")) continue;
         rows[model].add(row.id);
-        if (outcome === "pending") pending.add(`${model}:${row.id}`);
+        if (outcome === "pending") pending.add(key);
+        else pending.delete(key);
         changed = true;
       }
     }

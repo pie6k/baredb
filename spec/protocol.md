@@ -147,7 +147,7 @@ Each logged row action carries the addresses it touches: its row (`model:id`), i
 
 - `{ key: LoadKey }`: the rows of a load key (`field: null`: a whole model);
 - `{ ids: { model, ids } }`: rows by id;
-- `{ token, models }`: among the rows of `models`, those `token` grants;
+- `{ token, models, alsoGained? }`: among the rows of `models`, what `token` newly grants: rows (and restricted fields) the viewer reads now and wouldn't without `token` and the tokens gained with it (`alsoGained`), since the client holds the rest;
 - `{ subtree: { model, id }, models }`: among the rows of `models`, those below the row through foreign keys.
 
 `digests`, by item index, are the client's digests of the server-confirmed rows it holds in that item: the XOR of a 64-bit FNV-1a hash per row of `model`, NUL, `id`, NUL and the row's canonical encoding (field values in schema order as a JSON array, object keys sorted, each hidden restricted field written as `~`). The server computes the same over its answer and answers `{ same: true }` when they match; otherwise `{ actions }`: the item's rows and every row they need to be readable. `planHash` names the plan the client evaluates with; the answer carries `plan` when it differs.

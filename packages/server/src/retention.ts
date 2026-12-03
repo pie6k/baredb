@@ -146,7 +146,11 @@ export async function purgeArchived(engine: SyncEngine, ageMs: number): Promise<
       if (rows.length === 0) break;
       after = rows[rows.length - 1]!;
       const byTenant = new Map<string, string[]>();
-      for (const row of rows) byTenant.set(row.tenantId, [...(byTenant.get(row.tenantId) ?? []), row.id]);
+      for (const row of rows) {
+        const ids = byTenant.get(row.tenantId);
+        if (ids) ids.push(row.id);
+        else byTenant.set(row.tenantId, [row.id]);
+      }
       for (const [tenant, ids] of byTenant) {
         if (await deleteRows(engine, tenant, meta.name, ids)) {
           archived[meta.name] = (archived[meta.name] ?? 0) + ids.length;

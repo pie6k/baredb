@@ -193,12 +193,14 @@ export interface LoadResult {
 
 /**
  * One part of a `POST …/revalidate`: the rows of a load key (`field: null`: a whole model), rows by id, or, among the
- * rows of `models`, those a token grants (`token`) or those below a row through foreign keys (`subtree`).
+ * rows of `models`, those a token grants (`token`) or those below a row through foreign keys (`subtree`). A token item
+ * returns what the token newly grants: rows (and restricted fields) the viewer reads now and wouldn't without it and
+ * the tokens gained with it (`alsoGained`), since the client already holds the rest.
  */
 export type RevalidateItem =
   | { readonly key: LoadKey }
   | { readonly ids: { readonly model: string; readonly ids: readonly string[] } }
-  | { readonly token: string; readonly models: readonly string[] }
+  | { readonly token: string; readonly models: readonly string[]; readonly alsoGained?: readonly string[] }
   | { readonly subtree: { readonly model: string; readonly id: string }; readonly models: readonly string[] };
 
 /**

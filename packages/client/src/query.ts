@@ -263,12 +263,24 @@ export class Query<E> implements Collection<E> {
 
   get count(): number {
     this.ensureLoaded();
-    return this.rows().length;
+    return this.size(Infinity);
   }
 
   get isEmpty(): boolean {
     this.ensureLoaded();
-    return this.rows().length === 0;
+    return this.size(1) === 0;
+  }
+
+  /** The number of rows in the result, counted up to `upTo` (unobserved: without building or sorting it). */
+  private size(upTo: number): number {
+    this.atom.report();
+    if (this.active) return this.window().length;
+    const { table, spec } = this;
+    const limit = Math.min(upTo, spec.limit ?? Infinity);
+    const source: Iterable<RowState> = spec.bucket ? table.bucket(spec.bucket.field, spec.bucket.key) : table.rows.values();
+    let count = 0;
+    for (const row of source) if (this.passes(row) && ++count >= limit) break;
+    return count;
   }
 
   private coverage(): [string | null, unknown] {

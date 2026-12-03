@@ -1610,7 +1610,7 @@ public final class Replica {
     if !revalidate.isEmpty { requestRevalidation(revalidate.elements) }
     if !events.gained.isEmpty {
       let whole = wholeModels()
-      if !whole.isEmpty { for token in events.gained { request([.token(token, models: whole)], full: false) } }
+      if !whole.isEmpty { for token in events.gained { request([.token(token, models: whole, alsoGained: events.gained.filter { $0 != token })], full: false) } }
       let lazy = lazyModels()
       if !lazy.isEmpty { requestRevalidation(lazy) }
     }
