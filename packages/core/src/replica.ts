@@ -1534,26 +1534,12 @@ export class Replica {
     return this.absent.has(rowKey(model, id)) || this.tombstone(model, id) !== undefined;
   }
 
-  /** Held server rows as the plan reads them; a foreign key to a parent known gone reads as null, so its edge fails. */
+  /** Held server rows as the plan reads them. */
   private accessSource(): AccessRowSource {
     const byModel = new Map<string, Map<string, AccessRow>>();
-    const checkParents = this.absent.size > 0 || this.tombstones.size > 0;
     for (const table of Object.values(this.tables)) {
       const rows = new Map<string, AccessRow>();
-      const relations = Object.values(table.meta.forward);
-      for (const row of table.rows.values()) {
-        if (!row.base) continue;
-        let access = (row.access ??= toRowObject(table.meta, row.base));
-        if (checkParents) {
-          let changed: Record<string, unknown> | null = null;
-          for (const relation of relations) {
-            const parentId = access[relation.fk];
-            if (parentId != null && this.blocked(relation.target, String(parentId))) (changed ??= { ...access })[relation.fk] = null;
-          }
-          if (changed) access = changed;
-        }
-        rows.set(row.id, access);
-      }
+      for (const row of table.rows.values()) if (row.base) rows.set(row.id, (row.access ??= toRowObject(table.meta, row.base)));
       byModel.set(table.name, rows);
     }
     return {
@@ -1566,7 +1552,8 @@ export class Replica {
   private evaluate(): AccessEvaluation | null {
     const plan = this.plan;
     if (!plan || plan.hash !== this.planHash) return null;
-    const evaluation = evaluateRows(plan, this.accessSource(), { id: this.viewerId, tokens: this.tokens }, { absentParentPasses: true });
+    // An edge to a parent known gone fails; a token the row names through the same foreign key still holds.
+    const evaluation = evaluateRows(plan, this.accessSource(), { id: this.viewerId, tokens: this.tokens }, { absentParentPasses: true, knownAbsent: (model, id) => this.blocked(model, id) });
     this.received.clear();
     return evaluation;
   }

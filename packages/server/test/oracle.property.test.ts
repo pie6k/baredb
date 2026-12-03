@@ -8,6 +8,20 @@ import { agencyPermissions } from "./agency";
 import { describePg, freshEngine } from "./pg";
 import { buildWorld, worldShape } from "./world";
 
+/** The models a model reads through (its foreign keys, transitively). */
+function ancestors(model: string): Set<string> {
+  const out = new Set<string>();
+  const visit = (name: string) => {
+    for (const relation of Object.values(agencySchema.meta[name as keyof typeof agencySchema.meta].forward)) {
+      if (out.has(relation.target)) continue;
+      out.add(relation.target);
+      visit(relation.target);
+    }
+  };
+  visit(model);
+  return out;
+}
+
 describePg("oracle property: every client sees exactly what the rules allow, and nothing leaks", () => {
   it(
     "random agency worlds × random permission-relevant writes",
@@ -37,16 +51,28 @@ describePg("oracle property: every client sees exactly what the rules allow, and
               await engine.idle();
               const data = await loadOracle(engine);
               const oracle = new RuleInterpreter(agencyPermissions, data);
-              // No leaks: every delivered row payload is visible to its recipient in the current state.
+              // No leaks: every delivered row payload is visible to its recipient now, unless an action delivered after it
+              // takes it away again (its delete, a lost token, a new plan, or a change of a row it reads through).
+              const byConnection = new Map<Connection, SyncPacket["actions"][number][]>();
               for (const { connection, packet } of deliveries.splice(0)) {
+                const actions = byConnection.get(connection) ?? [];
+                actions.push(...packet.actions);
+                byConnection.set(connection, actions);
+              }
+              for (const [connection, actions] of byConnection) {
                 const viewerId = connectionViewer.get(connection) ?? null;
-                for (const action of packet.actions) {
+                for (const [position, action] of actions.entries()) {
                   if (action.type !== "upsert") continue;
                   const row = data.get(action.model, action.id);
-                  if (!row) continue;
-                  if (!(await oracle.canRead(action.model, row, { id: viewerId }))) {
-                    throw new Error(`[${label}] leak: ${action.model} ${action.id} delivered to ${viewerId} with groups ${JSON.stringify(action.groups)}; connection groups ${JSON.stringify([...connection.groups])}; delivered ${JSON.stringify(action.row)}; now ${JSON.stringify(row)}; packet ${packet.syncId}`);
-                  }
+                  if (!row || (await oracle.canRead(action.model, row, { id: viewerId }))) continue;
+                  const above = ancestors(action.model);
+                  const takenAway = actions.slice(position + 1).some((next) => {
+                    if (next.type === "tokens") return next.remove.length > 0;
+                    if (next.type === "plan") return true;
+                    if (next.type !== "upsert" && next.type !== "delete") return false;
+                    return (next.model === action.model && next.id === action.id) || above.has(next.model);
+                  });
+                  if (!takenAway) throw new Error(`[${label}] leak: ${action.model} ${action.id} delivered to ${viewerId}; delivered ${JSON.stringify(action.row)}; now ${JSON.stringify(row)}`);
                 }
               }
               if (leaksOnly) return;
