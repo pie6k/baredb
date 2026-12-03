@@ -4,13 +4,11 @@ import { issuesSchema } from "@clientdb/fixtures";
 import { createSchema, declareClaim, model, t, type ClientModelNames } from "@clientdb/schema";
 import {
   AccessCompileError,
-  compileAccess,
   compilePlan,
   defineModelRules,
   definePermissions,
   defineRule,
   MemoryData,
-  Router,
   RuleInterpreter,
   viewerTokens,
   type ModelPermissions,
@@ -70,7 +68,7 @@ describe("compilePlan: the repo's permission fixtures", () => {
     expect(outcomes).toMatchSnapshot();
   });
 
-  it("gives viewers today's groups as tokens for the kinds that compile", async () => {
+  it("gives viewers tokens of the kinds their memberships grant", async () => {
     const { user: _user, ...read } = issuesPermissions.read;
     const permissions = { ...issuesPermissions, read };
     const compiled = compilePlan(issuesSchema, permissions);
@@ -82,11 +80,15 @@ describe("compilePlan: the repo's permission fixtures", () => {
     data.put("teamMember", { id: "m1", userId: "u1", teamId: "t1", role: "admin" });
     data.put("teamMember", { id: "m2", userId: "u1", teamId: "t2", role: "member" });
     data.put("teamMember", { id: "m3", userId: "u2", teamId: "t2", role: "admin" });
-    const router = new Router(issuesPermissions, compileAccess(issuesPermissions), data);
-    for (const viewer of ["u1", "u2", "u3"]) {
+    const granted: Record<string, string[]> = {
+      u1: ["team.admin|t1", "team.member|t1", "team.member|t2"],
+      u2: ["team.admin|t2", "team.member|t2"],
+      u3: [],
+    };
+    for (const [viewer, kinds] of Object.entries(granted)) {
       const tokens = await viewerTokens(compiled, permissions, data, { id: viewer, claims: ["staff"] });
       const session = sessionTokens(viewer, ["staff"]);
-      expect(tokens.filter((token) => !session.includes(token))).toEqual((await router.viewerGroups(viewer)).filter((group) => !group.startsWith("user|")));
+      expect(tokens.filter((token) => !session.includes(token))).toEqual(kinds);
       expect(tokens).toEqual(expect.arrayContaining(session));
     }
     expect(await viewerTokens(compiled, permissions, data, { id: null })).toEqual(["public|*"]);

@@ -1,15 +1,16 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
+import { evaluateRows, type AccessRowSource } from "@clientdb/core";
 import { issuesSchema } from "@clientdb/fixtures";
 import { declareClaim, type ClientModelNames } from "@clientdb/schema";
 import {
   AccessCompileError,
-  compileAccess,
+  compilePlan,
   defineModelRules,
   definePermissions,
   MemoryData,
-  Router,
   RuleInterpreter,
+  viewerTokens,
   type Condition,
   type ModelPermissions,
   type PermissionHelpers,
@@ -17,7 +18,6 @@ import {
   type Rule,
   type RuleSet,
 } from "@clientdb/server";
-import { claimGroups, isVisible } from "../src/permissions/routing";
 
 type IssuesSchema = typeof issuesSchema;
 const $staff = declareClaim("staff");
@@ -109,31 +109,32 @@ function build(node: Shape): Rule<IssuesSchema, "issue"> {
 const describeShape = (node: Shape): string => (node.t === "piece" ? node.name : node.t === "not" ? `not(${describeShape(node.item)})` : `${node.t}(${node.items.map(describeShape).join(", ")})`);
 
 /**
- * Where routing and the interpreter disagree: a row routed to a session the rules refuse, or, for signed-in
- * sessions, a row the rules allow that routing misses. Signed-out sessions receive only `$.public` rows, so
- * routing may give them less than the interpreter.
+ * Where the compiled plan and the interpreter disagree: a row the plan grants a viewer (with the tokens its
+ * memberships give it) that the rules refuse, or, for signed-in viewers, one the rules allow that the plan misses.
+ * Signed-out viewers read only `$.public` rows, so the plan may give them less than the interpreter.
  */
 async function disagreements(issueRead: Rule<IssuesSchema, "issue">, world: World) {
   const permissions = permissionsWith(issueRead);
-  const plan = compileAccess(permissions);
+  const compiled = compilePlan(issuesSchema, permissions);
   const db = new MemoryData();
   for (const row of world.users) db.put("user", row);
   for (const row of world.teams) db.put("team", row);
   for (const row of world.members) db.put("teamMember", row);
   for (const row of world.issues) db.put("issue", row);
   for (const row of world.comments) db.put("comment", row);
-  const router = new Router(permissions, plan, db);
+  const source: AccessRowSource = { rows: (model) => db.all(model), get: (model, id) => db.get(model, id) ?? undefined };
   const interpreter = new RuleInterpreter(permissions, db);
   const found: string[] = [];
   for (const viewer of [...userIds, null]) {
     for (const claims of [[], ["staff"]]) {
       if (viewer === null && claims.length) continue;
-      const visible = new Set([...(await router.viewerGroups(viewer)), ...claimGroups(plan, claims)]);
+      const tokens = new Set(await viewerTokens(compiled, permissions, db, { id: viewer, claims }));
+      const evaluation = evaluateRows(compiled.plan, source, { id: viewer, tokens });
       for (const [model, rows] of [["issue", world.issues], ["comment", world.comments]] as const) {
         for (const row of rows) {
-          const routed = isVisible((await router.route(model, row)).groups, visible);
+          const granted = evaluation.rows[model]!.has(row.id);
           const allowed = await interpreter.canRead(model, row, { id: viewer, claims: new Set(claims) });
-          if (routed ? !allowed : allowed && viewer !== null) found.push(`${model} ${row.id} viewer=${viewer} claims=${claims.join(",")}: routed=${routed} interpreter=${allowed}`);
+          if (granted ? !allowed : allowed && viewer !== null) found.push(`${model} ${row.id} viewer=${viewer} claims=${claims.join(",")}: plan=${granted} interpreter=${allowed}`);
         }
       }
     }
@@ -152,16 +153,16 @@ const sample: World = {
   comments: [{ id: "c0", issueId: "i0", body: "x" }],
 };
 
-describe("compiled routing never reaches past the rules", () => {
+describe("the compiled access plan grants exactly what the rules allow", () => {
   it("keeps $.authenticated and viewer conditions that sit next to $.public", async () => {
     expect(await disagreements((issue, $) => $.and($.public, $.authenticated, $.not(issue.hidden)), sample)).toEqual([]);
     expect(await disagreements((issue, $) => $.and($.public, $.viewer.row.name.is("Ann"), $.not(issue.hidden)), sample)).toEqual([]);
   });
 
-  it("routes memberships of related rows only when such a row exists", async () => {
-    expect(await disagreements((issue, $) => issue.comments.some((comment) => $.and($.authenticated, comment.body.is("pin"))), sample)).toEqual([]);
-    expect(await disagreements((issue, $) => issue.comments.some((comment) => $.and($staff, comment.body.is("pin"))), sample)).toEqual([]);
-    expect(await disagreements((issue, $) => issue.comments.some((comment) => $.and($.viewer.row.name.is("Ann"), comment.body.is("pin"))), sample)).toEqual([]);
+  it("refuses memberships of related rows that reach the viewer through another relation", () => {
+    for (const rule of [pieces.pinnedForSignedIn!, pieces.pinnedForStaff!, pieces.pinnedForAnn!]) {
+      expect(() => compilePlan(issuesSchema, permissionsWith(rule))).toThrow(AccessCompileError);
+    }
   });
 
   it("refuses a negated membership nested inside another membership instead of dropping it", () => {
@@ -170,8 +171,7 @@ describe("compiled routing never reaches past the rules", () => {
         return $.and(comment.issue.assigneeId.is($.viewer.id), $.not(comment.issue.team.members.some((member) => member.userId.is($.viewer.id))));
       }),
     );
-    expect(() => compileAccess(nested)).toThrow(AccessCompileError);
-    expect(() => compileAccess(nested)).toThrow(/negated membership/);
+    expect(() => compilePlan(issuesSchema, nested)).toThrow(AccessCompileError);
   });
 
   it("agrees with the rule interpreter for random rules and worlds", async () => {
@@ -182,7 +182,7 @@ describe("compiled routing never reaches past the rules", () => {
         try {
           found = await disagreements(build(rule), world);
         } catch (error) {
-          // Rules outside the routable fragment are refused when compiled, never routed.
+          // Rules outside the compilable fragment are refused when compiled, never evaluated.
           if (error instanceof AccessCompileError) return;
           throw error;
         }

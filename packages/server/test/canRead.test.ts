@@ -1,8 +1,7 @@
 import { afterEach, expect, it } from "vitest";
 import type { Operation } from "@clientdb/core";
 import { createSchema, generateId, model, t } from "@clientdb/schema";
-import { compileAccess, defineModelRules, definePermissions, defineRule, MemoryData, RuleInterpreter, type SyncEngine } from "@clientdb/server";
-import { isVisible } from "../src/permissions/routing";
+import { compilePlan, connectClient, defineModelRules, definePermissions, defineRule, MemoryData, RuleInterpreter } from "@clientdb/server";
 import { describePg, freshEngine } from "./pg";
 
 /**
@@ -59,61 +58,28 @@ const permissions = definePermissions(docsSchema, [
 const tenant = "acme";
 const MODELS = ["team", "teamMember", "doc", "block", "note"] as const;
 
-it("routes every $.canRead(parent) model set-based, cascading parent or not", () => {
-  expect(compileAccess(permissions).inherit).toEqual({
-    teamMember: { parent: "team", fk: "teamId" },
-    doc: { parent: "team", fk: "teamId" },
-    block: { parent: "doc", fk: "docId" },
-    note: { parent: "doc", fk: "docId" },
+it("compiles every $.canRead(parent) to an edge to that parent", () => {
+  const { plan } = compilePlan(docsSchema, permissions);
+  const edges = Object.fromEntries(MODELS.filter((name) => name !== "team").map((name) => [name, plan.models[name]!.read.flatMap((term) => term.atoms)]));
+  expect(edges).toEqual({
+    teamMember: [{ t: "edge", relation: "team", column: "teamId", model: "team" }],
+    doc: [{ t: "edge", relation: "team", column: "teamId", model: "team" }],
+    block: [{ t: "edge", relation: "doc", column: "docId", model: "doc" }],
+    note: [{ t: "edge", relation: "doc", column: "docId", model: "doc" }],
   });
 });
 
-describePg("$.canRead(parent) routing on Postgres", () => {
+describePg("$.canRead(parent) on Postgres", () => {
   const cleanups: (() => Promise<void>)[] = [];
   afterEach(async () => {
     for (const cleanup of cleanups.splice(0)) await cleanup();
   });
 
-  async function boot(bulkInherit: boolean) {
-    const environment = await freshEngine(docsSchema, permissions, { bulkInherit });
+  it("moves docs, blocks and notes in and out with their team on every client, exactly as the rules say", async () => {
+    const environment = await freshEngine(docsSchema, permissions);
     cleanups.push(environment.close);
+    const { engine } = environment;
     const query = async (sql: string, values: unknown[]) => (await environment.pool.query(sql, values)).rows;
-    return {
-      engine: environment.engine as SyncEngine<typeof docsSchema>,
-      write: (operations: Operation[]) => environment.engine.systemWrite(operations, { tenant }),
-      /** Each row's stored groups, by model and id. */
-      async groups(): Promise<Record<string, Record<string, string[]>>> {
-        const out: Record<string, Record<string, string[]>> = {};
-        for (const name of MODELS) {
-          out[name] = Object.fromEntries((await query(`SELECT id, _groups FROM "m_${name}" WHERE tenant_id = $1`, [tenant])).map((row) => [row.id as string, [...(row._groups as string[])].sort()]));
-        }
-        return out;
-      },
-      /** What every viewer reads by routing, and what the rules say they may read. */
-      async visibility(viewers: readonly string[]) {
-        const data = new MemoryData();
-        for (const name of ["user", ...MODELS]) for (const row of await query(`SELECT * FROM "m_${name}" WHERE tenant_id = $1`, [tenant])) data.put(name, row);
-        const oracle = new RuleInterpreter(permissions, data);
-        const routed: string[] = [];
-        const allowed: string[] = [];
-        for (const viewer of viewers) {
-          const viewerGroups = new Set(((await query(`SELECT groups FROM clientdb_viewer_groups WHERE tenant_id = $1 AND viewer_id = $2`, [tenant, viewer]))[0]?.groups as string[] | undefined) ?? []);
-          for (const name of MODELS) {
-            for (const row of await query(`SELECT * FROM "m_${name}" WHERE tenant_id = $1`, [tenant])) {
-              const key = `${viewer} ${name}:${row.id}`;
-              if (isVisible(row._groups as string[], viewerGroups)) routed.push(key);
-              if (await oracle.canRead(name, data.get(name, row.id as string)!, { id: viewer })) allowed.push(key);
-            }
-          }
-        }
-        return { routed: routed.sort(), allowed: allowed.sort() };
-      },
-    };
-  }
-
-  it("moves docs, blocks and notes in and out with their team, set-based, exactly like per-row routing and the rules", async () => {
-    const bulk = await boot(true);
-    const perRow = await boot(false);
     const ids = {
       ann: generateId(),
       bob: generateId(),
@@ -127,13 +93,32 @@ describePg("$.canRead(parent) routing on Postgres", () => {
       note: generateId(),
       loose: generateId(),
     };
-    const viewers = [ids.ann, ids.bob];
+    const write = (operations: Operation[]) => engine.systemWrite(operations, { tenant });
+    await write([
+      { type: "create", model: "user", id: ids.ann, data: { id: ids.ann, name: "Ann" } },
+      { type: "create", model: "user", id: ids.bob, data: { id: ids.bob, name: "Bob" } },
+    ]);
+    await engine.idle();
+    const clients = { [ids.ann]: await connectClient(engine, { tenant, viewer: ids.ann, load: "all" }), [ids.bob]: await connectClient(engine, { tenant, viewer: ids.bob, load: "all" }) };
+    /** What every viewer's client holds, and what the rules say it may read. */
+    const visibility = async () => {
+      const data = new MemoryData();
+      for (const name of ["user", ...MODELS]) for (const row of await query(`SELECT * FROM "m_${name}" WHERE tenant_id = $1`, [tenant])) data.put(name, row);
+      const oracle = new RuleInterpreter(permissions, data);
+      const held: string[] = [];
+      const allowed: string[] = [];
+      for (const [viewer, client] of Object.entries(clients)) {
+        for (const name of MODELS) {
+          for (const row of client.db[name].all) held.push(`${viewer} ${name}:${row.id}`);
+          for (const row of data.all(name)) if (await oracle.canRead(name, row, { id: viewer })) allowed.push(`${viewer} ${name}:${row.id}`);
+        }
+      }
+      return { held: held.sort(), allowed: allowed.sort() };
+    };
     const steps: { label: string; operations: Operation[]; expectBobReads?: boolean }[] = [
       {
         label: "seed",
         operations: [
-          { type: "create", model: "user", id: ids.ann, data: { id: ids.ann, name: "Ann" } },
-          { type: "create", model: "user", id: ids.bob, data: { id: ids.bob, name: "Bob" } },
           { type: "create", model: "team", id: ids.red, data: { id: ids.red, name: "Red" } },
           { type: "create", model: "team", id: ids.blue, data: { id: ids.blue, name: "Blue" } },
           { type: "create", model: "teamMember", id: ids.annRed, data: { id: ids.annRed, teamId: ids.red, userId: ids.ann } },
@@ -154,19 +139,14 @@ describePg("$.canRead(parent) routing on Postgres", () => {
       { label: "the doc is deleted: blocks go, notes are cleared", operations: [{ type: "delete", model: "doc", id: ids.plan }] },
     ];
     for (const step of steps) {
-      await bulk.write(step.operations);
-      await perRow.write(step.operations);
-      expect(await bulk.groups(), step.label).toEqual(await perRow.groups());
-      const { routed, allowed } = await bulk.visibility(viewers);
-      expect(routed, step.label).toEqual(allowed);
+      await write(step.operations);
+      await engine.idle();
+      const { held, allowed } = await visibility();
+      expect(held, step.label).toEqual(allowed);
       if (step.expectBobReads !== undefined) {
         const bobReads = [`${ids.bob} doc:${ids.plan}`, ...ids.blocks.map((id) => `${ids.bob} block:${id}`)];
-        for (const key of bobReads) expect(routed.includes(key), `${step.label}: ${key}`).toBe(step.expectBobReads);
+        for (const key of bobReads) expect(held.includes(key), `${step.label}: ${key}`).toBe(step.expectBobReads);
       }
     }
-    const final = await bulk.groups();
-    expect(Object.keys(final.block!)).toEqual([]);
-    expect(final.note![ids.note]).toEqual([]);
-    expect(final.note![ids.loose]).toEqual([]);
   });
 });

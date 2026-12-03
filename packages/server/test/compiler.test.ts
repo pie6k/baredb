@@ -1,16 +1,17 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
+import { evaluateRows, type AccessRowSource } from "@clientdb/core";
 import { agencySchema, issuesSchema } from "@clientdb/fixtures";
 import { createSchema, declareClaim, model, t, type ClientModelNames } from "@clientdb/schema";
 import {
   AccessCompileError,
-  compileAccess,
+  compilePlan,
   defineModelRules,
   definePermissions,
   defineRule,
   MemoryData,
-  Router,
   RuleInterpreter,
+  viewerTokens,
   type ModelPermissions,
   type PermissionHelpers,
   type RowRef,
@@ -21,33 +22,36 @@ import { agencyPermissions } from "./agency";
 import { buildWorld, worldShape } from "./world";
 
 describe("access compiler", () => {
-  const plan = compileAccess(agencyPermissions);
+  const compiled = compilePlan(agencySchema, agencyPermissions);
+  const atoms = (permissions: Parameters<typeof compilePlan>[1], model: string) => compilePlan(issuesSchema, permissions).plan.models[model]!.read.map((term) => term.atoms);
 
-  it("derives the expected group kinds for the agency domain", () => {
-    expect([...plan.kinds.keys()].sort()).toEqual(
-      ["member.guest", "org.guest", "project.team", "public", "task.lead", "task.team", "task.watcher", "team.member", "user[viewer.status=\"active\"]", "ws.admin", "ws.staff"].sort(),
+  it("derives the expected viewer-side kinds for the agency domain", () => {
+    expect([...compiled.kinds.keys()].sort()).toEqual(
+      [
+        "clientOrg.guests",
+        "member.guest",
+        "org.guest#1",
+        "org.guest#2",
+        "project.team",
+        "task.lead",
+        "task.team",
+        "task.watcher",
+        "team.member",
+        'viewer[viewer.status="active" ∧ viewer.role∈["owner","admin","staff"]]',
+        'viewer[viewer.status="active" ∧ viewer.role∈["owner","admin"]]',
+        'viewer[viewer.status="active"]',
+      ].sort(),
     );
-    expect(plan.kinds.get("team.member")!.anchor).toMatchObject({ t: "members", anchorModel: "team", source: "teamMembership", viewerField: "memberId" });
-    expect(plan.kinds.get("task.lead")!.anchor).toEqual({ t: "explicit", name: "task.lead" });
-    expect(plan.membershipSources.map((s) => s.model).sort()).toEqual(["member", "taskWatcher", "teamMembership"]);
-    expect([...plan.viewerFields].sort()).toEqual(["role", "status"]);
-    expect(plan.usesPublic).toBe(true);
+    expect(compiled.kinds.get("team.member")!.anchor).toEqual({ t: "members", source: "teamMembership", fk: "teamId", viewerField: "memberId", filter: null });
+    expect(compiled.kinds.get("task.lead")!.anchor).toEqual({ t: "explicit", name: "task.lead" });
+    expect(compiled.membershipSources.map((source) => source.model).sort()).toEqual(["member", "taskWatcher", "teamMembership"]);
+    expect([...compiled.viewerFields].sort()).toEqual(["role", "status"]);
+    expect(compiled.usesPublic).toBe(true);
   });
 
-  it("detects models whose read rule is exactly $.canRead(parent) for set-based re-tagging", () => {
-    expect(plan.inherit).toEqual({ attachment: { parent: "comment", fk: "commentId" }, teamMembership: { parent: "team", fk: "teamId" } });
-  });
-
-  it("drops routes subsumed by broader ones", () => {
-    const taskRoutes = plan.routes.task!.filter((r) => r.kind === "team.member");
-    expect(taskRoutes).toHaveLength(1);
-  });
-
-  it("explains the plan", () => {
-    const text = plan.explain();
-    expect(text).toContain("task  →  task.lead(id)  if sensitivity=\"restricted\"");
-    expect(text).toContain("teamMembership.{memberId,teamId} → G actions for viewer memberId");
-    expect(text).toMatchSnapshot();
+  it("compiles read rules that are exactly $.canRead(parent) to one edge", () => {
+    expect(compiled.plan.models.attachment!.read).toEqual([{ atoms: [{ t: "edge", relation: "comment", column: "commentId", model: "comment" }] }]);
+    expect(compiled.plan.models.teamMembership!.read).toEqual([{ atoms: [{ t: "edge", relation: "team", column: "teamId", model: "team" }] }]);
   });
 
   type IssuesSchema = typeof issuesSchema;
@@ -55,22 +59,22 @@ describe("access compiler", () => {
   /** Permissions over the issues schema from a list of rule sets. */
   const define = (sets: RuleSet<IssuesSchema>[]) => definePermissions(issuesSchema, sets, { strict: false });
 
-  it("rejects rules outside the routable fragment with explanations", () => {
-    const build = (sets: RuleSet<IssuesSchema>[]) => compileAccess(define(sets));
-    // Intersection of two viewer paths.
-    expect(() =>
-      build([rules("issue", { read: (i, $) => $.and(i.assigneeId.is($.viewer.id), i.team.members.some((m) => m.userId.is($.viewer.id))) })]),
-    ).toThrow(/two viewer access paths/);
-    // Inequality with the viewer.
-    expect(() => build([rules("issue", { read: (i, $) => i.assigneeId.isNot($.viewer.id) })])).toThrow(AccessCompileError);
-    // A deny (negated membership) that applies to only some branches.
-    expect(() =>
-      build([rules("issue", { read: (i, $) => $.or(i.assigneeId.is($.viewer.id), $.not(i.team.members.some((m) => m.userId.is($.viewer.id)))) })]),
-    ).toThrow(/whole rule/);
-    // One name for different access paths: one group per path, numbered in the order of their structures.
-    const both = build([rules("issue", { read: (i, $) => $.or($.named("x", i.assigneeId.is($.viewer.id)), $.named("x", i.team.members.some((m) => m.userId.is($.viewer.id)))) })]);
-    expect([...both.kinds.keys()].sort()).toEqual(["x#1", "x#2"]);
-    expect(both.routes.issue!.map((route) => route.kind).sort()).toEqual(["x#1", "x#2"]);
+  it("compiles what group routing refused: viewer paths together, inequality with the viewer, a deny in one branch", () => {
+    expect(atoms(define([rules("issue", { read: (i, $) => $.and(i.assigneeId.is($.viewer.id), i.team.members.some((m) => m.userId.is($.viewer.id))) })]), "issue")).toEqual([
+      [
+        { t: "token", kind: "user", column: "assigneeId" },
+        { t: "fkToken", kind: "team.members", column: "teamId" },
+      ],
+    ]);
+    expect(atoms(define([rules("issue", { read: (i, $) => i.assigneeId.isNot($.viewer.id) })]), "issue")).toEqual([[{ t: "local", condition: { t: "ne", field: "assigneeId", value: { viewerId: true } } }]]);
+    expect(atoms(define([rules("issue", { read: (i, $) => $.or(i.assigneeId.is($.viewer.id), $.not(i.team.members.some((m) => m.userId.is($.viewer.id)))) })]), "issue")).toEqual([
+      [{ t: "token", kind: "user", column: "assigneeId" }],
+      [{ t: "deny", token: { t: "fkToken", kind: "team.members", column: "teamId" } }, { t: "authenticated" }],
+    ]);
+    // One name for two access paths: the name labels both terms, and the membership kind takes it.
+    const both = compilePlan(issuesSchema, define([rules("issue", { read: (i, $) => $.or($.named("x", i.assigneeId.is($.viewer.id)), $.named("x", i.team.members.some((m) => m.userId.is($.viewer.id)))) })]));
+    expect([...both.kinds.keys()]).toEqual(["x"]);
+    expect(both.plan.models.issue!.read.map((term) => term.name)).toEqual(["x", "x"]);
   });
 
   it("combines rule sets and refuses two rule sets for one model or pieces from another schema", () => {
@@ -153,7 +157,7 @@ describe("access compiler", () => {
     expect(() => defineModelRules(s, "membership", { read: (_row, $) => $.authenticated })).toThrow(/serverOnly in the schema/);
   });
 
-  it("compiles a read rule that is exactly $.canRead(parent) to its parent's groups, set-based, and never grants reads implicitly", () => {
+  it("compiles a read rule that is exactly $.canRead(parent) to an edge, and never grants reads implicitly", () => {
     const base = [
       rules("user", { read: (u, $) => u.id.is($.viewer.id) }),
       rules("team", { read: (t, $) => t.members.some((m) => m.userId.is($.viewer.id)) }),
@@ -166,12 +170,16 @@ describe("access compiler", () => {
     const withComment = definePermissions(issuesSchema, [...base, rules("comment", { read: (comment, $) => $.canRead(comment.issue), create: { when: (comment, $) => $.canRead(comment.issue) } })]);
     expect(withComment.read.comment).toEqual({ t: "canRead", rels: ["issue"] });
     expect(withComment.rule("comment", "create")).toEqual({ t: "canRead", rels: ["issue"] });
-    const plan = compileAccess(withComment);
-    expect(plan.inherit).toEqual({ teamMember: { parent: "team", fk: "teamId" }, issue: { parent: "team", fk: "teamId" }, comment: { parent: "issue", fk: "issueId" } });
-    // Anything more than exactly $.canRead(parent) is routed by the row's own rules.
+    expect(atoms(withComment, "comment")).toEqual([[{ t: "edge", relation: "issue", column: "issueId", model: "issue" }]]);
+    // A condition next to $.canRead(parent) stays in the same term.
     const anyIssue = rules("issue", { read: (_issue, $) => $.authenticated });
     const filtered = definePermissions(issuesSchema, [...base.slice(0, 3), anyIssue, rules("comment", { read: (comment, $) => $.and($.canRead(comment.issue), comment.body.is("public")) })]);
-    expect(compileAccess(filtered).inherit.comment).toBeUndefined();
+    expect(atoms(filtered, "comment")).toEqual([
+      [
+        { t: "edge", relation: "issue", column: "issueId", model: "issue" },
+        { t: "local", condition: { t: "eq", field: "body", value: "public" } },
+      ],
+    ]);
     // @ts-expect-error except was removed: a parent's read rule is used whole
     expect(() => definePermissions(issuesSchema, [...base, rules("comment", { read: (comment, $) => $.canRead(comment.issue, { except: ["x"] }) })])).toThrow(/except.*removed.*Write the branches you allow explicitly/);
   });
@@ -185,16 +193,16 @@ describe("access compiler", () => {
     expect(() => definePermissions(issuesSchema, [rules("teamMember", { read: (member, $) => $.canRead(member.teamId) })], { strict: false })).toThrow();
   });
 
-  it("defineRule needs no name: unnamed conditions get a derived group id, named ones the given id", () => {
+  it("defineRule needs no name: unnamed conditions get a derived kind id, named ones the given id", () => {
     const memberCondition = (team: RowRef<IssuesSchema, "team">, $: PermissionHelpers<IssuesSchema>) => team.members.some((m) => m.userId.is($.viewer.id));
     const unnamed = defineRule(issuesSchema, "team", memberCondition);
     const named = defineRule(issuesSchema, "team", memberCondition, { name: "team.member" });
-    const kinds = (isMember: typeof unnamed) => [...compileAccess(define([rules("team", { read: (team) => isMember(team) })])).kinds.keys()];
+    const kinds = (isMember: typeof unnamed) => [...compilePlan(issuesSchema, define([rules("team", { read: (team) => isMember(team) })])).kinds.keys()];
     expect(kinds(unnamed)).toEqual(["team.members"]);
     expect(kinds(named)).toEqual(["team.member"]);
   });
 
-  it("$.anyOf labels branches: explain shows them, and they never name a group", async () => {
+  it("$.anyOf labels branches: they name terms, never a viewer-side kind", async () => {
     const permissions = define([
       rules("user", { read: (u, $) => u.id.is($.viewer.id) }),
       rules("team", {
@@ -217,9 +225,11 @@ describe("access compiler", () => {
         },
       }),
     ]);
-    const plan = compileAccess(permissions);
-    expect([...plan.kinds.keys()].sort()).toEqual(["authenticated", "team.members", "user"].sort());
-    expect(plan.routes.teamMember!.map((route) => route.kind)).toEqual(["team.members"]);
+    const { kinds, plan } = compilePlan(issuesSchema, permissions);
+    expect([...kinds.keys()]).toEqual(["team.members"]);
+    expect(plan.models.team!.read.map((term) => term.name)).toEqual(["member", "author"]);
+    expect(plan.models.issue!.read.map((term) => term.name)).toEqual(["author"]);
+    expect(plan.models.teamMember!.read.map((term) => term.atoms)).toEqual([[{ t: "fkToken", kind: "team.members", column: "teamId" }]]);
     const db = new MemoryData();
     const interpreter = new RuleInterpreter(permissions, db);
     const team = { id: "t1", name: "open" };
@@ -229,36 +239,34 @@ describe("access compiler", () => {
   });
 
   it("requires an explicit `authenticated` for read branches without a viewer condition", async () => {
-    const build = (read: Rule<IssuesSchema, "issue">) => define([rules("issue", { read })]);
+    const build = (read: Rule<IssuesSchema, "issue">) => compilePlan(issuesSchema, define([rules("issue", { read })]));
     const implicit = /read rule of "issue" has no viewer condition .*every signed-in user could read it.*and\(authenticated, …\)/;
-    expect(() => compileAccess(build((i, $) => $.not(i.hidden)))).toThrow(implicit);
-    expect(() => compileAccess(build((i) => i.title.is("x")))).toThrow(implicit);
-    expect(() => compileAccess(build(() => true))).toThrow(implicit);
+    expect(() => build((i, $) => $.not(i.hidden))).toThrow(implicit);
+    expect(() => build((i) => i.title.is("x"))).toThrow(implicit);
+    expect(() => build(() => true)).toThrow(implicit);
     // One open branch is enough to leak.
-    expect(() => compileAccess(build((i, $) => $.or(i.assigneeId.is($.viewer.id), $.not(i.hidden))))).toThrow(implicit);
-    expect(() => compileAccess(build((_i, $) => $.not($.authenticated)))).toThrow(/not\(authenticated\) is not supported/);
+    expect(() => build((i, $) => $.or(i.assigneeId.is($.viewer.id), $.not(i.hidden)))).toThrow(implicit);
+    expect(() => build((_i, $) => $.not($.authenticated))).toThrow(/\$\.not\(authenticated\) isn't supported/);
 
     const permissions = define([rules("issue", { read: (i, $) => $.and($.authenticated, $.not(i.hidden)) }), rules("user", { read: (_user, $) => $.authenticated })]);
-    const plan = compileAccess(permissions);
-    expect(plan.kinds.get("authenticated")?.anchor).toEqual({ t: "authenticated" });
-    expect(plan.explain()).toContain("issue  →  authenticated(*)  if hidden≠true");
+    const access = compilePlan(issuesSchema, permissions);
+    expect(access.plan.models.issue!.read).toEqual([{ atoms: [{ t: "authenticated" }, { t: "local", condition: { t: "ne", field: "hidden", value: true } }] }]);
 
     const db = new MemoryData();
-    const alice = { id: "alice", name: "Alice" };
     const visible = { id: "i1", teamId: "t", title: "a", hidden: false, assigneeId: null, updatedAt: 0, archivedAt: null, archivedBy: null };
-    db.put("user", alice);
-    const router = new Router(permissions, plan, db);
+    db.put("user", { id: "alice", name: "Alice" });
+    db.put("issue", visible);
+    db.put("issue", { ...visible, id: "i2", hidden: true });
+    const source: AccessRowSource = { rows: (model) => db.all(model), get: (model, id) => db.get(model, id) ?? undefined };
+    const readable = async (viewer: string | null) => [...evaluateRows(access.plan, source, { id: viewer, tokens: new Set(await viewerTokens(access, permissions, db, { id: viewer })) }).rows.issue!];
+    expect(await readable("alice")).toEqual(["i1"]);
+    expect(await readable(null)).toEqual([]);
     const oracle = new RuleInterpreter(permissions, db);
-    const rowGroups = (await router.route("issue", visible)).groups;
-    expect(rowGroups).toHaveLength(1);
-    expect((await router.viewerGroups("alice")).some((g) => rowGroups.includes(g))).toBe(true);
-    expect((await router.viewerGroups(null)).some((g) => rowGroups.includes(g))).toBe(false);
     expect(await oracle.canRead("issue", visible, { id: "alice" })).toBe(true);
     expect(await oracle.canRead("issue", visible, { id: null })).toBe(false);
-    expect((await router.route("issue", { ...visible, hidden: true })).groups).toEqual([]);
   });
 
-  it("routes claims through one global group per claim, in $.anyOf, $.or and $.and", async () => {
+  it("compiles claims to claim atoms the session's tokens satisfy, in $.anyOf, $.or and $.and", async () => {
     const $staff = declareClaim("staff");
     const permissions = define([
       rules("user", { read: (user, $) => $.or(user.id.is($.viewer.id), $staff) }),
@@ -270,24 +278,26 @@ describe("access compiler", () => {
       rules("teamMember", { read: (member, $) => member.team.members.some((m) => m.userId.is($.viewer.id)) }),
       rules("issue", { read: (issue, $) => $.or(issue.team.members.some((m) => m.userId.is($.viewer.id)), $.and($staff, $.not(issue.hidden))) }),
     ]);
-    const plan = compileAccess(permissions);
-    expect(plan.kinds.get("claim:staff")?.anchor).toEqual({ t: "claim", name: "staff" });
-    expect([...plan.kinds.keys()].filter((kind) => kind.startsWith("claim:"))).toEqual(["claim:staff"]);
-    expect(plan.explain()).toContain("claim:staff");
+    const access = compilePlan(issuesSchema, permissions);
+    expect(access.plan.models.issue!.read.map((term) => term.atoms)).toEqual([
+      [{ t: "fkToken", kind: "team.members", column: "teamId" }],
+      [{ t: "claim", name: "staff" }, { t: "local", condition: { t: "ne", field: "hidden", value: true } }],
+    ]);
+    expect(access.plan.models.team!.read.map((term) => term.name)).toEqual(["member", "staff"]);
+    expect(access.plan.models.teamMember!.read.flatMap((term) => term.atoms)).not.toContainEqual({ t: "claim", name: "staff" });
 
     const db = new MemoryData();
-    const team = { id: "t1", name: "Ops" };
     const open = { id: "i1", teamId: "t1", title: "a", hidden: false, assigneeId: null, updatedAt: 0, archivedAt: null, archivedBy: null };
     const hidden = { ...open, id: "i2", hidden: true };
     db.put("user", { id: "alice", name: "Alice" });
-    db.put("team", team);
-    const router = new Router(permissions, plan, db);
-    expect((await router.route("team", team)).groups).toContain("claim:staff|*");
-    expect((await router.route("issue", open)).groups).toContain("claim:staff|*");
-    expect((await router.route("issue", hidden)).groups).not.toContain("claim:staff|*");
-    expect((await router.route("teamMember", { id: "m1", teamId: "t1", userId: "bob", role: "member" })).groups).not.toContain("claim:staff|*");
-    // Claim groups belong to the session, never to the viewer's recorded groups.
-    expect(await router.viewerGroups("alice")).not.toContain("claim:staff|*");
+    db.put("team", { id: "t1", name: "Ops" });
+    db.put("issue", open);
+    db.put("issue", hidden);
+    // Claim tokens come from the session, never from the viewer's stored memberships.
+    expect(await viewerTokens(access, permissions, db, { id: "alice" })).not.toContain("claim:staff|*");
+    const source: AccessRowSource = { rows: (model) => db.all(model), get: (model, id) => db.get(model, id) ?? undefined };
+    const staffTokens = new Set(await viewerTokens(access, permissions, db, { id: "alice", claims: ["staff"] }));
+    expect([...evaluateRows(access.plan, source, { id: "alice", tokens: staffTokens }).rows.issue!]).toEqual(["i1"]);
 
     const interpreter = new RuleInterpreter(permissions, db);
     const staff = { id: "alice", claims: new Set(["staff"]) };
@@ -297,33 +307,34 @@ describe("access compiler", () => {
     expect(await interpreter.canRead("user", { id: "bob", name: "Bob" }, staff)).toBe(true);
   });
 
-  it("refuses claims that are negated or combined with conditions on the viewer", () => {
+  it("compiles a missing claim to a deny and a claim next to a viewer condition to both atoms", () => {
     const $staff = declareClaim("staff");
-    expect(() => compileAccess(define([rules("issue", { read: (issue, $) => $.and($.authenticated, $.not($staff), $.not(issue.hidden)) })]))).toThrow(/can't require a claim to be missing/);
-    expect(() => compileAccess(define([rules("issue", { read: (issue, $) => $.and($staff, $.viewer.row.name.is("Ann"), $.not(issue.hidden)) })]))).toThrow(/a claim combines only with conditions on the row/);
+    expect(atoms(define([rules("issue", { read: (issue, $) => $.and($.authenticated, $.not($staff), $.not(issue.hidden)) })]), "issue")).toEqual([
+      [{ t: "authenticated" }, { t: "deny", token: { t: "claim", name: "staff" } }, { t: "local", condition: { t: "ne", field: "hidden", value: true } }],
+    ]);
+    expect(atoms(define([rules("issue", { read: (issue, $) => $.and($staff, $.viewer.row.name.is("Ann"), $.not(issue.hidden)) })]), "issue")).toEqual([
+      [{ t: "claim", name: "staff" }, { t: "local", condition: { t: "ne", field: "hidden", value: true } }, { t: "global", kind: 'viewer[viewer.name="Ann"]' }],
+    ]);
     expect(() => declareClaim("not a name")).toThrow();
   });
 
-  it("routing ∩ membership agrees with the rule interpreter on random worlds (oracle)", async () => {
+  it("the plan with viewer tokens agrees with the rule interpreter on random worlds (oracle)", async () => {
     await fc.assert(
       fc.asyncProperty(worldShape, async (shape) => {
         const world = buildWorld(shape);
         const db = new MemoryData();
         for (const [model, rows] of Object.entries(world.rows)) for (const row of rows) db.put(model, row);
-        const router = new Router(agencyPermissions, plan, db);
+        const source: AccessRowSource = { rows: (model) => db.all(model), get: (model, id) => db.get(model, id) ?? undefined };
         const oracle = new RuleInterpreter(agencyPermissions, db);
-        const viewers = [...world.memberIds, null];
-        const viewerGroups = new Map<string | null, Set<string>>();
-        for (const viewer of viewers) viewerGroups.set(viewer, new Set(await router.viewerGroups(viewer)));
-        for (const [model, rows] of Object.entries(world.rows)) {
-          for (const row of rows) {
-            const groups = (await router.route(model, row)).groups;
-            for (const viewer of viewers) {
-              const routed = groups.some((g) => viewerGroups.get(viewer)!.has(g));
+        for (const viewer of [...world.memberIds, null]) {
+          const tokens = new Set(await viewerTokens(compiled, agencyPermissions, db, { id: viewer }));
+          const evaluation = evaluateRows(compiled.plan, source, { id: viewer, tokens });
+          for (const [model, rows] of Object.entries(world.rows)) {
+            if (!evaluation.rows[model]) continue;
+            for (const row of rows) {
+              const granted = evaluation.rows[model]!.has(row.id as string);
               const allowed = await oracle.canRead(model, row, { id: viewer });
-              if (routed !== allowed) {
-                throw new Error(`${model} ${JSON.stringify(row)} viewer=${viewer} routed=${routed} oracle=${allowed} groups=${groups.join(",")} viewerGroups=${[...viewerGroups.get(viewer)!].join(",")}`);
-              }
+              if (granted !== allowed) throw new Error(`${model} ${JSON.stringify(row)} viewer=${viewer} plan=${granted} oracle=${allowed} tokens=${[...tokens].join(",")}`);
             }
           }
         }
