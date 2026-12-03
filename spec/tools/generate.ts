@@ -384,6 +384,18 @@ const scenarios: { name: string; description: string; schema?: string; load?: "l
     ],
   },
   {
+    name: "load-in-flight-groups-lost",
+    description: "Upserts skipped while a load is in flight that reach the viewer only through groups it lost meanwhile never apply; the others still do.",
+    steps: [
+      ...seed,
+      { do: "receive", packet: { syncId: "2", actions: [{ type: "groups", add: ["claim:staff|*", "team|t2"], remove: [] }] } },
+      { do: "beginLoad" },
+      { do: "receive", packet: { syncId: "3", actions: [full("comment", comment("c5", "i3"), 5, ["claim:staff|*"]), full("comment", comment("c6", "i3"), 6, ["claim:staff|*", "team|t2"])] } },
+      { do: "receive", packet: { syncId: null, actions: [{ type: "groups", add: [], remove: ["claim:staff|*"] }] } },
+      { do: "finishLoad", result: { actions: [], covered: [{ model: "comment", field: "issueId", key: "i3" }] } },
+    ],
+  },
+  {
     name: "moved-delete-in-flight",
     description: "A moved delete of a row not held keeps a load answer computed before the move from bringing the row back; the row comes back at the revision it moved with.",
     steps: [

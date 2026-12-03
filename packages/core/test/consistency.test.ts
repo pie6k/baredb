@@ -69,6 +69,26 @@ describe("load answers", () => {
     expect(replica.get("license", "l1")).toBeUndefined();
     expect(replica.get("license", "l2")?.data).toEqual(licenseRow("l2", "t2", "b"));
   });
+
+  it("don't bring back rows the server sent meanwhile through a group the viewer lost since", () => {
+    const replica = new Replica(schema, { clientId: "c" });
+    replica.receive({ syncId: "1", actions: [{ type: "groups", add: ["team:t1"], remove: [] }] });
+    const ticket = replica.beginLoad();
+    replica.receive({ syncId: "2", actions: [upsert("l1", "t1", "a", 1)] });
+    replica.receive({ syncId: null, actions: [{ type: "groups", add: [], remove: ["team:t1"] }] });
+    replica.finishLoad(ticket, { actions: [], covered: [byTeam("t1")] });
+    expect(replica.get("license", "l1")).toBeUndefined();
+  });
+
+  it("apply rows the server sent meanwhile through groups the viewer still holds", () => {
+    const replica = new Replica(schema, { clientId: "c" });
+    replica.receive({ syncId: "1", actions: [{ type: "groups", add: ["team:t1", "team:t2"], remove: [] }] });
+    const ticket = replica.beginLoad();
+    replica.receive({ syncId: "2", actions: [upsert("l1", "t1", "a", 1)] });
+    replica.receive({ syncId: null, actions: [{ type: "groups", add: [], remove: ["team:t2"] }] });
+    replica.finishLoad(ticket, { actions: [], covered: [byTeam("t1")] });
+    expect(replica.get("license", "l1")?.data).toEqual(licenseRow("l1", "t1", "a"));
+  });
 });
 
 describe("reloads", () => {

@@ -1296,6 +1296,7 @@ export class Replica {
       if (action.remove.length) {
         this.evictUnreachable();
         this.hideUnreachableFields();
+        this.pruneIgnoredUpserts();
       }
       // New groups can add rows to lazily loaded collections, so their coverage is no longer complete.
       if (action.add.length || action.remove.length) {
@@ -1391,6 +1392,25 @@ export class Replica {
         this.recompute(row);
       }
     }
+  }
+
+  /** Upserts kept aside for loads in flight reach the viewer only through the groups it still holds. */
+  private pruneIgnoredUpserts() {
+    const reachable: typeof this.ignoredUpserts = [];
+    for (const action of this.ignoredUpserts) {
+      if (action.groups && !action.groups.some((g) => this.groups.has(g))) continue;
+      if (!action.fieldGroups) {
+        reachable.push(action);
+        continue;
+      }
+      const fieldGroups: Record<string, readonly string[]> = {};
+      for (const [field, groups] of Object.entries(action.fieldGroups)) {
+        const held = groups.filter((g) => this.groups.has(g));
+        if (held.length) fieldGroups[field] = held;
+      }
+      reachable.push({ ...action, fieldGroups });
+    }
+    this.ignoredUpserts = reachable;
   }
 
   /** Hides restricted fields the viewer read only through groups it lost. */

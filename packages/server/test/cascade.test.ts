@@ -191,6 +191,8 @@ describePg("eager-relation cascades", () => {
   it("marks everything the cascade delivered complete on the client, so reading it fetches nothing", async () => {
     const { engine, rows, create } = await accounts();
     await seedAccounts(engine, rows, create);
+    // Group changes arriving while the load is in flight would rightly make the client ask again.
+    await engine.idle();
     const partialMany = vi.spyOn(engine, "partialMany");
     const client = await connectClient(engine, { viewer: rows.ann, schema: accountSchema });
     const byEmail = client.db.user.where({ email: "ann@example.com" });

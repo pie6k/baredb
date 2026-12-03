@@ -1248,6 +1248,7 @@ public final class Replica {
       if !remove.isEmpty {
         evictUnreachable()
         hideUnreachableFields()
+        pruneIgnoredUpserts()
       }
       // New groups can add rows to lazily loaded collections, so their coverage is no longer complete.
       if !add.isEmpty || !remove.isEmpty {
@@ -1342,6 +1343,21 @@ public final class Replica {
         }
         recompute(row)
       }
+    }
+  }
+
+  /// Upserts kept aside for loads in flight reach the viewer only through the groups it still holds.
+  private func pruneIgnoredUpserts() {
+    ignoredUpserts = ignoredUpserts.compactMap { action in
+      guard case .upsert(let model, let id, let revision, let row, let actionGroups, let actionFieldGroups) = action else { return action }
+      if let actionGroups, !actionGroups.contains(where: groups.contains) { return nil }
+      guard let actionFieldGroups else { return action }
+      var kept = FieldGroups()
+      for (field, fieldGroups) in actionFieldGroups {
+        let held = fieldGroups.filter(groups.contains)
+        if !held.isEmpty { kept[field] = held }
+      }
+      return .upsert(model: model, id: id, revision: revision, row: row, groups: actionGroups, fieldGroups: kept)
     }
   }
 
