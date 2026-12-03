@@ -116,10 +116,10 @@ function fromBase64url(text: string): Uint8Array<ArrayBuffer> {
   return bytes;
 }
 
-const ALGORITHMS: Record<string, { import: RsaHashedImportParams | EcKeyImportParams | Algorithm; verify: Algorithm | EcdsaParams }> = {
-  RS256: { import: { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, verify: { name: "RSASSA-PKCS1-v1_5" } },
-  ES256: { import: { name: "ECDSA", namedCurve: "P-256" }, verify: { name: "ECDSA", hash: "SHA-256" } as EcdsaParams },
-  EdDSA: { import: { name: "Ed25519" }, verify: { name: "Ed25519" } },
+const ALGORITHMS: Record<string, { kty: string; import: RsaHashedImportParams | EcKeyImportParams | Algorithm; verify: Algorithm | EcdsaParams }> = {
+  RS256: { kty: "RSA", import: { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, verify: { name: "RSASSA-PKCS1-v1_5" } },
+  ES256: { kty: "EC", import: { name: "ECDSA", namedCurve: "P-256" }, verify: { name: "ECDSA", hash: "SHA-256" } as EcdsaParams },
+  EdDSA: { kty: "OKP", import: { name: "Ed25519" }, verify: { name: "Ed25519" } },
 };
 
 function hmacKey(secret: string, usage: "sign" | "verify") {
@@ -197,6 +197,14 @@ export async function verifySyncToken(token: string, secret: string): Promise<Sy
   return { session, expiresAt: (claims.exp as number) * 1000 };
 }
 
+function decodedSignature(text: string): Uint8Array<ArrayBuffer> | null {
+  try {
+    return fromBase64url(text);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Verifies a JWT and returns its claims, or null when it is malformed, badly signed, expired, without an
  * expiry (`exp`), or for someone else.
@@ -213,16 +221,23 @@ export async function verifyJwtToken(token: string, options: VerifyJwtOptions, f
     return null;
   }
   const data = encoder.encode(`${parts[0]}.${parts[1]}`);
-  const signature = fromBase64url(parts[2]!);
   let valid = false;
   if (header.alg === "HS256" && options.secret) {
-    valid = await crypto.subtle.verify("HMAC", await hmacKey(options.secret, "verify"), signature, data);
-  } else if (header.alg && ALGORITHMS[header.alg] && findKey) {
+    const signature = decodedSignature(parts[2]!);
+    valid = signature !== null && (await crypto.subtle.verify("HMAC", await hmacKey(options.secret, "verify"), signature, data));
+  } else if (header.alg && Object.hasOwn(ALGORITHMS, header.alg) && findKey) {
     const jwk = await findKey(header.kid);
-    if (!jwk) return null;
     const algorithm = ALGORITHMS[header.alg]!;
-    const key = await crypto.subtle.importKey("jwk", jwk, algorithm.import, false, ["verify"]);
-    valid = await crypto.subtle.verify(algorithm.verify, key, signature, data);
+    // The key must be published for this algorithm: a token can't pick how its key is read.
+    if (!jwk || jwk.kty !== algorithm.kty || (jwk.alg !== undefined && jwk.alg !== header.alg) || (jwk.use !== undefined && jwk.use !== "sig")) return null;
+    const signature = decodedSignature(parts[2]!);
+    if (!signature) return null;
+    try {
+      const key = await crypto.subtle.importKey("jwk", jwk, algorithm.import, false, ["verify"]);
+      valid = await crypto.subtle.verify(algorithm.verify, key, signature, data);
+    } catch {
+      return null;
+    }
   }
   if (!valid) return null;
   const now = Date.now() / 1000;

@@ -1,23 +1,24 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { issuesSchema } from "@clientdb/fixtures";
 import { generateId } from "@clientdb/schema";
-import { createFetchHandler, createSession, signJwt, verifyJwt } from "@clientdb/server";
+import { createFetchHandler, createSession, createSyncServer, mintSyncToken, signJwt, verifyJwt } from "@clientdb/server";
 import { issuesPermissions } from "./issuesPermissions";
 import { describePg, freshEngine } from "./pg";
 
+const SECRET = "a-sync-token-secret-of-at-least-32-characters";
 const request = (token: string | null, url = "http://app/api/sync/bootstrap") => new Request(url, { headers: token ? { authorization: `Bearer ${token}` } : {} });
 
 describe("verifyJwt", () => {
   it("trusts HS256 tokens signed with the secret, and nothing else", async () => {
-    const session = verifyJwt({ secret: "s3cret", issuer: "app", audience: "sync" });
+    const session = verifyJwt({ secret: SECRET, issuer: "app", audience: "sync" });
     const now = Math.floor(Date.now() / 1000);
-    const good = await signJwt({ sub: "alice", iss: "app", aud: "sync", exp: now + 60 }, "s3cret");
+    const good = await signJwt({ sub: "alice", iss: "app", aud: "sync", exp: now + 60 }, SECRET);
     expect(await session(request(good))).toEqual({ viewer: "alice" });
     expect(await session(request(await signJwt({ sub: "alice", iss: "app", aud: "sync", exp: now + 60 }, "other")))).toBeNull();
-    expect(await session(request(await signJwt({ sub: "alice", iss: "app", aud: "sync", exp: now - 1 }, "s3cret")))).toBeNull();
-    expect(await session(request(await signJwt({ sub: "alice", iss: "app", aud: "web", exp: now + 60 }, "s3cret")))).toBeNull();
+    expect(await session(request(await signJwt({ sub: "alice", iss: "app", aud: "sync", exp: now - 1 }, SECRET)))).toBeNull();
+    expect(await session(request(await signJwt({ sub: "alice", iss: "app", aud: "web", exp: now + 60 }, SECRET)))).toBeNull();
     // A token without an expiry never expires: refused.
-    expect(await session(request(await signJwt({ sub: "alice", iss: "app", aud: "sync" }, "s3cret")))).toBeNull();
+    expect(await session(request(await signJwt({ sub: "alice", iss: "app", aud: "sync" }, SECRET)))).toBeNull();
     expect(await session(request("not.a.jwt"))).toBeNull();
     expect(await session(request(null))).toBeNull();
     // WebSocket upgrades carry the token in the query string; plain HTTP requests never do.
@@ -58,6 +59,34 @@ describe("verifyJwt", () => {
     const tampered = token.slice(0, -4) + (token.endsWith("AAAA") ? "BBBB" : "AAAA");
     expect(await session(request(tampered))).toBeNull();
   });
+
+  it("refuses malformed signatures and keys of another algorithm instead of failing the request", async () => {
+    const ec = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"])) as CryptoKeyPair;
+    const rsa = (await crypto.subtle.generateKey({ name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign", "verify"])) as CryptoKeyPair;
+    const keys = [
+      { ...(await crypto.subtle.exportKey("jwk", rsa.publicKey)), kid: "rsa", alg: "RS256" },
+      { ...(await crypto.subtle.exportKey("jwk", ec.publicKey)), kid: "ec-for-rs", alg: "RS256" },
+      { ...(await crypto.subtle.exportKey("jwk", ec.publicKey)), kid: "ec-encryption", use: "enc" },
+    ];
+    const b64 = (bytes: Uint8Array) => Buffer.from(bytes).toString("base64url");
+    const sign = async (header: object, key: CryptoKey, algorithm: AlgorithmIdentifier | EcdsaParams) => {
+      const head = b64(new TextEncoder().encode(JSON.stringify(header)));
+      const body = b64(new TextEncoder().encode(JSON.stringify({ sub: "mallory", aud: "app", exp: Math.floor(Date.now() / 1000) + 60 })));
+      const signature = await crypto.subtle.sign(algorithm, key, new TextEncoder().encode(`${head}.${body}`));
+      return `${head}.${body}.${b64(new Uint8Array(signature))}`;
+    };
+    const session = verifyJwt({ jwks: "https://auth.example.com/jwks", audience: "app", fetch: async () => new Response(JSON.stringify({ keys })) });
+    const ecdsa = { name: "ECDSA", hash: "SHA-256" };
+    // An ES256 token naming an RSA key, an EC key published for RS256, and one published for encryption.
+    expect(await session(request(await sign({ alg: "ES256", kid: "rsa" }, ec.privateKey, ecdsa)))).toBeNull();
+    expect(await session(request(await sign({ alg: "ES256", kid: "ec-for-rs" }, ec.privateKey, ecdsa)))).toBeNull();
+    expect(await session(request(await sign({ alg: "ES256", kid: "ec-encryption" }, ec.privateKey, ecdsa)))).toBeNull();
+    const good = await sign({ alg: "RS256", kid: "rsa" }, rsa.privateKey, { name: "RSASSA-PKCS1-v1_5" });
+    expect(await session(request(good))).toEqual({ viewer: "mallory" });
+    const [head, body] = good.split(".");
+    expect(await session(request(`${head}.${body}.not*base64`))).toBeNull();
+    expect(await verifyJwt({ secret: "a-sync-token-secret-of-at-least-32-characters" })(request(`${head}.${body}.%%%`))).toBeNull();
+  });
 });
 
 describePg("identity on the sync endpoints", () => {
@@ -74,7 +103,7 @@ describePg("identity on the sync endpoints", () => {
     // The session (here: a cookie) is only readable on the app's origin.
     const handler = createFetchHandler(env.engine, {
       session: (incoming) => (incoming.headers.get("cookie") === "session=alice" ? { viewer: alice } : null),
-      tokens: { secret: "s3cret", ttlSeconds: 60 },
+      tokens: { secret: SECRET, ttlSeconds: 60 },
     });
     expect((await handler(new Request("http://app/api/sync/token"))).status).toBe(401);
     const minted = await handler(new Request("http://app/api/sync/token", { headers: { cookie: "session=alice" } }));
@@ -87,7 +116,7 @@ describePg("identity on the sync endpoints", () => {
     const forged = await handler(request(await signJwt({ sub: alice, exp: Math.floor(Date.now() / 1000) + 60 }, "wrong")));
     expect(forged.status).toBe(401);
     // Signed with the same secret but not a sync token (no clientdb-sync audience), e.g. another app's token.
-    const other = await handler(request(await signJwt({ sub: alice, exp: Math.floor(Date.now() / 1000) + 60 }, "s3cret")));
+    const other = await handler(request(await signJwt({ sub: alice, exp: Math.floor(Date.now() / 1000) + 60 }, SECRET)));
     expect(other.status).toBe(401);
   });
 
