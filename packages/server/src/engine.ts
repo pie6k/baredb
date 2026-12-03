@@ -807,9 +807,10 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   private get database() {
     if (!this.opened) {
       this.opened = openDatabase(this.options.database);
-      // Idle pooled connections can be terminated by the server (failover, restarts); without a listener
-      // node-postgres would crash the process.
+      // The server can terminate connections (failover, restarts). node-postgres reports it on the pool for idle
+      // ones and on the client for checked-out ones (after failing its query); without listeners it crashes the process.
       this.opened.pool.on("error", (error) => console.warn("clientdb: idle Postgres connection error", error.message));
+      this.opened.pool.on("connect", (client) => client.on("error", (error) => console.warn("clientdb: Postgres connection lost", error.message)));
     }
     return this.opened;
   }
@@ -835,6 +836,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     if (looksPooled(direct)) throw new Error("engine.migrate(): DIRECT_URL looks like a pooled connection (pooler host or port); use the direct one");
     const pool = new pg.Pool({ connectionString: direct, max: 4 });
     pool.on("error", () => {});
+    pool.on("connect", (client) => client.on("error", () => {}));
     this.directPool = pool;
     try {
       return await fn();
