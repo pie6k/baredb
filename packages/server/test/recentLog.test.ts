@@ -2,89 +2,59 @@ import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SyncAction } from "@clientdb/core";
 import { issuesSchema } from "@clientdb/fixtures";
-import { createSchema, generateId, model, t } from "@clientdb/schema";
-import { createSession, type LogAction, type LogBatch, type SyncEngine } from "@clientdb/server";
-import { compactLog } from "../src/engine";
+import { generateId } from "@clientdb/schema";
+import { createSession, type LogEntry, type SyncEngine } from "@clientdb/server";
 import { RecentLog } from "../src/recentLog";
 import { issuesPermissions } from "./issuesPermissions";
 import { describePg, freshEngine } from "./pg";
 
-const note = model({ title: t.string() });
-const schema = createSchema({ note });
-const GROUPS = ["a", "b", "c", "!a", "!b"];
-
-const batch = (syncId: number, actions: LogAction[] = [], options: { tenantId?: string; clientId?: string } = {}): LogBatch => {
-  const clientId = options.clientId ?? null;
-  return { syncId, nonce: `n${syncId}`, tenantId: options.tenantId ?? "t", clientId, clientTransactionId: clientId && `tx${syncId}`, actions };
-};
-const upsert = (id: string, groups: string[], oldGroups: string[] = []): LogAction => {
-  return { kind: "row", model: "note", id, revision: 1, type: "upsert", data: { id, title: id }, groups, oldGroups };
-};
+const entry = (position: number): LogEntry => ({ position, nonce: `n${position}`, tenantId: "t", action: { kind: "confirm", clientId: "c", transactionId: `tx${position}` } });
+const positions = (entries: readonly LogEntry[] | null) => entries?.map((each) => each.position) ?? null;
 
 describe("recent log", () => {
   it("selects a range only when it holds all of it, across evictions and gaps", () => {
     const recent = new RecentLog(8);
-    for (let syncId = 1; syncId <= 100; syncId++) recent.append(batch(syncId, [upsert(`n${syncId}`, ["a"])]));
-    expect(recent.select("t", 96, 100, ["a"], [])!.actions.map((action) => action.kind === "row" && action.id)).toEqual(["n97", "n98", "n99", "n100"]);
-    expect(recent.select("t", 95, 100, ["a"], [])).toBeNull();
-    expect(recent.select("t", 97, 101, ["a"], [])).toBeNull();
-    expect(recent.select("t", 100, 100, ["a"], [])).toEqual({ actions: [], confirmed: [] });
-    recent.append(batch(105));
-    expect(recent.select("t", 98, 100, ["a"], [])).toBeNull();
-    expect(recent.select("t", 104, 105, ["a"], [])).toEqual({ actions: [], confirmed: [] });
+    for (let position = 1; position <= 100; position++) recent.append(entry(position));
+    expect(positions(recent.select(96, 100))).toEqual([97, 98, 99, 100]);
+    expect(recent.select(91, 100)).toBeNull();
+    expect(recent.select(97, 101)).toBeNull();
+    expect(recent.select(100, 100)).toEqual([]);
+    recent.append(entry(105));
+    expect(recent.select(98, 100)).toBeNull();
+    expect(positions(recent.select(104, 105))).toEqual([105]);
     const off = new RecentLog(0);
-    off.append(batch(1));
-    expect(off.select("t", 0, 1, [], [])).toBeNull();
+    off.append(entry(1));
+    expect(off.select(0, 1)).toBeNull();
   });
 
-  it("holds at most its limit of actions, and nothing of a batch heavier than that", () => {
+  it("holds at most its limit of entries", () => {
     const recent = new RecentLog(100);
-    for (let syncId = 1; syncId <= 1_000; syncId++) {
-      recent.append(batch(syncId, Array.from({ length: syncId % 7 }, (_, index) => upsert(`n${syncId}.${index}`, ["a"]))));
+    for (let position = 1; position <= 1_000; position++) {
+      recent.append(entry(position));
       expect(recent.size).toBeLessThanOrEqual(100);
     }
-    expect(recent.size).toBeGreaterThan(90);
-    expect(recent.select("t", 990, 1_000, ["a"], [])).not.toBeNull();
-    recent.append(batch(1_001, Array.from({ length: 100 }, (_, index) => upsert(`heavy${index}`, ["a"]))));
-    expect(recent.size).toBe(0);
-    expect(recent.select("t", 1_000, 1_001, ["a"], [])).toBeNull();
-    recent.append(batch(1_002, [upsert("after", ["a"])]));
-    expect(recent.select("t", 1_000, 1_002, ["a"], [])).toBeNull();
-    expect(recent.select("t", 1_001, 1_002, ["a"], [])!.actions).toHaveLength(1);
+    expect(recent.size).toBe(100);
+    expect(positions(recent.select(990, 1_000))).toEqual(Array.from({ length: 10 }, (_, index) => 991 + index));
+    expect(recent.select(899, 1_000)).toBeNull();
+    expect(recent.select(900, 1_000)).toHaveLength(100);
   });
 
-  it("compacts to what the whole range compacts to, for any history, viewer and range", () => {
-    const action = fc.oneof(
-      { weight: 6, arbitrary: fc.record({ kind: fc.constant("row" as const), id: fc.constantFrom("r1", "r2", "r3", "r4"), type: fc.constantFrom("upsert" as const, "delete" as const), revision: fc.nat(50), groups: fc.subarray(GROUPS), oldGroups: fc.subarray(GROUPS) }) },
-      { weight: 1, arbitrary: fc.record({ kind: fc.constant("invalidate" as const), groups: fc.subarray(GROUPS) }) },
-    );
-    const history = fc.array(fc.record({ tenantId: fc.constantFrom("t", "u"), clientId: fc.option(fc.constantFrom("c1", "c2"), { nil: undefined }), actions: fc.array(action, { maxLength: 3 }) }), { minLength: 1, maxLength: 30 });
+  it("answers a range with exactly the entries appended in it, or null, for any history", () => {
     fc.assert(
-      fc.property(history, fc.nat(30), fc.nat(30), fc.subarray(["a", "b", "c"]), fc.integer({ min: 1, max: 40 }), (entries, sinceOffset, length, viewerGroups, limit) => {
+      fc.property(fc.array(fc.integer({ min: 1, max: 3 }), { minLength: 1, maxLength: 60 }), fc.nat(80), fc.nat(20), fc.integer({ min: 1, max: 40 }), (steps, since, length, limit) => {
         const recent = new RecentLog(limit);
-        const batches = entries.map((entry, index) => {
-          const actions = entry.actions.map((generated): LogAction => {
-            if (generated.kind === "invalidate") return { kind: "invalidate", model: "note", groups: generated.groups };
-            const data = generated.type === "upsert" ? { id: generated.id, title: `${generated.id}@${index}` } : null;
-            return { kind: "row", model: "note", id: generated.id, revision: generated.revision, type: generated.type, data, groups: generated.groups, oldGroups: generated.oldGroups };
-          });
-          return batch(index + 1, actions, { tenantId: entry.tenantId, clientId: entry.clientId });
-        });
-        for (const each of batches) recent.append(each);
-        let firstHeld = batches.length + 1;
-        for (let total = 0; firstHeld > 1 && (total += batches[firstHeld - 2]!.actions.length + 1) <= limit; firstHeld--);
-        const since = Math.min(sinceOffset, batches.length);
-        const head = Math.min(since + length, batches.length);
-        const visible = new Set(viewerGroups);
-        const selected = recent.select("t", since, head, visible, ["c1"]);
-        if (since + 1 < firstHeld && head > since) {
-          expect(selected).toBeNull();
-          return;
+        const appended: LogEntry[] = [];
+        let position = 0;
+        for (const step of steps) {
+          position += step;
+          appended.push(entry(position));
+          recent.append(entry(position));
         }
-        const inRange = batches.filter((each) => each.syncId > since && each.syncId <= head && each.tenantId === "t");
-        expect(selected).not.toBeNull();
-        expect(compactLog(schema, selected!.actions, visible)).toEqual(compactLog(schema, inRange.flatMap((each) => each.actions), visible));
-        expect(selected!.confirmed).toEqual(inRange.filter((each) => each.clientId === "c1").map((each) => each.clientTransactionId));
+        const head = Math.min(since + length, position);
+        const selected = recent.select(since, head);
+        if (selected === null) return;
+        expect(positions(selected)).toEqual(positions(appended.filter((each) => each.position > since && each.position <= head)));
+        expect(selected.every((each, index) => index === 0 || each.position === selected[index - 1]!.position + 1)).toBe(true);
       }),
       { numRuns: 500 },
     );
@@ -103,6 +73,13 @@ describePg("catch-up from the recent log", () => {
     for await (const message of engine.pull({ ...input, sequenceInline: false })) messages.push(message);
     return messages;
   };
+  /** Where a bootstrap leaves a client: its position, tokens and plan. */
+  const position = async (engine: SyncEngine, session: ReturnType<typeof createSession>) => {
+    for await (const message of engine.bootstrap(session, { sequenceInline: false })) {
+      if (message.t === "meta") return { since: message.syncId, knownTokens: message.tokens, planHash: message.planHash };
+    }
+    throw new Error("no meta");
+  };
 
   it("answers a pull from memory exactly as from the log table, confirmations included", async () => {
     const env = await freshEngine(issuesSchema, issuesPermissions);
@@ -119,8 +96,7 @@ describePg("catch-up from the recent log", () => {
     );
     await engine.idle();
     const session = createSession(ids.alice, { tenant });
-    const start = (await pullAll(engine, { session, clientId: "alice", since: "0", knownGroups: [] })).at(-1) as { syncId: string };
-    const meta = (await pullAll(engine, { session, clientId: "alice", since: start.syncId, knownGroups: [] }))[0] as { groups: string[] };
+    const start = await position(engine, session);
 
     const issue = (title: string) => {
       return { id: ids.issue, teamId: ids.team, title, hidden: false, assigneeId: null, updatedAt: 0, archivedAt: null, archivedBy: null };
@@ -134,15 +110,16 @@ describePg("catch-up from the recent log", () => {
 
     const fromTable = env.another(issuesPermissions, { recentLogActions: 0 });
     const select = vi.spyOn((engine as unknown as { recentLog: RecentLog }).recentLog, "select");
-    const input = { session, clientId: "alice", since: start.syncId, knownGroups: meta.groups };
+    const input = { session, clientId: "alice", ...start };
     const fromMemory = await pullAll(engine, input);
     expect(select.mock.results.some((result) => result.value !== null)).toBe(true);
     expect(fromMemory).toEqual(await pullAll(fromTable, input));
     const end = fromMemory.at(-1) as { confirmed: string[] };
     expect(end.confirmed).toEqual(["t1"]);
-    // One action per row, in the order of each row's latest change.
     const upserts = fromMemory.flatMap((message) => (message as { t: string; actions?: SyncAction[] }).actions ?? []).filter((action) => action.type === "upsert" && action.model === "issue");
     expect(upserts.map((action) => action.type === "upsert" && [action.id, action.row[2]])).toEqual([
+      [ids.issue, "First"],
+      [ids.issue, "Second"],
       [third, "Third"],
       [ids.issue, "Fourth"],
     ]);
@@ -174,9 +151,8 @@ describePg("catch-up from the recent log", () => {
     await sequencing.sequenceNow();
     await follow();
     const session = createSession(ids.alice, { tenant });
-    const start = (await pullAll(fromTable, { session, clientId: "alice", since: "0", knownGroups: [] })).at(-1) as { syncId: string };
-    const meta = (await pullAll(fromTable, { session, clientId: "alice", since: start.syncId, knownGroups: [] }))[0] as { groups: string[] };
-    const backupHead = Number((await env.pool.query(`SELECT head FROM clientdb_head WHERE id = 1`)).rows[0].head);
+    const start = await position(fromTable, session);
+    const backupHead = Number((await env.pool.query(`SELECT head FROM clientdb.head WHERE id = 1`)).rows[0].head);
     for (const title of ["Lost 1", "Lost 2"]) {
       const lost = generateId();
       await sequencing.systemWrite([{ type: "create", model: "issue", id: lost, data: { id: lost, teamId: ids.team, title, hidden: false, assigneeId: null, updatedAt: 0, archivedAt: null, archivedBy: null } }], { tenant });
@@ -184,11 +160,11 @@ describePg("catch-up from the recent log", () => {
       await follow();
     }
 
-    await env.pool.query(`DELETE FROM clientdb_log WHERE sync_id > $1`, [backupHead]);
-    await env.pool.query(`UPDATE clientdb_head SET head = $1 WHERE id = 1`, [backupHead]);
+    await env.pool.query(`DELETE FROM clientdb.log WHERE position > $1`, [backupHead]);
+    await env.pool.query(`UPDATE clientdb.head SET head = $1 WHERE id = 1`, [backupHead]);
     for (const title of ["Restored 1", "Restored 2", "Restored 3"]) await rename(title);
 
-    const input = { session, clientId: "alice", since: start.syncId, knownGroups: meta.groups };
+    const input = { session, clientId: "alice", ...start };
     const expected = await pullAll(fromTable, input);
     expect(JSON.stringify(expected)).toContain("Restored 3");
     expect(JSON.stringify(expected)).not.toContain("Lost");

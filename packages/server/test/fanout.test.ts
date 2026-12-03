@@ -63,10 +63,12 @@ function blockDeliveries(connection: Connection) {
   return release;
 }
 
-const settledIndex = (connection: Connection) => expect([...connection.indexed].sort()).toEqual([...connection.groups].sort());
+const settledIndex = (connection: Connection) => expect([...connection.indexed].sort()).toEqual([...connection.stream.walk].sort());
+
+const invalidateTasks = { position: 0, nonce: "", tenantId: "default", action: { kind: "invalidate", models: ["task"], tokens: null } } as const;
 
 describePg("fanout", () => {
-  it("delivers a batch only to the connections of its groups", async () => {
+  it("delivers an entry only to the connections holding its tokens", async () => {
     const delivered = new Set<Connection>();
     const engine = await world((connection) => delivered.add(connection));
     const ann = await connect(engine, "ann");
@@ -79,10 +81,12 @@ describePg("fanout", () => {
     expect(upserts(ann.packets, "task", "t1")).toHaveLength(1);
     expect(delivered.has(ann.connection)).toBe(true);
     expect(delivered.has(cat.connection)).toBe(false);
-    expect(engine.fanout.recipients({ syncId: 0, nonce: "", tenantId: "default", clientId: null, clientTransactionId: null, actions: [{ kind: "invalidate", model: "task", groups: [] }] }).size).toBe(2);
+    const recipients = new Set<Connection>();
+    engine.fanout.recipients(invalidateTasks, recipients);
+    expect(recipients.size).toBe(2);
   });
 
-  it("shares one packet between connections that see the same rows, and gives the writer its own with the confirmation", async () => {
+  it("sends connections that see the same rows the same actions, and the writer its confirmation", async () => {
     const engine = await world();
     const ann = await connect(engine, "ann");
     const bob = await connect(engine, "bob");
@@ -94,17 +98,17 @@ describePg("fanout", () => {
     const bobPacket = bob.packets.find((packet) => upserts([packet], "task", "t2").length)!;
     expect(bobPacket.confirmed).toEqual(["tx1"]);
     expect(annPacket.confirmed).toEqual([]);
-    expect(annPacket).not.toBe(bobPacket);
+    expect(annPacket.actions).toEqual(bobPacket.actions);
 
     const cal = await connect(engine, "bob", { clientId: "bob-2" });
     await engine.systemWrite([{ type: "update", model: "task", id: "t2", data: { title: "Renamed" } }]);
     await engine.sequenceNow();
     for (const connection of [ann.connection, bob.connection, cal.connection]) await connection.settled();
-    expect(ann.packets.at(-1)).toBe(bob.packets.at(-1));
-    expect(cal.packets.at(-1)).toBe(bob.packets.at(-1));
+    expect(ann.packets.at(-1)).toEqual(bob.packets.at(-1));
+    expect(cal.packets.at(-1)).toEqual(bob.packets.at(-1));
   });
 
-  it("routes the rows of a group to a connection whose group change is published but not yet delivered", async () => {
+  it("routes the rows of a token to a connection whose tokens change is published but not yet delivered", async () => {
     const engine = await world();
     const cat = await connect(engine, "cat");
     const release = blockDeliveries(cat.connection);
@@ -114,14 +118,14 @@ describePg("fanout", () => {
     await engine.sequenceNow();
     release();
     await cat.connection.settled();
-    // The rows loaded for the new group may include the task too; its own batch must reach Cat regardless.
-    const ownBatch = cat.packets.find((packet) => upserts([packet], "task", "t3").length && !packet.actions.some((action) => action.type === "groups"));
-    expect(ownBatch).toBeDefined();
-    expect(upserts(cat.packets, "team", "red")).toHaveLength(1);
+    const actions = cat.packets.flatMap((packet) => packet.actions);
+    const gained = actions.findIndex((action) => action.type === "tokens" && action.add.includes("team.memberships|red"));
+    expect(gained).toBeGreaterThanOrEqual(0);
+    expect(actions.findIndex((action) => action.type === "upsert" && action.model === "task" && action.id === "t3")).toBeGreaterThan(gained);
     settledIndex(cat.connection);
   });
 
-  it("stops routing a group's batches to a connection that left it", async () => {
+  it("stops routing a token's entries to a connection that lost it", async () => {
     const engine = await world();
     const ann = await connect(engine, "ann");
     const before = [...ann.connection.indexed];
@@ -137,7 +141,7 @@ describePg("fanout", () => {
     expect(ann.packets.length).toBe(count);
   });
 
-  it("routes the rows of a claim's groups from the moment the session gains it", async () => {
+  it("routes the rows of a claim from the moment the session gains it", async () => {
     const engine = await world();
     const cat = await connect(engine, "cat");
     const release = blockDeliveries(cat.connection);
@@ -147,7 +151,6 @@ describePg("fanout", () => {
     release();
     await updated;
     await cat.connection.settled();
-    // The claim's packet loads the team as it is now; the rename's own batch must reach Cat as well.
     const renamed = cat.packets.filter((packet) => packet.syncId !== null && upserts([packet], "team", "red").length);
     expect(renamed.flatMap((packet) => upserts([packet], "team", "red")).map((action) => action.row)).toContainEqual(expect.arrayContaining(["Red 2"]));
     settledIndex(cat.connection);
@@ -163,6 +166,8 @@ describePg("fanout", () => {
     await engine.systemWrite([{ type: "create", model: "task", id: "t5", data: { id: "t5", teamId: "red", title: "Nobody" } }]);
     await engine.sequenceNow();
     expect(ann.connection.indexed.size).toBe(0);
-    expect(engine.fanout.recipients({ syncId: 0, nonce: "", tenantId: "default", clientId: "ann", clientTransactionId: null, actions: [{ kind: "invalidate", model: "task", groups: [] }] }).size).toBe(0);
+    const recipients = new Set<Connection>();
+    engine.fanout.recipients(invalidateTasks, recipients);
+    expect(recipients.size).toBe(0);
   });
 });
