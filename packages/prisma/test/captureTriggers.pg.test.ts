@@ -1,5 +1,5 @@
 import pg from "pg";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { declareClaim } from "@clientdb/schema";
 import { createEngine, defineModelRules, definePermissions, type SyncEngine } from "@clientdb/server";
 import { fromPrisma, schemaTriggersSql } from "@clientdb/prisma";
@@ -157,6 +157,17 @@ describePg("capture triggers", () => {
     expect(latest.code).toHaveLength(1 + 2 * rounds);
   });
 
+  it("sequences captured writes in the same step as outbox rows, after those committed before them", async () => {
+    const head = Number((await pool.query(`SELECT head FROM clientdb_head`)).rows[0].head);
+    await engine.systemWrite([{ type: "create", model: "user", id: `user-step-${order}`, data: { id: `user-step-${order}` } }]);
+    await pool.query(`UPDATE "Line" SET item = 'chalk' WHERE id = $1 || '-1'`, [order]);
+    await engine.drainChanges();
+    const entries = (await pool.query(`SELECT actions FROM clientdb_log WHERE sync_id > $1 ORDER BY sync_id`, [head])).rows.map((row) => {
+      return (row.actions as { kind: string; model: string; id: string }[]).filter((action) => action.kind === "row").map((action) => `${action.model}:${action.id}`);
+    });
+    expect(entries).toEqual([[`user:user-step-${order}`], [`line:${order}-1`]]);
+  });
+
   it("wakes the running engine when captured writes and other processes' outbox rows commit", async () => {
     await engine.start();
     // Only notifications can wake it now.
@@ -176,6 +187,16 @@ describePg("capture triggers", () => {
     const head = Number((await pool.query(`SELECT head FROM clientdb_head`)).rows[0].head);
     await other.systemWrite([{ type: "create", model: "user", id: `user-${order}`, data: { id: `user-${order}` } }]);
     await until(async () => Number((await pool.query(`SELECT head FROM clientdb_head`)).rows[0].head) > head);
+
+    // Its own notifications don't wake it: it sequences what it commits right away.
+    const wake = vi.spyOn(engine, "wake");
+    const instance = (engine as unknown as { instance: string }).instance;
+    await pool.query(`SELECT pg_notify('clientdb_sequence', $1), pg_notify('clientdb_log', $1)`, [instance]);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(wake).not.toHaveBeenCalled();
+    await pool.query(`SELECT pg_notify('clientdb_log', 'another')`);
+    await until(async () => wake.mock.calls.length > 0);
+    wake.mockRestore();
     await engine.stop();
   });
 });

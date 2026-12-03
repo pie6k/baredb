@@ -253,8 +253,6 @@ class Rejection extends Error {
 }
 
 const RETRYABLE = new Set(["40P01", "40001"]);
-/** Ends an outbox insert: wakes the sequencing engine, in whichever process, when the transaction commits. */
-const WAKE_SEQUENCER = `RETURNING pg_notify('clientdb_sequence', '')::text AS woken`;
 /** Captured writes turned into outbox rows per transaction. */
 const CHANGES_BATCH = 500;
 /** Drain-and-sequence steps one `sequenceNow` run takes at most. */
@@ -932,6 +930,10 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   readonly tables: Tables;
   private readonly connections = new Set<Connection>();
   readonly fanout = new FanoutIndex();
+  /** Names this engine in its notifications, so it isn't woken by its own. */
+  private readonly instance = randomBytes(6).toString("base64url");
+  /** Ends an outbox insert: wakes the sequencing engine, in whichever process, when the transaction commits. */
+  private readonly wakeSequencer = `RETURNING pg_notify('clientdb_sequence', '${this.instance}')::text AS woken`;
   private sequencing: Promise<void> | null = null;
   private sequencingNext: Promise<void> | null = null;
   private leaseClient: PoolClient | null = null;
@@ -1128,7 +1130,9 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     this.timer = setInterval(() => this.wake(), 250);
   }
 
-  private readonly notified = () => this.wake();
+  private readonly notified = (message: pg.Notification) => {
+    if (message.payload !== this.instance) this.wake();
+  };
 
   async stop() {
     this.running = false;
@@ -1174,15 +1178,6 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }
 
   /**
-   * One sequencing pass: moves committed outbox rows into the log with monotonic sync ids. Safe to call
-   * from any number of processes or serverless invocations at once: passes are serialized by a
-   * transaction-scoped advisory lock, so ids follow commit order and group changes keep their order.
-   */
-  async sequenceOnce(): Promise<number> {
-    return this.sequencePass();
-  }
-
-  /**
    * Sequences what was committed before the call (inline mode: after a push, before a pull), up to
    * `SEQUENCE_STEPS` batches; a longer backlog continues in the background loop. Calls while a run is in progress
    * share the one run that starts after it.
@@ -1214,35 +1209,38 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }
 
   /**
-   * Turns one batch of captured writes into outbox rows, then runs one sequencing pass: captures arriving faster
-   * than they're drained delay the log instead of stopping it. True when either took a full batch (more wait);
-   * otherwise both took everything committed before they started.
+   * One sequencing step: turns a batch of captured writes into log actions and moves committed outbox rows into
+   * the log, with monotonic sync ids, in one transaction. Safe to run from any number of processes at once: steps
+   * are serialized by a transaction-scoped advisory lock, so ids follow commit order and group changes keep their
+   * order. True when it took a full batch of either (more wait); otherwise it took everything committed before it.
    */
-  private async sequenceStep(): Promise<boolean> {
-    const drained = await this.drainChangesOnce(CHANGES_BATCH);
-    const sequenced = await this.sequencePass();
-    return drained === CHANGES_BATCH || sequenced === (this.options.batchSize ?? 500);
-  }
-
-  private async sequencePass(): Promise<number> {
+  private async sequenceStep(changesBatch = CHANGES_BATCH): Promise<boolean> {
     const client = await this.pool.connect();
+    const outboxBatch = this.options.batchSize ?? 500;
     let batches: LogBatch[] = [];
+    let more = false;
     try {
       await client.query("BEGIN");
       await client.query(`SELECT pg_advisory_xact_lock(hashtext('clientdb_sequence_pass'))`);
+      const captured = await this.captureBatch(client, changesBatch);
       const taken = await client.query(
         `DELETE FROM clientdb_outbox WHERE id IN (SELECT id FROM clientdb_outbox ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED) RETURNING id, tenant_id, client_id, client_transaction_id, actions`,
-        [this.options.batchSize ?? 500],
+        [outboxBatch],
       );
-      if (taken.rows.length === 0) {
+      more = captured.taken === changesBatch || taken.rows.length === outboxBatch;
+      const entries: Omit<LogBatch, "syncId" | "nonce">[] = taken.rows
+        .sort((a, b) => Number(a.id) - Number(b.id))
+        .map((row) => ({ tenantId: row.tenant_id, clientId: row.client_id, clientTransactionId: row.client_transaction_id, actions: row.actions }));
+      // Last: its group changes were computed on top of those of the outbox rows committed before it.
+      if (captured.actions.length) entries.push({ tenantId: DEFAULT_TENANT, clientId: null, clientTransactionId: null, actions: captured.actions });
+      if (entries.length === 0) {
         await client.query("COMMIT");
-        return 0;
+        return more;
       }
-      const rows = taken.rows.sort((a, b) => Number(a.id) - Number(b.id));
       // Wakes the engines that publish the log to their connections, on commit.
-      const head = await client.query(`UPDATE clientdb_head SET head = head + $1 WHERE id = 1 RETURNING head, pg_notify('clientdb_log', '')::text AS notified`, [rows.length]);
-      const start = Number(head.rows[0].head) - rows.length + 1;
-      batches = rows.map((row, i) => ({ syncId: start + i, nonce: randomBytes(6).toString("base64url"), tenantId: row.tenant_id, clientId: row.client_id, clientTransactionId: row.client_transaction_id, actions: row.actions }));
+      const head = await client.query(`UPDATE clientdb_head SET head = head + $1 WHERE id = 1 RETURNING head, pg_notify('clientdb_log', $2)::text AS notified`, [entries.length, this.instance]);
+      const start = Number(head.rows[0].head) - entries.length + 1;
+      batches = entries.map((entry, i) => ({ ...entry, syncId: start + i, nonce: randomBytes(6).toString("base64url") }));
       const values: unknown[] = [];
       const placeholders = batches.map((b, i) => {
         values.push(b.syncId, b.nonce, b.tenantId, b.clientId, b.clientTransactionId, JSON.stringify(b.actions));
@@ -1272,11 +1270,18 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     } finally {
       client.release();
     }
-    if (batches.length) {
-      // Batches sequenced by other processes come between: those follow the log in order.
-      if (batches[0]!.syncId === this.lastPublished + 1) this.publish(batches);
-    }
-    return batches.length;
+    // Batches sequenced by other processes come between: those follow the log in order.
+    if (batches.length && batches[0]!.syncId === this.lastPublished + 1) this.publish(batches);
+    return more;
+  }
+
+  /** Takes a batch of the writes the capture triggers recorded (`clientdb_changes`) and returns their log actions. */
+  private async captureBatch(client: PoolClient, batchSize: number): Promise<{ taken: number; actions: LogAction[] }> {
+    if (this.tables.kind !== "external") return { taken: 0, actions: [] };
+    await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [DEFAULT_TENANT]);
+    const taken = await client.query(`DELETE FROM clientdb_changes WHERE id IN (SELECT id FROM clientdb_changes ORDER BY id LIMIT $1) RETURNING model, row_id`, [batchSize]);
+    const changes = taken.rows.filter((change) => this.schema.meta[change.model]).map((change) => ({ model: change.model as string, id: change.row_id as string }));
+    return { taken: taken.rows.length, actions: changes.length ? await this.changeActions(client, DEFAULT_TENANT, changes) : [] };
   }
 
   /** Publishes every log batch after the last published one to this process's connections. */
@@ -1930,7 +1935,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         for (const op of tx.operations) await writer.apply(op);
         const actions = await writer.finish();
         if (actions.length || clientId) {
-          await client.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, $2, $3, $4) ${WAKE_SEQUENCER}`, [session.tenant, clientId, tx.clientTransactionId, JSON.stringify(actions)]);
+          await client.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, $2, $3, $4) ${this.wakeSequencer}`, [session.tenant, clientId, tx.clientTransactionId, JSON.stringify(actions)]);
         }
         await client.query("COMMIT");
         this.wake();
@@ -1968,39 +1973,26 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     return this.recordChanges(options.transaction, tenantId, changes);
   }
 
-  private async recordChanges(q: Queryable, tenantId: string, changes: readonly { readonly model: string; readonly id: string }[]): Promise<number> {
+  private async changeActions(q: Queryable, tenantId: string, changes: readonly { readonly model: string; readonly id: string }[]): Promise<LogAction[]> {
     const writer = new TxWriter(this as unknown as SyncEngine, new PgAccess(q, this.schema, tenantId, true, this.tables), systemSession(tenantId), true);
     for (const change of changes) if (!this.schema.meta[change.model]) throw new Error(`Unknown model "${change.model}"`);
     await writer.recordExternal(changes);
-    const actions = await writer.finish();
-    if (actions.length) await q.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, NULL, NULL, $2::jsonb) ${WAKE_SEQUENCER}`, [tenantId, JSON.stringify(actions)]);
+    return writer.finish();
+  }
+
+  private async recordChanges(q: Queryable, tenantId: string, changes: readonly { readonly model: string; readonly id: string }[]): Promise<number> {
+    const actions = await this.changeActions(q, tenantId, changes);
+    if (actions.length) await q.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, NULL, NULL, $2::jsonb) ${this.wakeSequencer}`, [tenantId, JSON.stringify(actions)]);
     this.wake();
     return actions.length;
   }
 
   /**
-   * Turns rows recorded by the capture triggers (`clientdb_changes`) into sync-log entries, in batches.
-   * Runs before every sequencing pass (inline in requests, or in `start()`'s background loop).
+   * Turns every row recorded by the capture triggers (`clientdb_changes`) into sync-log entries, in batches of
+   * `batchSize` (every sequencing step takes one batch: in requests and in `start()`'s background loop).
    */
-  async drainChanges(batchSize = CHANGES_BATCH): Promise<number> {
-    let total = 0;
-    for (;;) {
-      const drained = await this.drainChangesOnce(batchSize);
-      total += drained;
-      if (drained < batchSize) return total;
-    }
-  }
-
-  private async drainChangesOnce(batchSize: number): Promise<number> {
-    if (this.tables.kind !== "external") return 0;
-    return this.withTenant("default", async (client) => {
-      // One drain at a time: concurrent ones would lock the same rows in different orders (deadlocks).
-      await client.query(`SELECT pg_advisory_xact_lock(hashtext('clientdb_drain_changes'))`);
-      const taken = await client.query(`DELETE FROM clientdb_changes WHERE id IN (SELECT id FROM clientdb_changes ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED) RETURNING model, row_id`, [batchSize]);
-      const changes = taken.rows.filter((change) => this.schema.meta[change.model]).map((change) => ({ model: change.model as string, id: change.row_id as string }));
-      if (changes.length) await this.recordChanges(client, "default", changes);
-      return taken.rows.length;
-    });
+  async drainChanges(batchSize = CHANGES_BATCH): Promise<void> {
+    while (await this.sequenceStep(batchSize));
   }
 
   /**
@@ -2146,7 +2138,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
           await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [this.tenantScope(tenantId)]);
           const page = await this.tables.page(client, model, after, 1000, { tenantId, forUpdate: true });
           if (page.length === 0) {
-            if (invalidate) await client.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, NULL, NULL, $2) ${WAKE_SEQUENCER}`, [tenantId, JSON.stringify([{ kind: "invalidate", model, groups: [...seenGroups] }])]);
+            if (invalidate) await client.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, NULL, NULL, $2) ${this.wakeSequencer}`, [tenantId, JSON.stringify([{ kind: "invalidate", model, groups: [...seenGroups] }])]);
             await client.query("COMMIT");
             break;
           }
@@ -2163,7 +2155,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
             if (!invalidate && this.syncs(model)) actions.push(upsertAction(model, record.id, revisions[index]!, record.row, routing, record.groups));
           }
           await this.tables.setMetaMany(client, tenantId, model, items);
-          if (actions.length) await client.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, NULL, NULL, $2) ${WAKE_SEQUENCER}`, [tenantId, JSON.stringify(actions)]);
+          if (actions.length) await client.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, NULL, NULL, $2) ${this.wakeSequencer}`, [tenantId, JSON.stringify(actions)]);
           await client.query("COMMIT");
           const last = page[page.length - 1]!;
           after = { tenantId: last.tenantId, id: last.id };
