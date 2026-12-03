@@ -7,7 +7,7 @@ The examples test the todo app from the [quick start](/docs/quick-start), with [
 
 ## Client code: `createTestClient`
 
-`createTestClient` from `@clientdb/client/testing` gives you a real database client wired to an in-memory server: it applies transactions in arrival order, assigns revisions, cascades owned deletes and broadcasts full rows to every connected client, with no permissions. The client starts with the seeded rows.
+`createTestClient` from `@clientdb/client/testing` gives you a real database client wired to an in-memory server: it applies transactions in arrival order, assigns revisions, cascades deletes along `onDelete: "cascade"` relations and broadcasts full rows to every connected client, with no permissions. The client starts with the seeded rows.
 
 ```ts title="test/todos.test.ts"
 import { createTestClient } from "@clientdb/client/testing";

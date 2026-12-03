@@ -36,7 +36,7 @@ const project = model(
 
 const member = model(
   {
-    project: t.belongsTo("project", { inverse: "members", owned: true }),
+    project: t.belongsTo("project", { inverse: "members", onDelete: "cascade" }),
     user: t.belongsTo("user", { inverse: "memberships" }),
     role: t.enum(["member", "admin"]).default("member"),
   },
@@ -47,7 +47,7 @@ const todo = model(
   {
     id: t.uuid({ prefix: "todo" }).id(), // todo_01932c…
     number: t.number().generated(), // #42, filled in by Postgres
-    project: t.belongsTo("project", { inverse: "todos", owned: true }),
+    project: t.belongsTo("project", { inverse: "todos", onDelete: "cascade" }),
     author: t.belongsTo("user", { inverse: "todos" }),
     assignee: t.belongsTo("user", { inverse: "assignedTodos" }).nullable(),
     title: t.string(),
@@ -61,7 +61,7 @@ const todo = model(
 
 // lazy, the default: a todo's comments load the first time `todo.comments` is read
 const comment = model({
-  todo: t.belongsTo("todo", { inverse: "comments", owned: true }),
+  todo: t.belongsTo("todo", { inverse: "comments", onDelete: "cascade" }),
   author: t.belongsTo("user", { inverse: "comments" }),
   body: t.string(),
   createdAt: t.timestamp().defaultNow(),
@@ -141,19 +141,19 @@ That one line adds three things:
 | `inverse` | required: the name of the collection on the target (`user.todos`) |
 | `.nullable()` | the relation is optional: the key column may be `null` |
 | `foreignKey` | the key column's name, when it isn't the relation name plus `Id`: `t.belongsTo("user", { inverse: "todos", foreignKey: "createdBy" })` |
-| `onDelete` | what deleting the target does to this row: `"setNull"` (the default for nullable relations), `"restrict"` (the default for required ones: the delete is refused while rows point at it) or `"cascade"` |
-| `owned: true` | the row belongs to its target; see below |
+| `onDelete` | what deleting the target does to this row: `"setNull"` (the default for nullable relations), `"restrict"` (the default for required ones: the delete is refused while rows point at it) or `"cascade"`; see below |
 | `eager: true` | the rows come along whenever their target arrives on a device; see below |
 
-### Owned relations
+### Cascading relations
 
-`owned: true` says the row lives and dies with its target. A comment without its todo means nothing, so `comment.todo` is owned:
+`onDelete: "cascade"` says the row lives and dies with its target. A comment without its todo means nothing, so `comment.todo` cascades:
 
 - Deleting the todo deletes its comments, on the device at once and on the server; undo brings the whole subtree back.
-- Archiving the todo's project hides the project's todos and their comments too.
-- Without a read rule of its own, a comment is readable exactly when its todo is, so you write no read rule for it. Write rules are still needed.
+- A comment counts as archived while its todo is: archiving the todo's project hides the project's todos and their comments too.
 
-An owned relation can't be nullable and always cascades, so it takes no `onDelete`.
+A model may cascade from several relations. A row then goes when any of its targets is deleted, and counts as archived while any of them is archived.
+
+Cascading says nothing about who may read the row. Give the comment a read rule like any other model; `$.canRead(comment.todo)` makes it readable whenever its todo is (see [Permissions](/docs/server/permissions#reading-like-the-parent)).
 
 ### Eager relations
 
@@ -161,7 +161,7 @@ An owned relation can't be nullable and always cascades, so it takes no `onDelet
 
 ```ts
 // in `comment`:
-todo: t.belongsTo("todo", { inverse: "comments", owned: true, eager: true }),
+todo: t.belongsTo("todo", { inverse: "comments", onDelete: "cascade", eager: true }),
 ```
 
 The cascade has fixed limits, so loading one row can't pull in a whole database:
@@ -189,7 +189,7 @@ If one user may read 100,000 rows of an eager model, all of them load at startup
 
 | Option | Meaning |
 |---|---|
-| `archivable: true` | adds `archivedAt` and `archivedBy`, and `project.archive()` / `project.unarchive()`: an archived row is hidden on every device, with its owned rows, and kept in the database. See [Archive and delete](/docs/server/archive-delete) |
+| `archivable: true` | adds `archivedAt` and `archivedBy`, and `project.archive()` / `project.unarchive()`: an archived row is hidden on every device, with the rows that cascade from it, and kept in the database. See [Archive and delete](/docs/server/archive-delete) |
 | `serverOnly: true` | the model stays on the server. Rules can read it (a membership table that decides who sees what), your backend can write it, and clients get no API for it or its relations. It needs no rules |
 | `indexes: [["projectId", "role"]]` | extra indexes on engine-owned tables, for reads that filter on several fields |
 

@@ -57,11 +57,11 @@ Carol makes T-1 private   (project.members|launch → user|carol, project.admin|
   Bob           ← delete todo T-1 { moved: true }
 ```
 
-A `moved` delete removes only that row from the device. A real delete also removes the row's owned children, and leaves a tombstone so a stale update can't bring it back; a move leaves none, so if access returns, the row is delivered and applied again.
+A `moved` delete removes only that row from the device. A real delete also removes the rows that cascade from it, and leaves a tombstone so a stale update can't bring it back; a move leaves none, so if access returns, the row is delivered and applied again.
 
-### Owned children follow their parent
+### Children follow their parent
 
-Owned children without a read rule, and children whose read rule is `parent.canRead()`, follow their parent. When a todo with 2,000 comments becomes private, the comments are re-tagged in bulk, one `UPDATE … RETURNING` per level, and users who lose the todo lose its comments with it. In the benchmark this takes 50 ms instead of 358 ms for re-routing row by row.
+Children whose read rule is exactly `$.canRead(child.parent)` follow their parent. When a todo with 2,000 comments becomes private, the comments are re-tagged in bulk, one `UPDATE … RETURNING` per level, and users who lose the todo lose its comments with it. In the benchmark this takes 50 ms instead of 358 ms for re-routing row by row.
 
 ### Bulk changes
 

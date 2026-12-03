@@ -33,8 +33,8 @@ export const schema = fromPrisma(prismaModels, {
     User: { load: "eager" },
     Project: { load: "eager", archivable: true },
     Member: { load: "eager" },
-    Todo: { load: "eager", relations: { project: { owned: true } } },
-    Comment: { relations: { todo: { owned: true } } },
+    Todo: { load: "eager" },
+    Comment: { relations: { todo: { eager: true } } }, // comments arrive with their todo
   },
 });
 export type Schema = typeof schema;
@@ -61,7 +61,7 @@ Everything is typed against your Prisma models: a misspelled model (in `models`,
 | Option | Meaning |
 |---|---|
 | `load: "eager"` | every row of the model the user may read arrives when the client starts. Default `"lazy"`: rows load when something reads them. See [load modes](/docs/schema#load-modes) |
-| `relations` | options of the relations that hold a foreign key, by relation field name: `owned`, `eager` and `onDelete`, as on [`t.belongsTo`](/docs/schema#relations-tbelongsto) |
+| `relations` | options of the relations that hold a foreign key, by relation field name. The one option is `eager: true`, as on [`t.belongsTo`](/docs/schema#eager-relations); `onDelete` comes from `schema.prisma` |
 | `restricted: ["inviteCode"]` | fields only some viewers receive, each with its own [field read rule](/docs/server/permissions#restricted-fields) |
 | `archivable: true` | enables `archive()` and `unarchive()`. Needs nullable `archivedAt DateTime?` and `archivedBy String?` columns |
 | `id: { prefix: "todo" }` | ids created on devices are `todo_<UUIDv7>`. Needs a single `String` id column (not `@db.Uuid`) |
@@ -69,7 +69,7 @@ Everything is typed against your Prisma models: a misspelled model (in `models`,
 The checks behind these options:
 
 - `relations` only takes the side that holds the key: `Todo.project`, not `Project.todos`. Putting options on the list side is a type error that names the right field.
-- `owned: true` needs a required foreign key and `onDelete: Cascade` in `schema.prisma`, so deleting a project with Prisma Client and with clientdb removes the same rows.
+- `onDelete` is never an option: it is the relation's referential action in `schema.prisma`, so deleting a todo with Prisma Client and with clientdb removes the same rows. `onDelete: Cascade` on `Comment.todo` deletes a todo's comments on devices too, restores them on undo, and counts them as archived while their todo is, like [`onDelete: "cascade"`](/docs/schema#cascading-relations) in a TypeScript schema.
 - `archivable: true` on a model without both archive columns is a type error that names the missing ones, for example `archivable needs archivedBy String? in schema.prisma`.
 
 An archivable model keeps its archive state in its own columns:
@@ -116,7 +116,7 @@ notSecret: { Attachment: ["storageKey"] }, // an object storage path, fine to se
 | `@id` on `id` | the model's `id` |
 | `@@id([a, b])`, or `@id` on another field | a derived `id`: the key fields joined with `\|`. Key fields can't be updated |
 | a relation with `fields: [projectId]` | a `belongsTo` relation; the back-relation (`Project.todos`) is its inverse |
-| `onDelete: Cascade`, `SetNull`, other | `"cascade"`, `"setNull"`, `"restrict"`, with Prisma's defaults |
+| `onDelete: Cascade`, `SetNull`, other (`Restrict`, `NoAction`, `SetDefault`) | `"cascade"`, `"setNull"`, `"restrict"`; without one, Prisma's defaults (`SetNull` for optional relations, `Restrict` for required ones) |
 
 Give every foreign key of a lazy model an index (`@@index([todoId])`): lazy reads load by foreign key, and Postgres doesn't index them on its own.
 

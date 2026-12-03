@@ -71,6 +71,7 @@ model Comment {
 import { fromPrisma } from "@clientdb/prisma";
 import { prismaModels } from "@/generated/clientdb"; // written by the generator above
 
+// Relations and onDelete come from schema.prisma: onDelete: Cascade deletes comments with their todo, on devices too.
 // Auth models (Session, Account, …) never sync. Columns that look secret need a decision:
 export const schema = fromPrisma(prismaModels, {
   omit: { User: ["passwordHash"] }, // stays on the server
@@ -80,8 +81,6 @@ export const schema = fromPrisma(prismaModels, {
     Project: { load: "eager" },
     Member: { load: "eager" },
     Todo: { load: "eager" },
-    // comments belong to their todo: deleted with it, readable when it is
-    Comment: { relations: { todo: { owned: true } } },
   },
 });
 export type Schema = typeof schema;`,
@@ -116,8 +115,8 @@ const todo = model(
   { load: "eager" },
 );
 const comment = model({
-  // comments belong to their todo: deleted with it, readable when it is
-  todo: t.belongsTo("todo", { inverse: "comments", owned: true }),
+  // comments are deleted with their todo (and come back with it on undo)
+  todo: t.belongsTo("todo", { inverse: "comments", onDelete: "cascade" }),
   author: t.belongsTo("user", { inverse: "comments" }),
   body: t.string(),
 });
@@ -181,6 +180,19 @@ export const todoRules = defineModelRules(schema, "todo", {
     },
     fields: ["title", "done"],
   },
+});
+
+// A comment is readable whenever its todo is
+export const commentRules = defineModelRules(schema, "comment", {
+  read: (comment, $) => {
+    return $.canRead(comment.todo);
+  },
+  create: {
+    when: (comment, $) => {
+      return $.canRead(comment.todo);
+    },
+    enforce: ($) => ({ authorId: $.viewer.id }),
+  },
 });`,
   },
   permissionsIndex: {
@@ -191,11 +203,11 @@ import { definePermissions } from "@clientdb/server";
 import { schema } from "../schema";
 import { memberRules } from "./member";
 import { projectRules } from "./project";
-import { todoRules } from "./todo";
+import { commentRules, todoRules } from "./todo";
 import { userRules } from "./user";
 
-// A model without rules is an error in development; mark models devices never see \`serverOnly\` in the schema
-export const permissions = definePermissions(schema, [userRules, projectRules, memberRules, todoRules]);`,
+// A model without a read rule is an error in development; mark models devices never see \`serverOnly\` in the schema
+export const permissions = definePermissions(schema, [userRules, projectRules, memberRules, todoRules, commentRules]);`,
   },
   route: {
     title: "src/app/api/sync/[...path]/route.ts",
@@ -385,8 +397,6 @@ export const schema = fromPrisma(prismaModels, {
     Project: { load: "eager" },
     Member: { load: "eager" },
     Todo: { load: "eager" },
-    // comments belong to their todo: deleted with it, readable when it is
-    Comment: { relations: { todo: { owned: true } } },
   },
 });`,
   },

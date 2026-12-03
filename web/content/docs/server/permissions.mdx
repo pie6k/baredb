@@ -23,7 +23,6 @@ export const schema = fromPrisma(prismaModels, {
     Project: { load: "eager", restricted: ["inviteCode"] },
     Member: { load: "eager" },
     Todo: { load: "eager" },
-    Comment: { relations: { todo: { owned: true } } },
   },
 });
 export type Schema = typeof schema;
@@ -163,11 +162,14 @@ export const memberRules = defineModelRules(schema, "member", {
 import { defineModelRules } from "@clientdb/server";
 import { schema } from "../schema";
 
-// comment is owned by todo, so it needs no read rule: it is readable exactly when its todo is
+// a comment is readable exactly when its todo is
 export const commentRules = defineModelRules(schema, "comment", {
+  read: (comment, $) => {
+    return $.canRead(comment.todo);
+  },
   create: {
-    when: (comment) => {
-      return comment.todo.canRead();
+    when: (comment, $) => {
+      return $.canRead(comment.todo);
     },
     enforce: ($) => ({ authorId: $.viewer.id }),
   },
@@ -195,7 +197,7 @@ export const permissions = definePermissions(schema, [userRules, projectRules, m
 
 A module works too: `definePermissions(schema, modelRules)`, after `import * as modelRules from "./rules"`, takes every rule set it exports and ignores the rest (such as `isMember`).
 
-`definePermissions` refuses two rule sets for one model, and rule sets or conditions built from another schema. Outside production it is also strict: a model with no rules is an error that names it, so a new model can't silently stay off devices. Mark models that never sync `serverOnly` in the schema, or pass `{ strict: false }` to let models without rules simply not sync. Owned models, like `comment` here, inherit their owner's read rule.
+`definePermissions` refuses two rule sets for one model, and rule sets or conditions built from another schema. Outside production it is also strict: a model with no read rule is an error that names it, so a new model can't silently stay off devices. Nothing is readable implicitly, not even a child that cascades from its parent: `comment` says `$.canRead(comment.todo)` itself. Mark models that never sync `serverOnly` in the schema, or pass `{ strict: false }` to let models without a read rule simply not sync.
 
 ## Rule shapes
 
@@ -274,8 +276,8 @@ Fully typed through your relations:
 | `$staff` (a claim) | the session holds the claim |
 | `$.authenticated` | every signed-in viewer |
 | `$.public` | everyone, anonymous visitors included |
-| `row.relation.canRead()` | the related row's own read rule: `comment.todo.canRead()` |
-| `canRead({ except: ["admin"] })` | that read rule without some labeled branches or named rules |
+| `$.canRead(row.relation)` | the related row's own read rule: `$.canRead(comment.todo)`. Works in read and write rules; see [below](#reading-like-the-parent) |
+| `$.canRead(row.relation, { except: ["admin"] })` | that read rule without some labeled branches or named rules |
 | `defineRule(schema, "project", (project, $) => { … }, { name })` | a reusable condition, called as `isMember(todo.project)` |
 | `$.named("project.member", condition)` | gives a condition a stable, readable id, as `defineRule`'s `name` does |
 | `$.viewer.row.field` | the viewer's own fields: `$.viewer.row.email.is("…")` |
@@ -287,6 +289,22 @@ The labels in `$.anyOf` show up in `explain()` and in errors, so a refused write
 ```text
 Forbidden: todo.delete (author: no, admin: no)
 ```
+
+## Reading like the parent
+
+`$.canRead(row)` holds when the viewer may read that row under its own model's read rule. It takes a row reached from the rule's row: a relation (`comment.todo`, `comment.todo.project`), a row inside `some()`, or the rule's row itself, which suits write rules (`$.canRead(comment)`: the writer must be able to read what they write).
+
+A read rule that is exactly `$.canRead(parent)` makes each row readable by whoever can read its parent:
+
+```ts
+read: (comment, $) => {
+  return $.canRead(comment.todo);
+},
+```
+
+The engine stores such rows with their parent's access. When the parent's access changes, for example when a todo with 2,000 comments becomes private, the children are re-tagged in bulk, one `UPDATE … RETURNING` per level, and users who lose the todo lose its comments with it. A child with [restricted fields](#restricted-fields), a rule with `except`, or a rule that adds conditions (`$.and($.canRead(comment.todo), …)`) still works; its rows are routed one by one instead.
+
+`$.canRead` is independent of [`onDelete: "cascade"`](/docs/schema#cascading-relations): a cascading child needs a read rule like any other model, and a child that doesn't cascade can read like its parent too.
 
 ## Why some read rules are rejected
 

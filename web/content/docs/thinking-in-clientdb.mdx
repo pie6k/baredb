@@ -95,7 +95,7 @@ const todo = model(
   { load: "eager" },
 );
 const comment = model({
-  todo: t.belongsTo("todo", { inverse: "comments", owned: true }),
+  todo: t.belongsTo("todo", { inverse: "comments", onDelete: "cascade" }), // deleted with its todo
   author: t.belongsTo("user", { inverse: "comments" }),
   body: t.string(),
   createdAt: t.timestamp().defaultNow(),

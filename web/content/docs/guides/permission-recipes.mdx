@@ -136,39 +136,33 @@ export const notificationRules = defineModelRules(schema, "notification", {
 
 ## Children inherit their parent's access
 
-Children of an [owned relation](/docs/schema#owned-relations) are readable exactly when their parent is, with no read rule. Only their writes need rules:
+A child that is readable whenever its parent is says so with `$.canRead`, whether or not it [cascades](/docs/schema#cascading-relations) from that parent. Nothing is readable implicitly, so every synced child has a read rule:
 
 ```ts title="src/sync/permissions/comment.ts"
 import { defineModelRules } from "@clientdb/server";
 import { schema } from "../schema";
 
-// comment is owned by issue: readable whenever its issue is
 export const commentRules = defineModelRules(schema, "comment", {
+  read: (comment, $) => {
+    return $.canRead(comment.issue);
+  },
   create: {
-    when: (comment) => {
-      return comment.issue.canRead();
+    when: (comment, $) => {
+      return $.canRead(comment.issue);
     },
     enforce: ($) => ({ authorId: $.viewer.id }),
   },
 });
 
-// attachment is owned by comment and never written by clients: it needs no rules at all
-```
-
-For a child that isn't owned, such as a project's milestones, say it yourself:
-
-```ts title="src/sync/permissions/milestone.ts"
-import { defineModelRules } from "@clientdb/server";
-import { schema } from "../schema";
-
-export const milestoneRules = defineModelRules(schema, "milestone", {
-  read: (milestone) => {
-    return milestone.project.canRead();
+// attachments are never written by clients: a read rule is all they need
+export const attachmentRules = defineModelRules(schema, "attachment", {
+  read: (attachment, $) => {
+    return $.canRead(attachment.comment);
   },
 });
 ```
 
-When the parent is hidden or moved, its children follow it, re-tagged in bulk. Use `canRead({ except: ["hidden"] })` to reuse a rule without some labeled branches (here, the admins-only branch of the issue rule).
+When the parent is hidden or moved, its children follow it, re-tagged in bulk. Use `$.canRead(comment.issue, { except: ["hidden"] })` to reuse a rule without some labeled branches (here, the admins-only branch of the issue rule); such a rule is routed row by row instead of re-tagged in bulk.
 
 ## Users who share a team
 

@@ -33,7 +33,7 @@ visible             { title: "Ship login page", assigneeId: "alice" }  ← A rep
 
 When a newer base arrives, pending changes are replayed on top of it, so a local edit stays visible over other people's changes. When the server confirms a transaction, it leaves the stack; its effect is now part of the base.
 
-A transaction is stored as the operations sent to the server. One step, `expand`, turns each operation into its effects on rows (deleting owned children, `setNull`, `restrict`) and the steps to undo them. After a reload, the same step runs again on the stored outbox, so a pending delete hides its owned children again.
+A transaction is stored as the operations sent to the server. One step, `expand`, turns each operation into its effects on rows (deleting cascading children, `setNull`, `restrict`) and the steps to undo them. After a reload, the same step runs again on the stored outbox, so a pending delete hides its cascading children again.
 
 ## Conflicts
 

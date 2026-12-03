@@ -60,8 +60,6 @@ export const schema = fromPrisma(prismaModels, {
     Project: { load: "eager" },
     Member: { load: "eager" },
     Todo: { load: "eager" },
-    // comments belong to their todo: deleted with it, and readable when it is
-    Comment: { relations: { todo: { owned: true } } },
   },
 });
 export type Schema = typeof schema;
@@ -69,7 +67,7 @@ export type Schema = typeof schema;
 
 - **`load: "eager"`**: every row of the model this user may read arrives when the app starts, so reading it never waits. Use it for models that stay small per user.
 - **Lazy, the default**: the rest load when something reads them. Comments arrive per todo, the first time `todo.comments` is read.
-- **`owned: true`**: a comment is deleted with its todo and needs no read rule of its own. The relation must say `onDelete: Cascade` in `schema.prisma`.
+- **Relations and `onDelete` come from `schema.prisma`**: `Comment.todo` says `onDelete: Cascade` there, so deleting a todo deletes its comments on every device too, and undo brings them back.
 
 Everything is typed against your Prisma models: a misspelled field or relation is a compile error. `schema` also remembers which table and columns each model uses, so it's the only thing the rest of your code passes around. Auth models such as `Session` and `Account` never sync. A column whose name looks secret (token, secret, hash, password, salt, key) must be listed in `omit` (stays on the server) or `notSecret` (fine to send) before the schema builds, so a new `apiToken` column never reaches browsers by accident. See [Prisma](/docs/schema/prisma) for the mapping.
 
@@ -179,6 +177,27 @@ export const memberRules = defineModelRules(schema, "member", {
 });
 ```
 
+Comments are readable whenever their todo is, so their read rule says exactly that:
+
+```ts title="src/sync/permissions/comment.ts"
+import { defineModelRules } from "@clientdb/server";
+import { schema } from "../schema";
+
+export const commentRules = defineModelRules(schema, "comment", {
+  read: (comment, $) => {
+    return $.canRead(comment.todo);
+  },
+  create: {
+    when: (comment, $) => {
+      return $.canRead(comment.todo);
+    },
+    enforce: ($) => ({ authorId: $.viewer.id }),
+  },
+});
+```
+
+`$.canRead(comment.todo)` holds when the viewer may read the comment's todo under the todo rule above. When a todo becomes private, its comments leave the devices that lose it, re-tagged in bulk.
+
 ```ts title="src/sync/permissions/user.ts"
 import { defineModelRules } from "@clientdb/server";
 import { schema } from "../schema";
@@ -201,15 +220,16 @@ Finally, combine the files with `definePermissions`:
 ```ts title="src/sync/permissions/index.ts"
 import { definePermissions } from "@clientdb/server";
 import { schema } from "../schema";
+import { commentRules } from "./comment";
 import { memberRules } from "./member";
 import { projectRules } from "./project";
 import { todoRules } from "./todo";
 import { userRules } from "./user";
 
-export const permissions = definePermissions(schema, [userRules, projectRules, memberRules, todoRules]);
+export const permissions = definePermissions(schema, [userRules, projectRules, memberRules, todoRules, commentRules]);
 ```
 
-In development a model without rules is an error that names it; list models that should never reach devices in `fromPrisma`'s `serverOnly` (or `exclude`). A missing write rule refuses that operation, and defining the same model in two files is an error. See [Permissions](/docs/server/permissions).
+In development a model without a read rule is an error that names it; list models that should never reach devices in `fromPrisma`'s `serverOnly` (or `exclude`). A missing write rule refuses that operation, and defining the same model in two files is an error. See [Permissions](/docs/server/permissions).
 
 ## 4. The engine and the route handler
 

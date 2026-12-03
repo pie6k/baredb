@@ -44,15 +44,15 @@ export const schema = fromPrisma(prismaModels, {
   models: {
     User: { load: "eager" }, // every row the session may read arrives at startup
     Todo: { load: "eager" },
-    // Comments belong to their todo: deleted with it (onDelete: Cascade on the relation in schema.prisma),
-    // readable when it is.
-    Comment: { relations: { todo: { owned: true } } },
+    // Comments arrive with their todo. onDelete comes from schema.prisma: with onDelete: Cascade on the
+    // relation, a todo's comments are deleted with it on every device too.
+    Comment: { relations: { todo: { eager: true } } },
   },
 });
 export type Schema = typeof schema;
 ```
 
-`models` takes, per Prisma model: `load`, `id: { prefix }` for prefixed ids, `restricted` fields, `archivable` (with `archivedAt DateTime?` and `archivedBy String?` columns in the model), and `relations` options (`owned`, `eager`, `onDelete`) on the relation fields that hold the foreign key. Unknown models, fields and relations, a list-side relation, an owned optional relation, a prefix on a non-string id and `archivable` without its columns are type errors on the offending key.
+`models` takes, per Prisma model: `load`, `id: { prefix }` for prefixed ids, `restricted` fields, `archivable` (with `archivedAt DateTime?` and `archivedBy String?` columns in the model), and `relations: { todo: { eager: true } }` on the relation fields that hold the foreign key. A relation's `onDelete` is its referential action in `schema.prisma`: `Cascade` deletes (and archives) the rows with their target, `SetNull` clears the key, anything else restricts. Unknown models, fields, relations and relation options, a list-side relation, a prefix on a non-string id and `archivable` without its columns are type errors on the offending key.
 
 A lazy model loads by each of its foreign keys (`WHERE "todoId" = $1`), so give each one an index: `@@index([todoId])` in `schema.prisma`. Postgres doesn't index foreign keys on its own.
 

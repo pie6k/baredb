@@ -144,7 +144,7 @@ interface PullRequest extends Hello {
 - A client's own transactions come back in `confirmed` or `rejected`, in the packet that contains (or follows) their effects.
 - **Upserts always carry the full row** as the viewer may read it. `groups` lists the viewer-visible groups of the row; `fieldGroups` the restricted fields the viewer reads, with their groups.
 - **Restricted fields follow access.** A row may arrive again with the same revision when a newly granted group reveals a restricted field; the client replaces the row's values and `fieldGroups`. When a `groups` action removes every group through which the viewer reads a restricted field, the client hides the field and keeps the row. An update that changes a restricted field the viewer can't read is refused (`Forbidden`); creates may set them.
-- **Deletes:** `moved: true` means the row left the viewer's groups. Without it, the row was deleted on the server, and its owned children with it.
+- **Deletes:** `moved: true` means the row left the viewer's groups. Without it, the row was deleted on the server, and the rows that cascade from it with it.
 - `groups` actions change the session's groups; the rows of newly granted groups follow in the same response or packet, with their eager-relation cascade. After a `groups` action, the client treats what it learned under the old groups as unverified: lazy loads read as incomplete and load again, and answered server queries are asked again.
 - `invalidate` asks the client to re-fetch a model through `/partial` without `field`.
 
@@ -190,8 +190,8 @@ replay(row, withDraft):
 
 Key rules from `spec/replica.md`:
 
-- **`expand`** turns each operation into row effects and undo steps. A delete visits owned and cascading children recursively, sets `setNull` references to null, and fails on `restrict` references.
-- **Server input:** an upsert applies only if its `revision` is newer; a real delete records a tombstone and removes owned children; a `moved` delete just drops the base, and keeps older copies of the row (an answer computed before the move) out; removed groups remove rows whose groups no longer overlap, rejecting their unsent transactions with `AccessLost`.
+- **`expand`** turns each operation into row effects and undo steps. A delete visits cascading children recursively, sets `setNull` references to null, and fails on `restrict` references.
+- **Server input:** an upsert applies only if its `revision` is newer; a real delete records a tombstone and removes cascading children; a `moved` delete just drops the base, and keeps older copies of the row (an answer computed before the move) out; removed groups remove rows whose groups no longer overlap, rejecting their unsent transactions with `AccessLost`.
 - **Undo** builds inverse operations from the recorded steps, skipping fields whose current value isn't what the transaction wrote, and reports them.
 - **Reload** re-ingests stored rows, then re-commits each outbox transaction and expands it again against the loaded rows.
 

@@ -12,10 +12,12 @@
 
 **Breaking**
 
-- Schema: `model(fields, options)` takes no name; `createSchema({ user, todo }, { viewer })` names models by their key. Relations are fields, `t.belongsTo("project", { inverse, foreignKey, owned, onDelete, eager })`, replacing `schema(models, (relations) => …)` and `relations.belongsTo`.
+- Schema: `model(fields, options)` takes no name; `createSchema({ user, todo }, { viewer })` names models by their key. Relations are fields, `t.belongsTo("project", { inverse, foreignKey, onDelete, eager })`, replacing `schema(models, (relations) => …)` and `relations.belongsTo`.
+- `owned` is removed. Delete cascades come from `onDelete` alone: `t.belongsTo("todo", { inverse: "comments", onDelete: "cascade" })` (default `"setNull"` for nullable relations, `"restrict"` otherwise), or the relation's `onDelete` in `schema.prisma` with `fromPrisma` (`Cascade`, `SetNull`, anything else restricts). Client deletes, undo, `ensureUndoable` and archive inheritance follow cascading relations, and a model may cascade from several parents.
 - Load modes are `"eager"` and `"lazy"`; `"eager:critical"` and `"partial"` are gone (a lazy model loads by its id, unique fields and foreign keys). `db.$ready()` takes no level; `<DatabaseProvider ready>` is a boolean.
-- `fromPrisma`: per-model options move under `models: { Todo: { load, id: { prefix }, restricted, archivable, relations: { project: { owned, eager, onDelete } } } }`, replacing the top-level `load` and `owned` lists. Mistakes are type errors on the offending key, misspelled model names in `models`, `omit` and `notSecret` included; `FromPrismaOptions<typeof prismaModels>` only takes Prisma model names under `models`.
+- `fromPrisma`: per-model options move under `models: { Todo: { load, id: { prefix }, restricted, archivable, relations: { project: { eager } } } }`, replacing the top-level `load` and `owned` lists; `eager` is the only relation option. Mistakes are type errors on the offending key, misspelled model names in `models`, `omit` and `notSecret` included; `FromPrismaOptions<typeof prismaModels>` only takes Prisma model names under `models`.
 - Permissions: rules receive `$` as an argument. `defineModelRules(schema, "todo", { … })`, `defineRule(schema, "project", (project, $) => …, { name })` and `definePermissions(schema, [rules…], { strict, groups })` replace `createRules`, `rules(…)` and `rules.fn`; explicit groups move to `definePermissions`' `groups`.
+- `$.canRead(comment.todo)` (and `$.canRead(comment.todo, { except })`), in read and write rules, replaces `comment.todo.canRead()`. Nothing is readable implicitly: children of owned relations no longer inherit their parent's read rule, so give each synced model a `read` rule, `read: (comment, $) => { return $.canRead(comment.todo); }` to read like the parent (re-tagged in bulk when the parent's access changes). Outside production, `definePermissions` fails on a model without a read rule.
 - `update` rules are field groups: `{ when, fields }` or a list of them. Each changed field must belong to a group whose `when` holds before and after.
 - Sessions: the handlers' `viewer(request)` option is now `session(request)`, returning `{ viewer, claims?, readOnly?, tenant? }` or `null`; `verifyJwt({ viewer })` is now `verifyJwt({ session })`. Sync tokens carry the whole session. On the client, `db.$viewerId` is `db.$session.viewerId`.
 - Server mutators, `createEngine({ mutators })`, `db.$call` and the `call` operation are removed: server logic stays in your own server actions or routes, wrapped in `db.$action(fn)`.
@@ -38,9 +40,9 @@
 
 **Migrating**
 
-1. Rewrite models as `model(fields, options)` with `t.belongsTo` relations, and build the schema with `createSchema({ … }, { viewer })`; with Prisma, move `load` and `owned` under `fromPrisma`'s `models`.
+1. Rewrite models as `model(fields, options)` with `t.belongsTo` relations, and build the schema with `createSchema({ … }, { viewer })`; with Prisma, move `load` under `fromPrisma`'s `models` and drop `owned`: give the relation `onDelete: Cascade` in `schema.prisma` (`onDelete: "cascade"` in a TypeScript schema).
 2. Replace `"eager:critical"` with `"eager"` and `"partial"` with `"lazy"`.
-3. Rewrite rules with `defineModelRules` / `defineRule` / `definePermissions(schema, …)`, taking `$` as an argument.
+3. Rewrite rules with `defineModelRules` / `defineRule` / `definePermissions(schema, …)`, taking `$` as an argument. Replace `row.rel.canRead()` with `$.canRead(row.rel)`, and add `read: (child, $) => { return $.canRead(child.parent); }` to each formerly owned child.
 4. Rename the handlers' `viewer:` to `session:` and return `{ viewer: id }`; use `db.$session.viewerId`.
 5. Move mutators into server actions called through `db.$action`.
 6. Replace `EntityOf<Schema, "todo">` with `EntitiesOf<Schema>["Todo"]`.

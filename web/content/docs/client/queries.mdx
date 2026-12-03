@@ -164,7 +164,7 @@ export const schema = fromPrisma(prismaModels, {
     Project: { load: "eager" },
     Member: { load: "eager" },
     Todo: { load: "eager" },
-    Comment: { relations: { todo: { owned: true, eager: true } } },
+    Comment: { relations: { todo: { eager: true } } },
   },
 });
 export type Schema = typeof schema;
@@ -224,9 +224,12 @@ import { defineModelRules } from "@clientdb/server";
 import { schema } from "../schema";
 
 export const commentRules = defineModelRules(schema, "comment", {
+  read: (comment, $) => {
+    return $.canRead(comment.todo);
+  },
   create: {
-    when: (comment) => {
-      return comment.todo.canRead();
+    when: (comment, $) => {
+      return $.canRead(comment.todo);
     },
     enforce: ($) => ({ authorId: $.viewer.id }),
   },

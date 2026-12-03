@@ -128,17 +128,29 @@ export const projectRules = defineModelRules(schema, "project", {
 });
 ```
 
+A comment is readable whenever its todo is. `$.canRead` reuses the todo's read rule, and when a todo turns private its comments leave the same devices:
+
+```ts
+// src/sync/permissions/comment.ts
+export const commentRules = defineModelRules(schema, "comment", {
+  read: (comment, $) => {
+    return $.canRead(comment.todo);
+  },
+});
+```
+
 ```ts
 // src/sync/permissions/index.ts
 import { definePermissions } from "@clientdb/server";
 import { schema } from "../schema";
+import { commentRules } from "./comment";
 import { memberRules } from "./member";
 import { projectRules } from "./project";
 import { todoRules } from "./todo";
 import { userRules } from "./user";
 
-// A model without rules is an error in development; mark models devices never see `serverOnly` in the schema
-export const permissions = definePermissions(schema, [userRules, projectRules, memberRules, todoRules]);
+// A model without a read rule is an error in development; mark models devices never see `serverOnly` in the schema
+export const permissions = definePermissions(schema, [userRules, projectRules, memberRules, todoRules, commentRules]);
 ```
 
 ### 3. Server endpoint
@@ -240,8 +252,7 @@ export const schema = fromPrisma(prismaModels, {
     User: { load: "eager" },
     Project: { load: "eager" },
     Todo: { load: "eager" },
-    // Comments belong to their todo: deleted with it (onDelete: Cascade in schema.prisma), readable when it is.
-    Comment: { relations: { todo: { owned: true } } },
+    // Comment stays lazy. Its relation says onDelete: Cascade in schema.prisma, so a todo's comments are deleted with it.
   },
 });
 ```

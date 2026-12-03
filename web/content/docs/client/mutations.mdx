@@ -58,7 +58,7 @@ export function saveOrRevert(todo: Todo, save: boolean) {
 
 ## Delete
 
-A hard delete removes the row, cascades to owned children and applies `onDelete` to other referencing rows:
+A hard delete removes the row and applies each referencing relation's `onDelete`: rows whose relation says `"cascade"` are deleted with it, `"setNull"` references are cleared, and a `"restrict"` reference refuses the delete:
 
 ```ts
 import type { Todo } from "@/sync/db";
@@ -70,7 +70,7 @@ export async function remove(todo: Todo) {
 }
 
 export async function removeUndoably(todo: Todo) {
-  await todo.delete({ ensureUndoable: true }); // loads owned comments not on the device first, then deletes
+  await todo.delete({ ensureUndoable: true }); // loads cascading comments not on the device first, then deletes
 }
 ```
 

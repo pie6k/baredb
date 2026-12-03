@@ -1,6 +1,6 @@
 ---
 title: "Archive vs hard delete"
-description: "Archive hides a row everywhere and keeps it, reversibly, until retention deletes it; hard delete removes the row and its owned children, and can still be undone."
+description: "Archive hides a row everywhere and keeps it, reversibly, until retention deletes it; hard delete removes the row and the rows that cascade from it, and can still be undone."
 ---
 
 In the todo app, finishing a project shouldn't destroy it: people may want it back. Deleting a single todo, on the other hand, should simply remove it. clientdb supports both.
@@ -34,7 +34,6 @@ export const schema = fromPrisma(prismaModels, {
     Project: { load: "eager", archivable: true },
     Member: { load: "eager" },
     Todo: { load: "eager" },
-    Comment: { relations: { todo: { owned: true } } },
   },
 });
 export type Schema = typeof schema;
@@ -68,7 +67,7 @@ export function ArchiveButton({ project }: { project: Project }) {
 ```
 
 - Default collections hide archived rows: `db.project.all` leaves them out, `db.project.archived.all` lists only them, `db.project.includeArchived().all` both.
-- Archived rows keep syncing, so "Restore" works on every device. An owned child counts as archived when an ancestor is.
+- Archived rows keep syncing, so "Restore" works on every device. A row counts as archived while any row it cascades from (`onDelete: Cascade` in `schema.prisma`, `onDelete: "cascade"` in a TypeScript schema) is, so a project's todos and their comments are hidden with it.
 - `archivedBy` is the id of the user who archived the row, set by the server from the session.
 - Archiving is undoable like any change, and Prisma writes to `archivedAt` sync like any other column.
 
@@ -86,7 +85,7 @@ export const engine = createEngine({
 });
 ```
 
-`engine.prune()` (and `npx clientdb migrate`, after migrating) then deletes rows archived more than 90 days ago, with their owned children, and the deletes sync to every device. A row that a `restrict` relation still points at stays, and is counted in `archivedKept`. See [Retention](/docs/server/engine#retention) for running it on a schedule.
+`engine.prune()` (and `npx clientdb migrate`, after migrating) then deletes rows archived more than 90 days ago, with the rows that cascade from them, and the deletes sync to every device. A row that a `restrict` relation still points at stays, and is counted in `archivedKept`. See [Retention](/docs/server/engine#retention) for running it on a schedule.
 
 ## Hard delete
 
@@ -97,15 +96,15 @@ const { undoable, unloadedDescendants } = todo.delete();
 A hard delete:
 
 - removes the row;
-- deletes owned children and rows whose relation says `onDelete: "cascade"`;
+- deletes the rows whose relation to it says `onDelete: "cascade"` (`onDelete: Cascade` in `schema.prisma`), and theirs in turn;
 - sets nullable references with `onDelete: "setNull"` to null;
 - fails with `Conflict` while a `restrict` relation points at the row.
 
-On every device that held the row, the delete removes it and its owned children and leaves a tombstone, so a late update can't bring it back.
+On every device that held the row, the delete removes it and its cascading children and leaves a tombstone, so a late update can't bring it back.
 
 ### Undoing a delete
 
-Undo restores the row and its owned children with their original ids, and points the references that were set to null back at it. It is only complete if all of them were on this device: comments are lazy, so a todo's comments may not be. `delete()` reports this as `undoable` and `unloadedDescendants`. Pass `ensureUndoable` to fetch what's missing first, in one request; the row then disappears after that round trip instead of at once:
+Undo restores the row and its cascading children with their original ids, and points the references that were set to null back at it. It is only complete if all of them were on this device: comments are lazy, so a todo's comments may not be. `delete()` reports this as `undoable` and `unloadedDescendants`. Pass `ensureUndoable` to fetch what's missing first, in one request; the row then disappears after that round trip instead of at once:
 
 ```ts
 const { undoable } = await todo.delete({ ensureUndoable: true }); // undoable: true
@@ -117,6 +116,6 @@ const { undoable } = await todo.delete({ ensureUndoable: true }); // undoable: t
 |---|---|---|
 | Row stays in the database | yes, until `retention.archived` | no |
 | Still syncs | yes, hidden by default | no |
-| Children | count as archived | owned children deleted |
+| Cascading children | count as archived | deleted |
 | Undo | always | complete when the children were on the device |
 | Permission rule | `archive` | `delete` |

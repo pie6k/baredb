@@ -30,7 +30,7 @@ Bob    (member)                            ──member──▶ { user|bob,   p
 - Filters on the viewer's own row (`$.viewer.row.email.in(["ada@acme.com"])`) compile to groups computed from that row.
 - `$.public` compiles to one group for everyone, and `$.authenticated` to one for every signed-in user.
 - A claim compiles to one group per claim, `claim:support`, which the session joins while the callback grants the claim.
-- Each label in `$.anyOf({ … })` is one branch of the rule. Labels name branches in `explain()`, in errors and in `canRead({ except })`; they don't change which groups exist.
+- Each label in `$.anyOf({ … })` is one branch of the rule. Labels name branches in `explain()`, in errors and in `$.canRead(row, { except })`; they don't change which groups exist.
 - A [restricted field](/docs/server/permissions#restricted-fields) gets its own routing: the row records which of its groups may read each restricted field, and each user receives the row with only the fields their groups may read.
 
 Print the compiled plan with:

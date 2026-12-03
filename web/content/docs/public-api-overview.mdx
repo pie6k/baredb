@@ -57,7 +57,7 @@ export const team = model(
 
 export const teamMember = model(
   {
-    team: t.belongsTo("team", { inverse: "members", owned: true }),
+    team: t.belongsTo("team", { inverse: "members", onDelete: "cascade" }),
     user: t.belongsTo("user", { inverse: "memberships", eager: true }),
     role: t.enum(["owner", "admin", "member"]).default("member"),
   },
@@ -84,7 +84,7 @@ export const subscription = model(
 
 export const license = model(
   {
-    subscription: t.belongsTo("subscription", { inverse: "licenses", owned: true, eager: true }),
+    subscription: t.belongsTo("subscription", { inverse: "licenses", onDelete: "cascade", eager: true }),
     assignee: t.belongsTo("user", { inverse: "licenses" }).nullable(),
     /** The key people paste into the desktop app; only some viewers receive it. */
     key: t.string().unique().restricted(),
@@ -95,7 +95,7 @@ export const license = model(
 
 export const device = model(
   {
-    license: t.belongsTo("license", { inverse: "devices", owned: true, eager: true }),
+    license: t.belongsTo("license", { inverse: "devices", onDelete: "cascade", eager: true }),
     user: t.belongsTo("user", { inverse: "devices" }),
     name: t.string(),
     platform: t.enum(["macos", "windows"]),
@@ -118,7 +118,7 @@ export const payment = model({
 
 export const refund = model({
   id: t.uuid({ prefix: "ref" }).id(),
-  payment: t.belongsTo("payment", { inverse: "refunds", owned: true, eager: true }),
+  payment: t.belongsTo("payment", { inverse: "refunds", onDelete: "cascade", eager: true }),
   issuedBy: t.belongsTo("user", { inverse: "issuedRefunds" }),
   amount: t.decimal(),
   reason: t.string(),
@@ -150,8 +150,8 @@ export const schema: Schema = builtSchema;
 
 - Models are named by their key in `createSchema`: `teamMember`, `auditEntry`.
 - `assignee: t.belongsTo("user", …)` adds the `assigneeId` column, the `license.assignee` relation and the `user.licenses` collection.
-- `owned: true`: a license lives and dies with its subscription, and is readable exactly when its subscription is, unless it has a read rule of its own.
-- A nullable relation is set to null when its target is deleted; a required one blocks the delete. `onDelete` overrides either.
+- `onDelete: "cascade"`: a license lives and dies with its subscription. Deleting the subscription deletes its licenses (and undo brings them back), and a license counts as archived while its subscription is. Who may read a license is up to its read rule, like any other model's.
+- Without `onDelete`, a nullable relation is set to null when its target is deleted (`"setNull"`), and a required one blocks the delete (`"restrict"`).
 - `archivable: true` adds `archivedAt` and `archivedBy`, and `team.archive()`: an archived team is hidden on every device, with its members, and kept in the database.
 - `serverOnly` models stay on the server: rules can use them, clients get no API for them.
 - The viewer model, whose rows are the signed-in users, is `user` unless `createSchema(models, { viewer: "member" })` names another.
@@ -173,7 +173,7 @@ See [Schema in TypeScript](/docs/schema) for every option.
 
 ### With Prisma: `fromPrisma`
 
-Framecast's `schema.prisma` already describes every model, field and relation. `fromPrisma` reads it through the generator and takes only what Prisma can't say: which models load eagerly, which relations are owned or eager, which fields are restricted, and what stays on the server:
+Framecast's `schema.prisma` already describes every model, field and relation. `fromPrisma` reads it through the generator and takes only what Prisma can't say: which models load eagerly, which relations are eager, which fields are restricted, and what stays on the server:
 
 ```ts title="src/sync/schema.ts"
 import { fromPrisma } from "@clientdb/prisma";
@@ -187,7 +187,7 @@ export const schema = fromPrisma(prismaModels, {
     Team: { load: "eager", archivable: true },
     TeamMember: {
       load: "eager",
-      relations: { team: { owned: true }, user: { eager: true } },
+      relations: { user: { eager: true } },
     },
     Subscription: {
       load: "eager",
@@ -197,11 +197,11 @@ export const schema = fromPrisma(prismaModels, {
     License: {
       load: "eager",
       restricted: ["key"],
-      relations: { subscription: { owned: true, eager: true } },
+      relations: { subscription: { eager: true } },
     },
     Device: {
       load: "eager",
-      relations: { license: { owned: true, eager: true } },
+      relations: { license: { eager: true } },
     },
     Payment: {
       id: { prefix: "pay" },
@@ -209,7 +209,7 @@ export const schema = fromPrisma(prismaModels, {
     },
     Refund: {
       id: { prefix: "ref" },
-      relations: { payment: { owned: true, eager: true } },
+      relations: { payment: { eager: true } },
     },
   },
 });
@@ -218,8 +218,8 @@ export type Schema = typeof schema;
 
 - `models` is keyed by Prisma model name. A model you don't list syncs lazily, with no extra options.
 - Model names, fields and relations are checked against your Prisma models: `models: { Licence: … }`, or `Licence` as a key of `omit` or `notSecret`, is a type error on that key, and `fromPrisma` throws naming it. Options written apart from the call are checked too with `satisfies FromPrismaOptions<typeof prismaModels>`.
-- `relations` takes the relation fields that hold the foreign key (`TeamMember.user`), with the same options as `t.belongsTo`. Putting one on the list side (`User.memberships`) is a type error, just as `belongsTo` only goes on the child.
-- Inverse names, `onDelete`, `@unique`, `Decimal` and `@default(autoincrement())` come from `schema.prisma`, so they aren't repeated here.
+- `relations` takes the relation fields that hold the foreign key (`TeamMember.user`); its one option is `eager`. Putting one on the list side (`User.memberships`) is a type error, just as `belongsTo` only goes on the child.
+- Inverse names, `onDelete`, `@unique`, `Decimal` and `@default(autoincrement())` come from `schema.prisma`, so they aren't repeated here. `License.subscription` says `onDelete: Cascade` there, so licenses are deleted with their subscription on devices too, exactly as `onDelete: "cascade"` does in the TypeScript schema; `SetNull` clears the key, and every other action restricts.
 - `archivable: true` stores archives in the model's own `archivedAt DateTime?` and `archivedBy String?` columns. Framecast's `Team` has both; on a model without them, `archivable` is a type error that names the missing columns.
 - A column whose name looks secret (token, secret, hash, password, salt, key) must be in `omit`, `restricted` or `notSecret`, so a new `apiToken` column can't reach browsers by accident. `License.key` passes because it's restricted.
 
@@ -396,8 +396,11 @@ export const teamRules = defineModelRules(schema, "team", {
   },
 });
 
-// teamMember is owned by team, so it reads exactly like its team; only writes need rules
+// a member reads exactly like their team
 export const teamMemberRules = defineModelRules(schema, "teamMember", {
+  read: (member, $) => {
+    return $.canRead(member.team);
+  },
   create: {
     when: (member, $) => {
       return $.anyOf({
@@ -439,7 +442,7 @@ export const subscriptionRules = defineModelRules(schema, "subscription", {
 export const licenseRules = defineModelRules(schema, "license", {
   read: {
     when: (license, $) => {
-      return $.anyOf({ subscription: license.subscription.canRead(), assignee: license.assigneeId.is($.viewer.id) });
+      return $.anyOf({ subscription: $.canRead(license.subscription), assignee: license.assigneeId.is($.viewer.id) });
     },
     fields: {
       // a team admin sees the seat, not its key
@@ -460,8 +463,10 @@ export const licenseRules = defineModelRules(schema, "license", {
   },
 });
 
-// device is owned by license: no read rule needed
 export const deviceRules = defineModelRules(schema, "device", {
+  read: (device, $) => {
+    return $.canRead(device.license);
+  },
   update: {
     when: (device, $) => {
       return device.userId.is($.viewer.id);
@@ -477,14 +482,22 @@ export const deviceRules = defineModelRules(schema, "device", {
 
 // no write rules: payments and refunds only change through your backend
 export const paymentRules = defineModelRules(schema, "payment", {
-  read: (payment) => {
-    return payment.subscription.canRead();
+  read: (payment, $) => {
+    return $.canRead(payment.subscription);
+  },
+});
+
+export const refundRules = defineModelRules(schema, "refund", {
+  read: (refund, $) => {
+    return $.canRead(refund.payment);
   },
 });
 ```
 
 - `read: { when, fields }` is the form for a model with restricted fields: the row reaches a viewer when `when` holds, and each restricted field only when its own rule holds too. Every restricted field needs a rule, and only restricted fields take one.
 - A restricted field can't be used in `query.fields`: a server query could otherwise reveal it.
+- `$.canRead(license.subscription)` holds when the viewer may read the related row under its own model's read rule. It works in write rules too, and `$.canRead(row, { except: ["staff"] })` leaves out labeled branches of that rule. A read rule that is exactly `$.canRead(parent)`, like the member, device, payment and refund rules here, gives rows their parent's access, and when that access changes they are re-tagged in bulk.
+- Every synced model needs a read rule, `onDelete: "cascade"` children included: nothing is readable implicitly, and outside production a model without one is an error at startup.
 
 ```ts title="src/sync/permissions/index.ts"
 import { definePermissions } from "@clientdb/server";
