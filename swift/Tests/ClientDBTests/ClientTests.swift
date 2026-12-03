@@ -796,9 +796,11 @@ struct SyncTests {
     #expect(query.rows.first?.body == "aardvark")
 
     // The session's groups changed: the answer may be stale, so it reads as partial and asks again.
+    await server.holdAnswers()
     await server.grant("g2")
     try await db.sync()
     #expect(query.status == .partial)
+    await server.releaseAnswers()
     await eventually { query.status == .complete }
     #expect(await server.queries.count == 4, "both loaded pages are asked again")
     try await query.refresh()
