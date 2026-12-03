@@ -181,7 +181,7 @@ Each call's effects are collected until `take()`, which returns:
 - `drafts`: rows whose draft changed;
 - `coverage`: changed coverage keys;
 - `reload`: invalidated models;
-- `groups`: whether a `groups` action added or removed groups (the shell revalidates what it learned under the old groups, such as server query answers);
+- `groups`: whether a `groups` action added or removed groups. The shell revalidates what it learned under the old groups: every observed lazy read (a collection, or a `get(id)` of a missing row) asks for its coverage again at once, unobserved ones on their next read; answered server queries are asked again (at once while observed); and the answer to a load or query page requested before the change is discarded and asked again, since it may hold rows the viewer lost or miss rows it gained;
 - `persist`: server-confirmed rows (`{model, id, row: base | null, revision, groups}`, plus `fieldGroups` when the row has them) plus the current `syncId` and `groups`, or null when nothing changed that needs persisting.
 
 A conformance vector (`spec/vector.schema.json`) lists steps. After each step, the implementation calls `take()` and compares this observation with `expect`, using a canonical JSON comparison with sorted keys:

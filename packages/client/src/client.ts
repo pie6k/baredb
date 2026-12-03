@@ -163,6 +163,10 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
   private readonly observedCoverage = new Map<string, number>();
   /** `clear()` calls so far: answers to requests made before the last one are discarded. */
   private clears = 0;
+  /** Changes of the viewer's groups so far: loads and query pages requested before the last one are asked again. */
+  private accessChanges = 0;
+  /** Reported by every observed read of a lazy collection or a missing row: changed when the viewer's groups change, so those reads run again and fetch what the new groups allow. */
+  private accessAtom: ReactiveAtom | undefined;
   /** Rows observed through `get(id)` (they keep the loads holding them from eviction). */
   private readonly observedRows = new Set<RowState>();
   private readonly handles = new Map<string, Handle>();
@@ -310,7 +314,12 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
       atoms?.[row.table.meta.fieldNames.length + 1]?.changed();
     }
     for (const key of changes.coverage) this.coverageAtoms.get(key)?.changed();
-    if (changes.groups) for (const query of this.serverQueries.values()) query.invalidate();
+    if (changes.groups) {
+      this.accessChanges++;
+      this.failedCoverage.clear();
+      this.accessAtom?.changed();
+      for (const query of this.serverQueries.values()) query.invalidate();
+    }
     for (const { transactionId, rejection } of changes.settled) {
       const handle = this.handles.get(transactionId);
       this.handles.delete(transactionId);
@@ -510,11 +519,13 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
    */
   requestCoverage(model: string, field: string | null, key: unknown): void {
     if (!this.options.loader) return;
+    const coverage = this.replica.coverageOf(this.schema.meta[model]!, field, key);
+    if (!coverage) return;
+    if (this.reactivity.isTracking()) (this.accessAtom ??= this.reactivity.atom("access")).report();
     if (this.replica.isCovered(model, field, key)) {
       if (this.options.eviction) this.replica.touchCoverage(model, field, key);
       return;
     }
-    const coverage = this.replica.coverageOf(this.schema.meta[model]!, field, key)!;
     const coverageId = coverageKey(coverage.model, coverage.field, coverage.key);
     if (this.loading.has(coverageId) || this.pendingCoverage.has(coverageId) || this.failedCoverage.has(coverageId)) return;
     this.queueCoverage(coverageId, coverage);
@@ -571,9 +582,14 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
     });
   }
 
-  /** Runs the loader; its rows and load keys (the requested ones and the cascade's) are applied when it answers. */
+  /**
+   * Runs the loader; its rows and load keys (the requested ones and the cascade's) are applied when it answers. An
+   * answer to a request made before the viewer's groups changed may hold rows the viewer lost, or miss rows it gained:
+   * it is discarded and the loads are asked again.
+   */
   private async fetchLoads(loads: readonly LoadKey[]): Promise<void> {
     const clears = this.clears;
+    const accessChanges = this.accessChanges;
     this.replica.beginLoad();
     let result: LoadResult;
     try {
@@ -584,6 +600,10 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
       throw error;
     }
     if (clears !== this.clears) return this.discardLoad();
+    if (accessChanges !== this.accessChanges) {
+      this.discardLoad();
+      return this.fetchLoads(loads);
+    }
     const load = this.replica.finishLoad({ actions: result.actions, covered: [...loads, ...result.covered] });
     this.evict(load);
     this.flushChanges();
@@ -624,8 +644,10 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
     return query;
   }
 
+  /** One page; asked again when the viewer's groups changed meanwhile (see `fetchLoads`). */
   async runQuery(request: QueryRequest, into: number | null): Promise<{ result: QueryResult; load: number | null }> {
     const clears = this.clears;
+    const accessChanges = this.accessChanges;
     this.replica.beginLoad();
     let result: QueryResult;
     try {
@@ -638,6 +660,10 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
     if (clears !== this.clears) {
       this.discardLoad();
       return { result, load: null };
+    }
+    if (accessChanges !== this.accessChanges) {
+      this.discardLoad();
+      return this.runQuery(request, into);
     }
     const load = this.replica.finishLoad(result, into === null ? {} : { into });
     this.evict(load);
