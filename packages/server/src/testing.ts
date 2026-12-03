@@ -60,8 +60,9 @@ export async function connectClient<S extends AnySchema>(engine: SyncEngine<any>
   } as Parameters<typeof createDatabaseClient<S>>[0]) as unknown as ClientDb<S>;
   // What the server would report in `meta` for this session.
   db.$view.setSession(engine.sessionState(session));
+  // A copy, as from the wire: the fanout shares one packet between connections that see the same rows.
   const receive = (packet: SyncPacket) => {
-    if (online) db.$receive(packet);
+    if (online) db.$receive(JSON.parse(JSON.stringify(packet)) as SyncPacket);
   };
   let current = engine;
   const open = async (resume: boolean) => {

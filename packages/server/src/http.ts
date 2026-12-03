@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Http2ServerRequest, Http2ServerResponse } from "node:http2";
 import { Readable, type Duplex } from "node:stream";
 import { WebSocketServer, type WebSocket } from "ws";
-import { PROTOCOL_VERSION, type ClientMessage, type ServerMessage } from "@clientdb/core";
+import { PROTOCOL_VERSION, type ClientMessage, type ServerMessage, type SyncPacket } from "@clientdb/core";
 import { ResetRequired, type Connection, type SyncEngine } from "./engine";
 import { assertSecret, DEFAULT_TOKEN_TTL_SECONDS, requestToken, resolveSession, verifySyncToken, type Session } from "./auth";
 import { createFetchHandler, DEFAULT_BODY_LIMIT, originAllowed, type CorsOptions, type SessionOptions } from "./fetch";
@@ -53,6 +53,18 @@ interface LiveSession {
   readonly expiresAt: number | null;
   /** The socket presented a sync token, a credential pages on other sites can't attach for the viewer. */
   readonly fromToken: boolean;
+}
+
+const packetMessages = new WeakMap<SyncPacket, string>();
+
+/** A packet's socket message, serialized once however many sockets receive the same packet. */
+function packetMessage(packet: SyncPacket): string {
+  let message = packetMessages.get(packet);
+  if (message === undefined) {
+    message = JSON.stringify({ t: "packet", packet } satisfies ServerMessage);
+    packetMessages.set(packet, message);
+  }
+  return message;
 }
 
 /** Whether a WebSocket upgrade's `Origin` names the host it was sent to (an opaque `null` origin never does). */
@@ -397,7 +409,9 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
             since: message.since,
             knownGroups: message.knownGroups,
             clientIds: message.clientIds,
-            send: (packet) => send({ t: "packet", packet }),
+            send: (packet) => {
+              if (ws.readyState === ws.OPEN) ws.send(packetMessage(packet));
+            },
             abort: () => ws.close(1011, "server error, reconnect"),
           });
         } catch (error) {

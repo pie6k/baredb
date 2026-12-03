@@ -28,6 +28,7 @@ import { Router, UNROUTED, claimGroups, isClaimGroup, isVisible, sameGroups, sam
 import { PgAccess } from "./pg/access";
 import { ExternalTables, NativeTables, type MetaItem, type Queryable, type StoredRecord, type Tables } from "./pg/tables";
 import { isPool, looksPooled, openDatabase } from "./database";
+import { BatchProjection, FanoutIndex } from "./fanout";
 import pg from "pg";
 import { randomBytes } from "node:crypto";
 import { parseRetention, pruneLog, pruneTransactions, purgeArchived, type PruneResult, type Retention, type RetentionOptions } from "./retention";
@@ -764,10 +765,17 @@ export interface ConnectOptions {
 }
 
 export class Connection {
-  groups = new Set<string>();
+  /** The groups the client holds, as of the last delivered packet. */
+  readonly groups = new Set<string>();
   readonly clientIds: Set<string>;
   cursor = 0;
   private queue: Promise<void> = Promise.resolve();
+  /** Deliveries queued and not finished. */
+  private pending = 0;
+  /** Groups published group changes give the connection, by how many of them are not delivered yet. */
+  private readonly expected = new Map<string, number>();
+  /** The groups the fanout index lists the connection under (see `FanoutIndex`). */
+  readonly indexed = new Set<string>();
   closed = false;
   /** The verified session; its claims and read-only flag change through `engine.updateSession`. */
   session: Session;
@@ -787,10 +795,72 @@ export class Connection {
     return this.session.viewer;
   }
 
-  /** Runs a delivery after the earlier ones. One that fails drops the connection: its cursor can't move past the loss. */
+  /**
+   * Runs a delivery after the earlier ones, at once when none is pending. One that fails drops the connection: its
+   * cursor can't move past the loss.
+   */
   enqueue(task: () => Promise<void>) {
-    this.queue = this.queue.then(() => (this.closed ? undefined : task())).catch((error) => this.drop(error));
+    const run = async () => {
+      try {
+        if (!this.closed) await task();
+      } finally {
+        this.pending--;
+      }
+    };
+    this.queue = (this.pending++ === 0 ? run() : this.queue.then(run)).catch((error) => this.drop(error));
     return this.queue;
+  }
+
+  /** Sets the groups of a connection that just loaded its state. */
+  setGroups(groups: readonly string[]) {
+    for (const group of groups) {
+      this.groups.add(group);
+      this.engine.fanout.route(this, group);
+    }
+    this.engine.fanout.routed(this);
+  }
+
+  /** A published group change will give the connection these groups: batches after it must reach the connection. */
+  expectGroups(add: readonly string[]) {
+    for (const group of add) {
+      this.expected.set(group, (this.expected.get(group) ?? 0) + 1);
+      this.engine.fanout.route(this, group);
+    }
+  }
+
+  /** Applies a group change; `expected` when `expectGroups` announced it. Returns the groups that actually changed. */
+  applyGroups(add: readonly string[], remove: readonly string[], expected: boolean) {
+    const added: string[] = [];
+    const removed: string[] = [];
+    for (const group of remove) if (this.groups.delete(group)) removed.push(group);
+    for (const group of add) {
+      if (!this.groups.has(group)) added.push(group);
+      this.groups.add(group);
+      this.engine.fanout.route(this, group);
+    }
+    if (expected) this.unexpect(add);
+    for (const group of remove) this.release(group);
+    return { added, removed };
+  }
+
+  /** Forgets announced groups whose change won't be applied (the connection's state already includes it). */
+  unexpect(add: readonly string[]) {
+    for (const group of add) {
+      const count = (this.expected.get(group) ?? 1) - 1;
+      if (count > 0) this.expected.set(group, count);
+      else this.expected.delete(group);
+      this.release(group);
+    }
+  }
+
+  private release(group: string) {
+    if (!this.groups.has(group) && !this.expected.has(group)) this.engine.fanout.unroute(this, group);
+  }
+
+  addClientId(clientId: string) {
+    if (this.clientIds.has(clientId)) return;
+    this.clientIds.add(clientId);
+    this.engine.fanout.addClientId(this, clientId);
   }
 
   /** Drops the connection: it can't continue from its cursor (see `ConnectOptions.abort`). */
@@ -819,7 +889,7 @@ export class Connection {
       for (const tx of transactions) {
         // Confirmations are routed by the transaction's own client id (a multi-tab leader relays others').
         const clientId = tx.clientId || this.options.clientId;
-        this.clientIds.add(clientId);
+        this.addClientId(clientId);
         const result = await this.engine.mutate({ session: this.session, clientId }, tx);
         if (!result.ok) this.send({ syncId: null, actions: [], rejected: [result.rejection] });
         // Already applied earlier (resend after reconnect): its confirmation may have been missed.
@@ -837,10 +907,6 @@ export class Connection {
     await this.mutations;
     await this.engine.sequenceNow();
     await this.enqueue(async () => {});
-  }
-
-  project(action: LogAction): SyncAction | null {
-    return projectFor(this.engine.schema, action, this.groups);
   }
 
   close() {
@@ -862,6 +928,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   readonly permissions: Permissions<S>;
   readonly tables: Tables;
   private readonly connections = new Set<Connection>();
+  readonly fanout = new FanoutIndex();
   private leaseClient: PoolClient | null = null;
   private leader = false;
   private running = false;
@@ -1206,40 +1273,43 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     for (const batch of batches) {
       if (batch.syncId <= this.lastPublished) continue;
       this.lastPublished = batch.syncId;
-      for (const connection of this.connections) {
-        if (connection.tenantId !== batch.tenantId) continue;
-        connection.enqueue(() => this.deliver(connection, batch));
+      for (const action of batch.actions) {
+        if (action.kind === "groups") for (const connection of this.fanout.viewerConnections(batch.tenantId, action.viewerId)) connection.expectGroups(action.add);
       }
+      const recipients = this.fanout.recipients(batch);
+      if (!recipients.size) continue;
+      const projection = new BatchProjection(this.schema, batch, formatPosition(batch.syncId, batch.nonce));
+      for (const connection of recipients) connection.enqueue(() => this.deliver(connection, batch, projection));
     }
   }
 
-  private async deliver(connection: Connection, batch: LogBatch) {
-    if (batch.syncId <= connection.cursor) return;
+  private async deliver(connection: Connection, batch: LogBatch, projection: BatchProjection) {
+    const changes = batch.actions.filter((action): action is Extract<LogAction, { kind: "groups" }> => action.kind === "groups" && connection.viewerId !== null && action.viewerId === connection.viewerId);
+    if (batch.syncId <= connection.cursor) {
+      for (const action of changes) connection.unexpect(action.add);
+      return;
+    }
     connection.cursor = batch.syncId;
+    const own = batch.clientId !== null && connection.clientIds.has(batch.clientId) && batch.clientTransactionId;
+    if (!changes.length && !own) {
+      if (projection.actions(connection.groups).length) connection.send(projection.packet(connection.groups));
+      return;
+    }
     const out: SyncAction[] = [];
     const added: string[] = [];
     const removed: string[] = [];
-    for (const action of batch.actions) {
-      if (action.kind !== "groups" || connection.viewerId === null || action.viewerId !== connection.viewerId) continue;
-      for (const g of action.remove) {
-        if (connection.groups.delete(g)) removed.push(g);
-      }
-      for (const g of action.add) {
-        if (!connection.groups.has(g)) added.push(g);
-        connection.groups.add(g);
-      }
+    for (const action of changes) {
+      const delta = connection.applyGroups(action.add, action.remove, true);
+      added.push(...delta.added);
+      removed.push(...delta.removed);
       out.push({ type: "groups", add: action.add, remove: action.remove });
     }
-    for (const action of batch.actions) {
-      const projected = connection.project(action);
-      if (projected) out.push(projected);
-    }
+    out.push(...projection.actions(connection.groups));
     const granted = added.length ? await this.grantedRows(connection.tenantId, added, connection.groups) : null;
     if (granted) out.push(...granted.actions);
     if (removed.length) this.accessRemoved(connection.session, removed, "rules");
-    const own = batch.clientId !== null && connection.clientIds.has(batch.clientId) && batch.clientTransactionId;
     if (out.length || own) {
-      connection.send({ syncId: formatPosition(batch.syncId, batch.nonce), actions: out, confirmed: own ? [batch.clientTransactionId!] : [], ...(granted?.covered.length ? { covered: granted.covered } : {}) });
+      connection.send({ syncId: projection.position, actions: out, confirmed: own ? [batch.clientTransactionId!] : [], ...(granted?.covered.length ? { covered: granted.covered } : {}) });
     }
   }
 
@@ -1250,15 +1320,16 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
    */
   updateSession(connection: Connection, session: Session): Promise<void> {
     if (session.viewer !== connection.viewerId || session.tenant !== connection.tenantId) throw new Error("updateSession: a connection's viewer and tenant never change");
+    const after = claimGroups(this.plan, session.claims);
+    connection.expectGroups(after);
     return connection.enqueue(async () => {
       const before = claimGroups(this.plan, connection.session.claims);
-      const after = claimGroups(this.plan, session.claims);
       connection.session = session;
       const remove = before.filter((group) => !after.includes(group));
       const add = after.filter((group) => !before.includes(group));
+      connection.applyGroups(add, remove, false);
+      connection.unexpect(after);
       if (!add.length && !remove.length) return;
-      for (const group of remove) connection.groups.delete(group);
-      for (const group of add) connection.groups.add(group);
       const actions: SyncAction[] = [{ type: "groups", add, remove }];
       const granted = add.length ? await this.grantedRows(connection.tenantId, add, connection.groups) : null;
       if (granted) actions.push(...granted.actions);
@@ -1475,6 +1546,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   async connect(options: ConnectOptions): Promise<Connection> {
     const connection = new Connection(this, options);
     this.connections.add(connection);
+    this.fanout.add(connection);
     let reset: string | null = null;
     let failure: { error: unknown } | null = null;
     await connection.enqueue(async () => {
@@ -1492,7 +1564,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
           return;
         }
         const groups = await this.sessionGroups(session, client);
-        connection.groups = new Set(groups);
+        connection.setGroups(groups);
         const lazyStart = options.since == null && options.load === "lazy";
         const caught = lazyStart
           ? { actions: [{ type: "groups", add: groups, remove: [] } satisfies SyncAction], confirmed: [], covered: [] }
@@ -1693,6 +1765,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
 
   disconnect(connection: Connection) {
     this.connections.delete(connection);
+    this.fanout.remove(connection);
   }
 
   /**
