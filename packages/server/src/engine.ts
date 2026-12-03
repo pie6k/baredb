@@ -28,12 +28,13 @@ import { PgAccess } from "./pg/access";
 import { ExternalTables, NativeTables, type Queryable, type StoredRecord, type Tables } from "./pg/tables";
 import { isPool, looksPooled, openDatabase } from "./database";
 import pg from "pg";
+import { randomBytes } from "node:crypto";
 import { parseRetention, pruneLog, pruneTransactions, purgeArchived, type PruneResult, type Retention, type RetentionOptions } from "./retention";
 import type { SnapshotStore } from "./snapshots";
 
 /**
  * The server can't catch a client up from its position (`since`): it pruned the log past it (`retention.log`), or
- * the position is ahead of the server (a restore). The client loads afresh, keeping its unsent changes.
+ * its log no longer holds the position (restored from a backup). The client loads afresh, keeping its unsent changes.
  */
 export class ResetRequired extends Error {
   constructor(readonly reason: string) {
@@ -51,6 +52,22 @@ export class Unavailable extends Error {
     super(message, options);
     this.name = "Unavailable";
   }
+}
+
+/**
+ * Sync ids are log positions: the entry's sync id and its random nonce (`"42-k3J9xq0a"`), or `"0"` before the first
+ * entry. A restored log reuses sync ids with other nonces, so a position from before the restore no longer matches.
+ */
+export function formatPosition(syncId: number, nonce: string): string {
+  return syncId === 0 ? "0" : `${syncId}-${nonce}`;
+}
+
+/** The sync id and nonce of a position, or null when the server never issued it. */
+export function parsePosition(position: unknown): { syncId: number; nonce: string } | null {
+  if (position === "0") return { syncId: 0, nonce: "" };
+  if (typeof position !== "string") return null;
+  const match = /^([1-9][0-9]*)-([A-Za-z0-9_-]*)$/.exec(position);
+  return match ? { syncId: Number(match[1]), nonce: match[2]! } : null;
 }
 
 /** SQLSTATE classes and codes, and Node socket errors, after which retrying the same request can succeed. */
@@ -133,6 +150,7 @@ export type LogAction =
 
 export interface LogBatch {
   readonly syncId: number;
+  readonly nonce: string;
   readonly tenantId: string;
   readonly clientId: string | null;
   readonly clientTransactionId: string | null;
@@ -658,7 +676,7 @@ export interface ConnectOptions {
   readonly clientId: string;
   readonly send: (packet: SyncPacket) => void;
   /** Resume from this sync id with these groups (reconnect); omit for a full bootstrap. */
-  readonly since?: number | null;
+  readonly since?: string | null;
   readonly knownGroups?: readonly string[];
   /** `"lazy"`: without `since`, start from the current head with no rows (a client that loads every model lazily). */
   readonly load?: "lazy";
@@ -1038,13 +1056,13 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       const rows = taken.rows.sort((a, b) => Number(a.id) - Number(b.id));
       const head = await client.query(`UPDATE clientdb_head SET head = head + $1 WHERE id = 1 RETURNING head`, [rows.length]);
       const start = Number(head.rows[0].head) - rows.length + 1;
-      batches = rows.map((row, i) => ({ syncId: start + i, tenantId: row.tenant_id, clientId: row.client_id, clientTransactionId: row.client_transaction_id, actions: row.actions }));
+      batches = rows.map((row, i) => ({ syncId: start + i, nonce: randomBytes(6).toString("base64url"), tenantId: row.tenant_id, clientId: row.client_id, clientTransactionId: row.client_transaction_id, actions: row.actions }));
       const values: unknown[] = [];
       const placeholders = batches.map((b, i) => {
-        values.push(b.syncId, b.tenantId, b.clientId, b.clientTransactionId, JSON.stringify(b.actions));
-        return `($${i * 5 + 1}, $${i * 5 + 2}, $${i * 5 + 3}, $${i * 5 + 4}, $${i * 5 + 5})`;
+        values.push(b.syncId, b.nonce, b.tenantId, b.clientId, b.clientTransactionId, JSON.stringify(b.actions));
+        return `($${i * 6 + 1}, $${i * 6 + 2}, $${i * 6 + 3}, $${i * 6 + 4}, $${i * 6 + 5}, $${i * 6 + 6})`;
       });
-      await client.query(`INSERT INTO clientdb_log (sync_id, tenant_id, client_id, client_transaction_id, actions) VALUES ${placeholders.join(", ")}`, values);
+      await client.query(`INSERT INTO clientdb_log (sync_id, nonce, tenant_id, client_id, client_transaction_id, actions) VALUES ${placeholders.join(", ")}`, values);
       // Record, per group, the last sync id that changed its contents (snapshot-cache validity).
       const touched = new Map<string, { tenant: string; group: string; syncId: number }>();
       for (const batch of batches) {
@@ -1078,7 +1096,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }
 
   private async followPass(): Promise<number> {
-    const result = await this.pool.query(`SELECT sync_id, tenant_id, client_id, client_transaction_id, actions FROM clientdb_log WHERE sync_id > $1 ORDER BY sync_id LIMIT 1000`, [this.lastPublished]);
+    const result = await this.pool.query(`SELECT sync_id, nonce, tenant_id, client_id, client_transaction_id, actions FROM clientdb_log WHERE sync_id > $1 ORDER BY sync_id LIMIT 1000`, [this.lastPublished]);
     // Sync ids have no gaps: missing ones were pruned (by another process) before this one published them, and
     // connections that still need them can't continue.
     let expected = this.lastPublished + 1;
@@ -1090,7 +1108,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       }
       expected = syncId + 1;
     }
-    this.publish(result.rows.map((r) => ({ syncId: Number(r.sync_id), tenantId: r.tenant_id, clientId: r.client_id, clientTransactionId: r.client_transaction_id, actions: r.actions })));
+    this.publish(result.rows.map((r) => ({ syncId: Number(r.sync_id), nonce: r.nonce, tenantId: r.tenant_id, clientId: r.client_id, clientTransactionId: r.client_transaction_id, actions: r.actions })));
     return result.rows.length;
   }
 
@@ -1131,7 +1149,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     if (removed.length) this.accessRemoved(connection.session, removed, "rules");
     const own = batch.clientId !== null && connection.clientIds.has(batch.clientId) && batch.clientTransactionId;
     if (out.length || own) {
-      connection.send({ syncId: String(batch.syncId), actions: out, confirmed: own ? [batch.clientTransactionId!] : [], ...(granted?.covered.length ? { covered: granted.covered } : {}) });
+      connection.send({ syncId: formatPosition(batch.syncId, batch.nonce), actions: out, confirmed: own ? [batch.clientTransactionId!] : [], ...(granted?.covered.length ? { covered: granted.covered } : {}) });
     }
   }
 
@@ -1237,10 +1255,10 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     try {
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
       await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [this.tenantScope(tenantId)]);
-      const head = Number((await client.query(`SELECT head FROM clientdb_head WHERE id = 1`)).rows[0].head);
+      const { head, position } = await this.headPosition(client);
       const groups = await this.sessionGroups(session, client);
       const visible = new Set(groups);
-      yield { t: "meta", protocol: PROTOCOL_VERSION, syncId: String(head), groups, schemaHash: this.schema.hash, ...this.sessionState(session) };
+      yield { t: "meta", protocol: PROTOCOL_VERSION, syncId: position, groups, schemaHash: this.schema.hash, ...this.sessionState(session) };
       const store = this.options.snapshotStore;
       const counts = new Map<string, number>();
       const roots: CascadeRoots[] = [];
@@ -1376,8 +1394,9 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         client = await this.pool.connect();
         await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
         await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [this.tenantScope(session.tenant)]);
-        const head = Number((await client.query(`SELECT head FROM clientdb_head WHERE id = 1`)).rows[0].head);
-        reset = options.since == null ? null : await this.resumeProblem(client, options.since, head);
+        const { head, position } = await this.headPosition(client);
+        const since = options.since == null ? null : parsePosition(options.since);
+        reset = options.since == null ? null : await this.resumeProblem(client, since, head);
         if (reset) {
           await client.query("COMMIT");
           return;
@@ -1389,7 +1408,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
           ? { actions: [{ type: "groups", add: groups, remove: [] } satisfies SyncAction], confirmed: [], covered: [] }
           : await this.catchUp(client, {
               session,
-              since: options.since ?? null,
+              since: since?.syncId ?? null,
               head,
               groups,
               knownGroups: options.since == null ? [] : (options.knownGroups ?? []),
@@ -1398,7 +1417,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
             });
         connection.cursor = head;
         await client.query("COMMIT");
-        connection.send({ syncId: String(head), actions: caught.actions, confirmed: caught.confirmed, ...(caught.covered.length ? { covered: caught.covered } : {}) });
+        connection.send({ syncId: position, actions: caught.actions, confirmed: caught.confirmed, ...(caught.covered.length ? { covered: caught.covered } : {}) });
       } catch (error) {
         await client?.query("ROLLBACK").catch(() => {});
         failure = { error };
@@ -1417,15 +1436,26 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     return connection;
   }
 
+  /** The head (inside the caller's snapshot) and its position. */
+  private async headPosition(client: PoolClient): Promise<{ head: number; position: string }> {
+    const row = (await client.query(`SELECT h.head, l.nonce FROM clientdb_head h LEFT JOIN clientdb_log l ON l.sync_id = h.head WHERE h.id = 1`)).rows[0];
+    const head = Number(row.head);
+    return { head, position: formatPosition(head, row.nonce ?? "") };
+  }
+
   /**
-   * Null when the log holds every entry after `since` (inside the caller's snapshot, at `head`); otherwise why the
-   * client must load afresh. The log is a contiguous range ending at `head` (`pruneLog` deletes from the oldest on).
+   * Null when the log holds the entry at `since` (the position itself, with its nonce) and every entry after it
+   * (inside the caller's snapshot, at `head`); otherwise why the client must load afresh. The log is a contiguous
+   * range ending at `head`; `pruneLog` deletes from the oldest on and keeps the entry before the oldest it must keep.
    */
-  private async resumeProblem(client: PoolClient, since: number, head: number): Promise<string | null> {
-    if (since > head) return "the client is ahead of the server log (a restore?)";
+  private async resumeProblem(client: PoolClient, since: { syncId: number; nonce: string } | null, head: number): Promise<string | null> {
+    if (since === null) return "the client's position is not one this server issued";
+    if (since.syncId > head) return "the client is ahead of the server log (restored from a backup?)";
     const oldest = (await client.query(`SELECT min(sync_id) AS oldest FROM clientdb_log`)).rows[0].oldest;
-    const resumableFrom = oldest === null ? head : Number(oldest) - 1;
-    return since < resumableFrom ? "the server pruned its log past the client's position (retention.log)" : null;
+    if (since.syncId === 0) return oldest === null || Number(oldest) === 1 ? null : "the server pruned its log past the client's position (retention.log)";
+    if (oldest === null || since.syncId < Number(oldest)) return "the server pruned its log past the client's position (retention.log)";
+    const entry = (await client.query(`SELECT nonce FROM clientdb_log WHERE sync_id = $1`, [since.syncId])).rows[0];
+    return entry?.nonce === since.nonce ? null : "the server log no longer holds the client's position (restored from a backup?)";
   }
 
   /**
@@ -1505,7 +1535,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   async *pull(input: {
     session: Session;
     clientId: string;
-    since: number;
+    since: string;
     knownGroups: readonly string[];
     clientIds?: readonly string[];
     pending?: readonly string[];
@@ -1515,11 +1545,12 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }): AsyncGenerator<PullMessage> {
     const rejected: TransactionRejection[] = [];
     const clientIds = new Set([input.clientId, ...(input.clientIds ?? [])]);
+    const since = parsePosition(input.since);
     if (input.transactions?.length) {
       // A client the server can't catch up loads afresh and sends again: refuse its transactions unapplied.
       const behind = await this.withTenant(input.session.tenant, async (client) => {
         const head = Number((await client.query(`SELECT head FROM clientdb_head WHERE id = 1`)).rows[0].head);
-        return this.resumeProblem(client, input.since, head);
+        return this.resumeProblem(client, since, head);
       }, "BEGIN READ ONLY");
       if (behind) {
         yield { t: "reset", reason: behind };
@@ -1536,21 +1567,21 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     try {
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
       await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [this.tenantScope(input.session.tenant)]);
-      const head = Number((await client.query(`SELECT head FROM clientdb_head WHERE id = 1`)).rows[0].head);
-      const reset = await this.resumeProblem(client, input.since, head);
-      if (reset) {
+      const { head, position } = await this.headPosition(client);
+      const reset = await this.resumeProblem(client, since, head);
+      if (reset || since === null) {
         await client.query("COMMIT");
-        yield { t: "reset", reason: reset };
+        yield { t: "reset", reason: reset ?? "" };
         return;
       }
       const groups = await this.sessionGroups(input.session, client);
-      yield { t: "meta", protocol: PROTOCOL_VERSION, syncId: String(head), groups, schemaHash: this.schema.hash, ...this.sessionState(input.session) };
+      yield { t: "meta", protocol: PROTOCOL_VERSION, syncId: position, groups, schemaHash: this.schema.hash, ...this.sessionState(input.session) };
       const pending = [...(input.pending ?? []), ...(input.transactions ?? []).map((tx) => tx.clientTransactionId)];
-      const { actions, confirmed, covered } = await this.catchUp(client, { session: input.session, since: input.since, head, groups, knownGroups: input.knownGroups, clientIds, pending });
+      const { actions, confirmed, covered } = await this.catchUp(client, { session: input.session, since: since.syncId, head, groups, knownGroups: input.knownGroups, clientIds, pending });
       await client.query("COMMIT");
       const size = input.chunkSize ?? 1000;
       for (let i = 0; i < actions.length; i += size) yield { t: "actions", actions: actions.slice(i, i + size), ...(i === 0 && covered.length ? { covered } : {}) };
-      yield { t: "end", syncId: String(head), confirmed: confirmed.filter((id) => !rejected.some((r) => r.clientTransactionId === id)), rejected };
+      yield { t: "end", syncId: position, confirmed: confirmed.filter((id) => !rejected.some((r) => r.clientTransactionId === id)), rejected };
     } catch (error) {
       await client.query("ROLLBACK").catch(() => {});
       throw error;
@@ -1694,7 +1725,8 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
           // Its id isn't kept: either it is new, or it was applied before `pruneTransactions` deleted it. Read after the insert,
           // so a prune that deleted the id has committed its horizon too.
           const horizon = Number((await client.query(`SELECT transactions_horizon FROM clientdb_head WHERE id = 1`)).rows[0].transactions_horizon);
-          if (horizon > 0 && (tx.base === undefined || Number(tx.base) < horizon)) {
+          const base = parsePosition(tx.base);
+          if (horizon > 0 && (base === null || base.syncId < horizon)) {
             await client.query("ROLLBACK");
             return refuse("Stale", "the server may have applied this transaction already and no longer keeps its id (retention.transactions); it was not applied again", null);
           }

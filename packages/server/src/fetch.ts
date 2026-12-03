@@ -135,7 +135,7 @@ function untrackedWarning(untracked: readonly { model: string; rows: number }[])
 export interface PullRequestBody {
   readonly protocol: number;
   readonly clientId: string;
-  readonly since: string | number;
+  readonly since: string;
   readonly knownGroups?: readonly string[];
   readonly clientIds?: readonly string[];
   readonly pending?: readonly string[];
@@ -244,7 +244,7 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
           .pull({
             session,
             clientId: body.clientId,
-            since: Number(body.since),
+            since: String(body.since),
             knownGroups: body.knownGroups ?? [],
             clientIds: body.clientIds,
             pending: body.pending,

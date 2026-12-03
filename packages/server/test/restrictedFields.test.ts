@@ -179,7 +179,7 @@ describePg("restricted fields", () => {
     const packets = { adam: [] as SyncPacket[], cara: [] as SyncPacket[] };
     await engine.connect({ session: createSession(ids.adam), clientId: "adam", send: (packet) => packets.adam.push(packet) });
     await engine.connect({ session: createSession(ids.cara), clientId: "cara", send: (packet) => packets.cara.push(packet) });
-    const head = Number((await engine.pool.query(`SELECT head FROM clientdb_head`)).rows[0].head);
+    const head = packets.adam.at(-1)!.syncId!;
     await engine.systemWrite([{ type: "update", model: "license", id: ids.seat, data: { key: "KEY-ROTATED", maxDevices: 3 } }]);
     await engine.idle();
     const live = (viewer: keyof typeof packets) => upserts(packets[viewer].flatMap((packet) => packet.actions), "license").get(ids.seat)!;

@@ -96,7 +96,7 @@ describePg("engine lifecycle", () => {
     await migrateCli(database);
     const engine = createEngine({ schema: issuesSchema, permissions: issuesPermissions, database });
     cleanups.push(() => engine.close());
-    for (const name of ["Alice", "Bob"]) {
+    for (const name of ["Alice", "Bob", "Cara"]) {
       const id = generateId();
       await engine.systemWrite([{ type: "create", model: "user", id, data: { id, name } }]);
     }
@@ -106,7 +106,7 @@ describePg("engine lifecycle", () => {
     const again = await migrateCli(database, "--dry-run");
     expect(again.stdout).toBe("clientdb: dry run, nothing applied (would apply nothing · schema changes nothing · would reroute nothing · would adopt nothing · would prune 1 log entries, 0 transaction ids, archived nothing)\n");
     expect({ tables: await tables(), log: (await client.query(`SELECT count(*)::int AS n FROM clientdb_log`)).rows[0].n }).toEqual(before);
-    expect(before.log).toBe(2);
+    expect(before.log).toBe(3);
   });
 });
 

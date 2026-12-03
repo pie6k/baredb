@@ -74,7 +74,7 @@ describePg("wire protocol v2 (spec/protocol.schema.json)", () => {
     expect(actions.some((a) => a.type === "delete" && !a.moved && a.id === ids.i1)).toBe(true);
 
     const pulled: unknown[] = [];
-    for await (const m of engine.pull({ session: bobSession, clientId: "bob2", since: 0, knownGroups: [] })) pulled.push(m);
+    for await (const m of engine.pull({ session: bobSession, clientId: "bob2", since: "0", knownGroups: [] })) pulled.push(m);
     for (const m of pulled) check("StreamMessage", m);
     check("PullRequest", { protocol: PROTOCOL_VERSION, clientId: "x", since: "0", knownGroups: [], transactions: [{ clientId: "x", clientTransactionId: "y", operations: [{ type: "delete", model: "issue", id: "z" }] }] });
     const only: { t: string; model?: string }[] = [];

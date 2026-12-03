@@ -376,7 +376,7 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
           connection = await engine.connect({
             session: current,
             clientId: message.clientId,
-            since: message.since === null ? null : Number(message.since),
+            since: message.since,
             knownGroups: message.knownGroups,
             clientIds: message.clientIds,
             send: (packet) => send({ t: "packet", packet }),

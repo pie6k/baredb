@@ -220,7 +220,10 @@ async function main() {
       if (!response.ok) throw new Error(`${path}: ${response.status} ${await response.text()}`);
       return response.text();
     };
-    const headNow = async () => Number((await pool.query(`SELECT head FROM clientdb_head WHERE id = 1`)).rows[0].head);
+    const headNow = async (): Promise<string> => {
+      const row = (await pool.query(`SELECT h.head, l.nonce FROM clientdb_head h LEFT JOIN clientdb_log l ON l.sync_id = h.head WHERE h.id = 1`)).rows[0];
+      return Number(row.head) === 0 ? "0" : `${row.head}-${row.nonce}`;
+    };
     // Like a real client, send the groups we already hold (otherwise every pull re-sends a full snapshot).
     const groups = JSON.parse((await call("pull", { clientId: "bench-http", since: await headNow(), knownGroups: [] })).split("\n")[0]!).groups as string[];
     const pushTimes: number[] = [];

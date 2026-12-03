@@ -35,6 +35,7 @@ export function schemaDDL(schema: AnySchema): string[] {
     `CREATE TABLE IF NOT EXISTS clientdb_outbox (id bigserial PRIMARY KEY, tenant_id text NOT NULL, xid xid8 NOT NULL DEFAULT pg_current_xact_id(), client_id text, client_transaction_id text, actions jsonb NOT NULL)`,
     `CREATE TABLE IF NOT EXISTS clientdb_log (sync_id bigint PRIMARY KEY, tenant_id text NOT NULL, client_id text, client_transaction_id text, actions jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now())`,
     `ALTER TABLE clientdb_log ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now()`,
+    `ALTER TABLE clientdb_log ADD COLUMN IF NOT EXISTS nonce text NOT NULL DEFAULT ''`,
     `CREATE INDEX IF NOT EXISTS clientdb_log_tenant ON clientdb_log (tenant_id, sync_id)`,
     `CREATE TABLE IF NOT EXISTS clientdb_head (id int PRIMARY KEY, head bigint NOT NULL, transactions_horizon bigint NOT NULL DEFAULT 0)`,
     `ALTER TABLE clientdb_head ADD COLUMN IF NOT EXISTS transactions_horizon bigint NOT NULL DEFAULT 0`,

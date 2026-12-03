@@ -190,7 +190,7 @@ describePg("groups that change", () => {
     const engine = await work({ onAccessRemoved: (event) => void removed.push(event) });
     const session = createSession(ids.ann);
     let meta: Extract<StreamMessage, { t: "meta" }> | undefined;
-    for await (const message of engine.pull({ session, clientId: "puller", since: 0, knownGroups: [] })) if (message.t === "meta") meta = message;
+    for await (const message of engine.pull({ session, clientId: "puller", since: "0", knownGroups: [] })) if (message.t === "meta") meta = message;
 
     const client = await connectClient(engine, { viewer: ids.ann, schema: workSchema });
     const annInB = generateId();
@@ -201,7 +201,7 @@ describePg("groups that change", () => {
     expect(client.db.project.get(ids.secretB)!.tasks.all.map((row) => row.title)).toEqual(["S1"]);
 
     const pulled: StreamMessage[] = [];
-    for await (const message of engine.pull({ session, clientId: "puller", since: Number(meta!.syncId), knownGroups: meta!.groups })) pulled.push(message);
+    for await (const message of engine.pull({ session, clientId: "puller", since: meta!.syncId, knownGroups: meta!.groups })) pulled.push(message);
     const actions = pulled.filter((message) => message.t === "actions");
     expect(actions[0]!.covered).toContainEqual({ model: "task", field: "projectId", key: ids.secretB });
     expect(actions.flatMap((message) => message.actions).some((action) => action.type === "upsert" && action.id === ids.secretTask)).toBe(true);

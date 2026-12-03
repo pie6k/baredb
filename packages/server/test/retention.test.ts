@@ -72,7 +72,7 @@ it("validates retention periods", () => {
 });
 
 describePg("retention", () => {
-  it("prunes log entries older than retention.log (never the newest) and transaction ids older than retention.transactions", async () => {
+  it("prunes log entries older than retention.log (never the newest, nor the one before it) and transaction ids older than retention.transactions", async () => {
     const env = await freshEngine(issuesSchema, issuesPermissions, { retention: { log: "1h", transactions: "1h" } });
     cleanups.push(env.close);
     const { engine } = env;
@@ -87,30 +87,34 @@ describePg("retention", () => {
     await age(engine, "clientdb_transactions");
     const before = await logIds(engine);
     const result = await engine.prune();
-    expect(result).toEqual({ logEntries: before.length - 1, transactions: 1, archived: {}, archivedKept: {} });
-    expect(await logIds(engine)).toEqual([await head(engine)]);
+    expect(result).toEqual({ logEntries: before.length - 2, transactions: 1, archived: {}, archivedKept: {} });
+    expect(await logIds(engine)).toEqual([(await head(engine)) - 1, await head(engine)]);
 
     await engine.systemWrite([{ type: "update", model: "issue", id: ids.second, data: { title: "Later" } }], { tenant });
     await engine.sequenceNow();
+    await age(engine, "clientdb_log");
     await engine.prune();
-    expect(await logIds(engine)).toEqual([await head(engine)]);
+    expect(await logIds(engine)).toEqual([(await head(engine)) - 1, await head(engine)]);
     // Resends based before the pruned id's head may have been applied.
     const horizon = Number((await engine.pool.query(`SELECT transactions_horizon FROM clientdb_head`)).rows[0].transactions_horizon);
     expect(horizon).toBeGreaterThan(0);
-    expect(await engine.mutate({ session: createSession(ids.alice, { tenant }), clientId: "alice-client" }, { ...transaction, base: String(horizon - 1) })).toMatchObject({ ok: false, rejection: { code: "Stale" } });
-    expect(await engine.mutate({ session: createSession(ids.alice, { tenant }), clientId: "alice-client" }, { ...transaction, clientTransactionId: generateId(), base: String(horizon) })).toEqual({ ok: true });
+    expect(await engine.mutate({ session: createSession(ids.alice, { tenant }), clientId: "alice-client" }, { ...transaction, base: `${horizon - 1}-any` })).toMatchObject({ ok: false, rejection: { code: "Stale" } });
+    expect(await engine.mutate({ session: createSession(ids.alice, { tenant }), clientId: "alice-client" }, { ...transaction, clientTransactionId: generateId(), base: `${horizon}-any` })).toEqual({ ok: true });
   });
 
   it("prunes from start() in the background", async () => {
     const env = await freshEngine(issuesSchema, issuesPermissions);
     cleanups.push(env.close);
-    await seed(env.engine);
+    const ids = await seed(env.engine);
+    for (const title of ["a", "b", "c"]) await env.engine.systemWrite([{ type: "update", model: "issue", id: ids.first, data: { title } }], { tenant });
+    await env.engine.sequenceNow();
     await env.engine.stop();
+    expect(await logIds(env.engine)).toHaveLength(4);
     await age(env.engine, "clientdb_log");
     const pruning = env.another(issuesPermissions, { retention: { log: "1h" } });
     await pruning.start();
     pruning.wake();
-    await until(async () => (await logIds(pruning)).length === 1);
+    await until(async () => (await logIds(pruning)).length === 2);
   });
 
   it("an HTTP client behind the pruned log loads afresh and keeps its unsent writes", async () => {

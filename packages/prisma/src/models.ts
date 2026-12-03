@@ -45,6 +45,7 @@ model ClientdbLog {
   clientTransactionId String?  @map("client_transaction_id")
   actions             Json
   createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  nonce               String   @default("")
 
   @@index([tenantId, syncId], map: "clientdb_log_tenant")
   @@map("clientdb_log")

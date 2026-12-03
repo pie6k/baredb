@@ -19,7 +19,7 @@ async function framecast() {
 }
 
 /** Olga's live connection, recording what it receives and whether the engine dropped it. */
-async function olgaConnects(engine: SyncEngine, olga: string, resume?: { since: number; knownGroups: readonly string[] }) {
+async function olgaConnects(engine: SyncEngine, olga: string, resume?: { since: string; knownGroups: readonly string[] }) {
   const packets: SyncPacket[] = [];
   const dropped: unknown[] = [];
   const connection = await engine.connect({
@@ -33,7 +33,7 @@ async function olgaConnects(engine: SyncEngine, olga: string, resume?: { since: 
   return { connection, packets, dropped };
 }
 
-const lastSyncId = (packets: readonly SyncPacket[]) => Number(packets.filter((packet) => packet.syncId !== null).at(-1)!.syncId!);
+const lastSyncId = (packets: readonly SyncPacket[]) => packets.filter((packet) => packet.syncId !== null).at(-1)!.syncId!;
 const groupsOf = (packets: readonly SyncPacket[]) => {
   const groups = new Set<string>();
   for (const action of packets.flatMap((packet) => packet.actions)) {
@@ -119,7 +119,7 @@ describePg("a process that falls behind the log's pruning", () => {
     await lagging.sequenceNow();
     await olga.connection.settled();
     expect(olga.dropped).toHaveLength(1);
-    expect(olga.packets.filter((packet) => packet.syncId !== null).map((packet) => Number(packet.syncId))).toEqual([since]);
+    expect(olga.packets.filter((packet) => packet.syncId !== null).map((packet) => packet.syncId)).toEqual([since]);
     await expect(olgaConnects(lagging, ids.olga, { since, knownGroups })).rejects.toThrow(/pruned|older/);
   });
 });

@@ -169,7 +169,7 @@ describePg("socket-free sync (HTTP pull/push, Next.js route handlers)", () => {
     // The final title is the last committed write, and a pull agrees with the table.
     const row = await env.pool.query(`SELECT title FROM m_issue WHERE id = $1`, [ids.i1]);
     const pulled = [];
-    for await (const m of instances[0]!.pull({ session: createSession(ids.bob, { tenant }), clientId: "x", since: 0, knownGroups: [] })) pulled.push(m);
+    for await (const m of instances[0]!.pull({ session: createSession(ids.bob, { tenant }), clientId: "x", since: "0", knownGroups: [] })) pulled.push(m);
     const upsert = pulled.flatMap((m) => (m.t === "actions" ? m.actions : [])).find((a) => a.type === "upsert" && a.id === ids.i1);
     expect(upsert && upsert.type === "upsert" && upsert.row[issuesSchema.meta.issue.fieldIndex.title!]).toBe(row.rows[0].title);
   });

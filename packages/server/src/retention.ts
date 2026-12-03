@@ -60,7 +60,8 @@ export function parseRetention(options: RetentionOptions | undefined): Retention
 /**
  * Deletes sync-log entries older than `ageMs`, from the oldest on: the log stays a contiguous range, so the oldest
  * kept entry tells which positions clients can resume from (`resumeProblem`). The newest entry always stays, and so
- * do entries this process hasn't published to its connections yet (`publishedThrough`).
+ * do entries this process hasn't published to its connections yet (`publishedThrough`), and the entry before the
+ * oldest one kept: a client positioned there resumes, once its nonce matched.
  */
 export async function pruneLog(engine: SyncEngine, ageMs: number, publishedThrough: number | null): Promise<number> {
   const keepFrom = await logKeepFrom(engine, ageMs, publishedThrough);
@@ -76,7 +77,7 @@ async function logKeepFrom(engine: SyncEngine, ageMs: number, publishedThrough: 
   const head = Number((await engine.pool.query(`SELECT head FROM clientdb_head WHERE id = 1`)).rows[0].head);
   const newer = await engine.pool.query(`SELECT sync_id FROM clientdb_log WHERE created_at >= now() - make_interval(secs => $1) ORDER BY sync_id LIMIT 1`, [ageMs / 1000]);
   const keepFrom = Math.min(newer.rows[0] ? Number(newer.rows[0].sync_id) : head, head);
-  return publishedThrough === null ? keepFrom : Math.min(keepFrom, publishedThrough + 1);
+  return (publishedThrough === null ? keepFrom : Math.min(keepFrom, publishedThrough + 1)) - 1;
 }
 
 /** What `engine.prune()` would delete now, counted without deleting anything. Archived rows a restricting relation keeps count as deleted. */

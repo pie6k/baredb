@@ -69,7 +69,7 @@ export async function connectClient<S extends AnySchema>(engine: SyncEngine<any>
       session,
       clientId: db.$clientId,
       send: receive,
-      since: resume && db.$lastSyncId !== null ? Number(db.$lastSyncId) : null,
+      since: resume ? db.$lastSyncId : null,
       knownGroups: resume ? [...db.$groups] : undefined,
       load: options.load,
     });

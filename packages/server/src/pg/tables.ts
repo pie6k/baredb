@@ -408,6 +408,7 @@ export class ExternalTables implements Tables {
     }
     for (const [table, column] of [
       ["clientdb_log", "created_at"],
+      ["clientdb_log", "nonce"],
       ["clientdb_head", "transactions_horizon"],
       ["clientdb_transactions", "head"],
       [META, "field_readers"],

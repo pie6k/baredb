@@ -51,7 +51,7 @@ A client that must see everything the server committed before some moment (`$syn
 
 ### Starting over
 
-The server catches a client up from its `since` through the log. It can't when `since` is ahead of the log's head (a restored database) or older than the oldest entry it keeps (`retention.log` pruned the entries in between). It then answers a pull with a single `reset` line, and a socket's `hello` with `reset` before closing the socket. The client bootstraps again, replaces the server state of the models it bootstrapped, reloads the loaded parts of the others, then pulls or reconnects from the new `syncId`. The server applies none of the transactions a refused pull or socket carried. The client's unsent and unconfirmed transactions stay in the outbox and are sent again from the new position.
+A `syncId` is an opaque log position (the entry's number and a random nonce, such as `"42-k3J9xq0a"`, or `"0"` before the first entry); clients send it back unchanged. The server catches a client up from its `since` through the log. It can't when `since` is ahead of the log's head, when the log no longer holds that entry with the same nonce (the database was restored from a backup and wrote other entries since), or when `since` is older than the oldest entry it keeps (`retention.log` pruned the entries in between). It then answers a pull with a single `reset` line, and a socket's `hello` with `reset` before closing the socket. The client bootstraps again, replaces the server state of the models it bootstrapped, reloads the loaded parts of the others (taking the server's rows whatever their revisions), then pulls or reconnects from the new `syncId`. The server applies none of the transactions a refused pull or socket carried. The client's unsent and unconfirmed transactions stay in the outbox and are sent again from the new position.
 
 ### Resent transactions
 
@@ -79,7 +79,7 @@ A rejected transaction comes back in `rejected` as `{ clientTransactionId, code,
 |---|---|
 | `Forbidden` | a rule refused a write. The message names the branches that failed; for an update, also the fields it refused (`todo.update isPrivate (author: no, admin: no)`, or `(not in any update group)`) |
 | `ReadOnly` | the session is read-only (a `readOnly` route, a read-only session, or anonymous): its transactions are refused before anything is read or written, on `/push`, `/pull` and the WebSocket alike |
-| `AccessLost` | the client lost the rows the transaction wrote before it was confirmed |
+| `AccessLost` | the client lost a row the transaction wrote before sending it (issued on the client; the whole transaction is refused) |
 | `Conflict` | a created row already exists, or rows still reference a row being deleted through a `restrict` relation |
 | `Validation` | malformed operations, unknown fields, values of the wrong type, generated fields |
 | `SchemaOutdated` | the transaction was written against another schema version |
@@ -191,7 +191,7 @@ replay(row, withDraft):
 Key rules from `spec/replica.md`:
 
 - **`expand`** turns each operation into row effects and undo steps. A delete visits owned and cascading children recursively, sets `setNull` references to null, and fails on `restrict` references.
-- **Server input:** an upsert applies only if its `revision` is newer; a real delete records a tombstone and removes owned children; a `moved` delete just drops the base; removed groups remove rows whose groups no longer overlap, rejecting their pending transactions with `AccessLost`.
+- **Server input:** an upsert applies only if its `revision` is newer; a real delete records a tombstone and removes owned children; a `moved` delete just drops the base, and keeps older copies of the row (an answer computed before the move) out; removed groups remove rows whose groups no longer overlap, rejecting their unsent transactions with `AccessLost`.
 - **Undo** builds inverse operations from the recorded steps, skipping fields whose current value isn't what the transaction wrote, and reports them.
 - **Reload** re-ingests stored rows, then re-commits each outbox transaction and expands it again against the loaded rows.
 
