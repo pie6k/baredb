@@ -109,8 +109,8 @@ describePg("a write naming a row the viewer can't read", () => {
       },
       {
         kind: "archive",
-        hidden: [{ type: "archive", model: "note", id: ids.adasNote, archivedAt: Date.now() }, ids.adasNote],
-        absent: [{ type: "archive", model: "note", id: missing, archivedAt: Date.now() }, missing],
+        hidden: [{ type: "archive", model: "note", id: ids.adasNote, archivedAt: Date.now(), archivedBy: null }, ids.adasNote],
+        absent: [{ type: "archive", model: "note", id: missing, archivedAt: Date.now(), archivedBy: null }, missing],
       },
       {
         kind: "unarchive",
