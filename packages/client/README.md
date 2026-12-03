@@ -1,6 +1,6 @@
 # @clientdb/client
 
-The database on the device, for [clientdb](https://clientdblib.vercel.app). It downloads every row the user may see once, keeps it on the device, and keeps it in sync. Reading is a plain function call, with no fetching and no loading state, and a change shows on screen immediately and is saved in the background.
+The database on the device, for [clientdb](https://clientdb.com). It downloads every row the user may see once, keeps it on the device, and keeps it in sync. Reading is a plain function call, with no fetching and no loading state, and a change shows on screen immediately and is saved in the background.
 
 It works offline (changes wait in a queue on the device), takes live updates from the server, and has undo built in.
 
@@ -49,12 +49,12 @@ Everything is reactive: use [`@clientdb/react`](../react) or [`@clientdb/mobx`](
 
 ## What's inside
 
-- `createDatabaseClient`: queries, relations, writes, transactions, undo and drafts. See [Queries](https://clientdblib.vercel.app/docs/client/queries) and [Writes](https://clientdblib.vercel.app/docs/client/mutations).
-- `indexedDb()`: storage in the browser; several tabs share one connection. See [Storage](https://clientdblib.vercel.app/docs/storage).
+- `createDatabaseClient`: queries, relations, writes, transactions, undo and drafts. See [Queries](https://clientdb.com/docs/client/queries) and [Writes](https://clientdb.com/docs/client/mutations).
+- `indexedDb()`: storage in the browser; several tabs share one connection. See [Storage](https://clientdb.com/docs/storage).
 - `Model(schema, "todo")`: a base class to extend models with your own methods and getters.
-- `createTestClient` (`@clientdb/client/testing`): a client wired to an in-memory server, for tests. See [Testing](https://clientdblib.vercel.app/docs/guides/testing).
+- `createTestClient` (`@clientdb/client/testing`): a client wired to an in-memory server, for tests. See [Testing](https://clientdb.com/docs/guides/testing).
 
-Full documentation: [clientdblib.vercel.app/docs](https://clientdblib.vercel.app/docs).
+Full documentation: [clientdb.com/docs](https://clientdb.com/docs).
 
 ## License
 

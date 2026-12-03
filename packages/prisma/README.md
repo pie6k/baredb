@@ -1,6 +1,6 @@
 # @clientdb/prisma
 
-Prisma integration for [clientdb](https://clientdblib.vercel.app). Start from the Prisma schema you already have: this package turns its models into the clientdb schema that types your queries, permissions and components, and keeps your data in your own tables.
+Prisma integration for [clientdb](https://clientdb.com). Start from the Prisma schema you already have: this package turns its models into the clientdb schema that types your queries, permissions and components, and keeps your data in your own tables.
 
 ## Install
 
@@ -58,7 +58,7 @@ A lazy model loads by each of its foreign keys (`WHERE "todoId" = $1`), so give 
 
 A column whose name looks secret (token, secret, hash, password, salt, key) must be in `omit`, in `models.<Model>.restricted` or in `notSecret` before the schema builds, so a new `apiToken` column can't leak to devices. A `/// @clientdb.omit` comment in `schema.prisma` works like `omit`.
 
-See [Prisma](https://clientdblib.vercel.app/docs/schema/prisma) and the [quick start](https://clientdblib.vercel.app/docs/quick-start). Full documentation: [clientdblib.vercel.app/docs](https://clientdblib.vercel.app/docs).
+See [Prisma](https://clientdb.com/docs/schema/prisma) and the [quick start](https://clientdb.com/docs/quick-start). Full documentation: [clientdb.com/docs](https://clientdb.com/docs).
 
 ## License
 

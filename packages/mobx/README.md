@@ -1,6 +1,6 @@
 # @clientdb/mobx
 
-MobX integration for [clientdb](https://clientdblib.vercel.app). With one option, every entity, relation and query becomes MobX-observable, so you keep writing the stores, computed values and `observer` components you already know.
+MobX integration for [clientdb](https://clientdb.com). With one option, every entity, relation and query becomes MobX-observable, so you keep writing the stores, computed values and `observer` components you already know.
 
 ## Install
 
@@ -37,7 +37,7 @@ class ProjectStats {
 export const Progress = observer(({ stats }: { stats: ProjectStats }) => <progress value={stats.progress} />);
 ```
 
-See [Reactivity](https://clientdblib.vercel.app/docs/client/reactivity). Full documentation: [clientdblib.vercel.app/docs](https://clientdblib.vercel.app/docs).
+See [Reactivity](https://clientdb.com/docs/client/reactivity). Full documentation: [clientdb.com/docs](https://clientdb.com/docs).
 
 ## License
 

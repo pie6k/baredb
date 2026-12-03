@@ -8,7 +8,7 @@
     "url": "git+https://github.com/pie6k/clientdb.git",
     "directory": "packages/server"
   },
-  "homepage": "https://clientdblib.vercel.app",
+  "homepage": "https://clientdb.com",
   "type": "module",
   "sideEffects": false,
   "exports": {

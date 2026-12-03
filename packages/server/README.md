@@ -1,6 +1,6 @@
 # @clientdb/server
 
-The server half of [clientdb](https://clientdblib.vercel.app): permission rules, the sync engine, and the one endpoint every device talks to. It runs inside your Next.js app or any Node.js server, on the Postgres you already use.
+The server half of [clientdb](https://clientdb.com): permission rules, the sync engine, and the one endpoint every device talks to. It runs inside your Next.js app or any Node.js server, on the Postgres you already use.
 
 A small rules file per model says who can see and change what. Every read and every write, from every device, goes through those rules, and each device only ever receives the rows its user may see.
 
@@ -80,19 +80,19 @@ export const { GET, POST } = clientdbHandler(engine, {
 });
 ```
 
-On a plain Node.js server, `createSyncServer` adds the realtime WebSocket and plugs into node:http (`attach`), Express (`middleware`), Fastify (`fastify`) or Hono (`fetch`). See [Node.js servers](https://clientdblib.vercel.app/docs/transports/node).
+On a plain Node.js server, `createSyncServer` adds the realtime WebSocket and plugs into node:http (`attach`), Express (`middleware`), Fastify (`fastify`) or Hono (`fetch`). See [Node.js servers](https://clientdb.com/docs/transports/node).
 
 In your deploy step, after your Prisma migrations, run `npx clientdb migrate <module that exports the engine>` (`--dry-run` prints what it would do). It also prunes the sync log and old archived rows when the engine sets `retention: { log: "30d", archived: "90d" }`. The endpoint refuses to serve until the current schema and rules are migrated.
 
 ## What's inside
 
-- `defineModelRules`, `defineRule`, `definePermissions`: typed permission rules. See [Permissions](https://clientdblib.vercel.app/docs/server/permissions).
-- `createEngine`: the sync engine, with `hooks` for rejected writes and removed access, `retention`, `prune()` and `systemWrite()`. See [Engine](https://clientdblib.vercel.app/docs/server/engine).
-- `clientdbHandler` (`@clientdb/server/next`), `createFetchHandler` and `createSyncServer`: the endpoint for Next.js, any fetch-style runtime, or a Node.js server with WebSocket push. See [HTTP](https://clientdblib.vercel.app/docs/transports/http) and [WebSocket](https://clientdblib.vercel.app/docs/transports/websocket).
-- `testEngine` (`@clientdb/server/testing`): an engine on a real Postgres for end-to-end permission tests. See [Testing](https://clientdblib.vercel.app/docs/guides/testing).
+- `defineModelRules`, `defineRule`, `definePermissions`: typed permission rules. See [Permissions](https://clientdb.com/docs/server/permissions).
+- `createEngine`: the sync engine, with `hooks` for rejected writes and removed access, `retention`, `prune()` and `systemWrite()`. See [Engine](https://clientdb.com/docs/server/engine).
+- `clientdbHandler` (`@clientdb/server/next`), `createFetchHandler` and `createSyncServer`: the endpoint for Next.js, any fetch-style runtime, or a Node.js server with WebSocket push. See [HTTP](https://clientdb.com/docs/transports/http) and [WebSocket](https://clientdb.com/docs/transports/websocket).
+- `testEngine` (`@clientdb/server/testing`): an engine on a real Postgres for end-to-end permission tests. See [Testing](https://clientdb.com/docs/guides/testing).
 - The `clientdb` command: `clientdb migrate [--dry-run]`.
 
-Full documentation: [clientdblib.vercel.app/docs](https://clientdblib.vercel.app/docs).
+Full documentation: [clientdb.com/docs](https://clientdb.com/docs).
 
 ## License
 

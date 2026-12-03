@@ -1,6 +1,6 @@
 # @clientdb/react
 
-React bindings for [clientdb](https://clientdblib.vercel.app). The data is already on the device, so components read it directly and re-render when what they read changes.
+React bindings for [clientdb](https://clientdb.com). The data is already on the device, so components read it directly and re-render when what they read changes.
 
 ## Install
 
@@ -37,7 +37,7 @@ const TodoRow = live(({ todo }: { todo: Todo }) => (
 - `DatabaseProvider` and `useDatabase()`: shows a fallback until the data is ready.
 - `useTransactionErrors(listener)`: tells the user when the server refused a change.
 
-See [Reactivity](https://clientdblib.vercel.app/docs/client/reactivity). Full documentation: [clientdblib.vercel.app/docs](https://clientdblib.vercel.app/docs).
+See [Reactivity](https://clientdb.com/docs/client/reactivity). Full documentation: [clientdb.com/docs](https://clientdb.com/docs).
 
 ## License
 

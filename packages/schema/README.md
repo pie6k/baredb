@@ -1,6 +1,6 @@
 # @clientdb/schema
 
-Models, fields and relations for [clientdb](https://clientdblib.vercel.app), written in TypeScript. The schema is shared by your server and your clients and types everything else: queries, permissions and components.
+Models, fields and relations for [clientdb](https://clientdb.com), written in TypeScript. The schema is shared by your server and your clients and types everything else: queries, permissions and components.
 
 If you use Prisma, you don't write this by hand: [`@clientdb/prisma`](../prisma) builds the schema from your Prisma models.
 
@@ -44,7 +44,7 @@ export type Schema = typeof schema;
 
 `exportSchema(schema)` writes the schema as JSON (`clientdb.schema.json`), which the [Swift client](../../swift) generates its models from.
 
-See [Schema](https://clientdblib.vercel.app/docs/schema). Full documentation: [clientdblib.vercel.app/docs](https://clientdblib.vercel.app/docs).
+See [Schema](https://clientdb.com/docs/schema). Full documentation: [clientdb.com/docs](https://clientdb.com/docs).
 
 ## License
 

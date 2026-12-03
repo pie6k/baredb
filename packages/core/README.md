@@ -1,6 +1,6 @@
 # @clientdb/core
 
-The platform-neutral core of [clientdb](https://clientdblib.vercel.app): the protocol types and the replica that keeps a device's copy of the data, its pending changes and its undo history. [`@clientdb/client`](../client) builds on it, and the [Swift client](../../swift) implements the same rules.
+The platform-neutral core of [clientdb](https://clientdb.com): the protocol types and the replica that keeps a device's copy of the data, its pending changes and its undo history. [`@clientdb/client`](../client) builds on it, and the [Swift client](../../swift) implements the same rules.
 
 Apps don't use this package directly; use [`@clientdb/client`](../client) instead. It's for people building a new client or checking one against the spec.
 
