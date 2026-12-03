@@ -3,7 +3,7 @@ title: "Benchmarks"
 description: "Scale, server, socket-free, Prisma and client numbers: single machine, local Postgres 16, Node 22."
 ---
 
-Everything runs on one machine with no network latency, so the numbers measure engine and database work, not the network. All of them were measured on the same 4-core VM (16 GB, Node 22, Postgres 16 on the same machine). Throughput is bounded by the single local Postgres and varies by roughly ±10% between runs.
+Everything runs on one machine with no network latency, so the numbers measure engine and database work, not the network. All of them were measured on the same 4-core VM (16 GB, Node 22, Postgres 16 on the same machine), except the previous core's numbers in parentheses in the client table, which are recorded in `bench/baseline/`. Throughput is bounded by the single local Postgres and varies by roughly ±10% between runs.
 
 ## At scale: Prisma writes fanned out to thousands of clients
 
