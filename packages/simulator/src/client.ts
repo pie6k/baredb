@@ -469,6 +469,25 @@ export class Client {
     return false;
   }
 
+  /** Held ancestors (through foreign keys) of held rows whose copy is newer than `stamp`. */
+  private aboveNewer(stamp: number): Set<string> {
+    const out = new Set<string>();
+    const pending: [ModelName, Row][] = [];
+    for (const model of MODELS) for (const row of this.data[model].values()) if ((this.stamps.get(k(model, row.id)) ?? -1) > stamp) pending.push([model, row]);
+    while (pending.length) {
+      const [model, row] = pending.pop()!;
+      for (const column of COLUMNS[model]) {
+        if (column.kind !== "fk" || row[column.name] == null) continue;
+        const parentKey = k(column.target!, String(row[column.name]));
+        const parent = this.data[column.target!].get(String(row[column.name]));
+        if (!parent || out.has(parentKey)) continue;
+        out.add(parentKey);
+        pending.push([column.target!, parent]);
+      }
+    }
+    return out;
+  }
+
   /** Held rows below a row through foreign keys, transitively. */
   private heldSubtree(model: ModelName, id: string): Map<ModelName, string[]> {
     const out = new Map<ModelName, string[]>();
@@ -644,7 +663,8 @@ export class Client {
       for (const deferred of this.deferredScopes.splice(0)) this.sendRevalidation(deferred, false);
       this.cursor = Math.max(this.cursor, stamp);
     }
-    // A full revalidation read everything held: rows it brought need no reads of their own.
-    this.settle({ appeared: pending.full ? [] : appeared, gained, invalidated: [], plan: false });
+    // A full revalidation read everything held: rows it brought need no reads of their own, except above rows the
+    // stream brought newer copies of (the answer didn't replace those, and they were evaluated against older parents).
+    this.settle({ appeared: pending.full ? appeared.filter((key) => this.aboveNewer(stamp).has(key)) : appeared, gained, invalidated: [], plan: false });
   }
 }

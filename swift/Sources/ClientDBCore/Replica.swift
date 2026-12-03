@@ -1898,8 +1898,10 @@ public final class Replica {
       default: break
       }
     }
-    // A full revalidation read everything held: rows it brought need no reads of their own.
-    var events = AccessEvents(appeared: record.full ? [] : appeared)
+    // A full revalidation read everything held: rows it brought need no reads of their own, except above rows the
+    // stream brought newer copies of (the answer didn't replace those, and they were evaluated against older parents).
+    let above = record.full ? aboveNewer(stamp) : nil
+    var events = AccessEvents(appeared: above.map { above in appeared.filter { above.contains($0) } } ?? appeared)
     if stamp >= cursor {
       let next = Set(result.tokens)
       let current = Set(tokens.elements)
@@ -1923,6 +1925,26 @@ public final class Replica {
     }
     settleAccess(events)
     if record.full && awaitingFull { finishFull(stamp) }
+  }
+
+  /// Held ancestors (through foreign keys) of held rows whose server copy is newer than `stamp`, as row keys.
+  private func aboveNewer(_ stamp: Int) -> Set<String> {
+    var out = Set<String>()
+    var pending: [RowState] = []
+    for table in tableByName.values { for row in table.rows.values where row.base != nil && row.stamp > stamp { pending.append(row) } }
+    while let row = pending.popLast() {
+      guard let base = row.base else { continue }
+      for relation in row.table.meta.forward {
+        let parentId = base[row.table.meta.fieldIndex[relation.fk]!]
+        if parentId.isNull { continue }
+        let id = parentId.jsString
+        let key = rowKey(relation.parent, id)
+        guard let parent = tableByName[relation.parent]?.rows[id], parent.base != nil, !out.contains(key) else { continue }
+        out.insert(key)
+        pending.append(parent)
+      }
+    }
+    return out
   }
 
   /// The full revalidation landed: deferred answers are asked again and the packets that waited apply.

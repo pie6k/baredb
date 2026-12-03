@@ -204,7 +204,7 @@ What triggers a revalidation, after evaluation:
 - a **plan change**: a *full* revalidation, which blocks the stream (packets wait) and covers the eager models whole, every lazy coverage key and every held lazy row by id;
 - an **invalidation**, or lost tokens that a deny atom names (rows it kept out may be readable now): those models, eager ones whole, lazy ones by coverage key and held id (each key's held rows are read by id too: a row a key no longer returns may have moved);
 - **gained tokens**: for each, the rows of the eager models it grants (`token` item), and every lazy model's coverage keys and held rows;
-- **appeared** rows: the eager models below them (`subtree` items, one request per batch), and their held subtrees and the coverage keys of collections under them (by id and key, one request per batch). Rows a full revalidation brought are exempt: it read everything held, and answers to requests sent before it are asked again.
+- **appeared** rows: the eager models below them (`subtree` items, one request per batch), and their held subtrees and the coverage keys of collections under them (by id and key, one request per batch). Rows a full revalidation brought are exempt (it read everything held, and answers to requests sent before it are asked again), except ancestors of held rows whose copy is newer than its stamp: the answer didn't replace those, and they were evaluated against older parents.
 
 **answer(id, result)** applies an answer read at `result.stamp`, once the shell saw the stream reach that stamp:
 

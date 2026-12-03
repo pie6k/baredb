@@ -1983,9 +1983,31 @@ export class Replica {
       this.adoptPlan(result.planHash);
       if (stamp >= this.cursor && result.syncId !== this.syncId) this.moveTo(result.syncId);
     }
-    // A full revalidation read everything held: rows it brought need no reads of their own.
-    this.settleAccess({ appeared: record.full ? [] : appeared, gained, lost, invalidated: new Set(), plan: false });
+    // A full revalidation read everything held: rows it brought need no reads of their own, except above rows the
+    // stream brought newer copies of (the answer didn't replace those, and they were evaluated against older parents).
+    const above = record.full ? this.aboveNewer(stamp) : null;
+    this.settleAccess({ appeared: above ? appeared.filter((key) => above.has(key)) : appeared, gained, lost, invalidated: new Set(), plan: false });
     if (record.full && this.awaitingFull) this.finishFull(stamp);
+  }
+
+  /** Held ancestors (through foreign keys) of held rows whose server copy is newer than `stamp`, as row keys. */
+  private aboveNewer(stamp: number): Set<string> {
+    const out = new Set<string>();
+    const pending: RowState[] = [];
+    for (const table of Object.values(this.tables)) for (const row of table.rows.values()) if (row.base && row.stamp > stamp) pending.push(row);
+    while (pending.length) {
+      const row = pending.pop()!;
+      for (const relation of Object.values(row.table.meta.forward)) {
+        const parentId = row.base![row.table.meta.fieldIndex[relation.fk]!];
+        if (parentId == null) continue;
+        const parent = this.tables[relation.target]?.rows.get(String(parentId));
+        const key = rowKey(relation.target, String(parentId));
+        if (!parent?.base || out.has(key)) continue;
+        out.add(key);
+        pending.push(parent);
+      }
+    }
+    return out;
   }
 
   /** The full revalidation landed: deferred answers are asked again and the packets that waited apply. */
