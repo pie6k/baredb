@@ -84,7 +84,7 @@ export interface PreparedDatabase {
 /**
  * A fresh copy of the dataset's database: schema from `prisma migrate diff`, rows inserted in SQL before the
  * capture triggers exist, then adopted by `engine.migrate()` (routing metadata for every row). The seeded
- * database is kept as a template, so later runs only copy it.
+ * database is kept as a template, so later runs only copy it (and install the current capture triggers).
  */
 export async function prepareDatabase(base: string, dataset: Dataset, log: (message: string) => void): Promise<PreparedDatabase> {
   const template = templateName(dataset);
@@ -94,6 +94,14 @@ export async function prepareDatabase(base: string, dataset: Dataset, log: (mess
   const name = `clientdb_scale_run_${Date.now()}`;
   await withAdmin(base, (admin) => admin.query(`CREATE DATABASE ${name} TEMPLATE ${template}`));
   const url = databaseUrl(base, name);
+  // The template keeps the triggers of the release that seeded it; runs measure the current ones.
+  const client = new pg.Client({ connectionString: url });
+  await client.connect();
+  try {
+    await client.query(readFileSync(new URL("./generated/clientdb/triggers.sql", import.meta.url), "utf8"));
+  } finally {
+    await client.end();
+  }
   const sizeBytes = await withAdmin(base, async (admin) => Number((await admin.query(`SELECT pg_database_size($1) AS size`, [name])).rows[0].size));
   return {
     name,
