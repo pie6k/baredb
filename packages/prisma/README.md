@@ -44,8 +44,8 @@ export const schema = fromPrisma(prismaModels, {
   models: {
     User: { load: "eager" }, // every row the session may read arrives at startup
     Todo: { load: "eager" },
-    // Comments load lazily (the default): per todo, the first time they are read. They belong to their todo,
-    // which needs onDelete: Cascade on the relation in schema.prisma.
+    // Comments belong to their todo: deleted with it (onDelete: Cascade on the relation in schema.prisma),
+    // readable when it is.
     Comment: { relations: { todo: { owned: true } } },
   },
 });

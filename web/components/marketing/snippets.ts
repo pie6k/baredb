@@ -385,7 +385,7 @@ export const schema = fromPrisma(prismaModels, {
     Project: { load: "eager" },
     Member: { load: "eager" },
     Todo: { load: "eager" },
-    // too many to load up front: fetched per todo, the first time they are read
+    // comments belong to their todo: deleted with it, readable when it is
     Comment: { relations: { todo: { owned: true } } },
   },
 });`,

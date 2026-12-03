@@ -240,7 +240,7 @@ export const schema = fromPrisma(prismaModels, {
     User: { load: "eager" },
     Project: { load: "eager" },
     Todo: { load: "eager" },
-    // Comments load per todo, the first time they are read. They belong to their todo (onDelete: Cascade in schema.prisma).
+    // Comments belong to their todo: deleted with it (onDelete: Cascade in schema.prisma), readable when it is.
     Comment: { relations: { todo: { owned: true } } },
   },
 });
