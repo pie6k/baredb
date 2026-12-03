@@ -6,11 +6,11 @@ export const PG_URL = process.env.CLIENTDB_TEST_PG;
 export const describePg = PG_URL ? (await import("vitest")).describe : (await import("vitest")).describe.skip;
 
 /** A fresh database per call so test files and cases never share state. */
-export async function freshEngine(
-  schema: AnySchema,
+export async function freshEngine<S extends AnySchema>(
+  schema: S,
   permissions: Permissions<any>,
   extra: Partial<EngineOptions> = {},
-): Promise<{ engine: SyncEngine; pool: pg.Pool; close(): Promise<void>; another(permissions: Permissions<any>, extra?: Partial<EngineOptions>): SyncEngine }> {
+): Promise<{ engine: SyncEngine<S>; pool: pg.Pool; close(): Promise<void>; another(permissions: Permissions<any>, extra?: Partial<EngineOptions>): SyncEngine<S> }> {
   const name = `clientdb_t_${Math.random().toString(36).slice(2, 10)}`;
   const admin = new pg.Client({ connectionString: PG_URL });
   await admin.connect();

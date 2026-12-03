@@ -131,6 +131,7 @@ describePg("migrations", () => {
     const renamed = Date.now();
     while (bob.db.team.get(ids.team)?.name !== "RENAMED" && Date.now() - renamed < 3000) await new Promise((r) => setTimeout(r, 10));
     expect(bob.db.team.get(ids.team)?.name).toBe("RENAMED");
+    // @ts-expect-error an unknown model is a runtime error too
     await expect(env.engine.resync("nope")).rejects.toThrow(/Unknown model "nope"/);
     // Engine-owned tables never hold untracked rows.
     expect(await env.engine.untracked()).toEqual([]);

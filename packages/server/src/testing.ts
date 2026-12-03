@@ -71,6 +71,7 @@ export async function connectClient<S extends AnySchema>(engine: SyncEngine<any>
       send: receive,
       since: resume && db.$lastSyncId !== null ? Number(db.$lastSyncId) : null,
       knownGroups: resume ? [...db.$groups] : undefined,
+      load: options.load,
     });
   };
   await open(false);

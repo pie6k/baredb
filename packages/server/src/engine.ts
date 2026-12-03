@@ -624,6 +624,8 @@ export interface ConnectOptions {
   /** Resume from this sync id with these groups (reconnect); omit for a full bootstrap. */
   readonly since?: number | null;
   readonly knownGroups?: readonly string[];
+  /** `"lazy"`: without `since`, start from the current head with no rows (a client that loads every model lazily). */
+  readonly load?: "lazy";
   /** Further client ids whose transactions this connection relays (multi-tab leader). */
   readonly clientIds?: readonly string[];
 }
@@ -1282,15 +1284,18 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         }
         const groups = await this.sessionGroups(session, client);
         connection.groups = new Set(groups);
-        const caught = await this.catchUp(client, {
-          session,
-          since: options.since ?? null,
-          head,
-          groups,
-          knownGroups: options.since == null ? [] : (options.knownGroups ?? []),
-          clientIds: connection.clientIds,
-          pending: [],
-        });
+        const lazyStart = options.since == null && options.load === "lazy";
+        const caught = lazyStart
+          ? { actions: [{ type: "groups", add: groups, remove: [] } satisfies SyncAction], confirmed: [], covered: [] }
+          : await this.catchUp(client, {
+              session,
+              since: options.since ?? null,
+              head,
+              groups,
+              knownGroups: options.since == null ? [] : (options.knownGroups ?? []),
+              clientIds: connection.clientIds,
+              pending: [],
+            });
         connection.cursor = head;
         await client.query("COMMIT");
         connection.send({ syncId: String(head), actions: caught.actions, confirmed: caught.confirmed, ...(caught.covered.length ? { covered: caught.covered } : {}) });
