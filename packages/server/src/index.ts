@@ -28,6 +28,7 @@ export {
 } from "./permissions/ir";
 export { RuleInterpreter, type DataAccess, type RowObject } from "./permissions/interpret";
 export { compileAccess, describe, AccessCompileError, type AccessPlan, type GroupKind, type Route, type Watch } from "./permissions/compile";
+export { compilePlan, viewerTokens, type CompiledAccess } from "./permissions/plan";
 export { Router, groupKey } from "./permissions/routing";
 export { MemoryData } from "./permissions/memory";
 export {
