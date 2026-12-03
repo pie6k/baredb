@@ -1,7 +1,7 @@
 {
   "format": "clientdb.schema",
   "version": 2,
-  "hash": "2295ff1b",
+  "hash": "a4ec1d07",
   "models": [
     {
       "name": "user",
@@ -75,7 +75,7 @@
     },
     {
       "name": "teamMember",
-      "hash": "570fc10d",
+      "hash": "ac151358",
       "load": "eager",
       "loadKeys": [
         "id",
@@ -139,7 +139,7 @@
     },
     {
       "name": "issue",
-      "hash": "4b3b6922",
+      "hash": "241e3276",
       "load": "eager",
       "loadKeys": [
         "id",
@@ -252,7 +252,7 @@
     },
     {
       "name": "comment",
-      "hash": "fb76f50a",
+      "hash": "370c973d",
       "load": "lazy",
       "loadKeys": [
         "id",
@@ -305,7 +305,6 @@
       "as": "user",
       "inverse": "memberships",
       "nullable": false,
-      "owned": false,
       "onDelete": "restrict",
       "eager": false
     },
@@ -316,7 +315,6 @@
       "as": "team",
       "inverse": "members",
       "nullable": false,
-      "owned": false,
       "onDelete": "restrict",
       "eager": false
     },
@@ -327,7 +325,6 @@
       "as": "team",
       "inverse": "issues",
       "nullable": false,
-      "owned": false,
       "onDelete": "restrict",
       "eager": false
     },
@@ -338,7 +335,6 @@
       "as": "assignee",
       "inverse": "assignedIssues",
       "nullable": true,
-      "owned": false,
       "onDelete": "setNull",
       "eager": false
     },
@@ -349,7 +345,6 @@
       "as": "issue",
       "inverse": "comments",
       "nullable": false,
-      "owned": true,
       "onDelete": "cascade",
       "eager": false
     }

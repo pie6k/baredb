@@ -2,7 +2,7 @@ import ClientDB
 import ClientDBCore
 import Testing
 
-/// The agency schema exercises keyword names (`private`), enums, owned chains and partial models.
+/// The agency schema exercises keyword names (`private`), enums, cascading chains and partial models.
 @MainActor
 @Suite struct AgencyModelsTests {
   @Test func generatedModelsWork() throws {
@@ -16,7 +16,7 @@ import Testing
     #expect(org.guests.rows.map(\.id) == [member.id])
     #expect(member.private.rows.map(\.email) == ["ann@example.com"])
 
-    // setNull: deleting the org clears member.orgId; owned memberPrivate is untouched.
+    // setNull: deleting the org clears member.orgId; memberPrivate (cascading from member) is untouched.
     try org.delete()
     #expect(member.orgId == nil)
     try db.undo()

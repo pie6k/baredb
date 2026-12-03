@@ -6,7 +6,7 @@ public enum SortOrder: Sendable, Hashable {
 }
 
 public enum ArchivedFilter: Sendable, Hashable {
-  /// Hide archived rows (and rows whose owner is archived). The default.
+  /// Hide archived rows (and rows under an archived cascading parent). The default.
   case exclude
   case include
   case only
@@ -152,7 +152,7 @@ struct CompiledQuery {
       guard Where.isOrderable(kind) else { throw CoreError(.validation, "\(meta.name) can't be sorted by \(sort.field)") }
       return (index, kind, sort.order == .descending)
     }
-    archivedApplies = meta.archivable || meta.owner != nil
+    archivedApplies = meta.archivable || !meta.cascadingParents.isEmpty
     let indexed = Set(meta.indexes.map { $0[0] })
     var bucket: QueryCondition?
     for condition in spec.conditions where condition.op == .is && indexed.contains(condition.field) && meta.field(condition.field)?.kind != .decimal {

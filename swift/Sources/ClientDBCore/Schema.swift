@@ -1,7 +1,7 @@
 import Foundation
 
 /// The schema IR v2 (`clientdb.schema.json`, `spec/schema-ir.schema.json`) with the derived metadata
-/// the replica needs: field order, indexes, relations, owners, load keys.
+/// the replica needs: field order, indexes, relations, cascades, load keys.
 public final class Schema: Sendable {
   public let hash: String
   public let models: [ModelMeta]
@@ -114,7 +114,6 @@ public struct RelationIR: Sendable {
   public let `as`: String
   public let inverse: String
   public let nullable: Bool
-  public let owned: Bool
   public let onDelete: OnDelete
   /// Children come along whenever their parent row arrives on a device.
   public let eager: Bool
@@ -129,7 +128,6 @@ public struct RelationIR: Sendable {
     self.as = json["as"]?.stringValue ?? parent
     inverse = json["inverse"]?.stringValue ?? child
     nullable = json["nullable"]?.boolValue ?? false
-    owned = json["owned"]?.boolValue ?? false
     onDelete = json["onDelete"]?.stringValue.flatMap(OnDelete.init(rawValue:)) ?? .restrict
     eager = json["eager"]?.boolValue ?? false
   }
@@ -146,9 +144,10 @@ public struct ModelMeta: Sendable {
   public let forward: [RelationIR]
   /// Relations from children to this model, in schema order.
   public let inverse: [RelationIR]
-  /// The owning relation, if this model is owned by a parent.
-  public let owner: RelationIR?
-  public let ownedChildren: [RelationIR]
+  /// Forward relations with `onDelete: cascade`: the row is deleted with, and archived through, any of these parents.
+  public let cascadingParents: [RelationIR]
+  /// Inverse relations with `onDelete: cascade`.
+  public let cascadingChildren: [RelationIR]
   /// Index key lists: every foreign key, every unique field, then the declared and indexed fields.
   public let indexes: [[String]]
   public let declaredIndexes: [[String]]
@@ -178,10 +177,8 @@ public struct ModelMeta: Sendable {
     self.fieldIndex = fieldIndex
     forward = relations.filter { $0.child == name }
     inverse = relations.filter { $0.parent == name }
-    let owners = forward.filter(\.owned)
-    if owners.count > 1 { throw SchemaError("Model \(name) has more than one owner relation") }
-    owner = owners.first
-    ownedChildren = inverse.filter(\.owned)
+    cascadingParents = forward.filter { $0.onDelete == .cascade }
+    cascadingChildren = inverse.filter { $0.onDelete == .cascade }
     declaredIndexes = (json["indexes"]?.arrayValue ?? []).map { $0.arrayValue?.compactMap(\.stringValue) ?? [] }
     var indexes: [[String]] = []
     var seen = Set<[String]>()

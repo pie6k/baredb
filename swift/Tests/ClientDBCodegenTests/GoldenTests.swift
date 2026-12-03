@@ -64,7 +64,7 @@ struct GoldenTests {
     let json = schema(
       [model("team", [field("id", "id")]), model("membership", [field("id", "id"), field("teamId", "uuid")], serverOnly: true)],
       relations:
-        #"[{"child":"membership","fk":"teamId","parent":"team","as":"team","inverse":"memberships","nullable":false,"owned":false,"onDelete":"restrict","eager":false}]"#
+        #"[{"child":"membership","fk":"teamId","parent":"team","as":"team","inverse":"memberships","nullable":false,"onDelete":"restrict","eager":false}]"#
     )
     let code = try Generator(schemaJSON: json).generate()
     #expect(code.contains("final class Team: Entity"))

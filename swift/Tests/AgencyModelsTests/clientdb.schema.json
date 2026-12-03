@@ -1,11 +1,11 @@
 {
   "format": "clientdb.schema",
   "version": 2,
-  "hash": "e236ca56",
+  "hash": "96875e2f",
   "models": [
     {
       "name": "member",
-      "hash": "c2e39ee5",
+      "hash": "0fe2dd5e",
       "load": "eager",
       "loadKeys": [
         "id",
@@ -84,7 +84,7 @@
     },
     {
       "name": "memberPrivate",
-      "hash": "90b4e05d",
+      "hash": "6cd133e3",
       "load": "eager",
       "loadKeys": [
         "id",
@@ -217,7 +217,7 @@
     },
     {
       "name": "teamMembership",
-      "hash": "6ace5258",
+      "hash": "c99d1f62",
       "load": "eager",
       "loadKeys": [
         "id",
@@ -281,7 +281,7 @@
     },
     {
       "name": "project",
-      "hash": "fd516e9e",
+      "hash": "d20cb1e9",
       "load": "eager",
       "loadKeys": [
         "id",
@@ -366,7 +366,7 @@
     },
     {
       "name": "projectShare",
-      "hash": "026410e2",
+      "hash": "9e4256c4",
       "load": "eager",
       "loadKeys": [
         "id",
@@ -413,7 +413,7 @@
     },
     {
       "name": "task",
-      "hash": "2810ca39",
+      "hash": "567a1b4a",
       "load": "eager",
       "loadKeys": [
         "id",
@@ -546,7 +546,7 @@
     },
     {
       "name": "taskWatcher",
-      "hash": "99d71db3",
+      "hash": "c6eb9798",
       "load": "eager",
       "loadKeys": [
         "id",
@@ -593,7 +593,7 @@
     },
     {
       "name": "comment",
-      "hash": "e07b6837",
+      "hash": "2fc8f240",
       "load": "lazy",
       "loadKeys": [
         "id",
@@ -663,7 +663,7 @@
     },
     {
       "name": "attachment",
-      "hash": "9a6ab42b",
+      "hash": "51ee2206",
       "load": "lazy",
       "loadKeys": [
         "id",
@@ -709,7 +709,7 @@
     },
     {
       "name": "timeEntry",
-      "hash": "5df94cd1",
+      "hash": "b03c851b",
       "load": "eager",
       "loadKeys": [
         "id",
@@ -766,7 +766,7 @@
     },
     {
       "name": "timeRate",
-      "hash": "c4219daf",
+      "hash": "f8f7f7f8",
       "load": "eager",
       "loadKeys": [
         "id",
@@ -819,7 +819,6 @@
       "as": "org",
       "inverse": "guests",
       "nullable": true,
-      "owned": false,
       "onDelete": "setNull",
       "eager": false
     },
@@ -830,7 +829,6 @@
       "as": "member",
       "inverse": "private",
       "nullable": false,
-      "owned": true,
       "onDelete": "cascade",
       "eager": false
     },
@@ -841,7 +839,6 @@
       "as": "team",
       "inverse": "memberships",
       "nullable": false,
-      "owned": true,
       "onDelete": "cascade",
       "eager": false
     },
@@ -852,7 +849,6 @@
       "as": "member",
       "inverse": "teamMemberships",
       "nullable": false,
-      "owned": false,
       "onDelete": "cascade",
       "eager": false
     },
@@ -863,7 +859,6 @@
       "as": "team",
       "inverse": "projects",
       "nullable": false,
-      "owned": false,
       "onDelete": "restrict",
       "eager": false
     },
@@ -874,7 +869,6 @@
       "as": "project",
       "inverse": "shares",
       "nullable": false,
-      "owned": true,
       "onDelete": "cascade",
       "eager": false
     },
@@ -885,7 +879,6 @@
       "as": "org",
       "inverse": "shares",
       "nullable": false,
-      "owned": false,
       "onDelete": "cascade",
       "eager": false
     },
@@ -896,7 +889,6 @@
       "as": "project",
       "inverse": "tasks",
       "nullable": false,
-      "owned": true,
       "onDelete": "cascade",
       "eager": false
     },
@@ -907,7 +899,6 @@
       "as": "assignee",
       "inverse": "assignedTasks",
       "nullable": true,
-      "owned": false,
       "onDelete": "setNull",
       "eager": false
     },
@@ -918,7 +909,6 @@
       "as": "task",
       "inverse": "watchers",
       "nullable": false,
-      "owned": true,
       "onDelete": "cascade",
       "eager": false
     },
@@ -929,7 +919,6 @@
       "as": "member",
       "inverse": "watching",
       "nullable": false,
-      "owned": false,
       "onDelete": "cascade",
       "eager": false
     },
@@ -940,7 +929,6 @@
       "as": "task",
       "inverse": "comments",
       "nullable": false,
-      "owned": true,
       "onDelete": "cascade",
       "eager": false
     },
@@ -951,7 +939,6 @@
       "as": "author",
       "inverse": "comments",
       "nullable": false,
-      "owned": false,
       "onDelete": "restrict",
       "eager": false
     },
@@ -962,7 +949,6 @@
       "as": "comment",
       "inverse": "attachments",
       "nullable": false,
-      "owned": true,
       "onDelete": "cascade",
       "eager": false
     },
@@ -973,7 +959,6 @@
       "as": "task",
       "inverse": "timeEntries",
       "nullable": false,
-      "owned": true,
       "onDelete": "cascade",
       "eager": false
     },
@@ -984,7 +969,6 @@
       "as": "member",
       "inverse": "timeEntries",
       "nullable": false,
-      "owned": false,
       "onDelete": "restrict",
       "eager": false
     },
@@ -995,7 +979,6 @@
       "as": "timeEntry",
       "inverse": "rate",
       "nullable": false,
-      "owned": true,
       "onDelete": "cascade",
       "eager": false
     }

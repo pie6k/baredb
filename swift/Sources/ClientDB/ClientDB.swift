@@ -853,7 +853,7 @@ public struct ModelCollection<T: Entity> {
   /// Every visible row, as a live query.
   public var all: LiveQuery<T> { db.live(Query<T>.all) }
 
-  /// Archived rows (and rows whose owner is archived).
+  /// Archived rows (and rows under an archived cascading parent).
   public var archived: LiveQuery<T> { db.live(Query<T>.all.archived(.only)) }
 
   public func `where`(_ predicates: Predicate<T>...) -> LiveQuery<T> { db.live(Query<T>().adding(predicates)) }

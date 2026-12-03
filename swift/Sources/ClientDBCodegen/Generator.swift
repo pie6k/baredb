@@ -139,7 +139,7 @@ public struct Generator {
       let foreignKey = Names.identifier(relation.fk)
       let target = Names.type(relation.parent)
       let nullable = model.field(relation.fk)?.nullable ?? false
-      out.line("  /// `\(relation.fk)` → \(relation.parent)\(relation.owned ? " (owner)" : "")")
+      out.line("  /// `\(relation.fk)` → \(relation.parent)\(relation.onDelete == .cascade ? " (cascade)" : "")")
       if nullable {
         out.line("  \(access) var \(Names.identifier(relation.as)): \(target)? { \(foreignKey).flatMap { _row.db?.get(\(target).self, $0) } }")
       } else {
@@ -148,7 +148,7 @@ public struct Generator {
     }
     for relation in inverse {
       let source = Names.type(relation.child)
-      out.line("  /// \(relation.child) rows whose `\(relation.fk)` is this \(model.name)\(relation.owned ? " (owned)" : "")")
+      out.line("  /// \(relation.child) rows whose `\(relation.fk)` is this \(model.name)\(relation.onDelete == .cascade ? " (cascade)" : "")")
       out.line("  \(access) var \(Names.identifier(relation.inverse)): LiveQuery<\(source)> {")
       out.line("    _row.db!.live(Query<\(source)>.where(\\.\(Names.identifier(relation.fk)) == id))")
       out.line("  }")

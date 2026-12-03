@@ -60,7 +60,7 @@ public final class EntityRow {
   @ObservationIgnored var state: RowState
   /// False once the row is deleted locally or on the server (or no longer visible to the viewer).
   public internal(set) var exists: Bool
-  /// Archived itself or through its owner.
+  /// Archived itself or through a cascading parent.
   public internal(set) var isArchived: Bool
   /// Has unsaved draft values.
   public internal(set) var isDirty: Bool
@@ -117,7 +117,7 @@ extension Entity {
     return try db.commit([.update(model: Self.modelName, id: id, data: try db.changeSet(self, change))])
   }
 
-  /// Deletes the row (with owned children and `cascade` references; `setNull` references are cleared).
+  /// Deletes the row (with the rows whose relation to it says `cascade`; `setNull` references are cleared).
   @discardableResult
   public func delete() throws -> Mutation { try db.commit([.delete(model: Self.modelName, id: id)]) }
 

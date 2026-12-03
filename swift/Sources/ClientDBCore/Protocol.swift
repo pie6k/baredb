@@ -138,7 +138,7 @@ public enum SyncAction: Sendable, Hashable {
   /// Full row (schema field order), its revision and the groups through which the viewer sees it.
   /// `fieldGroups` comes with every row of a model with restricted fields.
   case upsert(model: String, id: String, revision: Int, row: [JSONValue], groups: [String]?, fieldGroups: FieldGroups?)
-  /// `moved`: the row left the viewer's groups; otherwise it was deleted and owned children cascade.
+  /// `moved`: the row left the viewer's groups; otherwise it was deleted and its cascading children with it.
   case delete(model: String, id: String, revision: Int, moved: Bool)
   /// Re-fetch every visible row of the model and drop rows no longer present.
   case invalidate(model: String)

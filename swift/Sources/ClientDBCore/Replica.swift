@@ -15,7 +15,7 @@ public final class RowState: Hashable {
   public internal(set) var groups: [String]?
   /// The restricted fields the viewer reads, with their groups (rows of models with restricted fields).
   public internal(set) var fieldGroups: FieldGroups?
-  /// Effectively archived: its own `archivedAt` is set, or its owner (transitively) is archived.
+  /// Effectively archived: its own `archivedAt` is set, or a cascading parent (transitively) is archived.
   public internal(set) var archived = false
   /// Reserved for the shell. The core never reads it.
   public var slot: AnyObject?
@@ -454,9 +454,12 @@ public final class Replica {
     guard row.visible else { return false }
     let table = row.table
     if table.archivedAt >= 0, !row.data[table.archivedAt].isNull { return true }
-    guard let owner = table.meta.owner, let parentId = row.data[table.meta.fieldIndex[owner.fk]!].stringValue else { return false }
-    guard let parent = tableByName[owner.parent]!.rows[parentId], parent.visible else { return false }
-    return parent.archived
+    return table.meta.cascadingParents.contains { relation in
+      guard let parentId = row.data[table.meta.fieldIndex[relation.fk]!].stringValue,
+        let parent = tableByName[relation.parent]!.rows[parentId], parent.visible
+      else { return false }
+      return parent.archived
+    }
   }
 
   private func updateArchived(_ row: RowState) {
@@ -468,7 +471,7 @@ public final class Replica {
   }
 
   private func propagateArchived(_ row: RowState) {
-    for child in row.table.meta.ownedChildren {
+    for child in row.table.meta.cascadingChildren {
       let childTable = tableByName[child.child]!
       for childRow in childTable.bucket(childTable.meta.fieldIndex[child.fk]!, .string(row.id)) { updateArchived(childRow) }
     }
@@ -641,13 +644,13 @@ public final class Replica {
     func visit(_ target: RowState) throws {
       deleted.append(target)
       seen.insert(target)
-      for child in target.table.meta.ownedChildren where !isCovered(child.child, child.fk, .string(target.id)) { unloaded += 1 }
+      for child in target.table.meta.cascadingChildren where !isCovered(child.child, child.fk, .string(target.id)) { unloaded += 1 }
       for childTable in tables {
         for relation in childTable.meta.forward where relation.parent == target.table.name {
           let field = childTable.meta.fieldIndex[relation.fk]!
           for reference in childTable.bucket(field, .string(target.id)) {
             if !reference.visible || seen.contains(reference) { continue }
-            if relation.owned || relation.onDelete == .cascade {
+            if relation.onDelete == .cascade {
               try visit(reference)
             } else if relation.onDelete == .setNull {
               nulled.append((reference, field, target.id))
@@ -1165,7 +1168,7 @@ public final class Replica {
       table.visibleCount += 1
       added = true
       if shouldPersist { persist(row) }
-      if table.archivedAt >= 0 || table.meta.owner != nil, computeArchived(row) {
+      if table.archivedAt >= 0 || !table.meta.cascadingParents.isEmpty, computeArchived(row) {
         row.archived = false
         updateArchived(row)
       }
@@ -1311,7 +1314,7 @@ public final class Replica {
     row.base = nil
     row.revision = max(row.revision, revision)
     persist(row)
-    for child in row.table.meta.ownedChildren {
+    for child in row.table.meta.cascadingChildren {
       let childTable = tableByName[child.child]!
       for childRow in childTable.bucket(childTable.meta.fieldIndex[child.fk]!, .string(row.id)) {
         let key = "\(child.child):\(childRow.id)"
