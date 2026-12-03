@@ -242,6 +242,19 @@ describePg("restricted fields", () => {
     expect(await write(ids.cara, { key: "KEY-CARA" })).toEqual({ ok: true });
   });
 
+  it("refuses naming a restricted field the viewer can't read even when the value is unchanged, so updates can't test guesses", async () => {
+    const engine = await billing();
+    const guess = async (key: string) => {
+      const transaction = { clientId: "adam", clientTransactionId: generateId(), operations: [{ type: "update" as const, model: "license", id: ids.seat, data: { key } }] };
+      const [result] = await engine.push({ session: createSession(ids.adam), clientId: "adam", transactions: [transaction] });
+      return result!;
+    };
+    const right = await guess("KEY-SEAT");
+    const wrong = await guess("KEY-WRONG");
+    expect(right).toMatchObject({ status: "rejected", rejection: { code: "Forbidden" } });
+    expect(right.rejection!.message).toBe(wrong.rejection!.message);
+  });
+
   it("types restricted fields as possibly undefined on clients", async () => {
     const engine = await billing();
     const cara = await connectClient(engine, { schema: billingSchema, viewer: ids.cara });
