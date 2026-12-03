@@ -35,6 +35,8 @@ export {
   SyncEngine,
   Connection,
   QueryError,
+  Unavailable,
+  isTransient,
   type AccessRemovedEvent,
   type ConnectOptions,
   type EngineHooks,

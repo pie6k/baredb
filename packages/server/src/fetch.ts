@@ -1,6 +1,6 @@
 import { PROTOCOL_VERSION, type QueryRequest, type WireTransaction } from "@clientdb/core";
 import { mintSyncToken, requestToken, resolveSession, verifySyncToken, type Session, type SessionFn, type SyncTokenOptions } from "./auth";
-import { QueryError, type SyncEngine } from "./engine";
+import { QueryError, Unavailable, type SyncEngine } from "./engine";
 
 /**
  * Who is making requests. `session(request)` says who is signed in (from your auth library's cookie or a verified
@@ -296,7 +296,10 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
     } catch (error) {
       if (error instanceof BodyError) response = json({ error: error.message }, error.status);
       else if (error instanceof QueryError) response = json({ t: "error", code: error.code, message: error.message }, error.code === "Forbidden" ? 403 : 400);
-      else {
+      else if (error instanceof Unavailable) {
+        console.error("clientdb: request failed on a transient database error", error.cause);
+        response = json({ t: "error", code: "Unavailable", message: error.message }, 503);
+      } else {
         console.error("clientdb: request failed", error);
         // Database errors name tables and constraints; outside development, clients only learn that it failed.
         response = json({ error: isProduction() ? "internal error" : (error as Error).message }, 500);

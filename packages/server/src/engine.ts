@@ -42,6 +42,31 @@ export class ResetRequired extends Error {
   }
 }
 
+/**
+ * The database failed in a way that says nothing about the request (a lost connection, a shutdown, a timeout,
+ * contention that outlasted the retries): nothing was refused, the client retries (HTTP 503).
+ */
+export class Unavailable extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "Unavailable";
+  }
+}
+
+/** SQLSTATE classes and codes, and Node socket errors, after which retrying the same request can succeed. */
+const TRANSIENT_CLASSES = ["08", "53", "57P"];
+const TRANSIENT_CODES = new Set(["40001", "40P01", "55P03", "57014", "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "EHOSTUNREACH", "ENOTFOUND", "EAI_AGAIN"]);
+
+/** Whether a database error is transient: see `Unavailable`. */
+export function isTransient(error: unknown): boolean {
+  if (error instanceof Unavailable) return true;
+  if (!(error instanceof Error)) return false;
+  const code = (error as { code?: unknown }).code;
+  if (typeof code === "string") return TRANSIENT_CODES.has(code) || TRANSIENT_CLASSES.some((prefix) => code.startsWith(prefix));
+  // node-postgres reports a dropped connection and a pool checkout timeout without a code.
+  return /Connection terminated|not queryable|timeout exceeded when trying to connect/.test(error.message);
+}
+
 /** A server query outside the model's `query` rules (`Forbidden`, HTTP 403) or malformed (`Validation`, HTTP 400). */
 export class QueryError extends Error {
   constructor(
@@ -1588,9 +1613,10 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     };
     if (session.readOnly && !system) return refuse("ReadOnly", session.viewer === null ? "anonymous sessions are read-only" : "this session is read-only", null);
     for (let attempt = 0; ; attempt++) {
-      const client = await this.pool.connect();
+      let client: PoolClient | null = null;
       let writer: TxWriter | null = null;
       try {
+        client = await this.pool.connect();
         await client.query("BEGIN");
         // `clientdb.writer`: the capture triggers skip the engine's own writes (they are logged here).
         await client.query(`SELECT set_config('clientdb.tenant', $1, true), set_config('clientdb.writer', 'engine', true)`, [session.tenant]);
@@ -1622,13 +1648,15 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         this.wake();
         return { ok: true };
       } catch (error) {
-        await client.query("ROLLBACK").catch(() => {});
+        await client?.query("ROLLBACK").catch(() => {});
         if (error instanceof Rejection) return refuse(error.code, error.message, writer?.at ?? null, error.failedBranches);
         const code = (error as { code?: string }).code;
         if (code && RETRYABLE.has(code) && attempt < 5) continue;
+        // Whether a lost COMMIT applied is unknown: the resend is deduplicated by its transaction id.
+        if (isTransient(error)) throw new Unavailable(`the database failed applying transaction ${tx.clientTransactionId}; retry`, { cause: error });
         return refuse("Validation", (error as Error).message, writer?.at ?? null);
       } finally {
-        client.release();
+        client?.release();
       }
     }
   }
