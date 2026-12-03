@@ -33,7 +33,7 @@ With [Prisma](/docs/schema/prisma), your rows stay in your tables, and `npx clie
 | Table | Holds |
 |---|---|
 | `clientdb_outbox`, `clientdb_log`, `clientdb_head` | each write's changes, then the sync log in commit order (see [Outbox and sequencer](/docs/server/outbox)). `clientdb_log.created_at` lets `retention.log` prune it |
-| `clientdb_transactions` | the ids of applied device transactions, so a resend applies once; pruned with the log |
+| `clientdb_transactions` | the ids of applied device transactions and the head each was applied at, so a resend applies once; pruned after `retention.transactions`, which moves `clientdb_head.transactions_horizon` (see [At most once](/docs/server/conflicts#at-most-once)) |
 | `clientdb_row` | for Prisma tables: each row's revision, groups, `field_readers` (who reads its [restricted fields](/docs/server/permissions#restricted-fields)) and a snapshot of its last synced values |
 | `clientdb_viewer_groups` | each user's groups |
 | `clientdb_group_touch` | the last write to each group, for the snapshot cache |

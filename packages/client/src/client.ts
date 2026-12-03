@@ -343,14 +343,14 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
 
   /**
    * Rejections are never silent: with no `onTransactionError` handler or listener, and nobody awaiting
-   * `confirmed`, they are logged (always in development; `Forbidden`/`Validation` in production too).
+   * `confirmed`, they are logged (always in development; `Forbidden`/`Validation`/`Stale` in production too).
    */
   private reportRejection(rejection: TransactionRejection, handle: Handle | undefined) {
     this.options.onTransactionError?.(rejection);
     for (const listener of this.rejectionListeners) listener(rejection);
     if (this.options.onTransactionError || this.rejectionListeners.size || handle?.observed) return;
     const production = typeof process !== "undefined" && process.env?.NODE_ENV === "production";
-    if (production && rejection.code !== "Forbidden" && rejection.code !== "Validation") return;
+    if (production && rejection.code !== "Forbidden" && rejection.code !== "Validation" && rejection.code !== "Stale") return;
     console.warn(`clientdb: the server rejected a transaction (${rejection.code}: ${rejection.message}); its optimistic changes were undone.`);
   }
 
@@ -1010,6 +1010,22 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
   /** Transactions not yet confirmed (resent after a reconnect; the server dedupes). */
   unconfirmed(): WireTransaction[] {
     return this.replica.outbox();
+  }
+
+  /**
+   * About to send the outbox: transactions not sent before take the current sync id as their base (or the one
+   * another tab stored when it sent them, `storedBases`). Returns the ids stamped with the current sync id.
+   */
+  stampOutbox(storedBases?: ReadonlyMap<string, string>): string[] {
+    const stamped = this.replica.stampBases(storedBases);
+    if (stamped.length) this.emitOutbox();
+    return stamped;
+  }
+
+  /** The server refused, unapplied, the request that first sent these: they count as never sent. */
+  unstampOutbox(transactionIds: Iterable<string>) {
+    this.replica.unstampBases(transactionIds);
+    this.emitOutbox();
   }
 
   /** Marks every pending transaction as sent (transports that send the whole outbox themselves). */

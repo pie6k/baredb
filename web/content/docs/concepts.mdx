@@ -62,7 +62,7 @@ See [Move-in and move-out](/docs/server/access-changes).
 - **Server queries** (`db.issue.query({ where, orderBy, limit })`) ask `POST …/query` for one page of matching rows the viewer may read. The rows become ordinary rows on the device; the query keeps the page boundaries.
 - **Eviction**: with `eviction: { maxRows }`, the client drops the loads used longest ago as units once it holds more rows, and forgets that it held their load keys. Loads holding anything observed (a collection on screen, a row whose fields a component reads), eager models and rows with unsent writes stay.
 - **Invalidation**: after a bulk server-side change above a threshold, the server sends `invalidate` and the client re-fetches that model.
-- **Retention**: with `retention.log`, the server deletes old log entries. A client that last synced before the oldest kept entry gets a reset and loads afresh, keeping its unsent writes.
+- **Retention**: with `retention.log`, the server deletes old log entries. A client that last synced before the oldest kept entry gets a reset and loads afresh, keeping its unsent writes. Applied transaction ids are kept for `retention.transactions` (90 days by default): a write is applied at most once, and one resent after its id is gone that the server may have applied is rejected with `Stale`.
 
 ## Revisions and tombstones
 

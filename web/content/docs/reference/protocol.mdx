@@ -51,7 +51,11 @@ A client that must see everything the server committed before some moment (`$syn
 
 ### Starting over
 
-The server catches a client up from its `since` through the log. It can't when `since` is ahead of the log's head (a restored database) or older than the oldest entry it keeps (`retention.log` pruned the entries in between). It then answers a pull with a single `reset` line, and a socket's `hello` with `reset` before closing the socket. The client bootstraps again, replaces the server state of the models it bootstrapped, reloads the loaded parts of the others, then pulls or reconnects from the new `syncId`. Its unsent and unconfirmed transactions stay in the outbox and are sent afterwards; one the server applied before its id was pruned applies again.
+The server catches a client up from its `since` through the log. It can't when `since` is ahead of the log's head (a restored database) or older than the oldest entry it keeps (`retention.log` pruned the entries in between). It then answers a pull with a single `reset` line, and a socket's `hello` with `reset` before closing the socket. The client bootstraps again, replaces the server state of the models it bootstrapped, reloads the loaded parts of the others, then pulls or reconnects from the new `syncId`. The server applies none of the transactions a refused pull or socket carried. The client's unsent and unconfirmed transactions stay in the outbox and are sent again from the new position.
+
+### Resent transactions
+
+A client sends each transaction until it is confirmed or rejected, so the server may receive one it already applied (its answer was lost). It keeps the id of each applied transaction, `(clientId, clientTransactionId)`, for `retention.transactions`, and confirms a resend without applying it again. Each transaction also carries a `base`: the `syncId` the client had when it first tried to send it (stored before it goes out, and forgotten again when the server answers that request with `reset`). The server applies a transaction at or after its base; when it prunes ids, it moves a horizon past the highest head at which a pruned id was applied. A transaction whose id is gone and whose base is below the horizon may have been applied, so the server refuses it with `Stale` instead of applying it twice. In practice that is a write the client kept trying to send, unconfirmed, for longer than `retention.transactions` (attempts while offline count): it is rejected and reported like any other, never applied twice and never dropped silently.
 
 ### Sessions
 
@@ -80,6 +84,7 @@ A rejected transaction comes back in `rejected` as `{ clientTransactionId, code,
 | `Validation` | malformed operations, unknown fields, values of the wrong type, generated fields |
 | `SchemaOutdated` | the transaction was written against another schema version |
 | `NotFound` | the row the operation names doesn't exist |
+| `Stale` | the server may have applied the transaction already and no longer keeps its id (see [Resent transactions](#resent-transactions)); it is not applied again |
 
 ### Messages
 
@@ -135,7 +140,7 @@ interface PullRequest extends Hello {
 ### What clients rely on
 
 - `syncId` values increase in commit order, and log entries are gap-free.
-- **Exactly once:** each transaction applies once per `(clientId, clientTransactionId)`; resends are confirmed without effect.
+- **At most once:** each transaction applies at most once per `(clientId, clientTransactionId)`; resends are confirmed without effect while the server keeps the id, and refused as `Stale` once it pruned an id they may have used (see [Resent transactions](#resent-transactions)).
 - A client's own transactions come back in `confirmed` or `rejected`, in the packet that contains (or follows) their effects.
 - **Upserts always carry the full row** as the viewer may read it. `groups` lists the viewer-visible groups of the row; `fieldGroups` the restricted fields the viewer reads, with their groups.
 - **Restricted fields follow access.** A row may arrive again with the same revision when a newly granted group reveals a restricted field; the client replaces the row's values and `fieldGroups`. When a `groups` action removes every group through which the viewer reads a restricted field, the client hides the field and keeps the row. An update that changes a restricted field the viewer can't read is refused (`Forbidden`); creates may set them.

@@ -39,9 +39,13 @@ A transaction is stored as the operations sent to the server. One step, `expand`
 
 Conflicts resolve **per field, in the server's commit order**: the last committed write wins. Two people editing different fields of the same todo never conflict. Two people editing the same field end up, on every device, with whichever transaction committed last.
 
-## Exactly once
+## At most once
 
-Unconfirmed transactions are kept and sent again after reconnects, and across reloads when [storage](/docs/storage) is on. The server records each `(clientId, clientTransactionId)` it applied, so each transaction applies exactly once; a resend of an applied one is confirmed without effect. These records are kept as long as `retention.log` (see [The engine](/docs/server/engine)).
+Unconfirmed transactions are kept and sent again after reconnects, and across reloads when [storage](/docs/storage) is on. The server records each `(clientId, clientTransactionId)` it applied, so a resend of an applied one is confirmed without effect. These records are kept for `retention.transactions` (90 days by default, at least `retention.log`; see [The engine](/docs/server/engine#retention)).
+
+After that the server can't recognize a resend by its id. Every transaction carries the sync position the device had when it first tried to send it, and the server knows the highest position at which it applied a transaction whose id it deleted. A transaction it may have applied (its id is gone, and the device first tried to send it before that position) is refused with `Stale` and never applied twice. On Framecast: Olga promotes Max to admin on a train, the server applies it but its answer never arrives, and at her desk she makes Max a member again. If the laptop stays offline for longer than `retention.transactions`, its resend is refused with `Stale`, and Max stays a member; within that time it is confirmed without effect.
+
+So every transaction is applied at most once, and confirmed or rejected, never dropped silently. A `Stale` rejection means a write stayed unconfirmed on a device, which kept trying to send it, for longer than `retention.transactions`.
 
 ## Rejections
 
@@ -54,6 +58,7 @@ If the server refuses a transaction, the whole transaction is dropped from the p
 | `Validation` | an unknown field or model, a missing required field, a value of the wrong type, a `validate()` message, a generated field or a changed primary key |
 | `Conflict` | a create with an existing id, or a delete of a row that `restrict` relations still point at |
 | `NotFound` | an update or delete of a row that doesn't exist |
+| `Stale` | a resend the server may have applied already, after it deleted the transaction's id ([above](#at-most-once)); it is not applied again |
 | `AccessLost` | the device lost read access to a row it had pending changes on (issued on the device when the row is removed) |
 | `SchemaOutdated` | the device's schema differs from the server's |
 

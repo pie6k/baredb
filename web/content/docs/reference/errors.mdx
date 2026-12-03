@@ -18,6 +18,7 @@ A transaction the server refuses is dropped from the device's pending changes (t
 | `NotFound` | an update or delete of a row that doesn't exist | the row was deleted meanwhile |
 | `AccessLost` | the device lost read access to a row it had pending changes on (issued on the device) | expected after a demotion or removal |
 | `SchemaOutdated` | the device's schema differs from the server's | reload the app |
+| `Stale` | a resend the server may have applied already, after `retention.transactions` deleted its id: the device kept trying to send it, unconfirmed, for longer than that | expected after very long offline periods; raise `retention.transactions` to make it rarer |
 
 ## Client errors
 
@@ -50,6 +51,7 @@ A transaction the server refuses is dropped from the device's pending changes (t
 | `engine.migrate() needs a direct database connection` | the database URL goes through a transaction pooler and `DIRECT_URL` isn't set | set `DIRECT_URL` (or the `directUrl` option) to the direct URL |
 | `createEngine: pass \`database\` (a Postgres URL or a pg.Pool), or set DATABASE_URL` | no `database` option and `DATABASE_URL` is empty | pass `database` or set the variable |
 | `createEngine: retention.log must be at least "1h"` | a shorter log retention | processes following the log need at least an hour |
+| `createEngine: retention.transactions must be at least retention.log` | transaction ids kept for less time than the log | keep them at least as long, so a device the log can still catch up resends safely |
 | `fromPrisma` errors | unsupported Prisma shapes, named in the message: ids that aren't `String`, composite foreign keys, `@map` on enum values, `Bytes` and other unsupported types, unknown `@default` functions | omit the field or exclude the model |
 
 ## Development warnings

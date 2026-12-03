@@ -257,6 +257,12 @@ async function* ndjson(body: ReadableStream<Uint8Array>): AsyncGenerator<StreamM
   if (buffer.trim()) yield JSON.parse(buffer) as StreamMessage;
 }
 
+/** Transactions a request sends for the first time: this tab's (by id) and other tabs' (as stamped for it). */
+interface FirstSent {
+  readonly own: readonly string[];
+  readonly others: readonly WireTransaction[];
+}
+
 /** Messages between tabs. */
 type TabMessage =
   | { readonly t: "packet"; readonly packet: SyncPacket }
@@ -489,8 +495,10 @@ function createDriver(host: DriverHost): Driver {
   let storedSession: SessionState | undefined;
   /** Transactions sent on the current WebSocket connection. */
   const sentOnSocket = new Set<string>();
-  /** Own unconfirmed transactions already written to the storage outbox. */
-  const journaled = new Set<string>();
+  /** Own unconfirmed transactions already written to the storage outbox, with the base written. */
+  const journaled = new Map<string, string | undefined>();
+  /** Transactions this socket sent first (see `outgoing`). */
+  let firstSentOnSocket: FirstSent = { own: [], others: [] };
   const report = host.report;
 
   function setStatus(next: SyncStatus) {
@@ -523,24 +531,43 @@ function createDriver(host: DriverHost): Driver {
     }
   }
 
-  /** Everything not yet confirmed: this tab's outbox plus (multi-tab) other tabs' journaled transactions. */
-  async function pendingTxs(): Promise<WireTransaction[]> {
-    const own = view.unconfirmed();
-    if (!storage || !multiTab) return own;
-    const ids = new Set(own.map((tx) => tx.clientTransactionId));
-    return [...own, ...(await storage.outbox()).filter((tx) => !ids.has(tx.clientTransactionId))];
+  /**
+   * Everything not yet confirmed, about to be sent: this tab's outbox plus (multi-tab) other tabs' journaled
+   * transactions. Each carries its base (`WireTransaction.base`), stored before it goes out; `firstSent` names those
+   * this send stamps, which count as never sent again if the server refuses the request unapplied (`unsend`).
+   */
+  async function outgoing(): Promise<{ transactions: WireTransaction[]; firstSent: FirstSent }> {
+    const stored = storage && multiTab ? await storage.outbox() : [];
+    const storedBases = new Map(stored.flatMap((tx) => (tx.base === undefined ? [] : [[tx.clientTransactionId, tx.base] as const])));
+    const own = view.stampOutbox(storedBases);
+    await journal();
+    const mine = view.unconfirmed();
+    const ids = new Set(mine.map((tx) => tx.clientTransactionId));
+    const syncId = view.replica.syncId;
+    const others = stored.filter((tx) => !ids.has(tx.clientTransactionId));
+    const stamped = syncId === null ? [] : others.filter((tx) => tx.base === undefined).map((tx) => ({ ...tx, base: syncId }));
+    if (stamped.length) await storage!.outboxPut(stamped);
+    const stampedIds = new Set(stamped.map((tx) => tx.clientTransactionId));
+    return { transactions: [...mine, ...others.filter((tx) => !stampedIds.has(tx.clientTransactionId)), ...stamped], firstSent: { own, others: stamped } };
   }
 
-  /** Keeps the durable outbox in step with this tab's unconfirmed transactions. */
+  /** The server refused the request unapplied (`reset`): what it sent first counts as never sent. */
+  async function unsend(firstSent: FirstSent) {
+    if (firstSent.own.length) view.unstampOutbox(firstSent.own);
+    await journal();
+    if (firstSent.others.length) await storage!.outboxPut(firstSent.others.map(({ base: _base, ...tx }) => tx));
+  }
+
+  /** Keeps the durable outbox in step with this tab's unconfirmed transactions (and their bases). */
   async function journal() {
     if (!storage) return;
     const current = view.unconfirmed();
     const ids = new Set(current.map((tx) => tx.clientTransactionId));
-    const added = current.filter((tx) => !journaled.has(tx.clientTransactionId));
-    const removed = [...journaled].filter((id) => !ids.has(id));
-    for (const tx of added) journaled.add(tx.clientTransactionId);
+    const changed = current.filter((tx) => !journaled.has(tx.clientTransactionId) || journaled.get(tx.clientTransactionId) !== tx.base);
+    const removed = [...journaled.keys()].filter((id) => !ids.has(id));
+    for (const tx of changed) journaled.set(tx.clientTransactionId, tx.base);
     for (const id of removed) journaled.delete(id);
-    await storage.outboxPut(added);
+    await storage.outboxPut(changed);
     await storage.outboxDelete(removed);
   }
 
@@ -560,11 +587,15 @@ function createDriver(host: DriverHost): Driver {
   async function deliver() {
     if (closed || role !== "leader") return;
     if (!realtime) return schedulePush();
-    if (socket?.readyState !== 1) return;
-    const transactions = (await pendingTxs()).filter((tx) => !sentOnSocket.has(tx.clientTransactionId));
+    const ws = socket;
+    if (ws?.readyState !== 1) return;
+    const { transactions: all, firstSent } = await outgoing();
+    if (socket !== ws) return unsend(firstSent);
+    const transactions = all.filter((tx) => !sentOnSocket.has(tx.clientTransactionId));
     if (!transactions.length) return;
     for (const tx of transactions) sentOnSocket.add(tx.clientTransactionId);
-    socket.send(JSON.stringify({ t: "transactions", transactions }));
+    firstSentOnSocket = { own: [...firstSentOnSocket.own, ...firstSent.own], others: [...firstSentOnSocket.others, ...firstSent.others] };
+    ws.send(JSON.stringify({ t: "transactions", transactions }));
   }
 
   function onServerPacket(packet: SyncPacket) {
@@ -616,7 +647,7 @@ function createDriver(host: DriverHost): Driver {
 
   async function pullOnce() {
     if (view.replica.syncId === null) return bootstrap();
-    const transactions = await pendingTxs();
+    const { transactions, firstSent } = await outgoing();
     const own = view.clientId;
     try {
       for await (const message of await http.pull({
@@ -631,6 +662,7 @@ function createDriver(host: DriverHost): Driver {
         else if (message.t === "actions") onServerPacket({ syncId: null, actions: message.actions, ...(message.covered ? { covered: message.covered } : {}) });
         else if (message.t === "end") onServerPacket({ syncId: message.syncId ?? null, actions: [], confirmed: message.confirmed ?? [], rejected: message.rejected ?? [] });
         else if (message.t === "reset") {
+          await unsend(firstSent);
           await startOver();
           // The outbox stays: send it now, so its confirmations come from the new position.
           return pullOnce();
@@ -828,8 +860,10 @@ function createDriver(host: DriverHost): Driver {
       attempt = 0;
       retryAttempt = 0;
       sentOnSocket.clear();
-      void pendingTxs().then((transactions) => {
-        if (socket !== ws) return;
+      firstSentOnSocket = { own: [], others: [] };
+      void outgoing().then(({ transactions, firstSent }) => {
+        if (socket !== ws) return unsend(firstSent);
+        firstSentOnSocket = firstSent;
         const own = view.clientId;
         ws.send(JSON.stringify({ t: "hello", protocol: PROTOCOL_VERSION, clientId: own, since: view.replica.syncId, knownGroups: [...view.replica.groups], clientIds: [...new Set(transactions.map((tx) => tx.clientId).filter((id) => id !== own))] }));
         if (transactions.length) {
@@ -848,8 +882,10 @@ function createDriver(host: DriverHost): Driver {
       const message = JSON.parse(String(event.data)) as ServerMessage;
       if (message.t === "packet") onServerPacket(message.packet);
       else if (message.t === "reset") {
-        // The server closes the socket; the reconnect resumes from where the fresh load ends.
-        void startOver().catch(report);
+        // The server closes the socket, applying nothing it sent; the reconnect resumes from where the fresh load ends.
+        void unsend(firstSentOnSocket)
+          .then(() => startOver())
+          .catch(report);
       } else if (message.t === "synced") {
         barriers.get(message.id)?.(true);
         barriers.delete(message.id);
@@ -895,7 +931,7 @@ function createDriver(host: DriverHost): Driver {
       storedSession = state.session;
       if (state.session !== undefined) view.setSession(state.session);
       view.restore({ rows: state.rows, groups: state.groups, syncId: state.syncId, outbox: state.outbox });
-      for (const tx of state.outbox) journaled.add(tx.clientTransactionId);
+      for (const tx of state.outbox) journaled.set(tx.clientTransactionId, tx.base);
       if (state.staleModels.length && !lazy) await bootstrap(state.staleModels).catch(report);
       ready.resolve();
     } else if (multiTab) {
@@ -1082,9 +1118,21 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
   let statusAtom: ReactiveAtom | null = null;
   let storage: ClientStorage | null = null;
 
-  const view = new ClientView(options.schema, {
+  const custom = options.transport;
+  const view: ClientView = new ClientView(options.schema, {
     ...options,
-    transport: options.transport ?? (networked ? { send: () => driver?.onLocalTxs() } : undefined),
+    transport: custom
+      ? {
+          // A custom transport sends at once: what it sends carries its base (`WireTransaction.base`).
+          send: (batch) => {
+            view.stampOutbox();
+            const outbox = new Map(view.unconfirmed().map((tx) => [tx.clientTransactionId, tx]));
+            custom.send(batch.map((tx) => outbox.get(tx.clientTransactionId) ?? tx));
+          },
+        }
+      : networked
+        ? { send: () => driver?.onLocalTxs() }
+        : undefined,
     loader: options.loader ?? (http ? (loads: readonly LoadKey[]) => http.partial(loads) : undefined),
     query: options.query ?? (http ? (request: QueryRequest) => http.query(request) : undefined),
   } as ClientOptions<AnySchema, ModelsOption<AnySchema>>);

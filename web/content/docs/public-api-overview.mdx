@@ -1042,7 +1042,7 @@ export const hooks: EngineHooks = {
 };
 ```
 
-`retention` on the engine (see [Server setup](#nextjs)) prunes the sync log after 30 days; the shortest allowed is `"1h"`. A client last synced before the oldest kept entry loads afresh, keeping its unsent changes. `archived: "90d"` deletes teams archived for more than 90 days, with their members, and the deletes reach every device (see [Archive and delete](/docs/server/archive-delete)). Pruning runs on every `clientdb migrate`, hourly in a process that called `engine.start()`, and whenever you call `engine.prune()`.
+`retention` on the engine (see [Server setup](#nextjs)) prunes the sync log after 30 days; the shortest allowed is `"1h"`. A client last synced before the oldest kept entry loads afresh, keeping its unsent changes. The ids of applied transactions are kept for `retention.transactions` (by default the longer of `log` and 90 days), so a resend never applies twice: after that, a resend the server may have applied is rejected with `Stale`. `archived: "90d"` deletes teams archived for more than 90 days, with their members, and the deletes reach every device (see [Archive and delete](/docs/server/archive-delete)). Pruning runs on every `clientdb migrate`, hourly in a process that called `engine.start()`, and whenever you call `engine.prune()`.
 
 ```bash
 # deploy step, after Prisma's own migrations

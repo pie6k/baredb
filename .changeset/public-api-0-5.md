@@ -21,13 +21,14 @@
 - Server mutators, `createEngine({ mutators })`, `db.$call` and the `call` operation are removed: server logic stays in your own server actions or routes, wrapped in `db.$action(fn)`.
 - `EntitiesOf<Schema>` (`DB["Todo"]`) replaces the public `EntityOf`.
 - `db.$sync()` resolves only after a pull that started after the call (a barrier on live sockets).
-- Prisma apps: re-run `npx clientdb-prisma models` and migrate (new `clientdb_row.field_readers` and `clientdb_log.created_at` columns), and regenerate the triggers with `npx clientdb-prisma triggers src/sync/schema.ts`, which now covers `serverOnly` models too.
+- Prisma apps: re-run `npx clientdb-prisma models` and migrate (new `clientdb_row.field_readers`, `clientdb_log.created_at`, `clientdb_head.transactions_horizon` and `clientdb_transactions.head` columns), and regenerate the triggers with `npx clientdb-prisma triggers src/sync/schema.ts`, which now covers `serverOnly` models too.
 
 **New**
 
 - Restricted fields: `.restricted()` (or `models.X.restricted`) with per-field read rules, `read: { when, fields: { inviteCode: (project) => isAdmin(project) } }`; hidden fields are `undefined` on the client.
 - Claims: `declareClaim("staff")`, granted by the session callback, used as conditions in rules, and `db.$session.hasClaim($staff)` on the client. Read-only sessions and routes (`readOnly: true`, `ReadOnly` rejections, `ReadOnlyError`), and `createDatabaseClient({ readOnly: true })`.
 - Live sockets check their session again every token lifetime and renew sync tokens; changed claims move rows on and off the device.
+- Writes apply at most once, also across long offline periods: applied transaction ids are kept for `retention.transactions` (default the longer of `retention.log` and 90 days), a pull from a client behind the pruned log is answered with `reset` before anything it sent is applied, and a resend the server may have applied after its id was pruned is rejected with the new `Stale` code instead of applied twice.
 - Server queries: `db.todo.query({ where, orderBy, limit })` with `POST /query`, keyset pages and per-model `query: { fields, maxLimit }` rules; text operators (`contains`, `startsWith`, `endsWith`) in `where`.
 - Eager relations (`eager: true`) load children with their parent; `createDatabaseClient({ load: "lazy" })`; `eviction: { maxRows }`.
 - Fields: `t.uuid({ prefix })`, `t.decimal()`, `.unique()`, `.generated()` (Prisma autoincrement and `dbgenerated()` columns).

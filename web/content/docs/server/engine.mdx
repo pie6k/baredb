@@ -71,9 +71,10 @@ A hook that throws is logged and never breaks sync.
 
 ### Retention
 
-Without `retention`, the sync log and archived rows are kept forever. With it:
+Without `retention`, the sync log, the ids of applied transactions and archived rows are kept forever. With it:
 
 - `log: "30d"` deletes sync-log entries older than 30 days (at least `"1h"`). A device last synced before the oldest kept entry loads afresh, and keeps its unsent changes.
+- `transactions: "180d"` deletes the ids of applied device transactions older than that (at least `log`; default the longer of `log` and `"90d"`). While an id is kept, a resend of its transaction is confirmed without applying it again. After that, a resend the server may have applied is refused with [`Stale`](/docs/server/conflicts#at-most-once) instead.
 - `archived: "90d"` deletes rows of [archivable](/docs/server/archive-delete) models archived more than 90 days ago, with their owned rows, and the deletes reach every device. A row that a `restrict` relation still points at stays.
 
 Periods are days (`"30d"`) or hours (`"12h"`). Pruning runs on every `clientdb migrate`, hourly in a process that called `engine.start()`, and whenever you call `engine.prune()`, for example from a cron job on a serverless deployment:

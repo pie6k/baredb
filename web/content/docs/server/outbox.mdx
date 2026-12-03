@@ -48,4 +48,4 @@ With a `snapshotStore`, the sequencer records in `clientdb_group_touch`, in the 
 
 ## Log retention
 
-The log grows with every write until `engine.prune()` deletes entries older than `retention.log` (see [The engine](/docs/server/engine#retention)), together with the ids of applied transactions. A device that was offline longer than that can't be caught up from the log: the server answers with `reset`, and the device bootstraps again, keeping its unsent changes (see [Wire protocol](/docs/reference/protocol#starting-over)).
+The log grows with every write until `engine.prune()` deletes entries older than `retention.log` (see [The engine](/docs/server/engine#retention)). A device that was offline longer than that can't be caught up from the log: the server answers with `reset` before applying anything the device sent, and the device bootstraps again, keeping its unsent changes, and sends them again (see [Wire protocol](/docs/reference/protocol#starting-over)). The ids of applied transactions, which keep a resend from applying twice, are kept longer: `retention.transactions`, 90 days by default (see [At most once](/docs/server/conflicts#at-most-once)).

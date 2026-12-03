@@ -68,7 +68,7 @@ If the server refuses a transaction, the whole transaction is dropped from the p
 - the client's `onTransactionError` option and every `db.$onTransactionError(listener)` are called;
 - its undo entry is removed.
 
-Rejections are never silent. When nothing handles one (no `onTransactionError`, no listener, and nobody awaited `confirmed`), the client logs it: always in development, and `Forbidden` and `Validation` rejections in production too. So a wrong permission rule shows up in the console instead of as "my checkbox unticks itself".
+Rejections are never silent. When nothing handles one (no `onTransactionError`, no listener, and nobody awaited `confirmed`), the client logs it: always in development, and `Forbidden`, `Validation` and `Stale` rejections in production too. So a wrong permission rule shows up in the console instead of as "my checkbox unticks itself".
 
 To show them to users, listen where your UI lives. In React:
 
@@ -97,6 +97,6 @@ Render it inside `DatabaseProvider`. Outside React, `const stop = db.$onTransact
 | `AccessLost` | the client lost read access to a row it had pending writes on (issued locally on eviction) |
 | `SchemaOutdated` | the client's schema hash differs from the server's |
 
-## Exactly once
+## At most once
 
-Unconfirmed transactions are kept and resent after reconnects, and across reloads when [storage](/docs/storage) is enabled. The server deduplicates them by `(clientId, clientTransactionId)`, so each applies exactly once.
+Unconfirmed transactions are kept and resent after reconnects, and across reloads when [storage](/docs/storage) is enabled. The server deduplicates them by `(clientId, clientTransactionId)`, so each applies once. It keeps those ids for `retention.transactions` (90 days by default); a transaction resent after its id was deleted, which the server may have applied, is rejected with `Stale` instead of applied twice (see [At most once](/docs/server/conflicts#at-most-once)).

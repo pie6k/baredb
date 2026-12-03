@@ -184,7 +184,7 @@ db.$canUndo; // reactive, for an enabled/disabled button
 
 Undo leaves alone any field someone else changed since, so it never overwrites a teammate's work. See [Undo and redo](/docs/client/transactions#undo-and-redo).
 
-Offline works for the same reason. Reads come from the replica, which doesn't need the network. Writes apply locally, wait on disk and are sent when the connection is back, each exactly once. With [storage](/docs/storage), the next visit opens from disk, before any request, and fetches only what changed while the app was closed.
+Offline works for the same reason. Reads come from the replica, which doesn't need the network. Writes apply locally, wait on disk and are sent when the connection is back, each applied at most once. With [storage](/docs/storage), the next visit opens from disk, before any request, and fetches only what changed while the app was closed.
 
 ## 7. What you stop writing
 
