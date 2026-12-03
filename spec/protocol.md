@@ -80,10 +80,10 @@ A rejected transaction comes back in `rejected` as `{ clientTransactionId, code,
 |---|---|
 | `Forbidden` | A rule refused a write. The message names the rule branches that failed; for an update, also the fields it refused (`team.update name (admin: no)`, or `(not in any update group)`). |
 | `AccessLost` | The client lost the rows the transaction wrote before it was confirmed. |
-| `Conflict` | A created row already exists, or rows still reference a row being deleted through a `restrict` relation. |
+| `Conflict` | A created row already exists (checked after the create's rules and validation, so only a viewer allowed to create that row learns its id is taken, the same way whether or not they read the row holding it), or rows still reference a row being deleted through a `restrict` relation. |
 | `Validation` | Malformed operations, unknown fields, values of the wrong type, generated fields. |
 | `SchemaOutdated` | The transaction was written against another schema version. |
-| `NotFound` | The row the operation names doesn't exist. |
+| `NotFound` | The row an update, archive, unarchive or delete names doesn't exist, or the viewer can't read it: both are refused with the same code and message (`<model> <id> not found`), before any rule or field check, so a rejection never tells a hidden row from a missing one. Rows the transaction itself wrote count as readable. |
 | `ReadOnly` | The session is read-only (`readOnly` route option, a read-only session, or anonymous): its transactions are refused before anything is read or written, on `/push`, `/pull` and the WebSocket alike. |
 | `Stale` | The server may have applied the transaction already and no longer keeps its id (see [Resent transactions](#resent-transactions)); it is not applied again. |
 

@@ -283,6 +283,18 @@ class TxWriter {
   }
 
   /**
+   * The stored row an operation names, for update, archive, unarchive and delete. A row the viewer can't read is
+   * refused exactly like a missing one, before any rule or field check could tell them apart. Rows this
+   * transaction wrote count as readable: the viewer knows they exist.
+   */
+  private async existing(model: string, id: string): Promise<StoredRecord> {
+    const stored = await this.db.getStored(model, id, true);
+    const readable = stored && (this.system || this.written.has(`${model}:${id}`) || (await this.interpreter.canRead(model, stored.row, this.viewer)));
+    if (!readable) throw new Rejection("NotFound", `${model} ${id} not found`);
+    return stored;
+  }
+
+  /**
    * Every changed field must be in an update group whose `when` holds before and after the change (`updatedAt`
    * fields are in every group). A refusal names the fields, and the `$.anyOf` labels of the groups that failed.
    */
@@ -423,10 +435,12 @@ class TxWriter {
       if (data.id !== undefined && data.id !== derived) throw new Rejection("Validation", `${model} id must be ${meta.idFrom.join(" | ")}`);
       row.id = derived;
     }
-    if (await this.db.getStored(model, row.id as string, false)) throw new Rejection("Conflict", `${model} ${row.id} already exists`);
+    // Rules first: whether the id is taken is told only to a viewer allowed to create this row, and then the same
+    // way whether or not they can read the row holding it.
     this.checkEnforced(model, row, Object.keys(this.engine.permissions.enforced(model)));
     await this.allow(model, "create", row);
     await this.validate(model, "create", null, row);
+    if (await this.db.getStored(model, row.id as string, false)) throw new Rejection("Conflict", `${model} ${row.id} already exists`);
     const [revision] = await this.db.nextRevisions(1);
     const stored = await this.db.insert(model, row, revision!, UNROUTED);
     this.record(model, row.id as string, null, [], stored);
@@ -434,8 +448,7 @@ class TxWriter {
 
   private async update(model: string, id: string, data: RowObject, kind: "update" | "archive" | "unarchive") {
     const meta = this.assertModel(model);
-    const stored = await this.db.getStored(model, id, true);
-    if (!stored) throw new Rejection("NotFound", `${model} ${id} not found`);
+    const stored = await this.existing(model, id);
     const before = stored.row;
     const patch: RowObject = {};
     for (const [name, value] of Object.entries(data)) {
@@ -462,8 +475,7 @@ class TxWriter {
 
   private async delete(model: string, id: string) {
     this.assertModel(model);
-    const stored = await this.db.getStored(model, id, true);
-    if (!stored) throw new Rejection("NotFound", `${model} ${id} not found`);
+    const stored = await this.existing(model, id);
     await this.allow(model, "delete", stored.row);
     await this.validate(model, "delete", stored.row, null);
     const order: { model: string; row: RowObject; groups: string[] }[] = [];

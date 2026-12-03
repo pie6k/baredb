@@ -15,7 +15,7 @@ A transaction the server refuses is dropped from the device's pending changes (t
 | `ReadOnly` | the session is read-only: the route says `readOnly: true`, the session callback returned `readOnly: true`, or the session is anonymous | expected; the client's write methods throw `ReadOnlyError` before sending |
 | `Validation` | an unknown field or model, a missing required field, a value of the wrong type, a `validate()` message, a generated field or a changed primary key | fix the input; the message names the field |
 | `Conflict` | a create with an existing id, or a delete of a row that `restrict` relations still point at | use a new id, or delete or re-point the referencing rows |
-| `NotFound` | an update or delete of a row that doesn't exist | the row was deleted meanwhile |
+| `NotFound` | an update or delete of a row that doesn't exist, or that the viewer can't read (refused alike) | the row was deleted meanwhile, or the viewer lost access to it |
 | `AccessLost` | the device lost read access to a row it had pending changes on (issued on the device) | expected after a demotion or removal |
 | `SchemaOutdated` | the device's schema differs from the server's | reload the app |
 | `Stale` | a resend the server may have applied already, after `retention.transactions` deleted its id: the device kept trying to send it, unconfirmed, for longer than that | expected after very long offline periods; raise `retention.transactions` to make it rarer |

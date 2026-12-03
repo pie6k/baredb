@@ -57,7 +57,7 @@ If the server refuses a transaction, the whole transaction is dropped from the p
 | `ReadOnly` | the session is read-only: the route says `readOnly: true`, the session callback returned `readOnly: true`, or the session is anonymous |
 | `Validation` | an unknown field or model, a missing required field, a value of the wrong type, a `validate()` message, a generated field or a changed primary key |
 | `Conflict` | a create with an existing id, or a delete of a row that `restrict` relations still point at |
-| `NotFound` | an update or delete of a row that doesn't exist |
+| `NotFound` | an update or delete of a row that doesn't exist, or that the viewer can't read (refused alike) |
 | `Stale` | a resend the server may have applied already, after it deleted the transaction's id ([above](#at-most-once)); it is not applied again |
 | `AccessLost` | the device lost read access to a row it had pending changes on (issued on the device when the row is removed) |
 | `SchemaOutdated` | the device's schema differs from the server's |

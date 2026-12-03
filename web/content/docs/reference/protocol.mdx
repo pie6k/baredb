@@ -83,7 +83,7 @@ A rejected transaction comes back in `rejected` as `{ clientTransactionId, code,
 | `Conflict` | a created row already exists, or rows still reference a row being deleted through a `restrict` relation |
 | `Validation` | malformed operations, unknown fields, values of the wrong type, generated fields |
 | `SchemaOutdated` | the transaction was written against another schema version |
-| `NotFound` | the row the operation names doesn't exist |
+| `NotFound` | the row the operation names doesn't exist, or the viewer can't read it (refused alike, so rejections never reveal hidden rows) |
 | `Stale` | the server may have applied the transaction already and no longer keeps its id (see [Resent transactions](#resent-transactions)); it is not applied again |
 
 ### Messages

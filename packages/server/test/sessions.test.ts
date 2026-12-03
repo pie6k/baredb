@@ -289,10 +289,11 @@ describePg("read-only sessions", () => {
     };
     expect(await push(ids.ann, true, update("project", ids.projectA, { name: "Suspended" }))).toMatchObject({ status: "rejected", rejection: { code: "ReadOnly" } });
     expect(await push(ids.ann, false, update("project", ids.projectA, { name: "Renamed" }))).toMatchObject({ status: "ok" });
-    expect(await push(ids.bob, false, update("project", ids.projectA, { name: "Not Bob's" }))).toMatchObject({ status: "rejected", rejection: { code: "Forbidden" } });
+    // Bob can't read the project: refused as if it didn't exist.
+    expect(await push(ids.bob, false, update("project", ids.projectA, { name: "Not Bob's" }))).toMatchObject({ status: "rejected", rejection: { code: "NotFound" } });
     expect(rejected.map((event) => [event.code, event.model, event.operation])).toEqual([
       ["ReadOnly", "project", "update"],
-      ["Forbidden", "project", "update"],
+      ["NotFound", "project", "update"],
     ]);
     for (const event of rejected) expect(JSON.stringify(event)).not.toContain("Not Bob's");
   });

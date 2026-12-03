@@ -99,6 +99,7 @@ describePg("identity on the sync endpoints", () => {
       { type: "create", model: "user", id: bob, data: { id: bob, name: "Bob" } },
       { type: "create", model: "team", id: team, data: { id: team, name: "T" } },
       { type: "create", model: "teamMember", id: membership, data: { id: membership, userId: alice, teamId: team, role: "member" } },
+      { type: "create", model: "teamMember", id: generateId(), data: { id: generateId(), userId: bob, teamId: team, role: "member" } },
     ], { tenant: "default" });
     const result = await env.engine.mutate({ session: createSession(bob), clientId: "c" }, { clientId: "c", clientTransactionId: generateId(), operations: [{ type: "delete", model: "teamMember", id: membership }] });
     expect(result).toMatchObject({ ok: false, rejection: { code: "Forbidden", message: "teamMember.delete (admin: no, self: no)" } });
