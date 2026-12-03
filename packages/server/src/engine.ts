@@ -628,6 +628,12 @@ export interface ConnectOptions {
   readonly load?: "lazy";
   /** Further client ids whose transactions this connection relays (multi-tab leader). */
   readonly clientIds?: readonly string[];
+  /**
+   * The engine dropped the connection: a delivery or a write failed on a database error, so what it should have
+   * sent is lost. Close the transport; the client reconnects, resumes from the last sync id it received and resends
+   * its unconfirmed transactions.
+   */
+  readonly abort?: (error: unknown) => void;
 }
 
 export class Connection {
@@ -654,11 +660,17 @@ export class Connection {
     return this.session.viewer;
   }
 
+  /** Runs a delivery after the earlier ones. One that fails drops the connection: its cursor can't move past the loss. */
   enqueue(task: () => Promise<void>) {
-    this.queue = this.queue.then(task).catch((error) => {
-      console.error("clientdb connection task failed", error);
-    });
+    this.queue = this.queue.then(() => (this.closed ? undefined : task())).catch((error) => this.drop(error));
     return this.queue;
+  }
+
+  private drop(error: unknown) {
+    if (this.closed) return;
+    console.error("clientdb: dropping a connection after a database error; its client resumes from its last sync id", error);
+    this.close();
+    this.options.abort?.(error);
   }
 
   settled() {
@@ -675,6 +687,7 @@ export class Connection {
   private mutations: Promise<void> = Promise.resolve();
   mutate(transactions: readonly WireTransaction[]): Promise<void> {
     this.mutations = this.mutations.then(async () => {
+      if (this.closed) return;
       for (const tx of transactions) {
         // Confirmations are routed by the transaction's own client id (a multi-tab leader relays others').
         const clientId = tx.clientId || this.options.clientId;
@@ -684,7 +697,7 @@ export class Connection {
         // Already applied earlier (resend after reconnect): its confirmation may have been missed.
         else if (result.duplicate) this.send({ syncId: null, actions: [], confirmed: [tx.clientTransactionId] });
       }
-    });
+    }).catch((error) => this.drop(error));
     return this.mutations;
   }
 
@@ -1270,10 +1283,12 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     const connection = new Connection(this, options);
     this.connections.add(connection);
     let reset: string | null = null;
+    let failure: { error: unknown } | null = null;
     await connection.enqueue(async () => {
       const session = connection.session;
-      const client = await this.pool.connect();
+      let client: PoolClient | null = null;
       try {
+        client = await this.pool.connect();
         await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
         await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [session.tenant]);
         const head = Number((await client.query(`SELECT head FROM clientdb_head WHERE id = 1`)).rows[0].head);
@@ -1299,10 +1314,17 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         connection.cursor = head;
         await client.query("COMMIT");
         connection.send({ syncId: String(head), actions: caught.actions, confirmed: caught.confirmed, ...(caught.covered.length ? { covered: caught.covered } : {}) });
+      } catch (error) {
+        await client?.query("ROLLBACK").catch(() => {});
+        failure = { error };
       } finally {
-        client.release();
+        client?.release();
       }
     });
+    if (failure) {
+      connection.close();
+      throw (failure as { error: unknown }).error;
+    }
     if (reset) {
       connection.close();
       throw new ResetRequired(reset);

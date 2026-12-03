@@ -380,11 +380,16 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
             knownGroups: message.knownGroups,
             clientIds: message.clientIds,
             send: (packet) => send({ t: "packet", packet }),
+            abort: () => ws.close(1011, "server error, reconnect"),
           });
         } catch (error) {
-          if (!(error instanceof ResetRequired)) throw error;
-          send({ t: "reset", reason: error.reason });
-          ws.close();
+          if (error instanceof ResetRequired) {
+            send({ t: "reset", reason: error.reason });
+            ws.close();
+            return;
+          }
+          console.error("clientdb: connecting a socket failed", error);
+          ws.close(1011, "server error, reconnect");
           return;
         }
         if (connection.session !== current) await engine.updateSession(connection, current);
