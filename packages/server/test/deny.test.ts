@@ -1,7 +1,8 @@
 import fc from "fast-check";
 import { afterEach, describe, expect, it } from "vitest";
+import { evaluateRows, type AccessRowSource } from "@clientdb/core";
 import { createSchema, generateId, model, t } from "@clientdb/schema";
-import { compileAccess, connectClient, defineModelRules, definePermissions, defineRule, MemoryData, Router, RuleInterpreter } from "@clientdb/server";
+import { compilePlan, connectClient, defineModelRules, definePermissions, defineRule, MemoryData, RuleInterpreter, viewerTokens } from "@clientdb/server";
 import { describePg, freshEngine } from "./pg";
 
 /** A small domain exercising deny groups (blocked users) and an explicit group (auditors). */
@@ -51,16 +52,18 @@ const permissions = definePermissions(
 );
 
 describe("deny groups and explicit groups (compiler + oracle)", () => {
-  const plan = compileAccess(permissions);
+  const compiled = compilePlan(docsSchema, permissions);
 
-  it("compiles a whole-rule deny and an explicit group", () => {
-    const text = plan.explain();
-    expect(text).toContain("⊘");
-    expect(text).toContain("auditors");
-    expect([...plan.kinds.values()].some((k) => k.anchor.t === "explicit")).toBe(true);
+  it("compiles a whole-rule deny into every term and an explicit group to a global token", () => {
+    const deny = { t: "deny", token: { t: "id", kind: "doc.blocks" } };
+    expect(compiled.plan.models.doc!.read.map((term) => term.atoms)).toEqual([
+      [deny, { t: "fkToken", kind: "team.members", column: "teamId" }],
+      [deny, { t: "local", condition: { t: "eq", field: "audited", value: true } }, { t: "global", kind: "auditors" }],
+    ]);
+    expect(compiled.kinds.get("auditors")!.anchor).toEqual({ t: "explicit", name: "auditors" });
   });
 
-  it("routing with deny tags agrees with the interpreter on random worlds", async () => {
+  it("the plan with deny tokens agrees with the interpreter on random worlds", async () => {
     await fc.assert(
       fc.asyncProperty(
         fc.record({
@@ -76,15 +79,14 @@ describe("deny groups and explicit groups (compiler + oracle)", () => {
           for (const [u, tm] of shape.memberships) db.put("teamMember", { id: generateId(), teamId: teamIds[tm], userId: userIds[u % userIds.length] });
           const docIds = shape.docs.map(([tm, audited], i) => db.put("doc", { id: generateId(), teamId: teamIds[tm], title: `d${i}`, audited }).id as string);
           for (const [d, u] of shape.blocks) db.put("docBlock", { id: generateId(), docId: docIds[d % docIds.length], userId: userIds[u % userIds.length] });
-          const router = new Router(permissions, plan, db);
           const oracle = new RuleInterpreter(permissions, db);
-          const { isVisible } = await import("../src/permissions/routing");
+          const source: AccessRowSource = { rows: (model) => db.all(model), get: (model, id) => db.get(model, id) ?? undefined };
           for (const viewer of [...userIds, null]) {
-            const groups = new Set(await router.viewerGroups(viewer));
+            const tokens = new Set(await viewerTokens(compiled, permissions, db, { id: viewer }));
+            const evaluation = evaluateRows(compiled.plan, source, { id: viewer, tokens });
             for (const name of ["doc", "docBlock", "team"]) {
               for (const row of db.all(name)) {
-                const routed = isVisible((await router.route(name, row)).groups, groups);
-                expect(routed).toBe(await oracle.canRead(name, row, { id: viewer }));
+                expect(evaluation.rows[name]!.has(row.id as string)).toBe(await oracle.canRead(name, row, { id: viewer }));
               }
             }
           }

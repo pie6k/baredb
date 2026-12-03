@@ -281,11 +281,13 @@ export interface LoadOutcome {
 interface AccessEvents {
   readonly appeared: readonly string[];
   readonly gained: readonly string[];
+  /** Tokens the viewer lost: rows a deny atom kept out may be readable now. */
+  readonly lost: readonly string[];
   readonly invalidated: ReadonlySet<string>;
   readonly plan: boolean;
 }
 
-const NO_EVENTS: AccessEvents = { appeared: [], gained: [], invalidated: new Set(), plan: false };
+const NO_EVENTS: AccessEvents = { appeared: [], gained: [], lost: [], invalidated: new Set(), plan: false };
 
 const rowKey = (model: string, id: string) => `${model}:${id}`;
 
@@ -1440,6 +1442,7 @@ export class Replica {
     }
     const appeared: string[] = [];
     const gained: string[] = [];
+    const lost: string[] = [];
     const invalidated = new Set<string>();
     let plan = false;
     let tokens = false;
@@ -1462,7 +1465,7 @@ export class Replica {
             if (!this.tokens.has(token)) gained.push(token);
             this.tokens.add(token);
           }
-          for (const token of action.remove) this.tokens.delete(token);
+          for (const token of action.remove) if (this.tokens.delete(token)) lost.push(token);
           this.tokensChanged = true;
           this.persistMeta = true;
           // What depended on a lost token goes now: if it comes back in the same batch, actions routed while it was gone never reached this replica.
@@ -1485,7 +1488,7 @@ export class Replica {
     }
     if (tokens) this.tokensChangedAt = this.cursor;
     this.evaluatedAt = this.cursor;
-    this.settleAccess({ appeared, gained, invalidated, plan });
+    this.settleAccess({ appeared, gained, lost, invalidated, plan });
   }
 
   /** The stream reached `syncId` without anything for this replica (a barrier's answer). */
@@ -1653,7 +1656,8 @@ export class Replica {
       this.requestFullRevalidation(true);
       return;
     }
-    if (events.invalidated.size) this.requestRevalidation([...events.invalidated]);
+    const lifted = this.deniedModels(events.lost);
+    if (events.invalidated.size || lifted.size) this.requestRevalidation([...new Set([...events.invalidated, ...lifted])]);
     if (events.gained.length) {
       const whole = this.wholeModels();
       if (whole.length) for (const token of events.gained) this.request([{ token, models: whole }], false);
@@ -1669,6 +1673,20 @@ export class Replica {
       const keys = [...this.covered.entries()].filter(([, load]) => load.field !== null && String(load.key) === id && relationTo(this.tables[load.model]!.meta, load.field, model)).map(([coverageId]) => coverageId);
       if (keys.length || below.size) this.sendRevalidation({ models: [], keys, ids: below }, false);
     }
+  }
+
+  /** Models a deny atom on one of these tokens' kinds keeps rows out of, and the models below them. */
+  private deniedModels(tokens: readonly string[]): Set<string> {
+    const out = new Set<string>();
+    if (!tokens.length || !this.plan) return out;
+    const kinds = new Set(tokens.map((token) => token.slice(0, token.lastIndexOf("|"))));
+    for (const [model, access] of Object.entries(this.plan.models)) {
+      const denies = access.read.some((term) => term.atoms.some((atom) => atom.t === "deny" && kinds.has(atom.token.t === "claim" ? `claim:${atom.token.name}` : atom.token.kind)));
+      if (!denies || !this.tables[model]) continue;
+      out.add(model);
+      for (const below of this.modelsBelow(model)) out.add(below);
+    }
+    return out;
   }
 
   /** Synced models held whole (every row the viewer reads). */
@@ -1899,10 +1917,12 @@ export class Replica {
       }
     }
     const gained: string[] = [];
+    const lost: string[] = [];
     if (stamp >= this.cursor) {
       const next = new Set(result.tokens);
       for (const token of next) if (!this.tokens.has(token)) gained.push(token);
-      if (gained.length || [...this.tokens].some((token) => !next.has(token))) {
+      for (const token of this.tokens) if (!next.has(token)) lost.push(token);
+      if (gained.length || lost.length) {
         this.tokens = next;
         this.tokensChanged = true;
         this.persistMeta = true;
@@ -1916,7 +1936,7 @@ export class Replica {
         this.persistMeta = true;
       }
     }
-    this.settleAccess({ appeared, gained, invalidated: new Set(), plan: false });
+    this.settleAccess({ appeared, gained, lost, invalidated: new Set(), plan: false });
     if (record.full && this.awaitingFull) this.finishFull(stamp);
   }
 
