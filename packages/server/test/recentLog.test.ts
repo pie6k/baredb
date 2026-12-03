@@ -59,6 +59,41 @@ describe("recent log", () => {
       { numRuns: 500 },
     );
   });
+
+  it("selects for a viewer every entry that may reach it: row entries by token or edge key, all others, and every entry once its tokens change", () => {
+    const TOKENS = ["a", "b", "c", "d"];
+    const kind = fc.oneof(
+      fc.record({ kind: fc.constant("row" as const), tokens: fc.subarray(TOKENS), edgeKeys: fc.subarray(TOKENS), tenant: fc.constantFrom("t", "u", "*") }),
+      fc.record({ kind: fc.constant("tokens" as const), viewer: fc.constantFrom("v", "w"), tenant: fc.constantFrom("t", "u") }),
+      fc.record({ kind: fc.constant("confirm" as const), tenant: fc.constantFrom("t", "u") }),
+    );
+    fc.assert(
+      fc.property(fc.array(kind, { minLength: 1, maxLength: 80 }), fc.subarray(TOKENS), fc.nat(80), fc.nat(40), fc.integer({ min: 1, max: 50 }), (kinds, held, since, length, limit) => {
+        const recent = new RecentLog(limit);
+        const appended: LogEntry[] = kinds.map((each, index) => {
+          const position = index + 1;
+          const action: LogEntry["action"] =
+            each.kind === "row"
+              ? { kind: "row", model: "issue", id: `i${position}`, old: null, olds: [], next: null, content: null, readers: [], tokens: each.tokens, edgeKeys: each.edgeKeys, addresses: [] }
+              : each.kind === "tokens"
+                ? { kind: "tokens", viewer: each.viewer, add: ["c"], remove: [] }
+                : { kind: "confirm", clientId: "c", transactionId: `tx${position}` };
+          return { position, nonce: `n${position}`, tenantId: each.tenant, action };
+        });
+        for (const each of appended) recent.append(each);
+        const head = Math.min(since + length, appended.length);
+        const selected = recent.selectFor(since, head, "t", "v", held);
+        const all = recent.select(since, head);
+        expect(selected === null).toBe(all === null);
+        if (!selected || !all) return;
+        const changesTokens = all.some((each) => each.action.kind === "tokens" && each.tenantId === "t" && each.action.viewer === "v");
+        const reaches = (each: LogEntry) =>
+          changesTokens || each.action.kind !== "row" || each.tenantId === "*" || [...each.action.tokens, ...each.action.edgeKeys].some((token) => held.includes(token) && each.tenantId === "t");
+        expect(positions(selected)).toEqual(positions(all.filter(reaches)));
+      }),
+      { numRuns: 500 },
+    );
+  });
 });
 
 const tenant = "recent";
@@ -109,7 +144,7 @@ describePg("catch-up from the recent log", () => {
     await engine.idle();
 
     const fromTable = env.another(issuesPermissions, { recentLogActions: 0 });
-    const select = vi.spyOn((engine as unknown as { recentLog: RecentLog }).recentLog, "select");
+    const select = vi.spyOn((engine as unknown as { recentLog: RecentLog }).recentLog, "selectFor");
     const input = { session, clientId: "alice", ...start };
     const fromMemory = await pullAll(engine, input);
     expect(select.mock.results.some((result) => result.value !== null)).toBe(true);

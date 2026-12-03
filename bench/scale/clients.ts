@@ -23,7 +23,8 @@ interface SimulatedClient {
   readonly clientId: string;
   readonly teams: readonly number[];
   since: string;
-  groups: string[];
+  tokens: string[];
+  planHash: string | null;
   connected: boolean;
   /** Keys received in this and the previous half minute (a key is counted once per client). */
   seen: Set<string>;
@@ -108,10 +109,11 @@ async function bootstrap(client: SimulatedClient, lazy: boolean) {
   const response = await fetch(`${base}/api/sync/bootstrap${lazy ? "?load=lazy" : ""}`, { headers: headers(client.viewer) });
   if (!response.ok) throw new Error(`bootstrap: ${response.status} ${await response.text()}`);
   for await (const line of lines(response)) {
-    const message = JSON.parse(line) as { t: string; syncId?: string; groups?: string[]; rows?: unknown[] };
+    const message = JSON.parse(line) as { t: string; syncId?: string; tokens?: string[]; planHash?: string; rows?: unknown[] };
     if (message.t === "meta") {
       client.since = message.syncId!;
-      client.groups = message.groups!;
+      client.tokens = message.tokens!;
+      client.planHash = message.planHash!;
     } else if (message.t === "rows") rows += message.rows!.length;
   }
   requests.record(now() - started);
@@ -120,7 +122,7 @@ async function bootstrap(client: SimulatedClient, lazy: boolean) {
 function openSocket(client: SimulatedClient) {
   const socket = new WebSocket(`${base.replace(/^http/, "ws")}/api/sync/live?token=${userId(client.viewer)}`, { perMessageDeflate: false });
   socket.on("open", () => {
-    socket.send(JSON.stringify({ t: "hello", protocol: PROTOCOL_VERSION, clientId: client.clientId, since: client.since, knownGroups: client.groups }));
+    socket.send(JSON.stringify({ t: "hello", protocol: PROTOCOL_VERSION, clientId: client.clientId, since: client.since, knownTokens: client.tokens, planHash: client.planHash }));
   });
   socket.on("message", (data: Buffer) => {
     const at = now();
@@ -147,14 +149,19 @@ async function poll(client: SimulatedClient) {
   const response = await fetch(`${base}/api/sync/pull`, {
     method: "POST",
     headers: headers(client.viewer),
-    body: JSON.stringify({ protocol: PROTOCOL_VERSION, clientId: client.clientId, since: client.since, knownGroups: client.groups }),
+    body: JSON.stringify({ protocol: PROTOCOL_VERSION, clientId: client.clientId, since: client.since, knownTokens: client.tokens, planHash: client.planHash }),
   });
   if (!response.ok) throw new Error(`pull: ${response.status}`);
   for await (const line of lines(response)) {
     const at = now();
-    const message = JSON.parse(line) as { t: string; groups?: string[]; syncId?: string; actions?: { type: string; row?: unknown[] }[] };
-    if (message.t === "meta") client.groups = message.groups!;
-    else if (message.t === "actions") receiveActions(client, message.actions!, at);
+    const message = JSON.parse(line) as { t: string; syncId?: string; actions?: { type: string; add?: string[]; remove?: string[]; row?: unknown[] }[] };
+    if (message.t === "actions") {
+      for (const action of message.actions!) {
+        if (action.type !== "tokens") continue;
+        client.tokens = [...client.tokens.filter((token) => !action.remove!.includes(token)), ...action.add!];
+      }
+      receiveActions(client, message.actions!, at);
+    }
     else if (message.t === "end") client.since = message.syncId!;
   }
   messages++;
@@ -186,7 +193,7 @@ async function startClient(client: SimulatedClient) {
 
 async function start() {
   for (const viewer of viewers) {
-    clients.push({ viewer, clientId: `bench-${viewer}-${process.pid}-${clients.length}`, teams: teamsOf(dataset, viewer), since: "0", groups: [], connected: false, seen: new Set(), seenBefore: new Set() });
+    clients.push({ viewer, clientId: `bench-${viewer}-${process.pid}-${clients.length}`, teams: teamsOf(dataset, viewer), since: "0", tokens: [], planHash: null, connected: false, seen: new Set(), seenBefore: new Set() });
   }
   if (mode === "bootstrap") {
     process.send?.({ t: "ready" });

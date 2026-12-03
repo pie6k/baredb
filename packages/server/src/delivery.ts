@@ -31,12 +31,26 @@ export function decide(schema: AnySchema, plan: AccessPlan, action: Extract<LogA
   const holdsNew = action.next !== null && action.content !== null && holdsOwnFacts(terms, action.next, walk, viewerId);
   if (action.content && holdsNew && isReader(action.readers, walk)) {
     const hidden = action.fieldReaders ? Object.keys(action.fieldReaders).filter((field) => !isReader(action.fieldReaders![field]!, walk)) : [];
-    const row = hidden.length ? { ...action.content, ...Object.fromEntries(hidden.map((field) => [field, null])) } : action.content;
-    return { type: "upsert", model: action.model, id: action.id, stamp: position, row: wireValues(schema, action.model, row), ...(hidden.length ? { hidden } : {}) };
+    return shared(action, position, `u${hidden.join(",")}`, () => {
+      const row = hidden.length ? { ...action.content, ...Object.fromEntries(hidden.map((field) => [field, null])) } : action.content!;
+      return { type: "upsert", model: action.model, id: action.id, stamp: position, row: wireValues(schema, action.model, row), ...(hidden.length ? { hidden } : {}) };
+    });
   }
   const heldBefore = action.olds.some((old) => holdsOwnFacts(terms, old, walk, viewerId));
-  if (heldBefore || (!action.content && holdsNew)) return { type: "delete", model: action.model, id: action.id, stamp: position };
+  if (heldBefore || (!action.content && holdsNew)) return shared(action, position, "d", () => ({ type: "delete", model: action.model, id: action.id, stamp: position }));
   return null;
+}
+
+/** Decisions per log action: recipients that get the same action share one object (and its serialization). */
+const decisions = new WeakMap<LogAction, Map<string, SyncAction>>();
+
+function shared(action: LogAction, position: number, kind: string, build: () => SyncAction): SyncAction {
+  let byKind = decisions.get(action);
+  if (!byKind) decisions.set(action, (byKind = new Map()));
+  const key = `${position}:${kind}`;
+  let decided = byKind.get(key);
+  if (!decided) byKind.set(key, (decided = build()));
+  return decided;
 }
 
 /** Whether an entry's tenant reaches the recipient's. */

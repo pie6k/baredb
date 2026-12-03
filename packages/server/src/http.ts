@@ -56,10 +56,19 @@ interface LiveSession {
 const packetMessages = new WeakMap<SyncPacket, string>();
 
 /** A packet's socket message, serialized once however many sockets receive the same packet. */
+const actionJson = new WeakMap<object, string>();
+const ACTIONS = "\u0000actions\u0000";
+
+/** A packet as a socket message; actions shared between recipients are serialized once. */
 function packetMessage(packet: SyncPacket): string {
   let message = packetMessages.get(packet);
   if (message === undefined) {
-    message = JSON.stringify({ t: "packet", packet } satisfies ServerMessage);
+    const actions = packet.actions.map((action) => {
+      let json = actionJson.get(action);
+      if (json === undefined) actionJson.set(action, (json = JSON.stringify(action)));
+      return json;
+    });
+    message = JSON.stringify({ t: "packet", packet: { ...packet, actions: ACTIONS } }).replace(JSON.stringify(ACTIONS), `[${actions.join(",")}]`);
     packetMessages.set(packet, message);
   }
   return message;

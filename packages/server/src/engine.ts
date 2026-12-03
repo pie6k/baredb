@@ -303,6 +303,12 @@ const SEQUENCE_STEPS = 20;
 const PRUNE_INTERVAL = 3_600_000;
 /** How often a process that doesn't drain tries to take over draining (the drainer stopped, or serves old rules). */
 const LEASE_INTERVAL = 5_000;
+/**
+ * After a drain that took changes, the queue is checked again after these delays. A write sends its notification only
+ * when it finds the queue empty, so one that inserted while a drain ran and committed after the drain's last read is
+ * seen by these checks instead of the 250 ms fallback poll.
+ */
+const FOLLOW_UP_MS = [2, 6, 15, 40, 100];
 /** Log entries one follow pass reads. */
 const FOLLOW_BATCH = 1000;
 
@@ -829,6 +835,9 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   private passRunning: Promise<unknown> | null = null;
   private wakeRequested = false;
   private timer: ReturnType<typeof setInterval> | null = null;
+  private followUps: ReturnType<typeof setTimeout>[] = [];
+  /** Drain steps that took changes, so far. */
+  private drainedSteps = 0;
   private lastPublished = 0;
   /** The nonce of the entry at `lastPublished` (null: not known), to notice a log restored from a backup. */
   private lastPublishedNonce: string | null = null;
@@ -1104,6 +1113,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   async stop() {
     this.running = false;
     if (this.timer) clearInterval(this.timer);
+    for (const timer of this.followUps.splice(0)) clearTimeout(timer);
     await this.passRunning;
     await this.pruning;
     if (this.leaseClient) {
@@ -1131,7 +1141,11 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     }
     // Publishing always tails the log, so entries drained by other processes (inline/serverless) reach this
     // process's WebSocket connections too.
+    const drained = this.drainedSteps;
     this.passRunning = (this.leader ? this.sequenceNow() : this.takeLease().then(() => (this.leader ? this.sequenceNow() : this.followAll())))
+      .then(() => {
+        if (this.leader && this.drainedSteps !== drained) this.scheduleFollowUps();
+      })
       // The timer wakes it again: a failed pass (a deadlock, a dropped connection) is retried, not fatal.
       .catch(async (error: Error) => {
         // Another release ran setup: its processes drain with the rules the database serves.
@@ -1145,6 +1159,25 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
           this.wake();
         }
       });
+  }
+
+  private scheduleFollowUps() {
+    for (const timer of this.followUps.splice(0)) clearTimeout(timer);
+    this.followUps = FOLLOW_UP_MS.map((ms) => setTimeout(() => this.checkQueue(), ms));
+  }
+
+  private checkQueue() {
+    if (!this.running || !this.leader) return;
+    if (this.passRunning) {
+      this.wakeRequested = true;
+      return;
+    }
+    this.pool
+      .query(`SELECT EXISTS (SELECT 1 FROM clientdb.changes) AS queued`)
+      .then((result) => {
+        if (result.rows[0]?.queued) this.wake();
+      })
+      .catch(() => {});
   }
 
   /**
@@ -1172,6 +1205,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     const batch = this.options.batchSize ?? DRAIN_BATCH;
     for (let step = 0; step < SEQUENCE_STEPS; step++) {
       const taken = await this.drainStep(batch);
+      if (taken) this.drainedSteps++;
       if (this.connections.size) await this.followAll();
       if (taken < batch) return;
     }
@@ -1284,15 +1318,18 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       connection.reindex();
       return;
     }
-    const before = new Set(connection.stream.walk);
+    const tokensMove = pending.some((entry) => entry.action.kind === "tokens" && entry.action.viewer === connection.viewerId);
+    const before = tokensMove ? new Set(connection.stream.walk) : null;
     const out: Delivered = { actions: [], confirmed: [] };
     deliver(this.schema, this.plan, pending, connection.stream, out);
     const last = pending[pending.length - 1]!;
     connection.cursor = last.position;
     connection.position = formatPosition(last.position, last.nonce);
-    connection.reindex();
-    const removed = [...before].filter((token) => !connection.stream.walk.has(token));
-    if (removed.length) this.accessRemoved(connection.session, removed, "rules");
+    if (before) {
+      connection.reindex();
+      const removed = [...before].filter((token) => !connection.stream.walk.has(token));
+      if (removed.length) this.accessRemoved(connection.session, removed, "rules");
+    }
     if (out.actions.length || out.confirmed.length) {
       const plan = out.actions.some((action) => action.type === "plan" && action.hash === this.plan.hash) ? { plan: this.plan } : {};
       connection.send({ syncId: connection.position, actions: out.actions, confirmed: out.confirmed, ...plan });
@@ -1684,7 +1721,10 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
    */
   private async catchUp(client: Queryable, session: Session, state: StreamState, since: number | null, head: number, tokens: readonly string[]): Promise<Delivered> {
     const out: Delivered = { actions: [], confirmed: [] };
-    if (since !== null) deliver(this.schema, this.plan, await this.logRange(client, session.tenant, since, head), state, out);
+    if (since !== null) {
+      const entries = this.recentLog.selectFor(since, head, session.tenant, session.viewer, state.walk) ?? (await this.logRange(client, session.tenant, since, head));
+      deliver(this.schema, this.plan, entries, state, out);
+    }
     const current = new Set(tokens);
     const add = tokens.filter((token) => !state.walk.has(token));
     const remove = [...state.walk].filter((token) => !current.has(token)).sort();
