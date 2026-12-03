@@ -1,6 +1,7 @@
 import type { AnySchema } from "@clientdb/schema";
-import type { LoadResult, Operation, SyncPacket, WireRow, WireTransaction } from "./protocol";
-import { Replica, type PersistRow, type Settled, type TransactionMode } from "./replica";
+import type { AccessPlan } from "./access";
+import type { LoadResult, Operation, Replay, ReplayResult, RevalidateRequest, RevalidateResult, SyncPacket, WireRow, WireTransaction } from "./protocol";
+import { Replica, type ChangeSet, type PersistRow, type Settled, type TransactionMode } from "./replica";
 import { CoreError } from "./rows";
 
 /**
@@ -34,12 +35,27 @@ export type StepInput =
   | { readonly do: "redo"; readonly transactionId: string }
   | { readonly do: "undoGroup"; readonly steps: readonly StepInput[] }
   | { readonly do: "markCovered"; readonly model: string; readonly field: string | null; readonly key: unknown }
-  | { readonly do: "beginLoad" }
-  /** The answer to the oldest load in flight (with its `beginLoad` ticket); null when it failed. */
-  | { readonly do: "finishLoad"; readonly result: LoadResult | null }
-  /** `startReload` (with `replace`), the load's answer (`finishLoad` without coverage), `finishReload`. */
-  | { readonly do: "reload"; readonly model: string; readonly packet: SyncPacket; readonly replace?: boolean }
-  | { readonly do: "load"; readonly rows: Readonly<Record<string, readonly WireRow[]>>; readonly groups: readonly string[]; readonly syncId: string | null; readonly outbox: readonly WireTransaction[] };
+  /** A bootstrap's `meta`: the viewer's tokens and the access plan. */
+  | { readonly do: "access"; readonly tokens: readonly string[]; readonly planHash: string; readonly plan?: AccessPlan }
+  /** A load's answer, read at `result.stamp` (applied once the stream reached it); null when it failed. */
+  | { readonly do: "finishLoad"; readonly result: LoadResult | null; readonly ids?: { readonly model: string; readonly ids: readonly string[] } }
+  /** The answer to the revalidation the replica asked for as request `id`. */
+  | { readonly do: "answer"; readonly id: number; readonly result: RevalidateResult }
+  /** The revalidation request `id` failed: the replica asks again. */
+  | { readonly do: "retry"; readonly id: number }
+  | { readonly do: "replay"; readonly result: ReplayResult }
+  /** A barrier's answer: the stream reached `syncId`. */
+  | { readonly do: "advance"; readonly syncId: string }
+  /** `startReload`, the rows the reload delivered (`ingest`), `finishReload`. */
+  | { readonly do: "reload"; readonly model: string; readonly rows: readonly WireRow[] }
+  | {
+      readonly do: "load";
+      readonly rows: Readonly<Record<string, readonly WireRow[]>>;
+      readonly tokens: readonly string[];
+      readonly plan: AccessPlan | null;
+      readonly syncId: string | null;
+      readonly outbox: readonly WireTransaction[];
+    };
 
 export interface Observation {
   /** Error code of the step (`CoreError.code`), or null. */
@@ -55,40 +71,46 @@ export interface Observation {
   /** Server-confirmed rows to persist, sorted by model and id. */
   readonly persist: readonly PersistRow[];
   readonly syncId: string | null;
-  readonly groups: readonly string[];
+  readonly tokens: readonly string[];
   readonly canUndo: boolean;
   readonly canRedo: boolean;
   /** Undo/redo: fields left alone because someone else changed them. Delete: unloaded partial descendants. */
   readonly skipped?: readonly { model: string; id: string; field: string }[];
   readonly unloaded?: number;
-  /** Models the server invalidated. */
-  readonly reload: readonly string[];
+  /** A load's answer that must be asked again. */
+  readonly retry?: boolean;
+  /** Revalidations the replica asks for, by request id. */
+  readonly requests: readonly { readonly id: number; readonly request: RevalidateRequest }[];
+  /** Addresses added to the stream's interest, sorted, and replays asked for. */
+  readonly interest: { readonly add: readonly string[]; readonly replays: readonly Replay[] } | null;
 }
 
 export function createReplica(schema: AnySchema, vector: Pick<Vector, "clientId" | "undoLimit" | "load">): Replica {
   return new Replica(schema, { clientId: vector.clientId, ...(vector.undoLimit ? { undoLimit: vector.undoLimit } : {}), ...(vector.load ? { load: vector.load } : {}) });
 }
 
-/** `beginLoad` tickets of the loads in flight, oldest first. */
-const tickets = new WeakMap<Replica, number[]>();
-
 /** Runs one step and returns what an implementation must observe afterwards. */
 export function runStep(replica: Replica, input: StepInput): Observation {
   // Implementations may take ownership of input arrays (ingest, receive); vectors stay untouched.
   const step = JSON.parse(JSON.stringify(input)) as StepInput;
   let error: string | null = null;
-  const extra: { skipped?: Observation["skipped"]; unloaded?: number } = {};
+  const extra: Extra = {};
   try {
     perform(replica, step, extra);
   } catch (e) {
     if (!(e instanceof CoreError)) throw e;
     error = e.code;
   }
-  const changes = replica.take();
-  return observe(replica, error, changes.settled, changes.persist?.rows ?? [], changes.reload, extra);
+  return observe(replica, error, replica.take(), extra);
 }
 
-function perform(replica: Replica, step: StepInput, extra: { skipped?: Observation["skipped"]; unloaded?: number }) {
+interface Extra {
+  skipped?: Observation["skipped"];
+  unloaded?: number;
+  retry?: boolean;
+}
+
+function perform(replica: Replica, step: StepInput, extra: Extra) {
   switch (step.do) {
     case "ingest":
       return replica.ingest(step.model, step.rows);
@@ -135,21 +157,24 @@ function perform(replica: Replica, step: StepInput, extra: { skipped?: Observati
     }
     case "markCovered":
       return replica.markCovered(step.model, step.field, step.key);
-    case "beginLoad": {
-      const inFlight = tickets.get(replica) ?? [];
-      inFlight.push(replica.beginLoad());
-      tickets.set(replica, inFlight);
-      return;
-    }
+    case "access":
+      return replica.setAccess(step);
     case "finishLoad": {
-      const ticket = tickets.get(replica)?.shift();
-      if (ticket === undefined) throw new Error("finishLoad without a load in flight");
-      replica.finishLoad(ticket, step.result);
+      const outcome = replica.finishLoad(step.result, step.ids ? { ids: step.ids } : {});
+      if (outcome.retry) extra.retry = true;
       return;
     }
+    case "answer":
+      return replica.answer(step.id, step.result);
+    case "retry":
+      return replica.retry(step.id);
+    case "replay":
+      return replica.applyReplay(step.result);
+    case "advance":
+      return replica.advance(step.syncId);
     case "reload": {
-      const generation = replica.startReload(step.model, { replace: step.replace === true });
-      replica.finishLoad(replica.beginLoad(), { actions: step.packet.actions, covered: [] });
+      const generation = replica.startReload(step.model);
+      replica.ingest(step.model, step.rows);
       replica.finishReload(step.model, generation);
       return;
     }
@@ -160,14 +185,9 @@ function perform(replica: Replica, step: StepInput, extra: { skipped?: Observati
 
 const byId = (a: { id: string }, b: { id: string }) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
-export function observe(
-  replica: Replica,
-  error: string | null,
-  settled: readonly Settled[],
-  persist: readonly PersistRow[],
-  reload: readonly string[],
-  extra: { skipped?: Observation["skipped"]; unloaded?: number } = {},
-): Observation {
+export function observe(replica: Replica, error: string | null, changes: ChangeSet, extra: Extra = {}): Observation {
+  const settled: readonly Settled[] = changes.settled;
+  const persist: readonly PersistRow[] = changes.persist?.rows ?? [];
   const visible: Record<string, unknown[][]> = {};
   const archived: string[] = [];
   const drafts: Record<string, Record<string, unknown>> = {};
@@ -195,14 +215,18 @@ export function observe(
     outbox: replica.outbox().map((tx) => ({ clientId: tx.clientId, clientTransactionId: tx.clientTransactionId, operations: tx.operations })),
     // The vector format keeps its wire-style key.
     settled: settled.map((s) => ({ transactionId: s.transactionId, rejection: s.rejection })),
-    persist: [...persist].map((p) => ({ model: p.model, id: p.id, row: p.row ? [...p.row] : null, revision: p.revision, groups: p.groups ? [...p.groups] : null, ...(p.fieldGroups ? { fieldGroups: p.fieldGroups } : {}) })).sort((a, b) => (a.model + a.id < b.model + b.id ? -1 : a.model + a.id > b.model + b.id ? 1 : 0)),
+    persist: [...persist]
+      .map((p) => ({ model: p.model, id: p.id, row: p.row ? [...p.row] : null, stamp: p.stamp, ...(p.hidden ? { hidden: [...p.hidden] } : {}) }))
+      .sort((a, b) => (a.model + a.id < b.model + b.id ? -1 : a.model + a.id > b.model + b.id ? 1 : 0)),
     syncId: replica.syncId,
-    groups: [...replica.groups].sort(),
+    tokens: [...replica.tokens].sort(),
     canUndo: replica.canUndo,
     canRedo: replica.canRedo,
     ...(extra.skipped ? { skipped: extra.skipped } : {}),
     ...(extra.unloaded !== undefined ? { unloaded: extra.unloaded } : {}),
-    reload: [...reload],
+    ...(extra.retry ? { retry: true } : {}),
+    requests: changes.requests.map(({ id, request }) => ({ id, request })),
+    interest: changes.interest ? { add: [...changes.interest.add].sort(), replays: changes.interest.replays } : null,
   };
 }
 

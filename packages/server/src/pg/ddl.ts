@@ -28,32 +28,13 @@ function columnType(model: string, field: string, config: FieldConfig): string {
   }
 }
 
-/** Creates model tables plus the engine's infrastructure tables (idempotent). */
+/** Creates the engine-owned model tables `m_<model>` (idempotent). */
 export function schemaDDL(schema: AnySchema): string[] {
-  const statements: string[] = [
-    `CREATE SEQUENCE IF NOT EXISTS clientdb_revision`,
-    `CREATE TABLE IF NOT EXISTS clientdb_outbox (id bigserial PRIMARY KEY, tenant_id text NOT NULL, xid xid8 NOT NULL DEFAULT pg_current_xact_id(), client_id text, client_transaction_id text, actions jsonb NOT NULL)`,
-    `CREATE TABLE IF NOT EXISTS clientdb_log (sync_id bigint PRIMARY KEY, tenant_id text NOT NULL, client_id text, client_transaction_id text, actions jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now())`,
-    `ALTER TABLE clientdb_log ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now()`,
-    `ALTER TABLE clientdb_log ADD COLUMN IF NOT EXISTS nonce text NOT NULL DEFAULT ''`,
-    `CREATE INDEX IF NOT EXISTS clientdb_log_tenant ON clientdb_log (tenant_id, sync_id)`,
-    `CREATE TABLE IF NOT EXISTS clientdb_head (id int PRIMARY KEY, head bigint NOT NULL, transactions_horizon bigint NOT NULL DEFAULT 0)`,
-    `ALTER TABLE clientdb_head ADD COLUMN IF NOT EXISTS transactions_horizon bigint NOT NULL DEFAULT 0`,
-    `INSERT INTO clientdb_head (id, head) VALUES (1, 0) ON CONFLICT DO NOTHING`,
-    `CREATE TABLE IF NOT EXISTS clientdb_group_touch (tenant_id text NOT NULL, group_key text NOT NULL, last_sync_id bigint NOT NULL, PRIMARY KEY (tenant_id, group_key))`,
-    `CREATE TABLE IF NOT EXISTS clientdb_transactions (tenant_id text NOT NULL, client_id text NOT NULL, client_transaction_id text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), head bigint, PRIMARY KEY (tenant_id, client_id, client_transaction_id))`,
-    `ALTER TABLE clientdb_transactions ADD COLUMN IF NOT EXISTS head bigint`,
-    `CREATE TABLE IF NOT EXISTS clientdb_viewer_groups (tenant_id text NOT NULL, viewer_id text NOT NULL, groups text[] NOT NULL, PRIMARY KEY (tenant_id, viewer_id))`,
-  ];
+  const statements: string[] = [];
   for (const meta of Object.values(schema.meta)) {
     const table = tableName(meta.name);
     const columns = meta.fieldNames.map((f) => `${quote(f)} ${columnType(meta.name, f, meta.fields[f]!)}${meta.fields[f]!.nullable || f === "id" ? "" : " NOT NULL"}`);
-    statements.push(
-      `CREATE TABLE IF NOT EXISTS ${table} (tenant_id text NOT NULL, ${columns.join(", ")}, _revision bigint NOT NULL, _groups text[] NOT NULL DEFAULT '{}', _field_readers jsonb NOT NULL DEFAULT '{}', PRIMARY KEY (tenant_id, id))`,
-      `ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS _field_readers jsonb NOT NULL DEFAULT '{}'`,
-      `CREATE INDEX IF NOT EXISTS ${quote(`m_${meta.name}_groups`)} ON ${table} USING gin (_groups)`,
-    );
-    if (meta.restrictedFields.length) statements.push(`CREATE INDEX IF NOT EXISTS ${quote(`m_${meta.name}_field_readers`)} ON ${table} USING gin (_field_readers)`);
+    statements.push(`CREATE TABLE IF NOT EXISTS ${table} (tenant_id text NOT NULL, ${columns.join(", ")}, PRIMARY KEY (tenant_id, id))`);
     for (const field of meta.fieldNames) {
       if (meta.fields[field]!.unique) statements.push(`CREATE UNIQUE INDEX IF NOT EXISTS ${quote(`m_${meta.name}_${field}_unique`)} ON ${table} (tenant_id, ${quote(field)})`);
     }

@@ -1,56 +1,84 @@
-import { hashString, resolveDefault, stableStringify, storageOf, type AnySchema, type ModelMeta, type ModelNames } from "@clientdb/schema";
+import { hashString, resolveDefault, stableStringify, storageOf, type AnySchema, type ModelMeta } from "@clientdb/schema";
 import {
+  Digest,
   FORCE_SYNC_MAX_IDS,
   PROTOCOL_VERSION,
   assertFieldValue,
-  loadAllowed,
+  canonicalRow,
+  claimToken,
+  clauseConditions,
   isOrderable,
   isWritableValue,
-  clauseConditions,
+  loadAllowed,
+  sessionTokens,
   validateClause,
+  type AccessPlan,
   type ForceSyncRequest,
   type ForceSyncResult,
   type LoadKey,
   type LoadMode,
   type LoadResult,
+  type MetaMessage,
   type Operation,
   type QueryClause,
   type QueryRequest,
   type QueryResult,
   type RejectionCode,
+  type Replay,
+  type ReplayResult,
+  type RevalidateAnswer,
+  type RevalidateItem,
+  type RevalidateRequest,
+  type RevalidateResult,
   type SessionPermission,
   type SessionState,
   type SyncAction,
   type SyncPacket,
   type TransactionRejection,
+  type WireRow,
   type WireTransaction,
 } from "@clientdb/core";
-import { RowLoader, viewerRow, viewerWireRow, type CascadeRoots, type EagerChild } from "./loader";
+import { Reader, upsertOf, wireRow, wireValues, type EagerChild, type ReadRow } from "./loader";
 import { DEFAULT_TENANT, type Session } from "./auth";
 import type { TableQuery } from "./pg/query";
 import type { Pool, PoolClient } from "pg";
-import { compileAccess, type AccessPlan } from "./permissions/compile";
 import { RuleInterpreter, type RowObject } from "./permissions/interpret";
-import { branchLabels, type ModelUpdateGroup, type Permissions, type Value } from "./permissions/ir";
-import { Router, UNROUTED, claimGroups, isClaimGroup, isVisible, sameGroups, sameRouting, type FieldReaders, type Routing } from "./permissions/routing";
+import { branchLabels, type ModelUpdateGroup, type Permissions } from "./permissions/ir";
+import { compilePlan, viewerTokens, type CompiledAccess } from "./permissions/plan";
+import { PredicateCompiler } from "./permissions/sql";
 import { PgAccess } from "./pg/access";
-import { ExternalTables, NativeTables, type MetaItem, type Queryable, type StoredRecord, type Tables } from "./pg/tables";
+import { captureSpecs, type CaptureSpec, type SetupInput } from "./pg/setup";
+import { ExternalTables, NativeTables, type Queryable, type Tables } from "./pg/tables";
 import { isPool, looksPooled, openDatabase } from "./database";
-import { BatchProjection, FanoutIndex } from "./fanout";
+import { FanoutIndex } from "./fanout";
 import { RecentLog } from "./recentLog";
+import { deliver, type Delivered, type StreamState } from "./delivery";
+import { drain, formatPosition, parsePosition, type DrainContext, type LogAction, type LogEntry } from "./drain";
 import pg from "pg";
 import { randomBytes } from "node:crypto";
 import { parseRetention, pruneLog, pruneTransactions, purgeArchived, type PruneResult, type Retention, type RetentionOptions } from "./retention";
-import type { SnapshotStore } from "./snapshots";
+
+export { formatPosition, parsePosition, type LogAction, type LogEntry } from "./drain";
 
 /**
- * The server can't catch a client up from its position (`since`): it pruned the log past it (`retention.log`), or
- * its log no longer holds the position (restored from a backup). The client loads afresh, keeping its unsent changes.
+ * The server never issued the client's position (`since`): its log no longer holds it (restored from a backup). The
+ * client loads afresh, keeping its unsent changes.
  */
 export class ResetRequired extends Error {
   constructor(readonly reason: string) {
     super(reason);
     this.name = "ResetRequired";
+  }
+}
+
+/**
+ * The server can't catch the client up from its position: it pruned the log past it (`retention.log`). The client
+ * revalidates what it holds and continues from the answer.
+ */
+export class RevalidateRequired extends Error {
+  constructor(readonly reason: string) {
+    super(reason);
+    this.name = "RevalidateRequired";
   }
 }
 
@@ -63,22 +91,6 @@ export class Unavailable extends Error {
     super(message, options);
     this.name = "Unavailable";
   }
-}
-
-/**
- * Sync ids are log positions: the entry's sync id and its random nonce (`"42-k3J9xq0a"`), or `"0"` before the first
- * entry. A restored log reuses sync ids with other nonces, so a position from before the restore no longer matches.
- */
-export function formatPosition(syncId: number, nonce: string): string {
-  return syncId === 0 ? "0" : `${syncId}-${nonce}`;
-}
-
-/** The sync id and nonce of a position, or null when the server never issued it. */
-export function parsePosition(position: unknown): { syncId: number; nonce: string } | null {
-  if (position === "0") return { syncId: 0, nonce: "" };
-  if (typeof position !== "string") return null;
-  const match = /^([1-9][0-9]*)-([A-Za-z0-9_-]*)$/.exec(position);
-  return match ? { syncId: Number(match[1]), nonce: match[2]! } : null;
 }
 
 /** SQLSTATE classes and codes, and Node socket errors, after which retrying the same request can succeed. */
@@ -97,7 +109,7 @@ export function isTransient(error: unknown): boolean {
 
 /**
  * A request outside the rules (`Forbidden`, HTTP 403: a server query outside the model's `query` rules) or
- * malformed (`Validation`, HTTP 400: a bad query or `forceSync` request).
+ * malformed (`Validation`, HTTP 400: a bad query, revalidation or `forceSync` request).
  */
 export class RequestError extends Error {
   constructor(
@@ -137,10 +149,11 @@ export function assertLoadAllowed(session: Session, requested: LoadMode): void {
 }
 
 export type PullMessage =
-  | ({ readonly t: "meta"; readonly protocol: number; readonly syncId: string; readonly groups: readonly string[]; readonly schemaHash: string } & SessionState)
-  /** The first chunk carries the load keys the snapshot of newly granted groups delivered completely. */
-  | { readonly t: "actions"; readonly actions: readonly SyncAction[]; readonly covered?: readonly LoadKey[] }
+  | MetaMessage
+  | { readonly t: "actions"; readonly actions: readonly SyncAction[] }
+  | ({ readonly t: "replay" } & ReplayResult)
   | { readonly t: "end"; readonly syncId: string; readonly confirmed: readonly string[]; readonly rejected: readonly TransactionRejection[] }
+  | { readonly t: "revalidate"; readonly reason: string }
   | { readonly t: "reset"; readonly reason: string };
 
 export interface PushResult {
@@ -150,9 +163,9 @@ export interface PushResult {
 }
 
 export type BootstrapMessage =
-  | ({ readonly t: "meta"; readonly protocol: number; readonly syncId: string; readonly groups: readonly string[]; readonly schemaHash: string } & SessionState)
-  /** Rows as arrays in schema field order, followed by `_revision`, the viewer-visible groups and, for models with restricted fields, the field groups. */
-  | { readonly t: "rows"; readonly model: string; readonly rows: readonly unknown[][] }
+  | MetaMessage
+  /** Rows as `[...values, stamp]` in schema field order, then the hidden restricted fields' names when there are any. */
+  | { readonly t: "rows"; readonly model: string; readonly rows: readonly WireRow[] }
   | { readonly t: "done"; readonly model: string }
   /** Load keys the eager-relation cascade of the bootstrap delivered completely. */
   | { readonly t: "covered"; readonly covered: readonly LoadKey[] }
@@ -167,38 +180,10 @@ export interface BootstrapOptions {
    */
   readonly load?: LoadMode;
   readonly batchSize?: number;
-  /** Sequence pending changes first (captured external writes included), so the snapshot is current. Default true. */
+  /** Drain pending changes first, so the snapshot's position covers them. Default true. */
   readonly sequenceInline?: boolean;
-}
-
-/* ------------------------------------------------------------------------------------------------
- * Log format
- * ---------------------------------------------------------------------------------------------- */
-
-export type LogAction =
-  | {
-      readonly kind: "row";
-      readonly model: string;
-      readonly id: string;
-      readonly revision: number;
-      readonly type: "upsert" | "delete";
-      readonly data: RowObject | null;
-      readonly groups: readonly string[];
-      /** For models with restricted fields: which groups read which of them. */
-      readonly fieldReaders?: FieldReaders;
-      readonly oldGroups: readonly string[];
-    }
-  | { readonly kind: "groups"; readonly viewerId: string; readonly add: readonly string[]; readonly remove: readonly string[] }
-  /** Bulk change: every connection of the tenant re-fetches the model. Carries no row data. */
-  | { readonly kind: "invalidate"; readonly model: string; readonly groups: readonly string[] };
-
-export interface LogBatch {
-  readonly syncId: number;
-  readonly nonce: string;
-  readonly tenantId: string;
-  readonly clientId: string | null;
-  readonly clientTransactionId: string | null;
-  readonly actions: readonly LogAction[];
+  /** The plan the client has: `meta` carries the plan when it differs. */
+  readonly planHash?: string | null;
 }
 
 /** A refused write: who tried what, and why. No row data, so it is safe to log. */
@@ -213,12 +198,12 @@ export interface WriteRejectedEvent {
 }
 
 /**
- * A session lost groups: rows it could read only through them leave its devices. `"claim"`: the session callback
+ * A session lost tokens: rows it could read only through them leave its devices. `"claim"`: the session callback
  * no longer grants a claim; `"rules"`: a write changed what the viewer's rules give them.
  */
 export interface AccessRemovedEvent {
   readonly session: Session;
-  readonly groups: readonly string[];
+  readonly tokens: readonly string[];
   readonly reason: "claim" | "rules";
 }
 
@@ -244,23 +229,25 @@ export interface EngineOptions<S extends AnySchema = AnySchema> {
    * `DIRECT_URL` (Prisma's convention), else `database` unless that looks like a transaction pooler.
    */
   readonly directUrl?: string;
+  /** Captured changes one drain step takes (default 500). */
   readonly batchSize?: number;
   /**
    * Where model rows live. Default: the tables the schema maps to (`fromPrisma` maps onto Prisma's tables),
    * otherwise engine-owned tables. Pass `new NativeTables(schema)` to force engine-owned tables.
    */
   readonly tables?: Tables;
-  /** Optional bootstrap cache shared by all members of a group. */
-  readonly snapshotStore?: SnapshotStore;
+  /**
+   * `"auto"` (default): the engine brings schema `clientdb` and the capture triggers up to date on first use.
+   * `"verify"`: it only checks them and refuses to serve until `clientdb setup` (or `engine.setup()`) ran.
+   */
+  readonly setup?: "auto" | "verify";
   /**
    * Defense in depth: Postgres row-level security on model tables so a query can only touch the tenant
    * set for its transaction (`clientdb.tenant`). Run the engine as a non-superuser role (superusers bypass RLS).
    */
   readonly rowLevelSecurity?: boolean;
-  /** @internal Benchmarks: `false` re-routes rows whose read rule is `$.canRead(row.parent)` per row instead of set-based (default true). */
-  readonly bulkInherit?: boolean;
-  /** Bulk changes above this many rows (per tenant and model) emit one invalidation instead of per-row actions. */
-  readonly resyncInvalidateThreshold?: number;
+  /** A statement changing more rows than this (per table) logs one invalidation instead of per-row actions (default 1,000). */
+  readonly bulkRows?: number;
   /** Migrations applied by `migrate()`. */
   readonly migrations?: readonly import("./migrations").Migration[];
   /**
@@ -276,14 +263,13 @@ export interface EngineOptions<S extends AnySchema = AnySchema> {
   /** Called on refused writes and removed access, with no row data (safe to log). */
   readonly hooks?: EngineHooks;
   /**
-   * How long the sync log and archived rows are kept, e.g. `{ log: "30d", archived: "90d" }` (default: forever).
-   * `engine.prune()` applies it; `start()` runs it hourly and `clientdb migrate` on every deploy.
+   * How long the sync log, applied transaction ids and archived rows are kept, e.g. `{ log: "30d", archived: "90d" }`
+   * (default: the log 30 days, archived rows forever). `start()` applies it hourly; `engine.prune()` on demand.
    */
   readonly retention?: RetentionOptions;
   /**
-   * How many of the newest published log actions to keep in memory (default 50,000), so catch-ups of recent
-   * positions (polls, reconnects) don't read the log table. Memory is about twice that many actions' rows. 0 turns
-   * it off.
+   * How many of the newest published log entries to keep in memory (default 50,000), so catch-ups of recent
+   * positions (polls, reconnects) don't read the log table. 0 turns it off.
    */
   readonly recentLogActions?: number;
   /** Test hook: observe every packet delivered to every connection. */
@@ -301,33 +287,27 @@ class Rejection extends Error {
 }
 
 const RETRYABLE = new Set(["40P01", "40001"]);
-/** Captured writes turned into outbox rows per transaction. */
-const CHANGES_BATCH = 500;
-/** Drain-and-sequence steps one `sequenceNow` run takes at most. */
+/** Captured changes one drain step takes. */
+const DRAIN_BATCH = 500;
+/** Drain steps one `sequenceNow` run takes at most. */
 const SEQUENCE_STEPS = 20;
 /** How often the background loop of `start()` prunes (see `retention`). */
 const PRUNE_INTERVAL = 3_600_000;
+/** Log entries one follow pass reads. */
+const FOLLOW_BATCH = 1000;
 
 /* ------------------------------------------------------------------------------------------------
  * Write transaction
  * ---------------------------------------------------------------------------------------------- */
 
-interface Written {
-  readonly model: string;
-  readonly id: string;
-  before: RowObject | null;
-  beforeGroups: string[];
-  after: RowObject | null;
-}
-
+/**
+ * Applies a client transaction's operations through the rules. The capture triggers record every row it writes;
+ * nothing here routes or logs.
+ */
 class TxWriter {
-  private readonly written = new Map<string, Written>();
-  /** `recheck`: rows routed again without a data change; `resend` ones are sent again whatever their routing. */
-  private readonly rechecked = new Map<string, { readonly model: string; readonly id: string; readonly row: RowObject; readonly resend: boolean }>();
-  /** `model:id` of rows whose data or routing was out of date (what `forceSync` reports as repaired). */
-  readonly repaired = new Set<string>();
+  /** `model:id` of rows this transaction wrote: the viewer knows they exist. */
+  private readonly written = new Set<string>();
   private readonly interpreter: RuleInterpreter;
-  private readonly router: Router;
   private readonly viewer: { readonly id: string | null; readonly claims: ReadonlySet<string> };
   /** The operation being applied (what a rejection names). */
   at: { readonly model: string | null; readonly operation: Operation["type"] } | null = null;
@@ -339,7 +319,6 @@ class TxWriter {
     private readonly system: boolean,
   ) {
     this.interpreter = new RuleInterpreter(engine.permissions, db);
-    this.router = new Router(engine.permissions, engine.plan, db);
     this.viewer = { id: session.viewer, claims: new Set(session.claims) };
   }
 
@@ -351,23 +330,16 @@ class TxWriter {
     return this.engine.schema;
   }
 
-  private record(model: string, id: string, before: RowObject | null, beforeGroups: string[], after: RowObject | null) {
-    const key = `${model}:${id}`;
-    const existing = this.written.get(key);
-    if (existing) existing.after = after;
-    else this.written.set(key, { model, id, before, beforeGroups, after });
-  }
-
   /**
    * The stored row an operation names, for update, archive, unarchive and delete. A row the viewer can't read is
    * refused exactly like a missing one, before any rule or field check could tell them apart. Rows this
    * transaction wrote count as readable: the viewer knows they exist.
    */
-  private async existing(model: string, id: string): Promise<StoredRecord> {
-    const stored = await this.db.getStored(model, id, true);
-    const readable = stored && (this.system || this.written.has(`${model}:${id}`) || (await this.interpreter.canRead(model, stored.row, this.viewer)));
+  private async existing(model: string, id: string): Promise<RowObject> {
+    const row = await this.db.getForWrite(model, id, true);
+    const readable = row && (this.system || this.written.has(`${model}:${id}`) || (await this.interpreter.canRead(model, row, this.viewer)));
     if (!readable) throw new Rejection("NotFound", `${model} ${id} not found`);
-    return stored;
+    return row;
   }
 
   /**
@@ -535,16 +507,14 @@ class TxWriter {
     await this.allow(model, "create", row);
     if (archived) await this.allow(model, "archive", row);
     await this.validate(model, "create", null, row);
-    if (await this.db.getStored(model, row.id as string, false)) throw new Rejection("Conflict", `${model} ${row.id} already exists`);
-    const [revision] = await this.db.nextRevisions(1);
-    const stored = await this.db.insert(model, row, revision!, UNROUTED);
-    this.record(model, row.id as string, null, [], stored);
+    if (await this.db.getForWrite(model, row.id as string, false)) throw new Rejection("Conflict", `${model} ${row.id} already exists`);
+    await this.db.insert(model, row);
+    this.written.add(`${model}:${row.id}`);
   }
 
   private async update(model: string, id: string, data: RowObject, kind: "update" | "archive" | "unarchive") {
     const meta = this.assertModel(model);
-    const stored = await this.existing(model, id);
-    const before = stored.row;
+    const before = await this.existing(model, id);
     const patch: RowObject = {};
     for (const [name, value] of Object.entries(data)) {
       if (!Object.hasOwn(meta.fields, name) || name === "id" || meta.idFrom?.includes(name)) throw new Rejection("Validation", `Cannot write field "${name}" on ${model}`);
@@ -566,255 +536,44 @@ class TxWriter {
       await this.allow(model, "archive", before);
     }
     await this.validate(model, kind, before, after);
-    const [revision] = await this.db.nextRevisions(1);
-    this.record(model, id, before, stored.groups, await this.db.update(model, id, patch, revision!));
+    await this.db.update(model, id, patch);
+    this.written.add(`${model}:${id}`);
   }
 
   private async delete(model: string, id: string) {
     this.assertModel(model);
-    const stored = await this.existing(model, id);
-    await this.allow(model, "delete", stored.row);
-    await this.validate(model, "delete", stored.row, null);
-    const order: { model: string; row: RowObject; groups: string[] }[] = [];
+    const row = await this.existing(model, id);
+    await this.allow(model, "delete", row);
+    await this.validate(model, "delete", row, null);
+    const order: { model: string; id: string }[] = [];
     const visited = new Set<string>();
-    const visit = async (m: string, row: RowObject, groups: string[]) => {
-      visited.add(`${m}:${row.id}`);
+    const visit = async (m: string, rowId: string) => {
+      visited.add(`${m}:${rowId}`);
       for (const childMeta of Object.values(this.schema.meta)) {
         for (const relation of Object.values(childMeta.forward)) {
           if (relation.target !== m) continue;
-          for (const child of await this.db.find(childMeta.name, relation.fk, row.id)) {
-            if (visited.has(`${childMeta.name}:${child.id}`)) continue;
+          for (const child of await this.db.find(childMeta.name, relation.fk, rowId)) {
+            const childId = String(child.id);
+            if (visited.has(`${childMeta.name}:${childId}`)) continue;
             if (relation.onDelete === "cascade") {
-              const childStored = await this.db.getStored(childMeta.name, child.id as string, true);
-              if (childStored) await visit(childMeta.name, childStored.row, childStored.groups);
+              if (await this.db.getForWrite(childMeta.name, childId, true)) await visit(childMeta.name, childId);
             } else if (relation.onDelete === "setNull") {
-              // Nulling a reference is a consequence of the delete, not a separate user edit.
-              const childStored = await this.db.getStored(childMeta.name, child.id as string, true);
-              if (!childStored || childStored.row[relation.fk] === null) continue;
-              const [revision] = await this.db.nextRevisions(1);
-              this.record(childMeta.name, child.id as string, childStored.row, childStored.groups, await this.db.update(childMeta.name, child.id as string, { [relation.fk]: null }, revision!));
+              const current = await this.db.getForWrite(childMeta.name, childId, true);
+              if (!current || current[relation.fk] === null) continue;
+              await this.db.update(childMeta.name, childId, { [relation.fk]: null });
             } else {
-              throw new Rejection("Conflict", `Cannot delete ${m} ${row.id}: referenced by ${childMeta.name}.${relation.fk}`);
+              throw new Rejection("Conflict", `Cannot delete ${m} ${rowId}: referenced by ${childMeta.name}.${relation.fk}`);
             }
           }
         }
       }
-      order.push({ model: m, row, groups });
+      order.push({ model: m, id: rowId });
     };
-    await visit(model, stored.row, stored.groups);
+    await visit(model, id);
     for (const entry of order) {
-      await this.db.delete(entry.model, entry.row.id as string);
-      this.record(entry.model, entry.row.id as string, entry.row, entry.groups, null);
+      await this.db.delete(entry.model, entry.id);
+      this.written.add(`${entry.model}:${entry.id}`);
     }
-  }
-
-  /**
-   * Records writes made outside the engine (e.g. by Prisma Client in the same transaction): "before" is the
-   * last synced snapshot, "after" the row as it is now, read with one statement per model. Rows removed by
-   * `ON DELETE CASCADE` or nulled by `ON DELETE SET NULL` are found through the snapshots of referencing rows.
-   */
-  async recordExternal(changes: readonly { readonly model: string; readonly id: string }[], seen = new Set<string>()) {
-    const byModel = new Map<string, string[]>();
-    for (const { model, id } of changes) {
-      const key = `${model}:${id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const ids = byModel.get(model);
-      if (ids) ids.push(id);
-      else byModel.set(model, [id]);
-    }
-    const deleted = new Map<string, string[]>();
-    for (const [model, ids] of byModel) {
-      const befores = await this.db.tables.snapshots(this.db.client, this.db.tenantId, model, ids);
-      const currents = await this.db.getStoredMany(model, ids, true);
-      for (const id of ids) {
-        const before = befores.get(id);
-        const current = currents.get(id);
-        if (!before && !current) continue;
-        // Already recorded (e.g. by changed() in the writing transaction, then again from the trigger queue).
-        if (before && current && stableStringify(before.row) === stableStringify(current.row)) continue;
-        this.record(model, id, before?.row ?? null, before?.groups ?? [], current?.row ?? null);
-        if (this.db.tables.kind === "external") this.repaired.add(`${model}:${id}`);
-        if (current || !before) continue;
-        const ids = deleted.get(model);
-        if (ids) ids.push(id);
-        else deleted.set(model, [id]);
-      }
-    }
-    if (deleted.size === 0) return;
-    const referencing: { model: string; id: string }[] = [];
-    for (const childMeta of Object.values(this.schema.meta)) {
-      for (const relation of Object.values(childMeta.forward)) {
-        const ids = deleted.get(relation.target);
-        if (!ids) continue;
-        const refs = await this.db.client.query(`SELECT id FROM clientdb_row WHERE tenant_id = $1 AND model = $2 AND data->>$3 = ANY($4::text[])`, [this.db.tenantId, childMeta.name, relation.fk, ids]);
-        for (const ref of refs.rows) referencing.push({ model: childMeta.name, id: ref.id as string });
-      }
-    }
-    if (referencing.length) await this.recordExternal(referencing, seen);
-  }
-
-  /**
-   * `forceSync`: records the rows whose table row differs from their synced copy, as the capture triggers would, and
-   * routes every other one again, recomputing the memberships it defines. Engine-owned tables keep no synced copy:
-   * their rows are all sent again.
-   */
-  async recheck(rows: readonly { readonly model: string; readonly id: string }[]) {
-    const resend = this.db.tables.kind !== "external";
-    if (!resend) await this.recordExternal(rows);
-    const byModel = new Map<string, string[]>();
-    for (const { model, id } of rows) {
-      if (this.written.has(`${model}:${id}`)) continue;
-      const ids = byModel.get(model);
-      if (ids) ids.push(id);
-      else byModel.set(model, [id]);
-    }
-    for (const [model, ids] of byModel) {
-      for (const [id, record] of await this.db.getStoredMany(model, ids, true)) this.rechecked.set(`${model}:${id}`, { model, id, row: record.row, resend });
-    }
-  }
-
-  /** Set-based re-tagging of pure-inherit children (and their children) of rows whose groups changed. */
-  private async cascadeInherit(
-    model: string,
-    parentIds: readonly string[],
-    groups: readonly string[],
-    inherit: Readonly<Record<string, { parent: string; fk: string }>>,
-    actions: LogAction[],
-    emitted: Set<string>,
-  ) {
-    for (const [childModel, link] of Object.entries(inherit)) {
-      if (link.parent !== model) continue;
-      const changed = await this.db.tables.cascadeGroups(this.db.client, this.db.tenantId, childModel, link.fk, parentIds, groups);
-      if (changed.length === 0) continue;
-      for (const record of changed) {
-        const id = String(record.row.id);
-        emitted.add(`${childModel}:${id}`);
-        this.repaired.add(`${childModel}:${id}`);
-        actions.push(upsertAction(childModel, id, record.revision, record.row, record, record.oldGroups));
-      }
-      await this.cascadeInherit(childModel, changed.map((r) => String(r.row.id)), groups, inherit, actions, emitted);
-    }
-  }
-
-  /**
-   * Routes the target rows and stores the routings that changed (and of every written row), with one read, one
-   * revision allocation and one metadata write per model, then re-tags the children of rows whose groups changed.
-   */
-  private async reroute(
-    targets: readonly (readonly [string, ReadonlySet<string>])[],
-    inherit: Readonly<Record<string, { parent: string; fk: string }>>,
-    actions: LogAction[],
-    emitted: Set<string>,
-  ) {
-    const changed: { model: string; id: string; stored: StoredRecord; routing: Routing }[] = [];
-    for (const [model, ids] of targets) {
-      const stored = await this.db.getStoredMany(model, [...ids].filter((id) => !emitted.has(`${model}:${id}`)), false);
-      if (!this.engine.syncs(model)) {
-        // Rows clients never receive (serverOnly models, rules read them) keep their last value as the "before"
-        // state of the next external write, so a changed or deleted membership still re-routes.
-        for (const [id, record] of stored) if (this.written.has(`${model}:${id}`)) changed.push({ model, id, stored: record, routing: UNROUTED });
-        continue;
-      }
-      const parent = inherit[model];
-      if (!parent) await this.router.prefetch(model, [...stored.values()].map((record) => record.row));
-      const parents = parent ? await this.db.getStoredMany(parent.parent, [...new Set([...stored.values()].map((record) => record.row[parent.fk]).filter((id) => id != null).map(String))], false) : null;
-      for (const [id, record] of stored) {
-        const parentId = parent ? record.row[parent.fk] : null;
-        const routing: Routing = parent ? { groups: parentId == null ? [] : (parents!.get(String(parentId))?.groups ?? []), fieldReaders: {} } : await this.router.route(model, record.row);
-        const key = `${model}:${id}`;
-        const same = sameRouting(routing, record);
-        if (same && !this.written.has(key) && !this.rechecked.get(key)?.resend) continue;
-        if (!same) this.repaired.add(key);
-        changed.push({ model, id, stored: record, routing });
-      }
-    }
-    if (changed.length === 0) return;
-    const revisions = await this.db.nextRevisions(changed.length);
-    const byModel = new Map<string, MetaItem[]>();
-    changed.forEach((entry, index) => {
-      const items = byModel.get(entry.model) ?? [];
-      items.push({ id: entry.id, row: entry.stored.row, revision: revisions[index]!, ...entry.routing });
-      byModel.set(entry.model, items);
-      emitted.add(`${entry.model}:${entry.id}`);
-      if (this.engine.syncs(entry.model)) actions.push(upsertAction(entry.model, entry.id, revisions[index]!, entry.stored.row, entry.routing, entry.stored.groups));
-    });
-    for (const [model, items] of byModel) await this.db.tables.setMetaMany(this.db.client, this.db.tenantId, model, items);
-    // Children of parents that moved to the same groups are re-tagged together.
-    const moved = new Map<string, { model: string; groups: readonly string[]; ids: string[] }>();
-    for (const entry of changed) {
-      if (!this.engine.syncs(entry.model) || sameGroups(entry.routing.groups, entry.stored.groups)) continue;
-      const key = `${entry.model}\u0000${entry.routing.groups.join("\u0000")}`;
-      const group = moved.get(key) ?? { model: entry.model, groups: entry.routing.groups, ids: [] };
-      group.ids.push(entry.id);
-      moved.set(key, group);
-    }
-    for (const group of moved.values()) await this.cascadeInherit(group.model, group.ids, group.groups, inherit, actions, emitted);
-  }
-
-  /** Re-routes affected rows, computes membership deltas and returns the log actions. */
-  async finish(): Promise<LogAction[]> {
-    await this.engine.assertServingPlan(this.db.client, { forWrite: true });
-    const plan = this.engine.plan;
-    const targets = new Map<string, Set<string>>();
-    const addTarget = (model: string, id: string) => {
-      let set = targets.get(model);
-      if (!set) targets.set(model, (set = new Set()));
-      set.add(id);
-    };
-    const viewers = new Set<string>();
-    const bulk = this.engine.options.bulkInherit !== false;
-    const inherit = bulk ? plan.inherit : {};
-
-    for (const entry of this.written.values()) {
-      const changed =
-        entry.before && entry.after ? new Set(Object.keys(entry.after).filter((f) => !Object.is(entry.before![f], entry.after![f]))) : null;
-      if (entry.after) addTarget(entry.model, entry.id);
-      for (const watch of plan.watches) {
-        if (watch.model !== entry.model || watch.reverse.length === 0 || inherit[watch.target]) continue;
-        if (changed && ![...watch.fields].some((f) => changed.has(f))) continue;
-        for (const row of [entry.before, entry.after]) {
-          if (!row) continue;
-          for (const id of await this.router.affected(watch, row)) addTarget(watch.target, id);
-        }
-      }
-      for (const viewer of this.router.affectedViewers(entry.model, entry.before, entry.after, changed)) {
-        if (viewer !== "*") viewers.add(viewer);
-        else for (const id of await this.db.tables.ids(this.db.client, this.db.tenantId, this.engine.permissions.viewerModel)) viewers.add(id);
-      }
-    }
-    for (const entry of this.rechecked.values()) {
-      addTarget(entry.model, entry.id);
-      // A membership row recomputes its viewers; one that names every viewer (`"*"`) is left to its next write.
-      for (const viewer of this.router.affectedViewers(entry.model, entry.row, entry.row, null)) if (viewer !== "*") viewers.add(viewer);
-    }
-
-    const actions: LogAction[] = [];
-    for (const entry of this.written.values()) {
-      if (entry.after) continue;
-      await this.db.tables.forget(this.db.client, this.db.tenantId, entry.model, entry.id);
-      if (!this.engine.syncs(entry.model)) continue;
-      const [revision] = await this.db.nextRevisions(1);
-      actions.push({ kind: "row", model: entry.model, id: entry.id, revision: revision!, type: "delete", data: null, groups: [], oldGroups: entry.beforeGroups });
-    }
-    const emitted = new Set<string>();
-    // Rows routed by their own rules first; pure-inherit rows then read their (already updated) parent.
-    await this.reroute([...targets].filter(([model]) => !inherit[model]), inherit, actions, emitted);
-    await this.reroute([...targets].filter(([model]) => inherit[model]), inherit, actions, emitted);
-    for (const viewerId of [...viewers].sort()) {
-      const lock = await this.db.client.query(`SELECT groups FROM clientdb_viewer_groups WHERE tenant_id = $1 AND viewer_id = $2 FOR UPDATE`, [this.db.tenantId, viewerId]);
-      const old = new Set<string>((lock.rows[0]?.groups as string[] | undefined) ?? []);
-      const next = new Set(await this.router.viewerGroups(viewerId));
-      const add = [...next].filter((g) => !old.has(g));
-      const remove = [...old].filter((g) => !next.has(g));
-      if (!add.length && !remove.length) continue;
-      await this.db.client.query(
-        `INSERT INTO clientdb_viewer_groups (tenant_id, viewer_id, groups) VALUES ($1, $2, $3) ON CONFLICT (tenant_id, viewer_id) DO UPDATE SET groups = EXCLUDED.groups`,
-        [this.db.tenantId, viewerId, [...next].sort()],
-      );
-      actions.push({ kind: "groups", viewerId, add, remove });
-    }
-    return actions;
   }
 }
 
@@ -825,24 +584,26 @@ function operationModel(op: Operation): string | null {
 }
 
 /* ------------------------------------------------------------------------------------------------
- * Connections and fanout
+ * Connections
  * ---------------------------------------------------------------------------------------------- */
 
 export interface ConnectOptions {
   readonly session: Session;
   readonly clientId: string;
   readonly send: (packet: SyncPacket) => void;
-  /** Resume from this sync id with these groups (reconnect); omit for a full bootstrap. */
+  /** Answers to `interest` replays. */
+  readonly sendReplay?: (result: ReplayResult) => void;
+  /** Resume from this sync id with these tokens (reconnect); omit to start at the head with no rows. */
   readonly since?: string | null;
-  readonly knownGroups?: readonly string[];
-  /**
-   * The client's load mode (default `"schema"`), refused (`NotAllowedError`) beyond the session's `load`. `"lazy"`:
-   * without `since`, start from the current head with no rows, and newly granted groups bring none. `"all"`: they
-   * bring the rows of every model.
-   */
+  readonly knownTokens?: readonly string[];
+  /** The access plan the client evaluates with. */
+  readonly planHash?: string | null;
+  /** The client's load mode (default `"schema"`), refused (`NotAllowedError`) beyond the session's `load`. */
   readonly load?: LoadMode;
   /** Further client ids whose transactions this connection relays (multi-tab leader). */
   readonly clientIds?: readonly string[];
+  /** The addresses the client wants changes of (see `Hello.interest`); absent: every change it may read. */
+  readonly interest?: readonly string[];
   /**
    * The engine dropped the connection: a delivery or a write failed on a database error, so what it should have
    * sent is lost. Close the transport; the client reconnects, resumes from the last sync id it received and resends
@@ -852,16 +613,18 @@ export interface ConnectOptions {
 }
 
 export class Connection {
-  /** The groups the client holds, as of the last delivered packet. */
-  readonly groups = new Set<string>();
   readonly clientIds: Set<string>;
+  /** What the stream reached: tokens as of `cursor`, interest, plan. */
+  readonly stream: StreamState;
+  /** The last log position delivered (or skipped as irrelevant) to the connection. */
   cursor = 0;
+  position = "0";
   private queue: Promise<void> = Promise.resolve();
   /** Deliveries queued and not finished. */
   private pending = 0;
-  /** Groups published group changes give the connection, by how many of them are not delivered yet. */
+  /** Tokens published tokens actions give the connection, by how many of them are not delivered yet. */
   private readonly expected = new Map<string, number>();
-  /** The groups the fanout index lists the connection under (see `FanoutIndex`). */
+  /** The tokens the fanout index lists the connection under (see `FanoutIndex`). */
   readonly indexed = new Set<string>();
   closed = false;
   /** The verified session; its claims and read-only flag change through `engine.updateSession`. */
@@ -875,6 +638,14 @@ export class Connection {
     this.clientIds = new Set([options.clientId, ...(options.clientIds ?? [])]);
     this.session = options.session;
     this.load = options.load ?? "schema";
+    this.stream = {
+      tenantId: options.session.tenant,
+      viewerId: options.session.viewer,
+      clientIds: this.clientIds,
+      walk: new Set(),
+      interest: options.interest ? new Set(options.interest) : null,
+      planHash: options.planHash ?? null,
+    };
   }
 
   get tenantId() {
@@ -900,50 +671,27 @@ export class Connection {
     return this.queue;
   }
 
-  /** Sets the groups of a connection that just loaded its state. */
-  setGroups(groups: readonly string[]) {
-    for (const group of groups) {
-      this.groups.add(group);
-      this.engine.fanout.route(this, group);
-    }
-    this.engine.fanout.routed(this);
-  }
-
-  /** A published group change will give the connection these groups: batches after it must reach the connection. */
-  expectGroups(add: readonly string[]) {
-    for (const group of add) {
-      this.expected.set(group, (this.expected.get(group) ?? 0) + 1);
-      this.engine.fanout.route(this, group);
+  /** A published tokens action will give the connection these tokens: entries after it must reach the connection. */
+  expectTokens(add: readonly string[]) {
+    for (const token of add) {
+      this.expected.set(token, (this.expected.get(token) ?? 0) + 1);
+      this.engine.fanout.route(this, token);
     }
   }
 
-  /** Applies a group change; `expected` when `expectGroups` announced it. Returns the groups that actually changed. */
-  applyGroups(add: readonly string[], remove: readonly string[], expected: boolean) {
-    const added: string[] = [];
-    const removed: string[] = [];
-    for (const group of remove) if (this.groups.delete(group)) removed.push(group);
-    for (const group of add) {
-      if (!this.groups.has(group)) added.push(group);
-      this.groups.add(group);
-      this.engine.fanout.route(this, group);
-    }
-    if (expected) this.unexpect(add);
-    for (const group of remove) this.release(group);
-    return { added, removed };
-  }
-
-  /** Forgets announced groups whose change won't be applied (the connection's state already includes it). */
+  /** Forgets announced tokens whose action was delivered (or skipped). */
   unexpect(add: readonly string[]) {
-    for (const group of add) {
-      const count = (this.expected.get(group) ?? 1) - 1;
-      if (count > 0) this.expected.set(group, count);
-      else this.expected.delete(group);
-      this.release(group);
+    for (const token of add) {
+      const count = (this.expected.get(token) ?? 1) - 1;
+      if (count > 0) this.expected.set(token, count);
+      else this.expected.delete(token);
     }
   }
 
-  private release(group: string) {
-    if (!this.groups.has(group) && !this.expected.has(group)) this.engine.fanout.unroute(this, group);
+  /** Indexes the connection under exactly its tokens and the expected ones. */
+  reindex() {
+    for (const token of this.stream.walk) this.engine.fanout.route(this, token);
+    for (const token of [...this.indexed]) if (!this.stream.walk.has(token) && !this.expected.has(token)) this.engine.fanout.unroute(this, token);
   }
 
   addClientId(clientId: string) {
@@ -989,13 +737,24 @@ export class Connection {
   }
 
   /**
-   * A barrier (the socket's `sync`): resolves once the transactions this connection received so far are applied
-   * and everything committed before the call is delivered to it.
+   * A barrier (the socket's `sync`): resolves, with the stream's position, once the transactions this connection
+   * received so far are applied and everything committed before the call is delivered to it.
    */
-  async barrier(): Promise<void> {
+  async barrier(): Promise<string> {
     await this.mutations;
     await this.engine.sequenceNow();
     await this.enqueue(async () => {});
+    return this.position;
+  }
+
+  /** More addresses the client wants (`interest`), with the replay of what they received behind the stream. */
+  addInterest(add: readonly string[], replay: Replay | undefined): Promise<void> {
+    return this.enqueue(async () => {
+      if (this.stream.interest) for (const address of add) this.stream.interest.add(address);
+      if (!replay) return;
+      const result = await this.engine.replay(this.session, this.clientIds, replay, this.cursor);
+      if (!this.closed) this.options.sendReplay?.(result);
+    });
   }
 
   close() {
@@ -1008,21 +767,39 @@ export class Connection {
  * Engine
  * ---------------------------------------------------------------------------------------------- */
 
-/** Ids per model key, e.g. `{ project: [projectId], member: memberIds }`. */
-export type ChangedRows<S extends AnySchema> = { readonly [N in ModelNames<S>]?: readonly string[] };
+/** Models reachable from each model through foreign keys (children, grandchildren; itself when it refers to itself). */
+function descendantModels(schema: AnySchema): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  for (const model of Object.keys(schema.meta)) {
+    const found: string[] = [];
+    const pending = [model];
+    while (pending.length) {
+      const current = pending.shift()!;
+      for (const child of Object.values(schema.meta)) {
+        if (found.includes(child.name)) continue;
+        if (Object.values(child.forward).some((relation) => relation.target === current)) {
+          found.push(child.name);
+          pending.push(child.name);
+        }
+      }
+    }
+    out.set(model, found);
+  }
+  return out;
+}
 
 export class SyncEngine<S extends AnySchema = AnySchema> {
   readonly plan: AccessPlan;
+  readonly compiled: CompiledAccess;
   readonly schema: S;
   readonly permissions: Permissions<S>;
   readonly tables: Tables;
+  readonly predicates: PredicateCompiler;
+  readonly specs: ReadonlyMap<string, CaptureSpec>;
+  private readonly drainContext: DrainContext;
   private readonly connections = new Set<Connection>();
   readonly fanout = new FanoutIndex();
   private readonly recentLog: RecentLog;
-  /** Names this engine in its notifications, so it isn't woken by its own. */
-  private readonly instance = randomBytes(6).toString("base64url");
-  /** Ends an outbox insert: wakes the sequencing engine, in whichever process, when the transaction commits. */
-  private readonly wakeSequencer = `RETURNING pg_notify('clientdb_sequence', '${this.instance}')::text AS woken`;
   private sequencing: Promise<void> | null = null;
   private sequencingNext: Promise<void> | null = null;
   private leaseClient: PoolClient | null = null;
@@ -1031,13 +808,14 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   private passRunning: Promise<unknown> | null = null;
   private wakeRequested = false;
   private timer: ReturnType<typeof setInterval> | null = null;
-  private fanoutQueue: Promise<void> = Promise.resolve();
   private lastPublished = 0;
   /** `eager: true` relations by parent model. */
   private readonly eagerChildren = new Map<string, EagerChild[]>();
   /** Viewers (`tenant\0viewer`) already warned about a large bootstrap. */
   private readonly warnedBootstraps = new Set<string>();
-  /** `options.retention` in milliseconds; null keeps forever. */
+  /** Viewers (`tenant\0viewer`) whose stored tokens exist. */
+  private readonly storedViewers = new Set<string>();
+  /** `options.retention` in milliseconds. */
   readonly retention: Retention;
   private lastPrune = 0;
   private pruning: Promise<unknown> | null = null;
@@ -1046,9 +824,24 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     this.schema = engineSchema(options);
     this.retention = parseRetention(options.retention);
     this.permissions = options.permissions;
-    this.plan = compileAccess(options.permissions);
+    this.compiled = compilePlan(this.schema, options.permissions);
+    this.plan = this.compiled.plan;
     const storage = storageOf(this.schema);
     this.tables = options.tables ?? (storage ? new ExternalTables(this.schema, storage) : new NativeTables(this.schema));
+    this.predicates = new PredicateCompiler(this.plan, this.tables);
+    this.specs = captureSpecs(this.schema, this.compiled, options.permissions);
+    const viewerModels = new Set<string>([options.permissions.viewerModel, ...this.compiled.membershipSources.map((source) => source.model)]);
+    for (const kind of this.compiled.kinds.values()) if (kind.anchor.t === "composed") viewerModels.add(kind.anchor.source);
+    for (const group of Object.values(options.permissions.groups)) for (const model of Object.keys(group.affects ?? {})) viewerModels.add(model);
+    this.drainContext = {
+      schema: this.schema,
+      tables: this.tables,
+      compiled: this.compiled,
+      permissions: options.permissions,
+      specs: this.specs,
+      descendants: descendantModels(this.schema),
+      viewerModels,
+    };
     this.recentLog = new RecentLog(options.recentLogActions ?? 50_000);
     for (const meta of Object.values(this.schema.meta)) {
       if (!this.syncs(meta.name)) continue;
@@ -1065,7 +858,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
 
   /** Whether clients receive `model`: it has a read rule (`serverOnly` models never do). */
   syncs(model: string): boolean {
-    return Object.hasOwn(this.plan.routes, model);
+    return Object.hasOwn(this.plan.models, model);
   }
 
   private opened: { pool: Pool; owned: boolean; url: string | null } | null = null;
@@ -1121,55 +914,80 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     this.opened = null;
   }
 
-  async install() {
-    await this.tables.install(this.pool, { rowLevelSecurity: this.options.rowLevelSecurity });
+  /* ----------------------------------------------------------------------------------------------
+   * Setup
+   * -------------------------------------------------------------------------------------------- */
+
+  /** What setup installs: storage, model tables, capture triggers. */
+  setupInput(): SetupInput {
+    return { schema: this.schema, tables: this.tables, compiled: this.compiled, permissions: this.permissions, bulkRows: this.options.bulkRows ?? 1000, rowLevelSecurity: this.options.rowLevelSecurity };
   }
 
-  private migrationCheck: Promise<string | null> | null = null;
+  /**
+   * Brings the database to this engine (schema `clientdb`, model tables, capture triggers, the served plan) and
+   * returns the statements it ran; with `printSql`, returns them without running anything (`clientdb setup --print-sql`).
+   */
+  async setup(options: { printSql?: boolean } = {}): Promise<string[]> {
+    const { setupDatabase } = await import("./migrations");
+    const { statements } = await setupDatabase(this as unknown as SyncEngine, options);
+    if (!options.printSql) this.markSetUp();
+    return statements;
+  }
+
+  private servingCheck: Promise<string | null> | null = null;
   private readonly reportedProblems = new Set<string>();
 
-  /** Called by `migrate()`: the database now matches this engine's schema and access plan. */
-  markMigrated() {
-    this.migrationCheck = Promise.resolve(null);
-  }
-
-  private planVersion: string | null = null;
-
-  /**
-   * Refuses to go on when another process's `migrate()` switched the database to other permission rules or another
-   * schema: routing rows or computing groups with this process's own would leave them wrong for good. `forWrite`
-   * takes the plan lock, so a `migrate()` switching plans waits for this transaction and re-routes what it wrote.
-   */
-  async assertServingPlan(client: Queryable, options: { forWrite?: boolean } = {}): Promise<void> {
-    this.planVersion ??= (await import("./migrations")).servingVersion(this);
-    if (options.forWrite) await client.query(`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock_shared(hashtext('clientdb_plan'))) AS plan_lock`);
-    const served = (await client.query(`SELECT plan->>'version' AS version FROM clientdb_schema WHERE id = 2`)).rows[0]?.version ?? null;
-    if (served === this.planVersion) return;
-    this.migrationCheck = null;
-    throw new Unavailable(
-      served === null
-        ? "engine.migrate() has never run on this database"
-        : "engine.migrate() switched the database to other permission rules or another schema than this process was built with; replace it with the new release",
-    );
+  /** Called by `setup()` and `migrate()`: the database now serves this engine. */
+  markSetUp() {
+    this.servingCheck = Promise.resolve(null);
   }
 
   /**
-   * Null when this engine may serve clients; otherwise why not (e.g. `engine.migrate()` hasn't run for the
-   * current permission rules). A passing check is cached; a failing one is re-checked on the next call, so
-   * a migration run by another process (a deploy step) takes effect without a restart.
+   * Null when this engine may serve clients; otherwise why not. With `setup: "auto"` the first check runs setup. A
+   * passing check is cached; a failing one is re-checked on the next call, so a setup run by another process takes
+   * effect without a restart.
    */
   async servingProblem(): Promise<string | null> {
-    this.migrationCheck ??= import("./migrations").then(({ migrationProblem }) => migrationProblem(this));
-    const check = this.migrationCheck;
-    const problem = await check.catch((error: Error) => `cannot read the migration state: ${error.message}`);
+    this.servingCheck ??= (async () => {
+      const { migrationProblem, setupDatabase } = await import("./migrations");
+      const problem = await migrationProblem(this as unknown as SyncEngine);
+      if (problem === null || this.options.setup === "verify") return problem;
+      await setupDatabase(this as unknown as SyncEngine);
+      return null;
+    })();
+    const check = this.servingCheck;
+    const problem = await check.catch((error: Error) => `cannot set up the database: ${error.message}`);
     if (problem === null) return null;
-    if (this.migrationCheck === check) this.migrationCheck = null;
-    const message = `clientdb: refusing to serve clients: ${problem}. Run \`await engine.migrate()\` (e.g. in your deploy step) and retry.`;
+    if (this.servingCheck === check) this.servingCheck = null;
+    const message = `clientdb: refusing to serve clients: ${problem}. Run \`npx clientdb setup <module>\` (or \`await engine.setup()\`) and retry.`;
     if (!this.reportedProblems.has(message)) {
       this.reportedProblems.add(message);
       console.error(message);
     }
     return message;
+  }
+
+  private async ready(): Promise<void> {
+    const problem = await this.servingProblem();
+    if (problem) throw new Unavailable(problem);
+  }
+
+  private servedVersion: string | null = null;
+
+  /**
+   * Refuses to go on when another process switched the database to other permission rules or another schema:
+   * deciding with this process's own would send the wrong rows.
+   */
+  async assertServingPlan(client: Queryable): Promise<void> {
+    this.servedVersion ??= (await import("./migrations")).servingVersion(this as unknown as SyncEngine);
+    const served = (await client.query(`SELECT version FROM clientdb.plan WHERE id = 1`)).rows[0]?.version ?? null;
+    if (served === this.servedVersion) return;
+    this.servingCheck = null;
+    throw new Unavailable(
+      served === null
+        ? "setup has never run on this database"
+        : "the database serves other permission rules or another schema than this process was built with; replace it with the new release",
+    );
   }
 
   /**
@@ -1203,7 +1021,11 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     }
   }
 
-  /** Starts the sequencer (if this instance wins the lease) or follows the log otherwise. */
+  /* ----------------------------------------------------------------------------------------------
+   * Sequencing: drain and publish
+   * -------------------------------------------------------------------------------------------- */
+
+  /** Starts draining (if this instance wins the lease) and follows the log to its connections. */
   async start() {
     if (this.running) return;
     this.running = true;
@@ -1211,25 +1033,22 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     this.leaseClient = await this.pool.connect();
     const lease = await this.leaseClient.query(`SELECT pg_try_advisory_lock(hashtext('clientdb_sequencer')) AS ok`);
     this.leader = lease.rows[0].ok === true;
-    // Outbox inserts and captured writes notify the sequencer on commit, sequencing passes the followers; the
-    // timer stays as the fallback for notifications lost with a dropped connection.
+    // The capture trigger notifies when the queue was empty and drains notify the followers; the timer stays as the
+    // fallback for notifications lost with a dropped connection, and for a queue that filled while a drain ran.
     this.leaseClient.on("notification", this.notified);
-    await this.leaseClient.query(this.leader ? "LISTEN clientdb_sequence; LISTEN clientdb_log" : "LISTEN clientdb_log");
-    const head = await this.pool.query(`SELECT head FROM clientdb_head WHERE id = 1`);
-    this.lastPublished = Number(head.rows[0].head);
+    await this.leaseClient.query(this.leader ? "LISTEN clientdb_changes; LISTEN clientdb_log" : "LISTEN clientdb_log");
+    const head = await this.pool.query(`SELECT head FROM clientdb.head WHERE id = 1`);
+    this.lastPublished = Number(head.rows[0]?.head ?? 0);
     this.timer = setInterval(() => this.wake(), 250);
   }
 
-  private readonly notified = (message: pg.Notification) => {
-    if (message.payload !== this.instance) this.wake();
-  };
+  private readonly notified = () => this.wake();
 
   async stop() {
     this.running = false;
     if (this.timer) clearInterval(this.timer);
     await this.passRunning;
     await this.pruning;
-    await this.fanoutQueue;
     if (this.leaseClient) {
       this.leaseClient.off("notification", this.notified);
       await this.leaseClient.query("UNLISTEN *");
@@ -1239,10 +1058,10 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     this.leaseClient = null;
   }
 
-  /** Wakeup hint after commits (out-of-band; a lost hint only adds poll latency). */
+  /** Wakeup hint (out-of-band; a lost hint only adds poll latency). */
   wake() {
     if (!this.running) return;
-    if (this.leader && !this.pruning && Date.now() - this.lastPrune >= PRUNE_INTERVAL && (this.retention.log !== null || this.retention.transactions !== null || this.retention.archived !== null)) {
+    if (this.leader && !this.pruning && Date.now() - this.lastPrune >= PRUNE_INTERVAL) {
       this.pruning = this.prune()
         .catch((error: Error) => console.warn("clientdb: pruning failed", error.message))
         .finally(() => {
@@ -1253,9 +1072,9 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       this.wakeRequested = true;
       return;
     }
-    // Publishing always tails the log, so batches sequenced by other processes (inline/serverless) reach
-    // this process's WebSocket connections too.
-    this.passRunning = (this.leader ? this.sequenceNow() : this.followPass())
+    // Publishing always tails the log, so entries drained by other processes (inline/serverless) reach this
+    // process's WebSocket connections too.
+    this.passRunning = (this.leader ? this.sequenceNow() : this.followAll())
       // The timer wakes it again: a failed pass (a deadlock, a dropped connection) is retried, not fatal.
       .catch((error: Error) => console.warn("clientdb: background pass failed", error.message))
       .finally(() => {
@@ -1268,9 +1087,9 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }
 
   /**
-   * Sequences what was committed before the call (inline mode: after a push, before a pull), up to
-   * `SEQUENCE_STEPS` batches; a longer backlog continues in the background loop. Calls while a run is in progress
-   * share the one run that starts after it.
+   * Drains what was committed before the call (inline mode: after a push, before a read), up to `SEQUENCE_STEPS`
+   * batches; a longer backlog continues in the background loop. Calls while a run is in progress share the one run
+   * that starts after it.
    */
   sequenceNow(): Promise<void> {
     if (!this.sequencing) {
@@ -1289,190 +1108,134 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }
 
   private async sequenceAll() {
+    const batch = this.options.batchSize ?? DRAIN_BATCH;
     for (let step = 0; step < SEQUENCE_STEPS; step++) {
-      const more = await this.sequenceStep();
+      const taken = await this.drainStep(batch);
       if (this.connections.size) await this.followAll();
-      if (!more) return;
+      if (taken < batch) return;
     }
     // A backlog: the background loop continues with it, and callers aren't held up for longer.
     this.wake();
   }
 
   /**
-   * One sequencing step: turns a batch of captured writes into log actions and moves committed outbox rows into
-   * the log, with monotonic sync ids, in one transaction. Safe to run from any number of processes at once: steps
-   * are serialized by a transaction-scoped advisory lock, so ids follow commit order and group changes keep their
-   * order. True when it took a full batch of either (more wait); otherwise it took everything committed before it.
+   * One drain step (`drain`): a batch of captured changes turned into log entries in one REPEATABLE READ transaction.
+   * Safe from any number of processes: steps serialize on the head row and a step that lost the race retries.
    */
-  private async sequenceStep(changesBatch = CHANGES_BATCH): Promise<boolean> {
-    const client = await this.pool.connect();
-    const outboxBatch = this.options.batchSize ?? 500;
-    let batches: LogBatch[] = [];
-    let more = false;
-    try {
-      await client.query("BEGIN");
-      await client.query(`SELECT pg_advisory_xact_lock(hashtext('clientdb_sequence_pass'))`);
-      const captured = await this.captureBatch(client, changesBatch);
-      const taken = await client.query(
-        `DELETE FROM clientdb_outbox WHERE id IN (SELECT id FROM clientdb_outbox ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED) RETURNING id, tenant_id, client_id, client_transaction_id, actions`,
-        [outboxBatch],
-      );
-      more = captured.taken === changesBatch || taken.rows.length === outboxBatch;
-      const entries: Omit<LogBatch, "syncId" | "nonce">[] = taken.rows
-        .sort((a, b) => Number(a.id) - Number(b.id))
-        .map((row) => ({ tenantId: row.tenant_id, clientId: row.client_id, clientTransactionId: row.client_transaction_id, actions: row.actions }));
-      // Last: its group changes were computed on top of those of the outbox rows committed before it.
-      if (captured.actions.length) entries.push({ tenantId: DEFAULT_TENANT, clientId: null, clientTransactionId: null, actions: captured.actions });
-      if (entries.length === 0) {
+  private async drainStep(batchSize: number): Promise<number> {
+    for (let attempt = 0; ; attempt++) {
+      const client = await this.pool.connect();
+      let result: { taken: number; entries: LogEntry[] };
+      try {
+        await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+        await client.query(`SELECT set_config('clientdb.tenant', '*', true)`);
+        result = await drain(this.drainContext, client, batchSize);
         await client.query("COMMIT");
-        return more;
+      } catch (error) {
+        await client.query("ROLLBACK").catch(() => {});
+        const code = (error as { code?: string }).code;
+        if (code && RETRYABLE.has(code) && attempt < 20) continue;
+        throw error;
+      } finally {
+        client.release();
       }
-      // Wakes the engines that publish the log to their connections, on commit.
-      const head = await client.query(`UPDATE clientdb_head SET head = head + $1 WHERE id = 1 RETURNING head, pg_notify('clientdb_log', $2)::text AS notified`, [entries.length, this.instance]);
-      const start = Number(head.rows[0].head) - entries.length + 1;
-      // The head went back: the database was restored from a backup, and the batches kept in memory are gone.
-      if (start <= this.lastPublished) this.recentLog.clear();
-      batches = entries.map((entry, i) => ({ ...entry, syncId: start + i, nonce: randomBytes(6).toString("base64url") }));
-      const values: unknown[] = [];
-      const placeholders = batches.map((b, i) => {
-        values.push(b.syncId, b.nonce, b.tenantId, b.clientId, b.clientTransactionId, JSON.stringify(b.actions));
-        return `($${i * 6 + 1}, $${i * 6 + 2}, $${i * 6 + 3}, $${i * 6 + 4}, $${i * 6 + 5}, $${i * 6 + 6})`;
-      });
-      await client.query(`INSERT INTO clientdb_log (sync_id, nonce, tenant_id, client_id, client_transaction_id, actions) VALUES ${placeholders.join(", ")}`, values);
-      // Record, per group, the last sync id that changed its contents (snapshot-cache validity).
-      const touched = new Map<string, { tenant: string; group: string; syncId: number }>();
-      for (const batch of batches) {
-        for (const action of batch.actions) {
-          if (action.kind === "groups") continue;
-          const groups = action.kind === "row" ? [...action.groups, ...action.oldGroups] : action.groups;
-          for (const group of groups) touched.set(`${batch.tenantId}\u0000${group}`, { tenant: batch.tenantId, group, syncId: batch.syncId });
-        }
-      }
-      if (touched.size) {
-        const entries = [...touched.values()];
-        await client.query(
-          `INSERT INTO clientdb_group_touch (tenant_id, group_key, last_sync_id) SELECT * FROM unnest($1::text[], $2::text[], $3::bigint[]) ON CONFLICT (tenant_id, group_key) DO UPDATE SET last_sync_id = GREATEST(clientdb_group_touch.last_sync_id, EXCLUDED.last_sync_id)`,
-          [entries.map((e) => e.tenant), entries.map((e) => e.group), entries.map((e) => e.syncId)],
-        );
-      }
-      await client.query("COMMIT");
-    } catch (error) {
-      await client.query("ROLLBACK").catch(() => {});
-      throw error;
-    } finally {
-      client.release();
+      // Entries drained by other processes come between: those follow the log in order.
+      if (result.entries.length && result.entries[0]!.position === this.lastPublished + 1) this.publish(result.entries);
+      return result.taken;
     }
-    // Batches sequenced by other processes come between: those follow the log in order.
-    if (batches.length && batches[0]!.syncId === this.lastPublished + 1) this.publish(batches);
-    return more;
   }
 
-  /** Takes a batch of the writes the capture triggers recorded (`clientdb_changes`) and returns their log actions. */
-  private async captureBatch(client: PoolClient, batchSize: number): Promise<{ taken: number; actions: LogAction[] }> {
-    if (this.tables.kind !== "external") return { taken: 0, actions: [] };
-    await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [DEFAULT_TENANT]);
-    const taken = await client.query(`DELETE FROM clientdb_changes WHERE id IN (SELECT id FROM clientdb_changes ORDER BY id LIMIT $1) RETURNING model, row_id`, [batchSize]);
-    const changes = taken.rows.filter((change) => this.schema.meta[change.model]).map((change) => ({ model: change.model as string, id: change.row_id as string }));
-    return { taken: taken.rows.length, actions: changes.length ? await this.changeActions(client, DEFAULT_TENANT, changes) : [] };
-  }
-
-  /** Publishes every log batch after the last published one to this process's connections. */
+  /** Publishes every log entry after the last published one to this process's connections. */
   private async followAll() {
-    while ((await this.followPass()) === 1000);
+    while ((await this.followPass()) === FOLLOW_BATCH);
   }
 
   private async followPass(): Promise<number> {
     const result = await this.pool.query(
-      `SELECT sync_id, nonce, tenant_id, client_id, client_transaction_id, actions, (SELECT nonce FROM clientdb_log WHERE sync_id = $1) AS published_nonce FROM clientdb_log WHERE sync_id > $1 ORDER BY sync_id LIMIT 1000`,
+      `SELECT position, nonce, tenant_id, action, (SELECT nonce FROM clientdb.log WHERE position = $1) AS published_nonce FROM clientdb.log WHERE position > $1 ORDER BY position LIMIT ${FOLLOW_BATCH}`,
       [this.lastPublished],
     );
-    // The last batch this process published isn't in the log any more (restored from a backup, or pruned): the
-    // batches kept in memory may not be the log's.
+    // The last entry this process published isn't in the log any more (restored from a backup, or pruned): the
+    // entries kept in memory may not be the log's.
     const kept = this.recentLog.last;
     if (kept && result.rows.length && result.rows[0].published_nonce !== kept.nonce) this.recentLog.clear();
-    // Sync ids have no gaps: missing ones were pruned (by another process) before this one published them, and
+    // Positions have no gaps: missing ones were pruned (by another process) before this one published them, and
     // connections that still need them can't continue.
     let expected = this.lastPublished + 1;
     for (const row of result.rows) {
-      const syncId = Number(row.sync_id);
-      if (syncId > expected) {
-        const missing = `log entries ${expected}–${syncId - 1} were pruned before this process delivered them`;
-        for (const connection of this.connections) if (connection.cursor < syncId - 1) connection.drop(new Error(missing));
+      const position = Number(row.position);
+      if (position > expected) {
+        const missing = `log entries ${expected}–${position - 1} were pruned before this process delivered them`;
+        for (const connection of this.connections) if (connection.cursor < position - 1) connection.drop(new Error(missing));
       }
-      expected = syncId + 1;
+      expected = position + 1;
     }
-    this.publish(result.rows.map((r) => ({ syncId: Number(r.sync_id), nonce: r.nonce, tenantId: r.tenant_id, clientId: r.client_id, clientTransactionId: r.client_transaction_id, actions: r.actions })));
+    this.publish(result.rows.map((row) => ({ position: Number(row.position), nonce: row.nonce, tenantId: row.tenant_id, action: row.action })));
     return result.rows.length;
   }
 
-  private publish(batches: LogBatch[]) {
-    for (const batch of batches) {
-      if (batch.syncId <= this.lastPublished) continue;
-      this.lastPublished = batch.syncId;
-      this.recentLog.append(batch);
-      for (const action of batch.actions) {
-        if (action.kind === "groups") for (const connection of this.fanout.viewerConnections(batch.tenantId, action.viewerId)) connection.expectGroups(action.add);
-      }
-      const recipients = this.fanout.recipients(batch);
-      if (!recipients.size) continue;
-      const projection = new BatchProjection(this.schema, batch, formatPosition(batch.syncId, batch.nonce));
-      for (const connection of recipients) connection.enqueue(() => this.deliver(connection, batch, projection));
+  private publish(entries: readonly LogEntry[]) {
+    const fresh = entries.filter((entry) => entry.position > this.lastPublished);
+    if (!fresh.length) return;
+    // The head went back: the database was restored from a backup, and the entries kept in memory are gone.
+    if (fresh[0]!.position <= (this.recentLog.last?.position ?? 0)) this.recentLog.clear();
+    const recipients = new Set<Connection>();
+    for (const entry of fresh) {
+      this.lastPublished = entry.position;
+      this.recentLog.append(entry);
+      if (entry.action.kind === "tokens") for (const connection of this.fanout.viewerConnections(entry.tenantId, entry.action.viewer)) connection.expectTokens(entry.action.add);
+      this.fanout.recipients(entry, recipients);
     }
+    for (const connection of recipients) connection.enqueue(() => this.deliverTo(connection, fresh));
   }
 
-  private async deliver(connection: Connection, batch: LogBatch, projection: BatchProjection) {
-    const changes = batch.actions.filter((action): action is Extract<LogAction, { kind: "groups" }> => action.kind === "groups" && connection.viewerId !== null && action.viewerId === connection.viewerId);
-    if (batch.syncId <= connection.cursor) {
-      for (const action of changes) connection.unexpect(action.add);
+  private async deliverTo(connection: Connection, entries: readonly LogEntry[]) {
+    for (const entry of entries) {
+      const action = entry.action;
+      if (action.kind === "tokens" && action.viewer === connection.viewerId && entry.tenantId === connection.tenantId) connection.unexpect(action.add);
+    }
+    const pending = entries.filter((entry) => entry.position > connection.cursor);
+    if (!pending.length) {
+      connection.reindex();
       return;
     }
-    connection.cursor = batch.syncId;
-    const own = batch.clientId !== null && connection.clientIds.has(batch.clientId) && batch.clientTransactionId;
-    if (!changes.length && !own) {
-      if (projection.actions(connection.groups).length) connection.send(projection.packet(connection.groups));
-      return;
-    }
-    const out: SyncAction[] = [];
-    const added: string[] = [];
-    const removed: string[] = [];
-    for (const action of changes) {
-      const delta = connection.applyGroups(action.add, action.remove, true);
-      added.push(...delta.added);
-      removed.push(...delta.removed);
-      out.push({ type: "groups", add: action.add, remove: action.remove });
-    }
-    out.push(...projection.actions(connection.groups));
-    const granted = added.length ? await this.grantedRows(connection.tenantId, added, connection.groups, connection.load) : null;
-    if (granted) out.push(...granted.actions);
+    const before = new Set(connection.stream.walk);
+    const out: Delivered = { actions: [], confirmed: [] };
+    deliver(this.schema, this.plan, pending, connection.stream, out);
+    const last = pending[pending.length - 1]!;
+    connection.cursor = last.position;
+    connection.position = formatPosition(last.position, last.nonce);
+    connection.reindex();
+    const removed = [...before].filter((token) => !connection.stream.walk.has(token));
     if (removed.length) this.accessRemoved(connection.session, removed, "rules");
-    if (out.length || own) {
-      connection.send({ syncId: projection.position, actions: out, confirmed: own ? [batch.clientTransactionId!] : [], ...(granted?.covered.length ? { covered: granted.covered } : {}) });
+    if (out.actions.length || out.confirmed.length) {
+      const plan = out.actions.some((action) => action.type === "plan" && action.hash === this.plan.hash) ? { plan: this.plan } : {};
+      connection.send({ syncId: connection.position, actions: out.actions, confirmed: out.confirmed, ...plan });
     }
   }
 
   /**
-   * Applies a live connection's re-checked session (same viewer and tenant): its claims and read-only flag.
-   * Lost claims send a group delta (the client drops rows it could read only through them), gained ones the
-   * group delta and the rows of the new groups. Resolves once the delta was sent.
+   * Applies a live connection's re-checked session (same viewer and tenant): its claims and read-only flag. Lost or
+   * gained claims send a tokens delta (the client drops rows it could read only through them, or loads what the new
+   * ones grant). Resolves once the delta was sent.
    */
   updateSession(connection: Connection, session: Session): Promise<void> {
     if (session.viewer !== connection.viewerId || session.tenant !== connection.tenantId) throw new Error("updateSession: a connection's viewer and tenant never change");
     assertLoadAllowed(session, connection.load);
-    const after = claimGroups(this.plan, session.claims);
-    connection.expectGroups(after);
+    const after = session.claims.map(claimToken);
+    connection.expectTokens(after);
     return connection.enqueue(async () => {
-      const before = claimGroups(this.plan, connection.session.claims);
+      const before = connection.session.claims.map(claimToken);
       connection.session = session;
-      const remove = before.filter((group) => !after.includes(group));
-      const add = after.filter((group) => !before.includes(group));
-      connection.applyGroups(add, remove, false);
       connection.unexpect(after);
+      const remove = before.filter((token) => !after.includes(token));
+      const add = after.filter((token) => !before.includes(token));
+      for (const token of remove) connection.stream.walk.delete(token);
+      for (const token of add) connection.stream.walk.add(token);
+      connection.reindex();
       if (!add.length && !remove.length) return;
-      const actions: SyncAction[] = [{ type: "groups", add, remove }];
-      const granted = add.length ? await this.grantedRows(connection.tenantId, add, connection.groups, connection.load) : null;
-      if (granted) actions.push(...granted.actions);
       if (remove.length) this.accessRemoved(session, remove, "claim");
-      connection.send({ syncId: null, actions, ...(granted?.covered.length ? { covered: granted.covered } : {}) });
+      connection.send({ syncId: null, actions: [{ type: "tokens", add, remove }] });
     });
   }
 
@@ -1487,9 +1250,13 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     }
   }
 
-  private accessRemoved(session: Session, groups: readonly string[], reason: AccessRemovedEvent["reason"]) {
-    this.callHook("onAccessRemoved", this.options.hooks?.onAccessRemoved, { session, groups: [...groups].sort(), reason });
+  private accessRemoved(session: Session, tokens: readonly string[], reason: AccessRemovedEvent["reason"]) {
+    this.callHook("onAccessRemoved", this.options.hooks?.onAccessRemoved, { session, tokens: [...tokens].sort(), reason });
   }
+
+  /* ----------------------------------------------------------------------------------------------
+   * Reads
+   * -------------------------------------------------------------------------------------------- */
 
   /** The models a bootstrap sends. */
   eagerModels(): string[] {
@@ -1498,7 +1265,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       .map((m) => m.name);
   }
 
-  /** The models a client loading as `load` holds whole: what its bootstrap and newly granted groups send. */
+  /** The models a client loading as `load` holds whole: what its bootstrap sends. */
   wholeModels(load: LoadMode): string[] {
     if (load === "lazy") return [];
     if (load === "schema") return this.eagerModels();
@@ -1506,8 +1273,6 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       .filter((m) => this.syncs(m.name))
       .map((m) => m.name);
   }
-
-  readonly stats = { snapshotHits: 0, snapshotMisses: 0 };
 
   /** The session as reported to clients (`meta`, WebSocket `hello` and `session`). */
   sessionState(session: Session): SessionState {
@@ -1518,46 +1283,96 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     };
   }
 
-  /** A snapshot chunk row: every value, the revision and the routing (`[...values, revision, groups, fieldReaders]`), masked per viewer when served. */
-  private chunkRow(model: string, record: StoredRecord): unknown[] {
-    return [...rowArray(this.schema, model, record.row), record.revision, record.groups, record.fieldReaders];
+  /**
+   * Makes sure the viewer's tokens are stored: deltas are logged against the stored set, so a session's tokens are
+   * always the stored ones (as of the log), never computed past it.
+   */
+  private async storeViewer(session: Session): Promise<void> {
+    if (session.viewer === null) return;
+    const key = `${session.tenant}\u0000${session.viewer}`;
+    if (this.storedViewers.has(key)) return;
+    await this.withTenant(session.tenant, async (client) => {
+      const stored = await client.query(`SELECT 1 AS found FROM clientdb.viewer_tokens WHERE tenant_id = $1 AND viewer_id = $2`, [session.tenant, session.viewer]);
+      if (stored.rows.length) return;
+      const tokens = await viewerTokens(this.compiled, this.permissions, new PgAccess(client, this.schema, session.tenant, false, this.tables), { id: session.viewer });
+      await client.query(`INSERT INTO clientdb.viewer_tokens (tenant_id, viewer_id, tokens) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, [session.tenant, session.viewer, tokens]);
+    });
+    this.storedViewers.add(key);
   }
 
-  /** A loader for one response of the viewer, in the caller's read-only transaction (see `RowLoader`). */
-  rowLoader(client: Queryable, tenantId: string, groups: readonly string[], delivered?: ReadonlySet<string>): RowLoader {
-    return new RowLoader({
+  /** The session's tokens inside the caller's snapshot: the viewer's stored ones and its claims'. */
+  async sessionTokens(session: Session, client: Queryable): Promise<string[]> {
+    const own = sessionTokens(session.viewer, session.claims);
+    if (session.viewer === null) return own.sort();
+    const stored = await client.query(`SELECT tokens FROM clientdb.viewer_tokens WHERE tenant_id = $1 AND viewer_id = $2`, [session.tenant, session.viewer]);
+    const tokens = (stored.rows[0]?.tokens as string[] | undefined) ?? (await viewerTokens(this.compiled, this.permissions, new PgAccess(client, this.schema, session.tenant, false, this.tables), { id: session.viewer }));
+    return [...new Set([...tokens, ...own])].sort();
+  }
+
+  /** The head (inside the caller's snapshot) and its position. */
+  private async headPosition(client: Queryable): Promise<{ head: number; position: string }> {
+    const row = (await client.query(`SELECT h.head, l.nonce FROM clientdb.head h LEFT JOIN clientdb.log l ON l.position = h.head WHERE h.id = 1`)).rows[0];
+    const head = Number(row.head);
+    return { head, position: formatPosition(head, row.nonce ?? "") };
+  }
+
+  /** A reader for one response of the viewer, in the caller's read-only snapshot (see `Reader`). */
+  reader(client: Queryable, session: Session, tokens: readonly string[], stamp: number, delivered?: ReadonlySet<string>): Reader {
+    return new Reader({
       schema: this.schema,
       tables: this.tables,
-      syncs: (model) => this.syncs(model),
+      predicates: this.predicates,
       eagerChildren: (model) => this.eagerChildren.get(model) ?? [],
       client,
-      tenantId,
-      groups,
+      tenantId: session.tenant,
+      viewerId: session.viewer,
+      tokens: new Set(tokens),
+      stamp,
+      planHash: this.plan.hash,
       cascadeLimit: this.options.cascadeRowLimit ?? 5_000,
       delivered,
     });
   }
 
-  /** Runs `fn` with a `RowLoader` for the session over one consistent read-only snapshot. */
-  async withLoader<T>(session: Session, fn: (loader: RowLoader) => Promise<T>): Promise<T> {
+  /** Runs `fn` with a `Reader` for the session over one consistent read-only snapshot, at the head inside it. */
+  async withReader<T>(session: Session, fn: (reader: Reader, position: string) => Promise<T>): Promise<T> {
+    await this.ready();
+    await this.storeViewer(session);
     return this.withTenant(
       session.tenant,
-      async (client) => fn(this.rowLoader(client, session.tenant, await this.sessionGroups(session, client))),
+      async (client) => {
+        await this.assertServingPlan(client);
+        const { head, position } = await this.headPosition(client);
+        return fn(this.reader(client, session, await this.sessionTokens(session, client), head), position);
+      },
       "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
     );
   }
 
+  private meta(session: Session, position: string, tokens: readonly string[], planHash: string | null | undefined): MetaMessage {
+    return {
+      t: "meta",
+      protocol: PROTOCOL_VERSION,
+      syncId: position,
+      tokens,
+      planHash: this.plan.hash,
+      ...(planHash !== this.plan.hash ? { plan: this.plan } : {}),
+      schemaHash: this.schema.hash,
+      ...this.sessionState(session),
+    };
+  }
+
   /**
-   * Streams a bootstrap: meta (sync id, groups, schema hash), then rows per eager model in batches, then the
-   * rows of `eager: true` relations under them and the load keys those complete (`covered`). With a snapshot
-   * store, eager rows come from per-group chunks that are valid while no action has touched the group since
-   * the chunk was built.
+   * Streams a bootstrap: meta (position, tokens, plan), then the readable rows of each whole model in batches, then
+   * the rows of `eager: true` relations under them, every row they point at (required parents) and the load keys the
+   * cascade completes (`covered`). Every row carries the snapshot's head as its stamp.
    */
   async *bootstrap(session: Session, options: BootstrapOptions = {}): AsyncGenerator<BootstrapMessage> {
-    const tenantId = session.tenant;
     const load = options.load ?? "schema";
     assertLoadAllowed(session, load);
+    await this.ready();
     if (options.sequenceInline !== false) await this.sequenceNow();
+    await this.storeViewer(session);
     const batchSize = options.batchSize ?? 2000;
     const wholeModels = this.wholeModels(load);
     const models = wholeModels.filter((model) => !options.models || options.models.includes(model));
@@ -1565,69 +1380,57 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     let committed = false;
     try {
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
-      await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [this.tenantScope(tenantId)]);
+      await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [this.tenantScope(session.tenant)]);
+      await this.assertServingPlan(client);
       const { head, position } = await this.headPosition(client);
-      const groups = await this.sessionGroups(session, client);
-      const visible = new Set(groups);
-      yield { t: "meta", protocol: PROTOCOL_VERSION, syncId: position, groups, schemaHash: this.schema.hash, ...this.sessionState(session) };
-      const store = this.options.snapshotStore;
+      const tokens = await this.sessionTokens(session, client);
+      yield this.meta(session, position, tokens, options.planHash);
+      const reader = this.reader(client, session, tokens, head, new Set(wholeModels));
       const counts = new Map<string, number>();
-      const roots: CascadeRoots[] = [];
+      const roots: { model: string; ids: string[] }[] = [];
+      const parents = new Map<string, Set<string>>();
       for (const model of models) {
         const meta = this.schema.meta[model]!;
+        const sql = this.tables.sql(model);
         const ids: string[] = [];
-        if (store) {
-          const sent = new Set<string>();
-          const touches = await client.query(`SELECT group_key, last_sync_id FROM clientdb_group_touch WHERE tenant_id = $1 AND group_key = ANY($2)`, [tenantId, groups]);
-          const touchedAt = new Map(touches.rows.map((r) => [r.group_key as string, Number(r.last_sync_id)]));
-          for (const group of groups) {
-            const key = `${tenantId}/${model}/${group}`;
-            let chunk = await store.get(key);
-            if (chunk && chunk.syncId >= (touchedAt.get(group) ?? 0)) this.stats.snapshotHits++;
-            else {
-              this.stats.snapshotMisses++;
-              const records = await this.tables.selectByGroups(client, tenantId, model, [group]);
-              chunk = { syncId: head, rows: records.map((record) => this.chunkRow(model, record)) };
-              await store.put(key, chunk);
+        let after: string | null = null;
+        for (;;) {
+          const from: string | null = after;
+          const page: ReadRow[] = await reader.select(model, from === null ? null : (alias, params) => `${sql.id(alias)} > $${params.push(from)}::text`, { orderBy: sql.id("t"), limit: batchSize });
+          if (page.length === 0) break;
+          for (const read of page) {
+            ids.push(String(read.row.id));
+            for (const relation of Object.values(meta.forward)) {
+              const target = read.row[relation.fk];
+              if (target == null || wholeModels.includes(relation.target) || !this.syncs(relation.target)) continue;
+              let wanted = parents.get(relation.target);
+              if (!wanted) parents.set(relation.target, (wanted = new Set()));
+              wanted.add(String(target));
             }
-            const fields = meta.fieldNames.length;
-            const out: unknown[][] = [];
-            for (const row of chunk.rows) {
-              const id = row[0] as string;
-              const routing: Routing = { groups: row[fields + 1] as string[], fieldReaders: row[fields + 2] as FieldReaders };
-              if (sent.has(id) || !isVisible(routing.groups, visible)) continue;
-              sent.add(id);
-              ids.push(id);
-              out.push(viewerWireRow(meta, row.slice(0, fields), row[fields] as number, routing, visible));
-              if (out.length >= batchSize) yield { t: "rows", model, rows: out.splice(0) };
-            }
-            if (out.length) yield { t: "rows", model, rows: out };
           }
-        } else {
-          for await (const batch of this.tables.scanByGroups(client, tenantId, model, groups, batchSize)) {
-            const visibleRecords = batch.filter((record) => isVisible(record.groups, visible));
-            for (const record of visibleRecords) ids.push(String(record.row.id));
-            if (visibleRecords.length) yield { t: "rows", model, rows: visibleRecords.map((record) => viewerWireRow(meta, rowArray(this.schema, model, record.row), record.revision, record, visible)) };
-          }
+          yield { t: "rows", model, rows: page.map((read) => wireRow(this.schema, read, head)) };
+          after = String(page[page.length - 1]!.row.id);
+          if (page.length < batchSize) break;
         }
         counts.set(model, ids.length);
         roots.push({ model, ids });
         yield { t: "done", model };
       }
-      if (roots.length && !options.models) {
-        const loader = this.rowLoader(client, tenantId, groups, new Set(wholeModels));
-        await loader.cascade(roots);
-        const byModel = new Map<string, unknown[][]>();
-        for (const row of loader.rows) {
-          let rows = byModel.get(row.model);
-          if (!rows) byModel.set(row.model, (rows = []));
-          rows.push(loader.wireRow(row));
+      if (!options.models) {
+        await reader.cascade(roots);
+        for (const [model, ids] of parents) await reader.ids(model, [...ids]);
+        await reader.parents();
+        const byModel = new Map<string, WireRow[]>();
+        for (const read of reader.rows) {
+          let rows = byModel.get(read.model);
+          if (!rows) byModel.set(read.model, (rows = []));
+          rows.push(wireRow(this.schema, read, head));
         }
         for (const [model, rows] of byModel) {
           counts.set(model, (counts.get(model) ?? 0) + rows.length);
           for (let i = 0; i < rows.length; i += batchSize) yield { t: "rows", model, rows: rows.slice(i, i + batchSize) };
         }
-        if (loader.covered.length) yield { t: "covered", covered: loader.covered };
+        if (reader.covered.length) yield { t: "covered", covered: reader.covered };
       }
       await client.query("COMMIT");
       committed = true;
@@ -1664,46 +1467,69 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }
 
   /**
-   * The rows newly granted groups make visible to a client loading as `load`: the rows in `added` of the models it
-   * holds whole (`wholeModels`: none for `"lazy"`, which loads them again when read) or whose restricted fields `added`
-   * reveals, and the eager-relation cascade under them, as for any load. `covered` lists the load keys the cascade
-   * delivered completely.
+   * Why a client at `since` can't catch up to `head` (inside the caller's snapshot), or null. The log is a contiguous
+   * range ending at `head`; `pruneLog` deletes from the oldest on and keeps the entry before the oldest it must keep,
+   * so the entry at `since` is there to check its nonce.
    */
-  private async grantedRows(tenantId: string, added: readonly string[], groups: ReadonlySet<string>, load: LoadMode, client?: PoolClient): Promise<LoadResult> {
-    const wholeModels = this.wholeModels(load);
-    if (wholeModels.length === 0) return { actions: [], covered: [] };
-    if (!client) return this.withTenant(tenantId, (own) => this.grantedRows(tenantId, added, groups, load, own), "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
-    const loader = this.rowLoader(client, tenantId, [...groups], new Set(wholeModels));
-    const roots: CascadeRoots[] = [];
-    for (const model of wholeModels) {
-      const ids = new Set(loader.addRoots(model, await this.tables.selectByGroups(client, tenantId, model, added)));
-      // Rows already delivered whose restricted fields the new groups reveal come again, with those fields.
-      if (this.schema.meta[model]!.restrictedFields.length) for (const id of loader.addRoots(model, await this.tables.selectRevealed(client, tenantId, model, added))) ids.add(id);
-      roots.push({ model, ids: [...ids] });
-    }
-    await loader.cascade(roots);
-    return loader.result();
+  private async resumeProblem(client: Queryable, since: { position: number; nonce: string } | null, head: number): Promise<{ kind: "reset" | "revalidate"; reason: string } | null> {
+    if (since === null) return { kind: "reset", reason: "the client's position is not one this server issued" };
+    if (since.position > head) return { kind: "reset", reason: "the client is ahead of the server log (restored from a backup?)" };
+    const oldest = (await client.query(`SELECT min(position) AS oldest FROM clientdb.log`)).rows[0].oldest;
+    const pruned = { kind: "revalidate" as const, reason: "the server pruned its log past the client's position (retention.log)" };
+    if (since.position === 0) return oldest === null || Number(oldest) === 1 ? null : pruned;
+    if (oldest === null || since.position < Number(oldest)) return pruned;
+    const entry = (await client.query(`SELECT nonce FROM clientdb.log WHERE position = $1`, [since.position])).rows[0];
+    return entry?.nonce === since.nonce ? null : { kind: "reset", reason: "the server log no longer holds the client's position (restored from a backup?)" };
   }
 
-  /** The session's groups: those the viewer's rules give them, and those of its claims. */
-  async sessionGroups(session: Session, client?: PoolClient): Promise<string[]> {
-    if (!client) return this.withTenant(session.tenant, (own) => this.sessionGroups(session, own), "BEGIN READ ONLY");
-    await this.assertServingPlan(client);
-    const router = new Router(this.permissions, this.plan, new PgAccess(client, this.schema, session.tenant, false, this.tables));
-    const groups = await router.viewerGroups(session.viewer);
-    return session.claims.length ? [...groups, ...claimGroups(this.plan, session.claims)].sort() : groups;
+  /** The tenant's log entries with `since < position <= head`, from memory when this process published the range. */
+  private async logRange(client: Queryable, tenantId: string, since: number, head: number): Promise<readonly LogEntry[]> {
+    const recent = this.recentLog.select(since, head);
+    if (recent) return recent;
+    const log = await client.query(`SELECT position, nonce, tenant_id, action FROM clientdb.log WHERE position > $1 AND position <= $2 AND tenant_id IN ($3, '*') ORDER BY position`, [since, head, tenantId]);
+    return log.rows.map((row) => ({ position: Number(row.position), nonce: row.nonce, tenantId: row.tenant_id, action: row.action as LogAction }));
   }
 
   /**
-   * Connects a live client. Resuming (`since`) from a position the server can't catch up from throws
-   * `ResetRequired`: the client loads afresh and connects again. A load mode beyond the session's throws `NotAllowedError`.
+   * What brings a client from `since` (null: nothing, a client starting at the head) to `head`: the log range as it
+   * receives it (`deliver`), then a tokens delta to the session's current tokens (claims changed between sessions)
+   * and a plan action when it evaluates with another plan.
+   */
+  private async catchUp(client: Queryable, session: Session, state: StreamState, since: number | null, head: number, tokens: readonly string[]): Promise<Delivered> {
+    const out: Delivered = { actions: [], confirmed: [] };
+    if (since !== null) deliver(this.schema, this.plan, await this.logRange(client, session.tenant, since, head), state, out);
+    const current = new Set(tokens);
+    const add = tokens.filter((token) => !state.walk.has(token));
+    const remove = [...state.walk].filter((token) => !current.has(token)).sort();
+    if (add.length || remove.length) {
+      out.actions.push({ type: "tokens", add, remove });
+      state.walk.clear();
+      for (const token of tokens) state.walk.add(token);
+      const claims = new Set(session.claims.map(claimToken));
+      const lostClaims = remove.filter((token) => claims.has(token) || token.startsWith("claim:"));
+      const lostRules = remove.filter((token) => !lostClaims.includes(token));
+      if (lostClaims.length) this.accessRemoved(session, lostClaims, "claim");
+      if (lostRules.length) this.accessRemoved(session, lostRules, "rules");
+    }
+    if (state.planHash !== this.plan.hash) {
+      out.actions.push({ type: "plan", hash: this.plan.hash });
+      state.planHash = this.plan.hash;
+    }
+    return out;
+  }
+
+  /**
+   * Connects a live client. Resuming (`since`) from a position the server never issued throws `ResetRequired`; from one
+   * it pruned past, `RevalidateRequired`. A load mode beyond the session's throws `NotAllowedError`.
    */
   async connect(options: ConnectOptions): Promise<Connection> {
     assertLoadAllowed(options.session, options.load ?? "schema");
-    const connection = new Connection(this, options);
+    await this.ready();
+    await this.storeViewer(options.session);
+    const connection = new Connection(this as unknown as SyncEngine, options);
     this.connections.add(connection);
     this.fanout.add(connection);
-    let reset: string | null = null;
+    let problem: { kind: "reset" | "revalidate"; reason: string } | null = null;
     let failure: { error: unknown } | null = null;
     await connection.enqueue(async () => {
       const session = connection.session;
@@ -1712,28 +1538,24 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         client = await this.pool.connect();
         await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
         await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [this.tenantScope(session.tenant)]);
+        await this.assertServingPlan(client);
         const { head, position } = await this.headPosition(client);
         const since = options.since == null ? null : parsePosition(options.since);
-        reset = options.since == null ? null : await this.resumeProblem(client, since, head);
-        if (reset) {
+        problem = options.since == null ? null : await this.resumeProblem(client, since, head);
+        if (problem) {
           await client.query("COMMIT");
           return;
         }
-        const groups = await this.sessionGroups(session, client);
-        connection.setGroups(groups);
-        const caught = await this.catchUp(client, {
-          session,
-          load: connection.load,
-          since: since?.syncId ?? null,
-          head,
-          groups,
-          knownGroups: options.since == null ? [] : (options.knownGroups ?? []),
-          clientIds: connection.clientIds,
-          pending: [],
-        });
+        const tokens = await this.sessionTokens(session, client);
+        if (since) for (const token of options.knownTokens ?? []) connection.stream.walk.add(token);
+        const caught = await this.catchUp(client, session, connection.stream, since?.position ?? null, head, tokens);
         connection.cursor = head;
+        connection.position = position;
+        connection.reindex();
+        this.fanout.routed(connection);
         await client.query("COMMIT");
-        connection.send({ syncId: position, actions: caught.actions, confirmed: caught.confirmed, ...(caught.covered.length ? { covered: caught.covered } : {}) });
+        const plan = options.planHash !== this.plan.hash ? { plan: this.plan } : {};
+        connection.send({ syncId: position, actions: caught.actions, confirmed: caught.confirmed, ...plan });
       } catch (error) {
         await client?.query("ROLLBACK").catch(() => {});
         failure = { error };
@@ -1745,107 +1567,40 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       connection.close();
       throw (failure as { error: unknown }).error;
     }
-    if (reset) {
+    if (problem) {
       connection.close();
-      throw new ResetRequired(reset);
+      const { kind, reason } = problem as { kind: "reset" | "revalidate"; reason: string };
+      throw kind === "reset" ? new ResetRequired(reason) : new RevalidateRequired(reason);
     }
     return connection;
   }
 
-  /** The head (inside the caller's snapshot) and its position. */
-  private async headPosition(client: PoolClient): Promise<{ head: number; position: string }> {
-    const row = (await client.query(`SELECT h.head, l.nonce FROM clientdb_head h LEFT JOIN clientdb_log l ON l.sync_id = h.head WHERE h.id = 1`)).rows[0];
-    const head = Number(row.head);
-    return { head, position: formatPosition(head, row.nonce ?? "") };
-  }
-
   /**
-   * Null when the log holds the entry at `since` (the position itself, with its nonce) and every entry after it
-   * (inside the caller's snapshot, at `head`); otherwise why the client must load afresh. The log is a contiguous
-   * range ending at `head`; `pruneLog` deletes from the oldest on and keeps the entry before the oldest it must keep.
+   * What `replay.addresses` received in the log after `replay.since`, through `through`, for a viewer whose tokens
+   * were `replay.tokens` then; `actions` null when the log was pruned past `since`.
    */
-  private async resumeProblem(client: PoolClient, since: { syncId: number; nonce: string } | null, head: number): Promise<string | null> {
-    if (since === null) return "the client's position is not one this server issued";
-    if (since.syncId > head) return "the client is ahead of the server log (restored from a backup?)";
-    const oldest = (await client.query(`SELECT min(sync_id) AS oldest FROM clientdb_log`)).rows[0].oldest;
-    if (since.syncId === 0) return oldest === null || Number(oldest) === 1 ? null : "the server pruned its log past the client's position (retention.log)";
-    if (oldest === null || since.syncId < Number(oldest)) return "the server pruned its log past the client's position (retention.log)";
-    const entry = (await client.query(`SELECT nonce FROM clientdb_log WHERE sync_id = $1`, [since.syncId])).rows[0];
-    return entry?.nonce === since.nonce ? null : "the server log no longer holds the client's position (restored from a backup?)";
+  async replay(session: Session, clientIds: ReadonlySet<string>, replay: Replay, through: number): Promise<ReplayResult> {
+    if (replay.since >= through) return { id: replay.id, through, actions: [] };
+    return this.withTenant(
+      session.tenant,
+      async (client) => {
+        const oldest = (await client.query(`SELECT min(position) AS oldest FROM clientdb.log`)).rows[0].oldest;
+        if (oldest === null || Number(oldest) > replay.since + 1) return { id: replay.id, through, actions: null };
+        const state: StreamState = { tenantId: session.tenant, viewerId: session.viewer, clientIds, walk: new Set(replay.tokens), interest: new Set(replay.addresses), planHash: this.plan.hash };
+        const out: Delivered = { actions: [], confirmed: [] };
+        deliver(this.schema, this.plan, await this.logRange(client, session.tenant, replay.since, through), state, out);
+        return { id: replay.id, through, actions: out.actions };
+      },
+      "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+    );
   }
 
   /**
-   * Actions that bring a client loading as `load` from `since` (null: nothing, a first connection) to `head` (inside
-   * the caller's REPEATABLE READ snapshot): group delta, rows of newly granted groups with their eager-relation cascade
-   * (and the load keys it completes; see `grantedRows`), the log range compacted to the latest action per row, and confirmations for
-   * the client's transactions (by client id in the range, or `pending` ids that are committed and already sequenced).
-   */
-  async catchUp(
-    client: PoolClient,
-    input: {
-      session: Session;
-      load: LoadMode;
-      since: number | null;
-      head: number;
-      groups: readonly string[];
-      knownGroups: readonly string[];
-      clientIds: ReadonlySet<string>;
-      pending: readonly string[];
-    },
-  ): Promise<{ actions: SyncAction[]; confirmed: string[]; covered: LoadKey[] }> {
-    const tenantId = input.session.tenant;
-    const current = new Set(input.groups);
-    const known = new Set(input.knownGroups);
-    const add = input.groups.filter((g) => !known.has(g));
-    const remove = [...known].filter((g) => !current.has(g));
-    const actions: SyncAction[] = [{ type: "groups", add, remove }];
-    const granted = add.length ? await this.grantedRows(tenantId, add, current, input.load, client) : null;
-    if (granted) actions.push(...granted.actions);
-    const claimsLost = remove.filter((group) => isClaimGroup(this.plan, group));
-    const rulesLost = remove.filter((group) => !isClaimGroup(this.plan, group));
-    if (claimsLost.length) this.accessRemoved(input.session, claimsLost, "claim");
-    if (rulesLost.length) this.accessRemoved(input.session, rulesLost, "rules");
-    const covered = granted ? [...granted.covered] : [];
-    if (input.since === null) return { actions, confirmed: [], covered };
-    const log = await this.logRange(client, tenantId, input.since, input.head, current, input.clientIds);
-    const confirmed = new Set<string>(log.confirmed);
-    if (input.pending.length) {
-      // Committed and already sequenced (no longer in the outbox): its effects are at or below head.
-      const done = await client.query(
-        `SELECT t.client_transaction_id FROM clientdb_transactions t WHERE t.tenant_id = $1 AND t.client_id = ANY($2) AND t.client_transaction_id = ANY($3)
-         AND NOT EXISTS (SELECT 1 FROM clientdb_outbox o WHERE o.client_id = t.client_id AND o.client_transaction_id = t.client_transaction_id)`,
-        [tenantId, [...input.clientIds], input.pending],
-      );
-      for (const row of done.rows) confirmed.add(row.client_transaction_id);
-    }
-    actions.push(...compactLog(this.schema, log.actions, current));
-    return { actions, confirmed: [...confirmed], covered };
-  }
-
-  /**
-   * The tenant's log actions with `since < syncId <= head` and the transactions of `clientIds` among them. From
-   * memory when this process published the whole range: then only the actions `compactLog` can turn into
-   * something for a viewer of `groups`.
-   */
-  private async logRange(client: PoolClient, tenantId: string, since: number, head: number, groups: ReadonlySet<string>, clientIds: ReadonlySet<string>): Promise<{ actions: readonly LogAction[]; confirmed: readonly string[] }> {
-    const recent = this.recentLog.select(tenantId, since, head, groups, clientIds);
-    if (recent) return recent;
-    const log = await client.query(`SELECT client_id, client_transaction_id, actions FROM clientdb_log WHERE tenant_id = $1 AND sync_id > $2 AND sync_id <= $3 ORDER BY sync_id`, [tenantId, since, head]);
-    const actions: LogAction[] = [];
-    const confirmed: string[] = [];
-    for (const row of log.rows) {
-      actions.push(...(row.actions as LogAction[]));
-      if (clientIds.has(row.client_id) && row.client_transaction_id) confirmed.push(row.client_transaction_id);
-    }
-    return { actions, confirmed };
-  }
-
-  /**
-   * HTTP pull (socket-free mode): optional pushes first, inline sequencing, then a streamed catch-up from
-   * `since`. Messages: `meta`, `actions` chunks, `end` (with sync id, confirmations, rejections), or `reset`
-   * when the server can't catch the client up (see `ResetRequired`) and it must bootstrap again; its pushes are
-   * then refused unapplied, to be sent again from the new position. A load mode beyond the session's throws
-   * `NotAllowedError` before anything is applied.
+   * HTTP pull (socket-free mode): optional pushes first, inline draining, then a streamed catch-up from `since`.
+   * Messages: `meta`, `actions` chunks, `replay` answers, `end` (with sync id, confirmations, rejections), or
+   * `revalidate` / `reset` when the server can't catch the client up (see `RevalidateRequired`, `ResetRequired`); its
+   * pushes are then refused unapplied, to be sent again from the new position. A load mode beyond the session's
+   * throws `NotAllowedError` before anything is applied.
    */
   async *pull(input: {
     session: Session;
@@ -1853,8 +1608,11 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     load?: LoadMode;
     clientId: string;
     since: string;
-    knownGroups: readonly string[];
+    knownTokens: readonly string[];
+    planHash?: string | null;
     clientIds?: readonly string[];
+    interest?: readonly string[];
+    replays?: readonly Replay[];
     pending?: readonly string[];
     transactions?: readonly WireTransaction[];
     sequenceInline?: boolean;
@@ -1862,17 +1620,16 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }): AsyncGenerator<PullMessage> {
     const load = input.load ?? "schema";
     assertLoadAllowed(input.session, load);
+    await this.ready();
+    await this.storeViewer(input.session);
     const rejected: TransactionRejection[] = [];
     const clientIds = new Set([input.clientId, ...(input.clientIds ?? [])]);
     const since = parsePosition(input.since);
     if (input.transactions?.length) {
-      // A client the server can't catch up loads afresh and sends again: refuse its transactions unapplied.
-      const behind = await this.withTenant(input.session.tenant, async (client) => {
-        const head = Number((await client.query(`SELECT head FROM clientdb_head WHERE id = 1`)).rows[0].head);
-        return this.resumeProblem(client, since, head);
-      }, "BEGIN READ ONLY");
+      // A client the server can't catch up loads afresh (or revalidates) and sends again: refuse its transactions unapplied.
+      const behind = await this.withTenant(input.session.tenant, async (client) => this.resumeProblem(client, since, (await this.headPosition(client)).head), "BEGIN READ ONLY");
       if (behind) {
-        yield { t: "reset", reason: behind };
+        yield { t: behind.kind, reason: behind.reason };
         return;
       }
     }
@@ -1887,22 +1644,57 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     try {
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
       await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [this.tenantScope(input.session.tenant)]);
+      await this.assertServingPlan(client);
       const { head, position } = await this.headPosition(client);
-      const reset = await this.resumeProblem(client, since, head);
-      if (reset || since === null) {
+      const problem = await this.resumeProblem(client, since, head);
+      if (problem || since === null) {
         await client.query("COMMIT");
         committed = true;
-        yield { t: "reset", reason: reset ?? "" };
+        yield { t: problem?.kind ?? "reset", reason: problem?.reason ?? "" };
         return;
       }
-      const groups = await this.sessionGroups(input.session, client);
-      yield { t: "meta", protocol: PROTOCOL_VERSION, syncId: position, groups, schemaHash: this.schema.hash, ...this.sessionState(input.session) };
+      const tokens = await this.sessionTokens(input.session, client);
+      yield this.meta(input.session, position, tokens, input.planHash);
+      const state: StreamState = {
+        tenantId: input.session.tenant,
+        viewerId: input.session.viewer,
+        clientIds,
+        walk: new Set(input.knownTokens),
+        interest: input.interest ? new Set(input.interest) : null,
+        planHash: input.planHash ?? null,
+      };
+      const { actions, confirmed } = await this.catchUp(client, input.session, state, since.position, head, tokens);
       const pending = [...(input.pending ?? []), ...(input.transactions ?? []).map((tx) => tx.clientTransactionId)];
-      const { actions, confirmed, covered } = await this.catchUp(client, { session: input.session, load, since: since.syncId, head, groups, knownGroups: input.knownGroups, clientIds, pending });
+      if (pending.length) {
+        // Applied and drained (its confirmation marker is no longer queued): its effects are at or below head.
+        const done = await client.query(
+          `SELECT t.client_transaction_id FROM clientdb.transactions t WHERE t.tenant_id = $1 AND t.client_id = ANY($2) AND t.client_transaction_id = ANY($3)
+           AND NOT EXISTS (SELECT 1 FROM clientdb.changes c WHERE c.client_id = t.client_id AND c.client_transaction_id = t.client_transaction_id)`,
+          [input.session.tenant, [...clientIds], pending],
+        );
+        for (const row of done.rows) if (!confirmed.includes(row.client_transaction_id)) confirmed.push(row.client_transaction_id);
+      }
+      const replays: ReplayResult[] = [];
+      for (const replay of input.replays ?? []) {
+        if (replay.since >= head) {
+          replays.push({ id: replay.id, through: head, actions: [] });
+          continue;
+        }
+        const oldest = (await client.query(`SELECT min(position) AS oldest FROM clientdb.log`)).rows[0].oldest;
+        if (oldest === null || Number(oldest) > replay.since + 1) {
+          replays.push({ id: replay.id, through: head, actions: null });
+          continue;
+        }
+        const replayState: StreamState = { ...state, walk: new Set(replay.tokens), interest: new Set(replay.addresses), planHash: this.plan.hash };
+        const out: Delivered = { actions: [], confirmed: [] };
+        deliver(this.schema, this.plan, await this.logRange(client, input.session.tenant, replay.since, head), replayState, out);
+        replays.push({ id: replay.id, through: head, actions: out.actions });
+      }
       await client.query("COMMIT");
       committed = true;
       const size = input.chunkSize ?? 1000;
-      for (let i = 0; i < actions.length; i += size) yield { t: "actions", actions: actions.slice(i, i + size), ...(i === 0 && covered.length ? { covered } : {}) };
+      for (let i = 0; i < actions.length; i += size) yield { t: "actions", actions: actions.slice(i, i + size) };
+      for (const replay of replays) yield { t: "replay", ...replay };
       yield { t: "end", syncId: position, confirmed: confirmed.filter((id) => !rejected.some((r) => r.clientTransactionId === id)), rejected };
     } finally {
       // Also when the consumer stops reading: a closed response ends the generator at a `yield`, mid-transaction.
@@ -1911,7 +1703,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     }
   }
 
-  /** HTTP push: applies transactions (idempotent per client and transaction id), then sequences inline. */
+  /** HTTP push: applies transactions (idempotent per client and transaction id), then drains inline. */
   async push(input: { session: Session; clientId: string; transactions: readonly WireTransaction[]; sequenceInline?: boolean }): Promise<PushResult[]> {
     const results: PushResult[] = [];
     for (const tx of input.transactions) {
@@ -1928,10 +1720,9 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }
 
   /**
-   * Rows of a model visible to the viewer: `field = key` for one of the model's load keys (`id`, unique fields,
-   * foreign keys), or all rows when `field` is null (whole-model reads, reloads after `invalidate`), with the
-   * rows of their `eager: true` relations. Loads by other fields are ignored. A session with `load: "lazy"` may not
-   * load a whole model (`NotAllowedError`).
+   * Rows of a model the viewer reads: `field = key` for one of the model's load keys (`id`, unique fields, foreign
+   * keys), or all rows when `field` is null, with the rows of their `eager: true` relations and every row they point
+   * at. Loads by other fields are ignored. A session with `load: "lazy"` may not load a whole model (`NotAllowedError`).
    */
   async partial(session: Session, model: string, field: string | null, key: unknown): Promise<LoadResult> {
     return this.partialMany(session, [{ model, field, key }]);
@@ -1942,15 +1733,18 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
    * cascade row limit. `covered` lists every load key the answer completes, the requested ones included.
    */
   async partialMany(session: Session, loads: readonly LoadKey[], options: { sequenceInline?: boolean } = {}): Promise<LoadResult> {
-    if (session.load === "lazy" && loads.some((load) => load.field === null)) {
-      const whole = loads.find((load) => load.field === null)!;
-      throw new NotAllowedError("load", `this session loads lazily (load: "lazy" in session()), so it can't load every ${whole.model} at once: read rows by id, a unique field or a relation, or query`);
-    }
+    this.assertWholeAllowed(session, loads);
     if (options.sequenceInline !== false) await this.sequenceNow();
-    return this.withLoader(session, async (loader) => {
-      await loader.load(loads);
-      return loader.result();
+    return this.withReader(session, async (reader) => {
+      await reader.load(loads);
+      return reader.result();
     });
+  }
+
+  private assertWholeAllowed(session: Session, loads: readonly LoadKey[]) {
+    if (session.load !== "lazy") return;
+    const whole = loads.find((load) => load.field === null);
+    if (whole) throw new NotAllowedError("load", `this session loads lazily (load: "lazy" in session()), so it can't load every ${whole.model} at once: read rows by id, a unique field or a relation, or query`);
   }
 
   /**
@@ -1962,38 +1756,96 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   async query(session: Session, request: QueryRequest, options: { sequenceInline?: boolean } = {}): Promise<QueryResult> {
     const query = this.checkQuery(request);
     if (options.sequenceInline !== false) await this.sequenceNow();
-    return this.withLoader(session, async (loader) => {
-      const { ids, cursor } = await loader.query(request.model, query);
-      return { ...loader.result(), ids, cursor };
+    return this.withReader(session, async (reader) => {
+      const { ids, cursor } = await reader.query(request.model, query);
+      return { ...(await reader.result()), ids, cursor };
     });
   }
 
   /**
-   * Repairs rows a backend wrote without clientdb noticing (`POST …/force-sync`): reads the requested rows and their
-   * eager-relation children from the database, records every one that differs from its synced copy as a change (every
-   * client that can see it receives it), and routes every checked row and the memberships it defines again. Answers
-   * with the requested rows and their cascade as the viewer reads them after the repair: `repaired` lists the rows
-   * among them that were out of date, `missing` the requested ids it doesn't hold (missing and hidden alike). Needs
-   * `forceSync: true` on the session (`NotAllowedError`); at most `FORCE_SYNC_MAX_IDS` ids, and one call per viewer
-   * at a time in this process.
+   * Revalidation (`POST …/revalidate`): every item read again at one position, with the viewer's tokens. An item whose
+   * rows hash to the client's digest is answered `same`; otherwise with its rows and every row they point at.
+   */
+  async revalidate(session: Session, request: RevalidateRequest, options: { sequenceInline?: boolean } = {}): Promise<RevalidateResult> {
+    const items = this.checkRevalidate(session, request);
+    if (options.sequenceInline !== false) await this.sequenceNow();
+    return this.withReader(session, async (reader, position) => {
+      const answers: RevalidateAnswer[] = [];
+      for (const [index, item] of items.entries()) {
+        const from = reader.rows.length;
+        let removed: string[] | undefined;
+        if ("key" in item) await reader.load([item.key]);
+        else if ("ids" in item) removed = await reader.ids(item.ids.model, item.ids.ids);
+        else if ("token" in item) await reader.tokenScope(item.token, item.models);
+        else await reader.subtree(item.subtree.model, item.subtree.id, item.models);
+        const own = reader.rows.length;
+        const digest = request.digests?.[String(index)];
+        const model = "key" in item ? item.key.model : "ids" in item ? item.ids.model : null;
+        if (digest !== undefined && model !== null && digest === this.digest(reader.rows.slice(from, own).filter((read) => read.model === model))) {
+          reader.forget(from);
+          answers.push({ same: true });
+          continue;
+        }
+        await reader.parents();
+        answers.push({ actions: reader.actionsFrom(from), ...(removed?.length ? { removed } : {}) });
+      }
+      const plan = request.planHash !== undefined && request.planHash !== this.plan.hash ? { plan: this.plan } : {};
+      return { stamp: reader.options.stamp, syncId: position, tokens: [...reader.options.tokens].sort(), planHash: this.plan.hash, ...plan, items: answers };
+    });
+  }
+
+  /** The digest of rows as the viewer reads them (`@clientdb/core` `Digest`). */
+  private digest(rows: readonly ReadRow[]): string {
+    const digest = new Digest();
+    for (const read of rows) {
+      const meta = this.schema.meta[read.model]!;
+      digest.add(read.model, String(read.row.id), canonicalRow(meta.fieldNames, wireValues(this.schema, read.model, read.row), read.hidden));
+    }
+    return digest.toString();
+  }
+
+  private checkRevalidate(session: Session, request: RevalidateRequest): readonly RevalidateItem[] {
+    if (typeof request !== "object" || request === null || !Array.isArray(request.items)) throw new RequestError("Validation", "the body must be { items, digests? }");
+    const models = (list: unknown) => {
+      if (!Array.isArray(list) || list.some((model) => typeof model !== "string" || !this.syncs(model))) throw new RequestError("Validation", "models must list synced models");
+    };
+    for (const item of request.items as readonly RevalidateItem[]) {
+      if (typeof item !== "object" || item === null) throw new RequestError("Validation", "every item must be an object");
+      if ("key" in item) {
+        const key = item.key;
+        if (!key || typeof key.model !== "string" || !this.syncs(key.model)) throw new RequestError("Validation", `Unknown model ${JSON.stringify(key?.model)}`);
+        this.assertWholeAllowed(session, [key]);
+      } else if ("ids" in item) {
+        const { model, ids } = item.ids ?? ({} as { model?: unknown; ids?: unknown });
+        if (typeof model !== "string" || !this.syncs(model)) throw new RequestError("Validation", `Unknown model ${JSON.stringify(model)}`);
+        if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string")) throw new RequestError("Validation", "ids must be a list of row ids");
+      } else if ("token" in item) {
+        if (typeof item.token !== "string") throw new RequestError("Validation", "token must be a string");
+        models(item.models);
+        if (session.load === "lazy") throw new NotAllowedError("load", `this session loads lazily (load: "lazy" in session()), so it can't load what a token grants at once`);
+      } else if ("subtree" in item) {
+        if (!item.subtree || typeof item.subtree.model !== "string" || !this.syncs(item.subtree.model) || typeof item.subtree.id !== "string") throw new RequestError("Validation", "subtree must name a synced model and a row id");
+        models(item.models);
+      } else throw new RequestError("Validation", "an item is one of { key }, { ids }, { token, models } or { subtree, models }");
+    }
+    return request.items;
+  }
+
+  /**
+   * Reads rows again by id (`POST …/force-sync`): the requested rows and their eager-relation cascade as the viewer
+   * reads them now, a revalidation of those roots; `missing` lists the requested ids it doesn't return (missing and
+   * hidden alike). Needs `forceSync: true` on the session (`NotAllowedError`); at most `FORCE_SYNC_MAX_IDS` ids.
    */
   async forceSync(session: Session, request: ForceSyncRequest, options: { sequenceInline?: boolean } = {}): Promise<ForceSyncResult> {
     if (!session.forceSync) throw new NotAllowedError("forceSync", "this session may not force sync rows: return forceSync: true from session() for the sessions that may");
     const { model, ids } = this.checkForceSync(request);
-    const key = `${session.tenant}\u0000${session.viewer ?? ""}`;
-    const run = (this.forceSyncs.get(key) ?? Promise.resolve())
-      .catch(() => {})
-      .then(() => this.repair(session, model, ids, options));
-    this.forceSyncs.set(key, run);
-    try {
-      return await run;
-    } finally {
-      if (this.forceSyncs.get(key) === run) this.forceSyncs.delete(key);
-    }
+    if (options.sequenceInline !== false) await this.sequenceNow();
+    return this.withReader(session, async (reader) => {
+      await reader.load(ids.map((id) => ({ model, field: "id", key: id })));
+      const held = new Set(reader.rows.filter((read) => read.model === model).map((read) => String(read.row.id)));
+      return { ...(await reader.result()), missing: ids.filter((id) => !held.has(id)) };
+    });
   }
-
-  /** The last `forceSync` of each viewer (`tenant\0viewer`): the next one waits for it. */
-  private readonly forceSyncs = new Map<string, Promise<unknown>>();
 
   private checkForceSync(request: ForceSyncRequest): { model: string; ids: string[] } {
     if (typeof request !== "object" || request === null) throw new RequestError("Validation", "the body must be { model, ids }");
@@ -2002,60 +1854,6 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     if (!Array.isArray(ids) || ids.length === 0 || ids.some((id) => typeof id !== "string" || id === "")) throw new RequestError("Validation", "ids must be a non-empty list of row ids");
     if (ids.length > FORCE_SYNC_MAX_IDS) throw new RequestError("Validation", `forceSync takes at most ${FORCE_SYNC_MAX_IDS} ids, not ${ids.length}`);
     return { model, ids: [...new Set(ids as string[])] };
-  }
-
-  private async repair(session: Session, model: string, ids: readonly string[], options: { sequenceInline?: boolean }): Promise<ForceSyncResult> {
-    const tenantId = session.tenant;
-    let repaired: ReadonlySet<string>;
-    try {
-      repaired = await this.withTenant(tenantId, async (client) => {
-        const writer = new TxWriter(this as unknown as SyncEngine, new PgAccess(client, this.schema, tenantId, true, this.tables), systemSession(tenantId), true);
-        await writer.recheck(await this.forceSyncRows(client, tenantId, model, ids));
-        const actions = await writer.finish();
-        if (actions.length) await client.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, NULL, NULL, $2::jsonb) ${this.wakeSequencer}`, [tenantId, JSON.stringify(actions)]);
-        return writer.repaired;
-      });
-    } catch (error) {
-      if (isTransient(error) && !(error instanceof Unavailable)) throw new Unavailable(`the database failed repairing ${model} rows; retry`, { cause: error });
-      throw error;
-    }
-    this.wake();
-    if (options.sequenceInline !== false) await this.sequenceNow();
-    return this.withLoader(session, async (loader) => {
-      await loader.load(ids.map((id) => ({ model, field: "id", key: id })));
-      const delivered = loader.rows.map((row) => ({ model: row.model, id: String(row.record.row.id) }));
-      const held = new Set(delivered.filter((row) => row.model === model).map((row) => row.id));
-      return {
-        ...loader.result(),
-        repaired: delivered.filter((row) => repaired.has(`${row.model}:${row.id}`)),
-        missing: ids.filter((id) => !held.has(id)),
-      };
-    });
-  }
-
-  /**
-   * The rows `forceSync` checks: the requested ones and, down `eager: true` relations (the rows a load of them
-   * cascades to), their children in the table or among the synced copies, at most `cascadeRowLimit` of them.
-   */
-  private async forceSyncRows(client: Queryable, tenantId: string, model: string, ids: readonly string[]): Promise<{ model: string; id: string }[]> {
-    const rows = ids.map((id) => ({ model, id }));
-    const seen = new Set(rows.map((row) => `${row.model}:${row.id}`));
-    let remaining = this.options.cascadeRowLimit ?? 5_000;
-    const descend = async (parent: string, parentIds: readonly string[], path: readonly string[]): Promise<void> => {
-      for (const child of this.eagerChildren.get(parent) ?? []) {
-        if (path.includes(child.model) || remaining <= 0) continue;
-        const found = await this.tables.referencingIds(client, tenantId, child.model, child.relation.fk, parentIds);
-        const childIds = found.filter((id) => !seen.has(`${child.model}:${id}`)).slice(0, remaining);
-        remaining -= childIds.length;
-        for (const id of childIds) {
-          seen.add(`${child.model}:${id}`);
-          rows.push({ model: child.model, id });
-        }
-        if (childIds.length) await descend(child.model, childIds, [...path, child.model]);
-      }
-    };
-    await descend(model, ids, [model]);
-    return rows;
   }
 
   private checkQuery(request: QueryRequest): TableQuery {
@@ -2099,11 +1897,15 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     return { where: clauses, orderBy: orderBy ?? null, after: after ?? null, limit };
   }
 
+  /* ----------------------------------------------------------------------------------------------
+   * Writes
+   * -------------------------------------------------------------------------------------------- */
 
   /**
    * Applies one client transaction for the session (idempotent per client and transaction id). A read-only
    * session's transactions are refused (`ReadOnly`) before anything is read or written. `system` skips every
-   * permission check (seeding, server jobs).
+   * permission check (seeding, server jobs). The capture triggers record its writes; a client transaction also queues
+   * its confirmation marker after them, so the confirmation reaches the client with (or after) its effects.
    */
   async mutate(
     input: { readonly session: Session; readonly clientId: string | null },
@@ -2124,18 +1926,19 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     };
     this.tenantScope(session.tenant);
     if (session.readOnly && !system) return refuse("ReadOnly", session.viewer === null ? "anonymous sessions are read-only" : "this session is read-only", null);
+    await this.ready();
     for (let attempt = 0; ; attempt++) {
       let client: PoolClient | null = null;
       let writer: TxWriter | null = null;
       try {
         client = await this.pool.connect();
         await client.query("BEGIN");
-        // `clientdb.writer`: the capture triggers skip the engine's own writes (they are logged here).
-        await client.query(`SELECT set_config('clientdb.tenant', $1, true), set_config('clientdb.writer', 'engine', true)`, [session.tenant]);
+        await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [session.tenant]);
+        await this.assertServingPlan(client);
         if (clientId && !system) {
           // Idempotency: a client resending after a reconnect must not apply a transaction twice.
           const fresh = await client.query(
-            `INSERT INTO clientdb_transactions (tenant_id, client_id, client_transaction_id, head) SELECT $1, $2, $3, head FROM clientdb_head WHERE id = 1 ON CONFLICT DO NOTHING RETURNING 1`,
+            `INSERT INTO clientdb.transactions (tenant_id, client_id, client_transaction_id, head) SELECT $1, $2, $3, head FROM clientdb.head WHERE id = 1 ON CONFLICT DO NOTHING RETURNING 1`,
             [session.tenant, clientId, tx.clientTransactionId],
           );
           if (fresh.rowCount === 0) {
@@ -2144,18 +1947,19 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
           }
           // Its id isn't kept: either it is new, or it was applied before `pruneTransactions` deleted it. Read after the insert,
           // so a prune that deleted the id has committed its horizon too.
-          const horizon = Number((await client.query(`SELECT transactions_horizon FROM clientdb_head WHERE id = 1`)).rows[0].transactions_horizon);
+          const horizon = Number((await client.query(`SELECT transactions_horizon FROM clientdb.head WHERE id = 1`)).rows[0].transactions_horizon);
           const base = parsePosition(tx.base);
-          if (horizon > 0 && (base === null || base.syncId < horizon)) {
+          if (horizon > 0 && (base === null || base.position < horizon)) {
             await client.query("ROLLBACK");
             return refuse("Stale", "the server may have applied this transaction already and no longer keeps its id (retention.transactions); it was not applied again", null);
           }
         }
-        writer = new TxWriter(this, new PgAccess(client, this.schema, session.tenant, true, this.tables), session, system);
+        writer = new TxWriter(this as unknown as SyncEngine, new PgAccess(client, this.schema, session.tenant, true, this.tables), session, system);
         for (const op of tx.operations) await writer.apply(op);
-        const actions = await writer.finish();
-        if (actions.length || clientId) {
-          await client.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, $2, $3, $4) ${this.wakeSequencer}`, [session.tenant, clientId, tx.clientTransactionId, JSON.stringify(actions)]);
+        if (clientId && !system) {
+          await client.query(`INSERT INTO clientdb.changes (tenant_id, client_id, client_transaction_id) VALUES ($1, $2, $3)`, [session.tenant, clientId, tx.clientTransactionId]);
+          // As the capture trigger: only a queue that held nothing of other transactions needs waking.
+          await client.query(`SELECT pg_notify('clientdb_changes', '') FROM (SELECT 1) one WHERE NOT EXISTS (SELECT 1 FROM clientdb.changes WHERE xid <> pg_current_xact_id())`);
         }
         await client.query("COMMIT");
         this.wake();
@@ -2179,100 +1983,6 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     }
   }
 
-  /**
-   * Syncs rows the app wrote itself (Prisma Client, raw SQL), by id: `{ project: [id], member: ids }`. Pass
-   * the app's transaction as `transaction` (a `pg` client, or `prismaExecutor(tx)`) so the sync log commits with the
-   * write; without it the engine records the change in its own transaction, after yours. With the capture
-   * triggers (`npx clientdb-prisma triggers`) this happens automatically. Returns the number of log actions.
-   */
-  async changed(rows: ChangedRows<S>, options: { transaction?: Queryable; tenant?: string } = {}): Promise<number> {
-    const tenantId = options.tenant ?? "default";
-    const changes = Object.entries(rows as Record<string, readonly string[] | undefined>).flatMap(([model, ids]) => (ids ?? []).map((id) => ({ model, id })));
-    if (!options.transaction) return this.withTenant(tenantId, (client) => this.recordChanges(client, tenantId, changes));
-    await options.transaction.query(`SELECT set_config('clientdb.tenant', $1, true)`, [this.tenantScope(tenantId)]);
-    return this.recordChanges(options.transaction, tenantId, changes);
-  }
-
-  private async changeActions(q: Queryable, tenantId: string, changes: readonly { readonly model: string; readonly id: string }[]): Promise<LogAction[]> {
-    const writer = new TxWriter(this as unknown as SyncEngine, new PgAccess(q, this.schema, tenantId, true, this.tables), systemSession(tenantId), true);
-    for (const change of changes) if (!this.schema.meta[change.model]) throw new Error(`Unknown model "${change.model}"`);
-    await writer.recordExternal(changes);
-    return writer.finish();
-  }
-
-  private async recordChanges(q: Queryable, tenantId: string, changes: readonly { readonly model: string; readonly id: string }[]): Promise<number> {
-    const actions = await this.changeActions(q, tenantId, changes);
-    if (actions.length) await q.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, NULL, NULL, $2::jsonb) ${this.wakeSequencer}`, [tenantId, JSON.stringify(actions)]);
-    this.wake();
-    return actions.length;
-  }
-
-  /**
-   * Turns every row recorded by the capture triggers (`clientdb_changes`) into sync-log entries, in batches of
-   * `batchSize` (every sequencing step takes one batch: in requests and in `start()`'s background loop).
-   */
-  async drainChanges(batchSize = CHANGES_BATCH): Promise<void> {
-    while (await this.sequenceStep(batchSize));
-  }
-
-  /**
-   * Repairs drift between the app's tables and what clients hold (external tables): rows changed, inserted or
-   * deleted without the engine noticing (triggers missing or disabled, a restore). Compares every row with
-   * its last synced copy in `clientdb_row`, so it reads whole tables: run it from a job, not per request.
-   * Returns the number of rows synced per model.
-   */
-  async reconcile(options: { models?: readonly ModelNames<S>[] } = {}): Promise<Record<string, number>> {
-    const result: Record<string, number> = {};
-    if (this.tables.kind !== "external") return result;
-    const tables = this.tables as ExternalTables;
-    await this.drainChanges();
-    for (const model of (options.models as readonly string[] | undefined) ?? Object.keys(tables.mapping.models)) {
-      let after: { tenantId: string; id: string } | null = null;
-      let changedRows = 0;
-      for (;;) {
-        const page = await this.withTenant("default", (client) => tables.pageWithSnapshots(client, model, after, 1000));
-        if (page.length === 0) break;
-        const stale = page.filter((record) => !record.snapshot || stableStringify(record.snapshot) !== stableStringify(record.row)).map((record) => ({ model, id: record.id }));
-        if (stale.length) await this.withTenant("default", (client) => this.recordChanges(client, "default", stale));
-        changedRows += stale.length;
-        const last = page[page.length - 1]!;
-        after = { tenantId: last.tenantId, id: last.id };
-      }
-      const deleted = await this.withTenant("default", (client) => tables.deletedIds(client, "default", model));
-      if (deleted.length) await this.withTenant("default", (client) => this.recordChanges(client, "default", deleted.map((id) => ({ model, id }))));
-      changedRows += deleted.length;
-      if (changedRows) result[model] = changedRows;
-    }
-    return result;
-  }
-
-  /** Models whose table has no capture triggers (external tables): writes outside clientdb won't sync or re-route. */
-  async uncaptured(): Promise<string[]> {
-    return (await this.captureDrift()).missing;
-  }
-
-  /**
-   * The capture triggers against the schema's models (external tables), `serverOnly` ones included: rules read
-   * those, so their writes re-route rows and memberships. `missing` lists the models whose table has none,
-   * `unmapped` the tables that have them but no model of the schema (excluded since). Both empty once the output
-   * of `npx clientdb-prisma triggers <module>` is applied.
-   */
-  async captureDrift(q: Queryable = this.pool): Promise<{ missing: string[]; unmapped: string[] }> {
-    if (this.tables.kind !== "external") return { missing: [], unmapped: [] };
-    const models = (this.tables as ExternalTables).mapping.models;
-    const triggers = (await q.query(`SELECT tgrelid::regclass::text AS t, tgname FROM pg_trigger WHERE tgname LIKE 'clientdb\\_capture\\_%' AND NOT tgisinternal`)).rows.map((r) => ({
-      table: String(r.t).replace(/^"|"$/g, ""),
-      name: String(r.tgname),
-    }));
-    // Triggers from before TRUNCATE was captured count as missing: re-applying the current ones fixes both.
-    const captured = new Set(triggers.filter((trigger) => trigger.name === "clientdb_capture_truncate").map((trigger) => trigger.table));
-    const mappedTables = new Set(Object.values(models).map((model) => model.table));
-    return {
-      missing: Object.keys(models).filter((model) => !captured.has(models[model]!.table)),
-      unmapped: [...new Set(triggers.map((trigger) => trigger.table))].filter((table) => !mappedTables.has(table)).sort(),
-    };
-  }
-
   /** Applies operations without permission checks (seeding, migrations, server jobs). `tenant` defaults to `"default"`. */
   async systemWrite(operations: readonly Operation[], options: { tenant?: string } = {}): Promise<void> {
     const result = await this.mutate({ session: systemSession(options.tenant ?? DEFAULT_TENANT), clientId: null }, { clientId: "system", clientTransactionId: `system-${Date.now()}`, operations }, true);
@@ -2281,22 +1991,21 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
 
   /**
    * Applies `retention`: deletes sync-log entries older than `retention.log`, transaction ids older than
-   * `retention.transactions`, and rows archived
-   * longer than `retention.archived` (system deletes that sync). `start()` runs it hourly and `clientdb migrate` on
-   * every deploy; call it from a cron job on deployments without either.
+   * `retention.transactions`, and rows archived longer than `retention.archived` (system deletes that sync). `start()`
+   * runs it hourly; call it from a cron job on deployments without a long-running process.
    */
   async prune(): Promise<PruneResult> {
     await this.pruning;
     this.lastPrune = Date.now();
     const { log, archived } = this.retention;
     const publishedThrough = this.running ? this.lastPublished : null;
-    const logEntries = log === null ? 0 : await pruneLog(this as unknown as SyncEngine, log, publishedThrough);
-    const transactions = this.retention.transactions === null ? 0 : await pruneTransactions(this as unknown as SyncEngine, this.retention.transactions);
+    const logEntries = await pruneLog(this as unknown as SyncEngine, log, publishedThrough);
+    const transactions = await pruneTransactions(this as unknown as SyncEngine, this.retention.transactions);
     const purged = archived === null ? { archived: {}, archivedKept: {} } : await purgeArchived(this as unknown as SyncEngine, archived);
     return { logEntries, transactions, ...purged };
   }
 
-  /** Applies pending migrations and re-routes models whose access plan changed (see `migrations.ts`). */
+  /** Applies pending migrations, then setup (see `migrations.ts`). */
   async migrate() {
     const { runMigrations } = await import("./migrations");
     return this.withDirectConnection(() => runMigrations(this as unknown as SyncEngine, this.options.migrations ?? []));
@@ -2308,93 +2017,10 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     return planMigrations(this as unknown as SyncEngine, this.options.migrations ?? []);
   }
 
-  /**
-   * Rows written outside clientdb and never tracked (external tables only): clients never receive them, and
-   * rules can't see a later change to them (`serverOnly` memberships). `migrate()` adopts them; `clientdbHandler`
-   * warns about them in development.
-   */
-  async untracked(q?: Queryable): Promise<{ model: string; rows: number }[]> {
-    if (this.tables.kind !== "external") return [];
-    if (!q) return this.withTenant("*", (client) => this.untracked(client), "BEGIN READ ONLY");
-    const untracked: { model: string; rows: number }[] = [];
-    for (const model of Object.keys((this.tables as ExternalTables).mapping.models)) {
-      const rows = await this.tables.countUntracked(q, model);
-      if (rows > 0) untracked.push({ model, rows });
-    }
-    return untracked;
-  }
-
-  /**
-   * Announces a bulk change to `model` (backfills, repairs done in SQL), or to every synced model when
-   * called without one: rows get fresh revisions and groups; below the threshold clients receive per-row
-   * actions, above it one invalidation per tenant.
-   */
-  async resync(model?: ModelNames<S> | null, options: { tenant?: string } = {}): Promise<{ rows: number; mode: "rows" | "invalidate" }> {
-    if (model == null) {
-      let rows = 0;
-      let mode: "rows" | "invalidate" = "rows";
-      for (const name of Object.keys(this.plan.routes)) {
-        const result = await this.resync(name as ModelNames<S>, options);
-        rows += result.rows;
-        if (result.mode === "invalidate") mode = "invalidate";
-      }
-      return { rows, mode };
-    }
-    if (!this.schema.meta[model]) throw new Error(`Unknown model "${model}"`);
-    const threshold = this.options.resyncInvalidateThreshold ?? 10_000;
-    const counts = await this.withTenant(options.tenant ?? "*", (client) => this.tables.countByTenant(client, model, options.tenant));
-    let total = 0;
-    let mode: "rows" | "invalidate" = "rows";
-    for (const { tenantId, n } of counts) {
-      total += n;
-      const invalidate = n > threshold;
-      if (invalidate) mode = "invalidate";
-      let after: { tenantId: string; id: string } | null = null;
-      const seenGroups = new Set<string>();
-      for (;;) {
-        const client = await this.pool.connect();
-        try {
-          await client.query("BEGIN");
-          await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [this.tenantScope(tenantId)]);
-          const page = await this.tables.page(client, model, after, 1000, { tenantId, forUpdate: true });
-          if (page.length === 0) {
-            if (invalidate) await client.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, NULL, NULL, $2) ${this.wakeSequencer}`, [tenantId, JSON.stringify([{ kind: "invalidate", model, groups: [...seenGroups] }])]);
-            await client.query("COMMIT");
-            break;
-          }
-          const access = new PgAccess(client, this.schema, tenantId, false, this.tables);
-          const router = new Router(this.permissions, this.plan, access);
-          const actions: LogAction[] = [];
-          if (this.syncs(model)) await router.prefetch(model, page.map((record) => record.row));
-          const revisions = await access.nextRevisions(page.length);
-          const items: MetaItem[] = [];
-          for (const [index, record] of page.entries()) {
-            const routing = this.syncs(model) ? await router.route(model, record.row) : UNROUTED;
-            for (const group of [...routing.groups, ...record.groups]) seenGroups.add(group);
-            items.push({ id: record.id, row: record.row, revision: revisions[index]!, ...routing });
-            if (!invalidate && this.syncs(model)) actions.push(upsertAction(model, record.id, revisions[index]!, record.row, routing, record.groups));
-          }
-          await this.tables.setMetaMany(client, tenantId, model, items);
-          if (actions.length) await client.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, NULL, NULL, $2) ${this.wakeSequencer}`, [tenantId, JSON.stringify(actions)]);
-          await client.query("COMMIT");
-          const last = page[page.length - 1]!;
-          after = { tenantId: last.tenantId, id: last.id };
-        } catch (error) {
-          await client.query("ROLLBACK").catch(() => {});
-          throw error;
-        } finally {
-          client.release();
-        }
-      }
-    }
-    this.wake();
-    return { rows: total, mode };
-  }
-
-  /** Resolves when every committed write has been sequenced and delivered to every connection. */
+  /** Resolves when every committed write has been drained and delivered to every connection. */
   async idle(): Promise<void> {
     if (!this.running) {
-      // Serverless mode: nothing runs in the background; sequence inline and drain connections.
+      // Serverless mode: nothing runs in the background; drain inline and settle connections.
       await new Promise((resolve) => setTimeout(resolve, 0));
       await Promise.all([...this.connections].map((c) => c.settled()));
       await this.sequenceNow();
@@ -2405,12 +2031,10 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       await new Promise((resolve) => setTimeout(resolve, 0));
       await Promise.all([...this.connections].map((c) => c.settled()));
       while (this.passRunning) await this.passRunning;
-      const pending = await this.pool.query(
-        this.tables.kind === "external" ? `SELECT (SELECT count(*) FROM clientdb_outbox) + (SELECT count(*) FROM clientdb_changes) AS n` : `SELECT count(*)::int AS n FROM clientdb_outbox`,
-      );
-      if (Number(pending.rows[0].n) > 0 || (!this.leader && (await this.pool.query(`SELECT head FROM clientdb_head WHERE id = 1`)).rows[0].head > this.lastPublished)) {
-        this.wake();
-        await this.passRunning;
+      const pending = await this.pool.query(`SELECT EXISTS (SELECT 1 FROM clientdb.changes) AS queued, (SELECT head FROM clientdb.head WHERE id = 1) AS head`);
+      if (pending.rows[0].queued || Number(pending.rows[0].head) > this.lastPublished) {
+        if (this.leader || pending.rows[0].queued) await this.sequenceNow();
+        else await this.followAll();
         continue;
       }
       await Promise.all([...this.connections].map((c) => c.settled()));
@@ -2430,75 +2054,6 @@ function databaseRefusal(error: unknown): { code: RejectionCode; message: string
   if (code === "23503") return { code: "Conflict", message: "the row references a row that doesn't exist, or is referenced by one" };
   if (code.startsWith("23")) return { code: "Validation", message: "a value breaks a database constraint" };
   if (code.startsWith("22")) return { code: "Validation", message: "a value doesn't fit its database column" };
-  return null;
-}
-
-/** The log action of a changed row or routing; `fieldReaders` only when the row has readers of restricted fields. */
-export function upsertAction(model: string, id: string, revision: number, data: RowObject, routing: Routing, oldGroups: readonly string[]): LogAction {
-  const readers = Object.keys(routing.fieldReaders).length ? { fieldReaders: routing.fieldReaders } : {};
-  return { kind: "row", model, id, revision, type: "upsert", data, groups: routing.groups, ...readers, oldGroups };
-}
-
-/** A row object as a wire row: values in schema field order. */
-export function rowArray(schema: AnySchema, model: string, row: RowObject): unknown[] {
-  return schema.meta[model]!.fieldNames.map((f) => row[f] ?? null);
-}
-
-/** Per-recipient projection: the row as the viewer reads it, id-only delete (move-out or real delete), or nothing. */
-/**
- * A log range as a viewer of `groups` receives it on catch-up. Only the latest action per row matters (each carries
- * the full row and its groups), so a client never receives superseded states; it keeps the range's first
- * `oldGroups`, so a row that left the viewer's groups mid-range still moves out. Rows come in the order of their
- * latest action, invalidations in the order of their first.
- */
-export function compactLog(schema: AnySchema, actions: Iterable<LogAction>, groups: ReadonlySet<string>): SyncAction[] {
-  type RowAction = Extract<LogAction, { kind: "row" }>;
-  const rows = new Map<string, Map<string, { action: RowAction; oldGroups: RowAction["oldGroups"]; order: number }>>();
-  const invalidations = new Map<string, { action: LogAction; order: number }>();
-  let order = 0;
-  for (const action of actions) {
-    order++;
-    if (action.kind === "invalidate") {
-      const seen = invalidations.get(action.model);
-      if (seen) seen.action = action;
-      else invalidations.set(action.model, { action, order });
-      continue;
-    }
-    if (action.kind !== "row") continue;
-    let byId = rows.get(action.model);
-    if (!byId) rows.set(action.model, (byId = new Map()));
-    const seen = byId.get(action.id);
-    if (seen) {
-      seen.action = action;
-      seen.order = order;
-    } else byId.set(action.id, { action, oldGroups: action.oldGroups, order });
-  }
-  const projected: { action: SyncAction; order: number }[] = [];
-  for (const { action, order } of invalidations.values()) {
-    const out = projectFor(schema, action, groups);
-    if (out) projected.push({ action: out, order });
-  }
-  for (const byId of rows.values()) {
-    for (const { action, oldGroups, order } of byId.values()) {
-      const out = projectFor(schema, action.oldGroups === oldGroups ? action : { ...action, oldGroups }, groups);
-      if (out) projected.push({ action: out, order });
-    }
-  }
-  projected.sort((left, right) => left.order - right.order);
-  return projected.map((entry) => entry.action);
-}
-
-export function projectFor(schema: AnySchema, action: LogAction, groups: ReadonlySet<string>): SyncAction | null {
-  if (action.kind === "invalidate") return { type: "invalidate", model: action.model };
-  if (action.kind !== "row") return null;
-  if (action.type === "upsert" && isVisible(action.groups, groups)) {
-    const routing = { groups: action.groups, fieldReaders: action.fieldReaders ?? {} };
-    const { row, groups: visible, fieldGroups } = viewerRow(schema.meta[action.model]!, rowArray(schema, action.model, action.data!), routing, groups);
-    return { type: "upsert", model: action.model, id: action.id, revision: action.revision, row, groups: visible, ...(fieldGroups ? { fieldGroups } : {}) };
-  }
-  if (isVisible(action.oldGroups, groups)) {
-    return action.type === "upsert" ? { type: "delete", model: action.model, id: action.id, revision: action.revision, moved: true } : { type: "delete", model: action.model, id: action.id, revision: action.revision };
-  }
   return null;
 }
 
@@ -2532,12 +2087,12 @@ export function createEngine<S extends AnySchema>(options: EngineOptions<S>): Sy
     stableStringify({
       schema: engineSchema(options).hash,
       permissions: options.permissions.fingerprint,
-      migrations: (options.migrations ?? []).map((m) => [m.version, m.name, m.sql, source(m.run), m.resync]),
+      migrations: (options.migrations ?? []).map((m) => [m.version, m.name, m.sql, source(m.run)]),
       directUrl: options.directUrl,
       batchSize: options.batchSize,
+      setup: options.setup,
       rowLevelSecurity: options.rowLevelSecurity,
-      bulkInherit: options.bulkInherit,
-      resyncInvalidateThreshold: options.resyncInvalidateThreshold,
+      bulkRows: options.bulkRows,
       cascadeRowLimit: options.cascadeRowLimit,
       bootstrapRowWarning: options.bootstrapRowWarning,
       retention: options.retention,

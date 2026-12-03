@@ -1,4 +1,4 @@
-import { PROTOCOL_VERSION, type ForceSyncRequest, type LoadMode, type QueryRequest, type WireTransaction } from "@clientdb/core";
+import { PROTOCOL_VERSION, type ForceSyncRequest, type LoadMode, type PullRequest, type QueryRequest, type RevalidateRequest, type WireTransaction } from "@clientdb/core";
 import { assertSecret, isLoadMode, mintSyncToken, requestToken, resolveSession, verifySyncToken, type Session, type SessionFn, type SyncTokenOptions } from "./auth";
 import { assertLoadAllowed, NotAllowedError, RequestError, Unavailable, type SyncEngine } from "./engine";
 
@@ -29,17 +29,11 @@ export type FetchHandlerOptions = SessionOptions<Request> & {
   /** Every session on this route is read-only: it bootstraps, pulls, loads and queries, and its writes are refused (`ReadOnly`). */
   readonly readOnly?: boolean;
   /**
-   * Sequence inline (after pushes; before pulls, bootstraps and lazy loads, captured external writes
-   * included) so no long-running process is needed. Defaults to true; set false when a background sequencer
+   * Drain the change queue inline (after pushes; before pulls, bootstraps and loads, captured external writes
+   * included) so no long-running process is needed. Defaults to true; set false when a background drain
    * (`engine.start()`) runs elsewhere.
    */
   readonly inlineSequencing?: boolean;
-  /**
-   * On the first request, warn (`console.warn`) about rows written outside clientdb that clients never
-   * receive (`engine.untracked()`) and model tables without capture triggers (`engine.uncaptured()`).
-   * Default: on unless `NODE_ENV` is `production`.
-   */
-  readonly warnUntracked?: boolean;
   /** Answer browsers on other origins (preflights included). Off by default: same-origin only. */
   readonly cors?: CorsOptions;
   /**
@@ -127,28 +121,8 @@ export function anonymousMismatch(usesPublic: boolean, anonymous: boolean): stri
   return null;
 }
 
-/** One-line warning per model with untracked rows, or null when everything is tracked. */
-function untrackedWarning(untracked: readonly { model: string; rows: number }[]): string | null {
-  if (untracked.length === 0) return null;
-  const list = untracked.map(({ model, rows }) => `${rows} ${model} row${rows === 1 ? "" : "s"}`).join(", ");
-  return (
-    `clientdb: ${list} ${untracked.length === 1 && untracked[0]!.rows === 1 ? "is" : "are"} not tracked (written outside clientdb, e.g. by a seed script), so clients never receive them. ` +
-    `Run engine.migrate() (or engine.reconcile()) to sync them, and capture future writes with the triggers from \`npx clientdb-prisma triggers\`.`
-  );
-}
-
 /** Body of `POST …/pull`. `transactions` lets a client push and pull in one round trip. */
-export interface PullRequestBody {
-  readonly protocol: number;
-  readonly clientId: string;
-  readonly since: string;
-  /** The client's load mode (default `"schema"`). */
-  readonly load?: LoadMode;
-  readonly knownGroups?: readonly string[];
-  readonly clientIds?: readonly string[];
-  readonly pending?: readonly string[];
-  readonly transactions?: readonly WireTransaction[];
-}
+export type PullRequestBody = PullRequest;
 
 /** Body of `POST …/partial`: the load keys a client read in one tick. */
 export interface PartialRequestBody {
@@ -190,14 +164,17 @@ function ndjson(iterator: AsyncIterator<unknown>): Response {
 /**
  * Fetch-standard (`Request` → `Response`) sync endpoints, usable from any runtime that speaks the Fetch
  * API (Next.js route handlers, Node, Bun, Deno with a Postgres driver). Routes by the last path segment:
- * - `GET  …/bootstrap`: NDJSON bootstrap (`?load=lazy`: only `meta` and `end`; `?load=all`: every model).
+ * - `GET  …/bootstrap`: NDJSON bootstrap (`?load=lazy`: only `meta` and `end`; `?load=all`: every model; `?planHash=`:
+ *   the plan the client has, `meta` carries the plan when it differs).
  * - `POST …/pull`: NDJSON catch-up from `since` (optionally pushing `transactions` first).
  * - `POST …/push`: apply transactions (idempotent), JSON results.
  * - `GET  …/partial?model=&field=&key=`: JSON `{ actions, covered }` for a lazy load (`field` one of the model's load keys).
  * - `POST …/partial` with `{ loads: [{ model, field, key }] }`: the same for many loads at once.
  * - `POST …/query` with `{ model, where, orderBy, limit, after }`: one page of a server query, JSON
  *   `{ actions, covered, ids, cursor }`; 403/400 `{ t: "error", code, message }` outside the model's `query` rules.
- * - `POST …/force-sync` with `{ model, ids }`: repairs those rows (see `SyncEngine.forceSync`), JSON
+ * - `POST …/revalidate` with `{ items, digests? }`: the items' rows as of now (see `SyncEngine.revalidate`), JSON
+ *   `{ stamp, tokens, planHash, plan?, answers, through }`.
+ * - `POST …/force-sync` with `{ model, ids }`: revalidates those rows (see `SyncEngine.forceSync`), JSON
  *   `{ actions, covered, repaired, missing }`.
  *
  * A session that may not do what a request asks (`SyncSession.load`, `SyncSession.forceSync`) is answered 403
@@ -208,7 +185,7 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
   if (options.tokens) assertSecret(options.tokens.secret, "createFetchHandler({ tokens })");
   const inline = options.inlineSequencing !== false;
   const anonymous = options.anonymous === true;
-  const mismatch = isProduction() ? null : anonymousMismatch(engine.plan.usesPublic, anonymous);
+  const mismatch = isProduction() ? null : anonymousMismatch(engine.compiled.usesPublic, anonymous);
   if (mismatch) console.warn(mismatch);
   const readOnly = options.readOnly === true;
   const resolve = async (request: Request, route: string): Promise<Session | null> => {
@@ -222,23 +199,8 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
   };
   const bodyLimit = options.bodyLimit ?? DEFAULT_BODY_LIMIT;
   if (options.cors?.origin === "*" && options.cors.credentials) throw new Error('clientdb: cors.credentials needs explicit origins, not origin: "*"');
-  let untrackedCheck: Promise<void> | null = (options.warnUntracked ?? !isProduction()) ? null : Promise.resolve();
 
   const handle = async (request: Request): Promise<Response> => {
-    untrackedCheck ??= Promise.all([engine.untracked(), engine.uncaptured()]).then(
-      ([untracked, uncaptured]) => {
-        const warning = untrackedWarning(untracked);
-        if (warning) console.warn(warning);
-        if (uncaptured.length) {
-          console.warn(
-            `clientdb: writes to ${uncaptured.join(", ")} made outside clientdb (Prisma Client, SQL) won't reach clients: their tables have no clientdb capture triggers. ` +
-              `Save the output of \`npx clientdb-prisma triggers\` as a migration, or call engine.changed() after such writes.`,
-          );
-        }
-      },
-      () => {},
-    );
-    await untrackedCheck;
     const problem = await engine.servingProblem();
     if (problem) return json({ t: "error", code: "NotMigrated", message: problem }, 503);
     const url = new URL(request.url);
@@ -254,13 +216,14 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
       const bootstrap = engine.bootstrap(session, {
         models: models ? models.split(",") : undefined,
         load,
+        planHash: url.searchParams.get("planHash"),
         sequenceInline: inline,
       });
       return ndjson(bootstrap[Symbol.asyncIterator]());
     }
     if (route === "pull" && request.method === "POST") {
       const body = (await readJson(request, bodyLimit)) as PullRequestBody;
-      if (!body?.clientId || body.since === undefined) return json({ error: "clientId and since are required" }, 400);
+      if (!body?.clientId || body.since === undefined || body.since === null) return json({ error: "clientId and since are required" }, 400);
       if (body.protocol !== PROTOCOL_VERSION) return json({ t: "error", code: "ProtocolMismatch", message: `server speaks protocol ${PROTOCOL_VERSION}` }, 409);
       const load = loadParameter(body.load ?? null);
       if (!load) return json({ t: "error", code: "Validation", message: 'load must be "lazy", "schema" or "all"' }, 400);
@@ -272,8 +235,11 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
             load,
             clientId: body.clientId,
             since: String(body.since),
-            knownGroups: body.knownGroups ?? [],
+            knownTokens: Array.isArray(body.knownTokens) ? body.knownTokens : [],
+            planHash: typeof body.planHash === "string" ? body.planHash : null,
             clientIds: body.clientIds,
+            interest: Array.isArray(body.interest) ? body.interest : undefined,
+            replays: Array.isArray(body.replays) ? body.replays : undefined,
             pending: body.pending,
             transactions: body.transactions,
             sequenceInline: inline,
@@ -301,6 +267,11 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
     if (route === "query" && request.method === "POST") {
       const body = (await readJson(request, bodyLimit)) as QueryRequest;
       return json(await engine.query(session, body, { sequenceInline: inline }));
+    }
+    if (route === "revalidate" && request.method === "POST") {
+      const body = (await readJson(request, bodyLimit)) as RevalidateRequest;
+      if (!Array.isArray(body?.items)) return json({ t: "error", code: "Validation", message: "items are required" }, 400);
+      return json(await engine.revalidate(session, body, { sequenceInline: inline }));
     }
     if (route === "force-sync" && request.method === "POST") {
       const body = (await readJson(request, bodyLimit)) as ForceSyncRequest;

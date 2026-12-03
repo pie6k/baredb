@@ -3,7 +3,7 @@ import type { Http2ServerRequest, Http2ServerResponse } from "node:http2";
 import { Readable, type Duplex } from "node:stream";
 import { WebSocketServer, type WebSocket } from "ws";
 import { PROTOCOL_VERSION, type ClientMessage, type ServerMessage, type SyncPacket } from "@clientdb/core";
-import { loadRefusal, NotAllowedError, ResetRequired, type Connection, type SyncEngine } from "./engine";
+import { loadRefusal, NotAllowedError, ResetRequired, RevalidateRequired, type Connection, type SyncEngine } from "./engine";
 import { assertSecret, DEFAULT_TOKEN_TTL_SECONDS, isLoadMode, requestToken, resolveSession, verifySyncToken, type Session } from "./auth";
 import { createFetchHandler, DEFAULT_BODY_LIMIT, originAllowed, type CorsOptions, type SessionOptions } from "./fetch";
 
@@ -34,10 +34,8 @@ export type SyncServerOptions = SessionOptions<AuthRequest> & {
   readonly start?: boolean;
   /** Where the endpoints and `/live` are served (default `"/api/sync"`, the client's default `url`). */
   readonly basePath?: string;
-  /** Sequence inline after pushes and before pulls, bootstraps and lazy loads (default true; safe alongside a background sequencer). */
+  /** Drain inline after pushes and before pulls, bootstraps and loads (default true; safe alongside a background drain). */
   readonly inlineSequencing?: boolean;
-  /** Warn on the first request about rows written outside clientdb (default: on unless `NODE_ENV` is `production`). */
-  readonly warnUntracked?: boolean;
   /**
    * Answer browsers on other origins. Also refuses WebSockets from origins it doesn't allow. Without it, a page on
    * another origin may open a WebSocket only with a sync token, never on the viewer's cookies.
@@ -78,7 +76,7 @@ function sameOrigin(origin: string, host: string | undefined): boolean {
 
 export type { ClientMessage, ServerMessage };
 
-type QueuedMessage = Extract<ClientMessage, { readonly t: "transactions" | "sync" }>;
+type QueuedMessage = Extract<ClientMessage, { readonly t: "transactions" | "sync" | "interest" }>;
 
 /** A Node request as Express and Connect hand it over: mounted paths keep the full path in `originalUrl`. */
 export type NodeRequest = IncomingMessage & { readonly originalUrl?: string; readonly body?: unknown };
@@ -211,7 +209,6 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
     anonymous: options.anonymous,
     readOnly: options.readOnly,
     inlineSequencing: options.inlineSequencing,
-    warnUntracked: options.warnUntracked,
     cors: options.cors,
     bodyLimit,
   });
@@ -333,7 +330,7 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
    * One live socket. Its session is checked again while it is open: a token socket must send a renewed token
    * (`{ t: "token" }`) before its token expires, a socket authenticated by `session()` is re-checked with its
    * upgrade request every token lifetime. Changed claims or read-only flag reach the client as `session` and a
-   * group delta; a session that ended (or became another viewer's) closes the socket with code 4401.
+   * tokens delta; a session that ended (or became another viewer's) closes the socket with code 4401.
    */
   function serveSocket(ws: WebSocket, live: LiveSession, request: AuthRequest) {
     sockets.add(ws);
@@ -352,8 +349,12 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
         void open.mutate(message.transactions);
         return;
       }
+      if (message.t === "interest") {
+        void open.addInterest(message.add, message.replay);
+        return;
+      }
       open.barrier().then(
-        () => send({ t: "synced", id: message.id }),
+        (syncId) => send({ t: "synced", id: message.id, syncId }),
         (error: Error) => console.error("clientdb: sync barrier failed", error),
       );
     };
@@ -416,16 +417,19 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
             load: isLoadMode(message.load) ? message.load : "schema",
             clientId: message.clientId,
             since: message.since,
-            knownGroups: message.knownGroups,
+            knownTokens: Array.isArray(message.knownTokens) ? message.knownTokens : [],
+            planHash: typeof message.planHash === "string" ? message.planHash : null,
             clientIds: message.clientIds,
+            interest: Array.isArray(message.interest) ? message.interest : undefined,
             send: (packet) => {
               if (ws.readyState === ws.OPEN) ws.send(packetMessage(packet));
             },
+            sendReplay: (result) => send({ t: "replay", ...result }),
             abort: () => ws.close(1011, "server error, reconnect"),
           });
         } catch (error) {
-          if (error instanceof ResetRequired) {
-            send({ t: "reset", reason: error.reason });
+          if (error instanceof ResetRequired || error instanceof RevalidateRequired) {
+            send({ t: error instanceof ResetRequired ? "reset" : "revalidate", reason: error.reason });
             ws.close();
             return;
           }
@@ -452,9 +456,13 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
         });
         return;
       }
-      if (message.t === "transactions" || message.t === "sync") {
+      if (message.t === "transactions" || message.t === "sync" || message.t === "interest") {
         if (message.t === "sync" && typeof message.id !== "string") {
           send({ t: "error", code: "BadMessage", message: "sync needs an id" });
+          return;
+        }
+        if (message.t === "interest" && (!Array.isArray(message.add) || message.add.some((address) => typeof address !== "string"))) {
+          send({ t: "error", code: "BadMessage", message: "interest needs a list of addresses" });
           return;
         }
         if (!connection) pending.push(message);

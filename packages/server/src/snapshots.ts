@@ -2,15 +2,15 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-/** One cached chunk: the rows of one model in one group, as of `syncId`. Rows are wire arrays. */
+/** One cached chunk: the rows of one model under one token, as of `syncId`. Rows are wire arrays. */
 export interface SnapshotChunk {
   readonly syncId: number;
   readonly rows: readonly unknown[][];
 }
 
 /**
- * Optional bootstrap cache. Groups make chunks shareable: every member of a group receives the same
- * rows, so a chunk built once serves all of them until the group's contents change.
+ * Optional bootstrap cache. Tokens make chunks shareable: every viewer holding a token reads the same rows
+ * under it, so a chunk built once serves all of them until the token's rows change.
  */
 export interface SnapshotStore {
   get(key: string): Promise<SnapshotChunk | null>;
@@ -33,7 +33,7 @@ export class MemorySnapshotStore implements SnapshotStore {
 /** Stores chunks as JSON files; a stand-in for object storage (S3/R2) in single-node deployments. */
 export class FsSnapshotStore implements SnapshotStore {
   constructor(private readonly directory: string) {}
-  /** Keys hold group anchors, which are client-chosen ids of any length: hashed, every key fits a file name. */
+  /** Keys hold tokens, which name client-chosen ids of any length: hashed, every key fits a file name. */
   private path(key: string) {
     return join(this.directory, `${createHash("sha256").update(key).digest("base64url")}.json`);
   }

@@ -5,8 +5,8 @@ export type RetentionPeriod = `${number}d` | `${number}h`;
 
 export interface RetentionOptions {
   /**
-   * Sync-log entries older than this are deleted (at least `"1h"`; default: kept forever). A client last synced
-   * before the oldest kept entry loads afresh, keeping its unsent changes.
+   * Sync-log entries older than this are deleted (at least `"1h"`; default `"30d"`). A client last synced before the
+   * oldest kept entry revalidates what it holds instead of catching up.
    */
   readonly log?: RetentionPeriod;
   /**
@@ -30,15 +30,16 @@ export interface PruneResult {
   readonly archivedKept: Readonly<Record<string, number>>;
 }
 
-/** Retention periods in milliseconds; null keeps forever. */
+/** Retention periods in milliseconds; null keeps archived rows forever. */
 export interface Retention {
-  readonly log: number | null;
-  readonly transactions: number | null;
+  readonly log: number;
+  readonly transactions: number;
   readonly archived: number | null;
 }
 
 const HOUR = 3_600_000;
 const DEFAULT_TRANSACTIONS = 90 * 24 * HOUR;
+const DEFAULT_LOG = "30d";
 const BATCH = 5_000;
 
 function periodMs(option: string, period: unknown): number {
@@ -50,16 +51,16 @@ function periodMs(option: string, period: unknown): number {
 }
 
 export function parseRetention(options: RetentionOptions | undefined): Retention {
-  const log = options?.log === undefined ? null : periodMs("log", options.log);
-  if (log !== null && log < HOUR) throw new Error(`createEngine: retention.log must be at least "1h", so processes following the log never miss entries`);
-  const transactions = options?.transactions === undefined ? (log === null ? null : Math.max(log, DEFAULT_TRANSACTIONS)) : periodMs("transactions", options.transactions);
-  if (transactions !== null && log !== null && transactions < log) throw new Error(`createEngine: retention.transactions must be at least retention.log`);
+  const log = periodMs("log", options?.log ?? DEFAULT_LOG);
+  if (log < HOUR) throw new Error(`createEngine: retention.log must be at least "1h", so processes following the log never miss entries`);
+  const transactions = options?.transactions === undefined ? Math.max(log, DEFAULT_TRANSACTIONS) : periodMs("transactions", options.transactions);
+  if (transactions < log) throw new Error(`createEngine: retention.transactions must be at least retention.log`);
   return { log, transactions, archived: options?.archived === undefined ? null : periodMs("archived", options.archived) };
 }
 
 /**
  * Deletes sync-log entries older than `ageMs`, from the oldest on: the log stays a contiguous range, so the oldest
- * kept entry tells which positions clients can resume from (`resumeProblem`). The newest entry always stays, and so
+ * kept entry tells which positions clients can catch up from (`resumeProblem`). The newest entry always stays, and so
  * do entries this process hasn't published to its connections yet (`publishedThrough`), and the entry before the
  * oldest one kept: a client positioned there resumes, once its nonce matched.
  */
@@ -67,7 +68,7 @@ export async function pruneLog(engine: SyncEngine, ageMs: number, publishedThrou
   const keepFrom = await logKeepFrom(engine, ageMs, publishedThrough);
   let deleted = 0;
   for (;;) {
-    const result = await engine.pool.query(`DELETE FROM clientdb_log WHERE sync_id IN (SELECT sync_id FROM clientdb_log WHERE sync_id < $1 ORDER BY sync_id LIMIT $2)`, [keepFrom, BATCH]);
+    const result = await engine.pool.query(`DELETE FROM clientdb.log WHERE position IN (SELECT position FROM clientdb.log WHERE position < $1 ORDER BY position LIMIT $2)`, [keepFrom, BATCH]);
     deleted += result.rowCount ?? 0;
     if ((result.rowCount ?? 0) < BATCH) return deleted;
   }
@@ -75,9 +76,9 @@ export async function pruneLog(engine: SyncEngine, ageMs: number, publishedThrou
 
 async function logKeepFrom(engine: SyncEngine, ageMs: number, publishedThrough: number | null): Promise<number> {
   // No head row: the engine's tables exist (an app's migration created them) but clientdb never sequenced anything.
-  const head = Number((await engine.pool.query(`SELECT head FROM clientdb_head WHERE id = 1`)).rows[0]?.head ?? 0);
-  const newer = await engine.pool.query(`SELECT sync_id FROM clientdb_log WHERE created_at >= now() - make_interval(secs => $1) ORDER BY sync_id LIMIT 1`, [ageMs / 1000]);
-  const keepFrom = Math.min(newer.rows[0] ? Number(newer.rows[0].sync_id) : head, head);
+  const head = Number((await engine.pool.query(`SELECT head FROM clientdb.head WHERE id = 1`)).rows[0]?.head ?? 0);
+  const newer = await engine.pool.query(`SELECT position FROM clientdb.log WHERE created_at >= now() - make_interval(secs => $1) ORDER BY position LIMIT 1`, [ageMs / 1000]);
+  const keepFrom = Math.min(newer.rows[0] ? Number(newer.rows[0].position) : head, head);
   return (publishedThrough === null ? keepFrom : Math.min(keepFrom, publishedThrough + 1)) - 1;
 }
 
@@ -99,8 +100,8 @@ export async function prunable(engine: SyncEngine, retention: Retention): Promis
     }
   }
   return {
-    logEntries: retention.log === null ? 0 : await count(`SELECT count(*) FROM clientdb_log WHERE sync_id < $1`, [await logKeepFrom(engine, retention.log, null)]),
-    transactions: retention.transactions === null ? 0 : await count(`SELECT count(*) FROM clientdb_transactions WHERE created_at < now() - make_interval(secs => $1)`, [retention.transactions / 1000]),
+    logEntries: await count(`SELECT count(*) FROM clientdb.log WHERE position < $1`, [await logKeepFrom(engine, retention.log, null)]),
+    transactions: await count(`SELECT count(*) FROM clientdb.transactions WHERE created_at < now() - make_interval(secs => $1)`, [retention.transactions / 1000]),
     archived,
     archivedKept: {},
   };
@@ -116,9 +117,9 @@ export async function pruneTransactions(engine: SyncEngine, ageMs: number): Prom
   for (;;) {
     const result = await engine.pool.query(
       `WITH pruned AS (
-         DELETE FROM clientdb_transactions WHERE ctid IN (SELECT ctid FROM clientdb_transactions WHERE created_at < now() - make_interval(secs => $1) LIMIT $2) RETURNING head
+         DELETE FROM clientdb.transactions WHERE ctid IN (SELECT ctid FROM clientdb.transactions WHERE created_at < now() - make_interval(secs => $1) LIMIT $2) RETURNING head
        ), horizon AS (
-         UPDATE clientdb_head SET transactions_horizon = GREATEST(transactions_horizon, (SELECT max(COALESCE(pruned.head, clientdb_head.head)) + 1 FROM pruned)) WHERE id = 1 AND EXISTS (SELECT 1 FROM pruned)
+         UPDATE clientdb.head SET transactions_horizon = GREATEST(transactions_horizon, (SELECT max(COALESCE(pruned.head, clientdb.head.head)) + 1 FROM pruned)) WHERE id = 1 AND EXISTS (SELECT 1 FROM pruned)
        )
        SELECT count(*)::int AS deleted FROM pruned`,
       [ageMs / 1000, BATCH],

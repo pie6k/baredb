@@ -1,48 +1,15 @@
-import type { LoadKey, LoadResult, QueryCursor, SyncAction } from "@clientdb/core";
-import type { AnySchema, ForwardRelationMeta, ModelMeta } from "@clientdb/schema";
-import { isVisible, visibleFields, visibleGroups, type Routing } from "./permissions/routing";
-import type { TableQuery } from "./pg/query";
-import type { Queryable, StoredRecord, Tables } from "./pg/tables";
+import type { LoadKey, LoadResult, QueryCursor, SyncAction, WireRow } from "@clientdb/core";
+import type { AnySchema, ForwardRelationMeta } from "@clientdb/schema";
+import type { RowObject } from "./permissions/interpret";
+import type { PredicateCompiler, PredicateContext } from "./permissions/sql";
+import { compileQuery, type TableQuery } from "./pg/query";
+import type { Queryable, Tables } from "./pg/tables";
 
-/**
- * A stored row as one viewer receives it (the row must be visible to them): values in schema field order, with
- * the restricted fields they don't read as null; their allow groups; and, for a model with restricted fields,
- * the fields they read with the groups through which they do.
- */
-export function viewerRow(
-  meta: ModelMeta,
-  values: readonly unknown[],
-  routing: Routing,
-  visible: ReadonlySet<string>,
-): { row: unknown[]; groups: string[]; fieldGroups: Record<string, string[]> | null } {
-  const groups = visibleGroups(routing.groups, visible);
-  if (meta.restrictedFields.length === 0) return { row: [...values], groups, fieldGroups: null };
-  const fieldGroups = visibleFields(routing.fieldReaders, visible);
-  const row = values.map((value, index) => {
-    const name = meta.fieldNames[index]!;
-    return meta.fields[name]!.restricted && !fieldGroups[name] ? null : value;
-  });
-  return { row, groups, fieldGroups };
-}
-
-/** A wire row (`[...fields, revision, groups]`, then `fieldGroups` for a model with restricted fields) for one viewer. */
-export function viewerWireRow(meta: ModelMeta, values: readonly unknown[], revision: number, routing: Routing, visible: ReadonlySet<string>): unknown[] {
-  const { row, groups, fieldGroups } = viewerRow(meta, values, routing, visible);
-  row.push(revision, groups);
-  if (fieldGroups) row.push(fieldGroups);
-  return row;
-}
-
-/** A row a load delivers. */
-export interface LoadedRow {
+/** A row as one viewer reads it: its values with the restricted fields it can't read set to null, and their names. */
+export interface ReadRow {
   readonly model: string;
-  readonly record: StoredRecord;
-}
-
-/** Root rows of a cascade: rows of `model` already delivered to the client. */
-export interface CascadeRoots {
-  readonly model: string;
-  readonly ids: readonly string[];
+  readonly row: RowObject;
+  readonly hidden: readonly string[];
 }
 
 /** The child side of an `eager: true` relation: rows of `model` whose `relation.fk` holds a parent id. */
@@ -51,120 +18,200 @@ export interface EagerChild {
   readonly relation: ForwardRelationMeta;
 }
 
-export interface RowLoaderOptions {
+export interface ReaderOptions {
   readonly schema: AnySchema;
   readonly tables: Tables;
-  /** Whether clients receive the model (it has a read rule); others never load. */
-  readonly syncs: (model: string) => boolean;
+  readonly predicates: PredicateCompiler;
   /** `eager: true` relations by parent model. */
   readonly eagerChildren: (model: string) => readonly EagerChild[];
   readonly client: Queryable;
   readonly tenantId: string;
-  /** The viewer's groups. */
-  readonly groups: readonly string[];
-  /** At most this many rows come from cascades (roots don't count). */
+  readonly viewerId: string | null;
+  readonly tokens: ReadonlySet<string>;
+  /** The head inside the reader's snapshot: every row it returns carries it as its stamp. */
+  readonly stamp: number;
+  readonly planHash: string;
+  /** At most this many rows come from cascades (roots and required parents don't count). */
   readonly cascadeLimit: number;
-  /** Models whose visible rows are all delivered already (the eager models of a bootstrap): cascades skip them. */
+  /** Models whose visible rows are all delivered already (a bootstrap's whole models): cascades skip them. */
   readonly delivered?: ReadonlySet<string>;
 }
 
+/** The wire values of a row in schema field order (hidden fields already null). */
+export function wireValues(schema: AnySchema, model: string, row: RowObject): unknown[] {
+  return schema.meta[model]!.fieldNames.map((field) => row[field] ?? null);
+}
+
+/** A bootstrap row: `[...values, stamp]`, then the hidden restricted fields' names when there are any. */
+export function wireRow(schema: AnySchema, read: ReadRow, stamp: number): WireRow {
+  const row: unknown[] = [...wireValues(schema, read.model, read.row), stamp];
+  if (read.hidden.length) row.push(read.hidden);
+  return row;
+}
+
+export function upsertOf(schema: AnySchema, read: ReadRow, stamp: number): Extract<SyncAction, { type: "upsert" }> {
+  return { type: "upsert", model: read.model, id: String(read.row.id), stamp, row: wireValues(schema, read.model, read.row), ...(read.hidden.length ? { hidden: read.hidden } : {}) };
+}
+
 /**
- * Loads rows for one response, under the viewer's read rules, inside the caller's (read-only) transaction:
- * rows by load key, then the eager-relation cascade under every delivered row. Every lazy load path uses
- * it: `/partial`, whole-model loads, bootstraps and server queries.
- *
- * The cascade goes down only: from a parent to its children through `eager: true` relations, and on from
- * those. The rows the children point at through their other relations come along as single rows, without a
- * cascade of their own. It stops at a model already on the path, and after `cascadeLimit` rows; load keys it
- * didn't deliver completely are left out of `covered`, so clients load them when they are read.
+ * Reads rows for one response under the viewer's tokens, inside the caller's read-only snapshot: rows by load key,
+ * id, query or whole model, the eager-relation cascade under them, and every readable row a delivered row points at
+ * through a foreign key, transitively (required parents: a client evaluates edges over them). The cascade goes down
+ * `eager: true` relations only, stops at a model already on its path and after `cascadeLimit` rows; load keys it
+ * didn't deliver completely are left out of `covered`.
  */
-export class RowLoader {
-  readonly rows: LoadedRow[] = [];
+export class Reader {
+  readonly rows: ReadRow[] = [];
   readonly covered: LoadKey[] = [];
   /** True once the cascade stopped at its row limit. */
   truncated = false;
   private readonly sent = new Set<string>();
-  private readonly visible: ReadonlySet<string>;
   private remaining: number;
-  /** model → ids of rows children point at, fetched after the cascade. */
-  private readonly targets = new Map<string, Set<string>>();
 
-  constructor(private readonly options: RowLoaderOptions) {
-    this.visible = new Set(options.groups);
+  constructor(readonly options: ReaderOptions) {
     this.remaining = options.cascadeLimit;
+  }
+
+  private context(params: unknown[]): PredicateContext {
+    return { params, tokens: this.options.tokens, viewerId: this.options.viewerId, tenantId: this.options.tenantId };
+  }
+
+  /** Readable rows of `model` where `where(alias, params)` holds, in `order`, at most `limit`. */
+  async select(model: string, where: ((alias: string, params: unknown[]) => string) | null, options: { orderBy?: string; limit?: number; scope?: string } = {}): Promise<ReadRow[]> {
+    const { predicates, tables, schema } = this.options;
+    if (!predicates.syncs(model)) return [];
+    const sql = tables.sql(model);
+    const params: unknown[] = [];
+    const context = this.context(params);
+    const meta = schema.meta[model]!;
+    const readable = meta.restrictedFields.map((field, index) => `(${predicates.fieldReadable(model, field, "t", context)}) AS "__readable_${index}"`);
+    const conditions = [
+      predicates.tenant(sql, "t", context),
+      options.scope ? predicates.tokenScope(model, "t", options.scope, context) : predicates.readable(model, "t", context),
+      ...(where ? [where("t", params)] : []),
+    ];
+    const statement = `SELECT ${sql.selectList("t")}${readable.length ? `, ${readable.join(", ")}` : ""} FROM ${sql.table} t WHERE ${conditions.map((condition) => `(${condition})`).join(" AND ")}${options.orderBy ? ` ORDER BY ${options.orderBy}` : ""}${options.limit === undefined ? "" : ` LIMIT ${Math.max(0, Math.floor(options.limit))}`}`;
+    const result = await this.options.client.query(statement, params);
+    return result.rows.map((record) => {
+      const row = sql.toRow(record);
+      const hidden: string[] = [];
+      meta.restrictedFields.forEach((field, index) => {
+        if (record[`__readable_${index}`] === true) return;
+        hidden.push(field);
+        row[field] = null;
+      });
+      return { model, row, hidden };
+    });
+  }
+
+  /** Readable rows of `model` whose `field` holds one of `values`. */
+  selectWhere(model: string, field: string, values: readonly unknown[], options: { orderBy?: string; limit?: number } = {}): Promise<ReadRow[]> {
+    if (values.length === 0) return Promise.resolve([]);
+    const sql = this.options.tables.sql(model);
+    if (field === "id") return this.select(model, (alias, params) => `${sql.id(alias)} = ANY($${params.push(values.map(String))}::text[])`, options);
+    return this.select(model, (alias, params) => `${sql.column(field, alias)} = ANY($${params.push(values.map((value) => sql.value(field, value)))}::${sql.type(field)}[])`, options);
+  }
+
+  /** Adds a read row once; true when it is (or already was) delivered. */
+  deliver(read: ReadRow): boolean {
+    const key = `${read.model}:${String(read.row.id)}`;
+    if (this.sent.has(key)) return true;
+    this.sent.add(key);
+    this.rows.push(read);
+    return true;
+  }
+
+  has(model: string, id: string): boolean {
+    return this.sent.has(`${model}:${id}`);
+  }
+
+  /** Takes back the rows delivered from `from` on (an item answered `same`): later items deliver them again. */
+  forget(from: number) {
+    for (const read of this.rows.splice(from)) this.sent.delete(`${read.model}:${String(read.row.id)}`);
   }
 
   /** Rows of each load the viewer may read (each a root), then their cascade. Invalid loads are skipped. */
   async load(loads: readonly LoadKey[]): Promise<void> {
     const roots = new Map<string, string[]>();
     for (const load of loads) {
-      if (!this.options.syncs(load.model)) continue;
+      if (!this.options.predicates.syncs(load.model)) continue;
       const meta = this.options.schema.meta[load.model]!;
       if (load.field !== null && !meta.loadKeys.includes(load.field)) continue;
-      const filter = load.field === null ? undefined : { field: load.field, values: [load.key] };
-      const records = await this.options.tables.selectByGroups(this.options.client, this.options.tenantId, load.model, this.options.groups, filter);
+      const rows = load.field === null ? await this.select(load.model, null) : await this.selectWhere(load.model, load.field, [load.key]);
       this.covered.push({ model: load.model, field: load.field, key: load.field === null ? null : load.key });
       let ids = roots.get(load.model);
       if (!ids) roots.set(load.model, (ids = []));
-      for (const record of records) if (this.deliver(load.model, record)) ids.push(String(record.row.id));
+      for (const read of rows) if (this.deliver(read)) ids.push(String(read.row.id));
     }
     await this.cascade([...roots].map(([model, ids]) => ({ model, ids })));
   }
 
-  /** Everything loaded so far as the answer to `POST …/partial`. */
-  result(): LoadResult {
-    const actions: SyncAction[] = this.rows.map(({ model, record }) => {
-      const { row, groups, fieldGroups } = viewerRow(this.options.schema.meta[model]!, this.wireFields(model, record), record, this.visible);
-      return { type: "upsert", model, id: String(record.row.id), revision: record.revision, row, groups, ...(fieldGroups ? { fieldGroups } : {}) };
-    });
-    return { actions, covered: this.covered };
-  }
-
-  /** A delivered row as a bootstrap wire row. */
-  wireRow(row: LoadedRow): unknown[] {
-    return viewerWireRow(this.options.schema.meta[row.model]!, this.wireFields(row.model, row.record), row.record.revision, row.record, this.visible);
-  }
-
-  private wireFields(model: string, record: StoredRecord): unknown[] {
-    return this.options.schema.meta[model]!.fieldNames.map((field) => record.row[field] ?? null);
-  }
-
-  /** Rows the caller delivers itself (e.g. a query's results): sent once, and roots of `cascade`. */
-  addRoots(model: string, records: readonly StoredRecord[]): string[] {
-    const ids: string[] = [];
-    for (const record of records) if (this.deliver(model, record)) ids.push(String(record.row.id));
-    return ids;
+  /** Rows by id; returns the requested ids it doesn't deliver (missing and unreadable alike). */
+  async ids(model: string, ids: readonly string[]): Promise<string[]> {
+    const rows = await this.selectWhere(model, "id", ids);
+    for (const read of rows) this.deliver(read);
+    const found = new Set(rows.map((read) => String(read.row.id)));
+    return ids.filter((id) => !found.has(id));
   }
 
   /**
-   * One page of a server query (rules already checked): up to `limit` rows the viewer may read, in order, as
-   * roots with their cascade. `cursor` is the position of the page's last row while more rows match, else null.
+   * One page of a server query (rules already checked): up to `limit` rows the viewer may read, in order, as roots
+   * with their cascade. `cursor` is the position of the page's last row while more rows match, else null.
    */
   async query(model: string, query: TableQuery): Promise<{ ids: string[]; cursor: QueryCursor | null }> {
-    const records = await this.options.tables.query(this.options.client, this.options.tenantId, model, this.options.groups, { ...query, limit: query.limit + 1 });
-    const page = records.slice(0, query.limit);
-    const ids = this.addRoots(model, page);
+    const sql = this.options.tables.sql(model);
+    let orderBy = "";
+    const rows = await this.select(
+      model,
+      (alias, params) => {
+        const compiled = compileQuery(sql.queryColumns(alias), { ...query, limit: query.limit + 1 }, params);
+        orderBy = compiled.orderBy;
+        return compiled.where.length ? compiled.where.join(" AND ") : "TRUE";
+      },
+      { get orderBy() { return orderBy; }, limit: query.limit + 1 },
+    );
+    const page = rows.slice(0, query.limit);
+    const ids: string[] = [];
+    for (const read of page) if (this.deliver(read)) ids.push(String(read.row.id));
     for (const id of ids) this.covered.push({ model, field: "id", key: id });
     const last = page[page.length - 1];
-    const cursor = records.length > query.limit && last ? { value: query.orderBy ? (last.row[query.orderBy[0]] ?? null) : String(last.row.id), id: String(last.row.id) } : null;
+    const cursor = rows.length > query.limit && last ? { value: query.orderBy ? (last.row[query.orderBy[0]] ?? null) : String(last.row.id), id: String(last.row.id) } : null;
     await this.cascade([{ model, ids }]);
     return { ids, cursor };
   }
 
-  /** The cascade under rows already delivered, then the single rows its children point at. */
-  async cascade(roots: readonly CascadeRoots[]): Promise<void> {
-    for (const root of roots) if (root.ids.length) await this.descend(root.model, root.ids, [root.model]);
-    await this.fetchTargets();
+  /** Readable rows of `models` whose effective tokens include `token` (what gaining it grants). */
+  async tokenScope(token: string, models: readonly string[]): Promise<void> {
+    for (const model of models) for (const read of await this.select(model, null, { scope: token })) this.deliver(read);
   }
 
-  /** Adds a visible row once; true when it is (or already was) delivered. */
-  private deliver(model: string, record: StoredRecord): boolean {
-    if (!isVisible(record.groups, this.visible)) return false;
-    const key = `${model}:${String(record.row.id)}`;
-    if (this.sent.has(key)) return true;
-    this.sent.add(key);
-    this.rows.push({ model, record });
-    return true;
+  /** Readable rows of `models` below the row through foreign keys, transitively (the row itself included). */
+  async subtree(model: string, id: string, models: readonly string[]): Promise<void> {
+    await this.ids(model, [id]);
+    let level = new Map<string, string[]>([[model, [id]]]);
+    const seen = new Set([`${model}:${id}`]);
+    while (level.size) {
+      const next = new Map<string, string[]>();
+      for (const child of models) {
+        for (const relation of Object.values(this.options.schema.meta[child]?.forward ?? {})) {
+          const parentIds = level.get(relation.target);
+          if (!parentIds?.length) continue;
+          for (const read of await this.selectWhere(child, relation.fk, parentIds)) {
+            const key = `${child}:${String(read.row.id)}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            this.deliver(read);
+            next.set(child, [...(next.get(child) ?? []), String(read.row.id)]);
+          }
+        }
+      }
+      level = next;
+    }
+  }
+
+  /** The eager-relation cascade under rows already delivered. */
+  async cascade(roots: readonly { readonly model: string; readonly ids: readonly string[] }[]): Promise<void> {
+    for (const root of roots) if (root.ids.length) await this.descend(root.model, root.ids, [root.model]);
   }
 
   private async descend(parent: string, parentIds: readonly string[], path: readonly string[]): Promise<void> {
@@ -175,7 +222,8 @@ export class RowLoader {
         return;
       }
       const fk = child.relation.fk;
-      const fetched = await this.options.tables.selectByGroups(this.options.client, this.options.tenantId, child.model, this.options.groups, { field: fk, values: parentIds }, this.remaining + 1);
+      const sql = this.options.tables.sql(child.model);
+      const fetched = await this.selectWhere(child.model, fk, parentIds, { orderBy: `${sql.column(fk, "t")}, ${sql.id("t")}`, limit: this.remaining + 1 });
       const overflow = fetched.length > this.remaining;
       const kept = overflow ? fetched.slice(0, this.remaining) : fetched;
       if (!overflow) {
@@ -184,43 +232,53 @@ export class RowLoader {
         // Rows come ordered by `fk`: every parent before the one the limit cut through is complete.
         this.truncated = true;
         const cut = String(fetched[this.remaining]!.row[fk]);
-        for (const id of new Set(kept.map((record) => String(record.row[fk])))) if (id !== cut) this.covered.push({ model: child.model, field: fk, key: id });
+        for (const id of new Set(kept.map((read) => String(read.row[fk])))) if (id !== cut) this.covered.push({ model: child.model, field: fk, key: id });
       }
       const ids: string[] = [];
-      const meta = this.options.schema.meta[child.model]!;
-      for (const record of kept) {
-        const key = `${child.model}:${String(record.row.id)}`;
-        const fresh = !this.sent.has(key);
-        if (!this.deliver(child.model, record)) continue;
+      for (const read of kept) {
+        const fresh = !this.has(child.model, String(read.row.id));
+        this.deliver(read);
         if (fresh) this.remaining--;
-        ids.push(String(record.row.id));
-        for (const relation of Object.values(meta.forward)) {
-          const target = record.row[relation.fk];
-          if (relation === child.relation || target === null || target === undefined) continue;
-          let set = this.targets.get(relation.target);
-          if (!set) this.targets.set(relation.target, (set = new Set()));
-          set.add(String(target));
-        }
+        ids.push(String(read.row.id));
       }
       if (ids.length) await this.descend(child.model, ids, [...path, child.model]);
     }
   }
 
-  private async fetchTargets(): Promise<void> {
-    for (const [model, idSet] of this.targets) {
-      if (this.options.delivered?.has(model) || !this.options.syncs(model)) continue;
-      const ids = [...idSet].filter((id) => !this.sent.has(`${model}:${id}`));
-      if (ids.length === 0) continue;
-      if (this.remaining <= 0) {
-        this.truncated = true;
-        break;
+  /** Every readable row a delivered row points at through a foreign key, transitively (outside the cascade limit). */
+  async parents(): Promise<void> {
+    let from = 0;
+    while (from < this.rows.length) {
+      const wanted = new Map<string, Set<string>>();
+      for (const read of this.rows.slice(from)) {
+        for (const relation of Object.values(this.options.schema.meta[read.model]!.forward)) {
+          const target = read.row[relation.fk];
+          if (target === null || target === undefined || !this.options.predicates.syncs(relation.target)) continue;
+          if (this.has(relation.target, String(target)) || this.options.delivered?.has(relation.target)) continue;
+          let ids = wanted.get(relation.target);
+          if (!ids) wanted.set(relation.target, (ids = new Set()));
+          ids.add(String(target));
+        }
       }
-      const wanted = ids.slice(0, this.remaining);
-      if (wanted.length < ids.length) this.truncated = true;
-      const records = await this.options.tables.selectByGroups(this.options.client, this.options.tenantId, model, this.options.groups, { field: "id", values: wanted });
-      for (const record of records) if (this.deliver(model, record)) this.remaining--;
-      for (const id of wanted) this.covered.push({ model, field: "id", key: id });
+      from = this.rows.length;
+      for (const [model, ids] of wanted) for (const read of await this.selectWhere(model, "id", [...ids])) this.deliver(read);
     }
-    this.targets.clear();
+  }
+
+  /** Everything read so far, with its required parents, as one answer. */
+  async result(): Promise<LoadResult> {
+    await this.parents();
+    return {
+      actions: this.rows.map((read) => upsertOf(this.options.schema, read, this.options.stamp)),
+      covered: this.covered,
+      stamp: this.options.stamp,
+      tokens: [...this.options.tokens].sort(),
+      planHash: this.options.planHash,
+    };
+  }
+
+  /** Delivered rows from `from` on, as upserts (a revalidation item's answer). */
+  actionsFrom(from: number): SyncAction[] {
+    return this.rows.slice(from).map((read) => upsertOf(this.options.schema, read, this.options.stamp));
   }
 }

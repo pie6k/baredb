@@ -27,9 +27,8 @@ export {
   type ViewerOf,
 } from "./permissions/ir";
 export { RuleInterpreter, type DataAccess, type RowObject } from "./permissions/interpret";
-export { compileAccess, describe, AccessCompileError, type AccessPlan, type GroupKind, type Route, type Watch } from "./permissions/compile";
-export { compilePlan, viewerTokens, type CompiledAccess } from "./permissions/plan";
-export { Router, groupKey } from "./permissions/routing";
+export { compilePlan, viewerTokens, describe, AccessCompileError, type CompiledAccess, type MembershipSource, type ViewerKind } from "./permissions/plan";
+export { PredicateCompiler, type PredicateContext } from "./permissions/sql";
 export { MemoryData } from "./permissions/memory";
 export {
   createEngine,
@@ -37,6 +36,8 @@ export {
   Connection,
   NotAllowedError,
   RequestError,
+  ResetRequired,
+  RevalidateRequired,
   Unavailable,
   assertLoadAllowed,
   loadRefusal,
@@ -46,7 +47,7 @@ export {
   type EngineHooks,
   type EngineOptions,
   type LogAction,
-  type LogBatch,
+  type LogEntry,
   type WriteRejectedEvent,
 } from "./engine";
 export { connectClient, type ConnectedClient } from "./testing";
@@ -59,11 +60,9 @@ export {
   type ExternalColumn,
   type ExternalMapping,
   type ExternalModel,
-  type MetaItem,
-  type PagedRecord,
+  type ModelSql,
+  type PagedRow,
   type Queryable,
-  type RowFilter,
-  type StoredRecord,
   type Tables,
 } from "./pg/tables";
 export {
@@ -101,9 +100,10 @@ export {
 } from "./auth";
 export { MemorySnapshotStore, FsSnapshotStore, type SnapshotChunk, type SnapshotStore } from "./snapshots";
 export type { BootstrapMessage, BootstrapOptions } from "./engine";
-export { RowLoader, type CascadeRoots, type EagerChild, type LoadedRow, type RowLoaderOptions } from "./loader";
-export { migration, reroute, recomputeViewers, runMigrations, type MigrateResult, type Migration, type MigrationContext, type MigrationPlan } from "./migrations";
+export { Reader, type EagerChild, type ReadRow, type ReaderOptions } from "./loader";
+export { migration, runMigrations, type MigrateResult, type Migration, type MigrationContext, type MigrationPlan } from "./migrations";
+export { decide, deliver, type Delivered, type StreamState } from "./delivery";
 export { createFetchHandler, type CorsOptions, type FetchHandlerOptions, type SessionOptions, type PartialRequestBody, type PullRequestBody, type PushRequestBody } from "./fetch";
 export { clientdbHandler, type ClientdbHandlerOptions } from "./next";
-export { projectFor, ResetRequired, type PullMessage, type PushResult } from "./engine";
+export { formatPosition, parsePosition, type PullMessage, type PushResult } from "./engine";
 export type { PruneResult, RetentionOptions, RetentionPeriod } from "./retention";

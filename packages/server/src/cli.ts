@@ -1,18 +1,22 @@
 #!/usr/bin/env node
 // `clientdb migrate <module>`: imports the module that creates your engine (e.g. src/sync/engine.ts), runs
 // engine.migrate() on a direct connection (DIRECT_URL when set) and engine.prune(), prints the results and closes
-// the pool. With --dry-run it prints what they would do instead.
+// the pool. With --dry-run it prints what they would do instead. `clientdb setup <module>` installs schema
+// `clientdb` and the capture triggers; with --print-sql it prints the SQL instead, for a migration of your own.
 import { findEngine, loadAppModule } from "./appModule";
 import type { MigrateResult, MigrationPlan } from "./migrations";
 import type { PruneResult } from "./retention";
 
-const usage = "usage: clientdb migrate <module that exports the engine> [--export <name>] [--dry-run]";
+const usage = "usage: clientdb <migrate|setup> <module that exports the engine> [--export <name>] [--dry-run] [--print-sql]";
 const help = `${usage}
 
-  migrate     imports the module, runs engine.migrate() on a direct connection (DIRECT_URL when set),
-              then engine.prune() when the engine sets retention, and prints what they did.
-              Run it in your deploy step, after your Prisma migrations.
-  --dry-run   prints what migrate would do and changes nothing.`;
+  migrate      imports the module, runs engine.migrate() on a direct connection (DIRECT_URL when set),
+               then engine.prune(), and prints what they did. Run it in your deploy step, after your
+               Prisma migrations.
+  --dry-run    prints what migrate would do and changes nothing.
+  setup        installs schema clientdb, the capture triggers and the access plan (engine.setup()).
+  --print-sql  prints the SQL setup would run and changes nothing: save it as a migration of your own
+               and create the engine with setup: "verify".`;
 
 async function main(argv: readonly string[]) {
   const [command, path] = argv;
@@ -20,10 +24,17 @@ async function main(argv: readonly string[]) {
     console.log(help);
     return;
   }
-  if (command !== "migrate" || !path) throw new Error(usage);
+  if ((command !== "migrate" && command !== "setup") || !path) throw new Error(usage);
   const flag = argv.indexOf("--export");
-  const engine = findEngine(await loadAppModule(path), flag >= 0 ? argv[flag + 1] : undefined, "clientdb migrate");
+  const engine = findEngine(await loadAppModule(path), flag >= 0 ? argv[flag + 1] : undefined, `clientdb ${command}`);
   try {
+    if (command === "setup") {
+      const printSql = argv.includes("--print-sql");
+      const statements = await engine.setup({ printSql });
+      if (printSql) console.log(statements.map((statement) => `${statement.trim()};`).join("\n\n"));
+      else console.log(`clientdb: set up (${statements.length} statements)`);
+      return;
+    }
     if (argv.includes("--dry-run")) {
       const plan = await engine.migrationPlan();
       console.log(`clientdb: dry run, nothing applied (${describePlan(plan).join(" · ")})`);
@@ -31,7 +42,7 @@ async function main(argv: readonly string[]) {
       return;
     }
     console.log(`clientdb: migrated (${describeResult(await engine.migrate()).join(" · ")})`);
-    if (engine.retention.log !== null || engine.retention.archived !== null) console.log(`clientdb: pruned (${describePrune(await engine.prune()).join(" · ")})`);
+    console.log(`clientdb: pruned (${describePrune(await engine.prune()).join(" · ")})`);
   } finally {
     await engine.close();
   }
@@ -43,9 +54,7 @@ const counts = (byModel: Readonly<Record<string, number>>) => list(Object.entrie
 function describeResult(result: MigrateResult): string[] {
   return [
     `applied ${list(result.applied.map(String))}`,
-    `rerouted ${list(result.rerouted)}`,
-    `reconciled ${counts(result.reconciled)}`,
-    ...(result.viewersRecomputed ? ["recomputed viewer groups"] : []),
+    ...(result.planChanged ? ["access plan changed (clients revalidate)"] : []),
   ];
 }
 
@@ -64,12 +73,8 @@ function describePlan(plan: MigrationPlan): string[] {
     ...(plan.firstRun ? ["first run"] : []),
     `would apply ${list(plan.pending.map((migration) => (migration.name ? `${migration.version} (${migration.name})` : String(migration.version))))}`,
     `schema changes ${list(changes)}`,
-    `would reroute ${list(plan.rerouted)}`,
-    `would adopt ${counts(plan.untracked)}`,
-    ...(plan.resync.length ? [`would resync ${list(plan.resync)}`] : []),
-    ...(plan.viewersRecomputed ? ["would recompute viewer groups"] : []),
-    ...(plan.triggers.missing.length ? [`no capture triggers on ${list(plan.triggers.missing)} (run npx clientdb-prisma triggers)`] : []),
-    ...(plan.triggers.unmapped.length ? [`capture triggers on tables no model maps to ${list(plan.triggers.unmapped)}`] : []),
+    ...(plan.setup.length ? [`would set up ${list(plan.setup)}`] : []),
+    ...(plan.planChanged ? ["access plan would change (clients revalidate)"] : []),
     ...(plan.prune ? [`would prune ${describePrune(plan.prune).join(", ")}`] : []),
   ];
 }

@@ -1,6 +1,5 @@
 import { accessPlan, sessionTokens, token, type AccessPlan, type Atom, type Cond, type ModelAccess, type Scalar, type Term, type TokenRef } from "@clientdb/core";
 import { stableStringify, type AnySchema } from "@clientdb/schema";
-import { AccessCompileError, describe, type MembershipSource } from "./compile";
 import { RuleInterpreter, type DataAccess, type RowObject } from "./interpret";
 import type { Expr, PathRef, Permissions, Value } from "./ir";
 
@@ -30,6 +29,15 @@ export interface ViewerKind {
   readonly viewerFilter: Expr | null;
 }
 
+export class AccessCompileError extends Error {}
+
+/** Rows of `model` that grant the viewer in `viewerField` tokens: a change to `fields` recomputes them. */
+export interface MembershipSource {
+  readonly model: string;
+  readonly viewerField: string;
+  readonly fields: ReadonlySet<string>;
+}
+
 export interface CompiledAccess {
   readonly plan: AccessPlan;
   /** Viewer-side kinds by id: a viewer holding `${id}|${anchor}` reads rows naming that token. */
@@ -38,6 +46,8 @@ export interface CompiledAccess {
   readonly membershipSources: readonly MembershipSource[];
   /** Viewer-row fields that viewer-side kinds read. */
   readonly viewerFields: ReadonlySet<string>;
+  /** Some read rule lets signed-out viewers read rows (`$.public`). */
+  readonly usesPublic: boolean;
 }
 
 /** Token kinds the plan reserves; viewer-side kinds can't take these names. */
@@ -130,7 +140,8 @@ class PlanCompiler {
       const anchor = kind.anchor.t === "composed" ? { ...kind.anchor, inner: rename(kind.anchor.inner) } : kind.anchor;
       kinds.set(rename(kind.id), { ...kind, id: rename(kind.id), anchor });
     }
-    return { plan: accessPlan(final), kinds, membershipSources: [...this.membership.values()], viewerFields: this.viewerFields };
+    const usesPublic = Object.values(final).some((access) => access.read.some((term) => term.atoms.some((atom) => atom.t === "public")));
+    return { plan: accessPlan(final), kinds, membershipSources: [...this.membership.values()], viewerFields: this.viewerFields, usesPublic };
   }
 
   private targetOf(model: string, rels: readonly string[]): string {
@@ -635,3 +646,39 @@ export async function viewerTokens(
 
 const LARGE_KIND = 10_000;
 const warnedKinds = new Set<string>();
+
+/** A rule condition as text, for compile errors. */
+export function describe(expr: Expr | null): string {
+  if (!expr) return "true";
+  switch (expr.t) {
+    case "true":
+    case "false":
+    case "public":
+    case "authenticated":
+      return expr.t;
+    case "and":
+      return expr.items.map(describe).join(" ∧ ");
+    case "or":
+      return `(${expr.items.map(describe).join(" ∨ ")})`;
+    case "not":
+      return `¬(${describe(expr.item)})`;
+    case "named":
+      return `${expr.name}:${describe(expr.item)}`;
+    case "label":
+      return `[${expr.name}] ${describe(expr.item)}`;
+    case "cmp": {
+      const path = [expr.ref.root === "viewer" ? "viewer" : "", ...expr.ref.rels, expr.ref.field].filter(Boolean).join(".");
+      const op = { eq: "=", ne: "≠", in: "∈", nin: "∉" }[expr.op];
+      const value = Array.isArray(expr.value) ? JSON.stringify(expr.value) : (expr.value as Value).t === "viewerId" ? "viewer.id" : JSON.stringify((expr.value as { v: unknown }).v);
+      return `${path}${op}${value}`;
+    }
+    case "some":
+      return `∃${[...expr.rels, expr.inverse].join(".")}(${describe(expr.where)})`;
+    case "canRead":
+      return `canRead(${expr.rels.join(".")})`;
+    case "explicit":
+      return `group(${expr.name}${expr.ref ? `@${[...expr.ref.rels, expr.ref.field].join(".")}` : ""})`;
+    case "claim":
+      return `claim(${expr.name})`;
+  }
+}

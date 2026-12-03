@@ -6,7 +6,23 @@ import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { agencySchema, issuesSchema } from "@clientdb/fixtures";
 import { createSchema, exportSchema, model, t, type AnySchema } from "@clientdb/schema";
-import { createReplica, runStep, toRowArray, type Operation, type Step, type StepInput, type SyncAction, type Vector, type WireTransaction } from "@clientdb/core";
+import {
+  accessPlan,
+  createReplica,
+  runStep,
+  toRowArray,
+  type AccessPlan,
+  type LoadKey,
+  type Observation,
+  type Operation,
+  type RevalidateAnswer,
+  type Step,
+  type StepInput,
+  type SyncAction,
+  type Vector,
+  type WireRow,
+  type WireTransaction,
+} from "@clientdb/core";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const licenseSchema = createSchema({ license: model({ teamId: t.string(), plan: t.string(), key: t.string().restricted() }, { load: "eager" }) });
@@ -26,16 +42,42 @@ mkdirSync(`${root}/schemas`, { recursive: true });
 for (const [file, s] of Object.entries(schemas)) writeFileSync(`${root}/schemas/${file}`, `${JSON.stringify(exportSchema(s), null, 2)}\n`);
 
 /* ------------------------------------------------------------------------------------------------
+ * Access plans
+ * ---------------------------------------------------------------------------------------------- */
+
+/** Team members read their team's visible issues, team admins every issue of the team; comments follow their issue. */
+const issuesPlan = accessPlan({
+  user: { read: [{ atoms: [{ t: "authenticated" }] }], fields: {} },
+  team: { read: [{ atoms: [{ t: "id", kind: "team.member" }] }], fields: {} },
+  issue: {
+    read: [
+      { atoms: [{ t: "fkToken", kind: "team.member", column: "teamId" }, { t: "local", condition: { t: "eq", field: "hidden", value: false } }] },
+      { atoms: [{ t: "fkToken", kind: "team.admin", column: "teamId" }] },
+    ],
+    fields: {},
+  },
+  comment: { read: [{ atoms: [{ t: "edge", relation: "issue", column: "issueId", model: "issue" }] }], fields: {} },
+});
+/** The same, except hidden issues are readable by team members too. */
+const openPlan = accessPlan({ ...issuesPlan.models, issue: { read: [{ atoms: [{ t: "fkToken", kind: "team.member", column: "teamId" }] }], fields: {} } });
+const licensePlan = accessPlan({
+  license: { read: [{ atoms: [{ t: "fkToken", kind: "team.member", column: "teamId" }] }], fields: { key: [{ atoms: [{ t: "id", kind: "license.owner" }] }] } },
+});
+
+const viewer = ["authenticated|*", "public|*", "user|u1"];
+const access = (tokens: readonly string[], plan: AccessPlan = issuesPlan): StepInput => ({ do: "access", tokens: [...viewer, ...tokens], planHash: plan.hash, plan });
+
+/* ------------------------------------------------------------------------------------------------
  * Fixtures for the issues schema
  * ---------------------------------------------------------------------------------------------- */
 
 const meta = issuesSchema.meta;
-const row = (model: keyof typeof meta, data: Record<string, unknown>, revision = 1, groups: string[] | null = null) => [...toRowArray(meta[model]!, data), revision, groups];
+const row = (model: keyof typeof meta, data: Record<string, unknown>, stamp = 1): WireRow => [...toRowArray(meta[model]!, data), stamp];
 const user = (id: string, name: string) => ({ id, name });
 const team = (id: string, name: string) => ({ id, name });
 const issue = (id: string, extra: Record<string, unknown> = {}) => ({ id, teamId: "t1", title: `Issue ${id}`, hidden: false, assigneeId: null, updatedAt: 1000, archivedAt: null, archivedBy: null, ...extra });
 const comment = (id: string, issueId: string, body = `c ${id}`) => ({ id, issueId, body });
-const cascadesRow = (model: keyof typeof cascadesSchema.meta, data: Record<string, unknown>) => [...toRowArray(cascadesSchema.meta[model]!, data), 1, null];
+const cascadesRow = (model: keyof typeof cascadesSchema.meta, data: Record<string, unknown>): WireRow => [...toRowArray(cascadesSchema.meta[model]!, data), 1];
 const cascadesSeed: StepInput[] = [
   { do: "ingest", model: "board", rows: ["b1", "b2"].map((id) => cascadesRow("board", { id, name: id, archivedAt: null, archivedBy: null })) },
   { do: "ingest", model: "person", rows: ["p1", "p2"].map((id) => cascadesRow("person", { id, name: id, archivedAt: null, archivedBy: null })) },
@@ -49,15 +91,10 @@ const cascadesSeed: StepInput[] = [
     ],
   },
 ];
-const agencyRow = (model: keyof typeof agencySchema.meta, data: Record<string, unknown>) => [...toRowArray(agencySchema.meta[model]!, data), 1, null];
-const full = (model: keyof typeof meta, data: Record<string, unknown>, revision: number, groups?: string[]): SyncAction => ({
-  type: "upsert",
-  model,
-  id: data.id as string,
-  revision,
-  row: toRowArray(meta[model]!, data),
-  ...(groups ? { groups } : {}),
-});
+const agencyRow = (model: keyof typeof agencySchema.meta, data: Record<string, unknown>): WireRow => [...toRowArray(agencySchema.meta[model]!, data), 1];
+const full = (model: keyof typeof meta, data: Record<string, unknown>, stamp: number): SyncAction => ({ type: "upsert", model, id: data.id as string, stamp, row: toRowArray(meta[model]!, data) });
+const removed = (model: string, id: string, stamp: number): SyncAction => ({ type: "delete", model, id, stamp });
+const tokens = (add: string[], remove: string[] = []): SyncAction => ({ type: "tokens", add, remove });
 
 const seed: StepInput[] = [
   { do: "ingest", model: "user", rows: [row("user", user("u1", "Alice")), row("user", user("u2", "Bob"))] },
@@ -70,29 +107,52 @@ const withComments: StepInput[] = [
   { do: "markCovered", model: "comment", field: "issueId", key: "i1" },
   { do: "markCovered", model: "comment", field: "issueId", key: "i2" },
 ];
+/** The seed, read by a member of both teams under `issuesPlan`, with the stream at 1. */
+const member: StepInput[] = [access(["team.member|t1", "team.member|t2"]), ...withComments, { do: "receive", packet: { syncId: "1", actions: [] } }];
 const update = (model: string, id: string, data: Record<string, unknown>): Operation => ({ type: "update", model, id, data });
 const del = (model: string, id: string): Operation => ({ type: "delete", model, id });
 const create = (model: keyof typeof meta, data: Record<string, unknown>): Operation => ({ type: "create", model, id: data.id as string, data });
 
-const license = (data: Record<string, unknown>, revision: number, groups: string[], fieldGroups: Record<string, string[]>): SyncAction => ({
+const loaded = (actions: SyncAction[], covered: LoadKey[], stamp: number, plan: AccessPlan | null = null, viewerTokens: string[] = []) => ({
+  actions,
+  covered,
+  stamp,
+  tokens: viewerTokens,
+  planHash: plan?.hash ?? "",
+});
+const memberTokens = [...viewer, "team.member|t1", "team.member|t2"];
+const answered = (stamp: number, items: RevalidateAnswer[], viewerTokens: string[] = memberTokens, plan: AccessPlan = issuesPlan) => ({
+  stamp,
+  syncId: String(stamp),
+  tokens: viewerTokens,
+  planHash: plan.hash,
+  items,
+});
+/** The last request the replica asked for in the steps so far. */
+const latestRequest = (previous: readonly Observation[]) => previous.findLast((observation) => observation.requests.length)!.requests.at(-1)!;
+const lastRequest = (previous: readonly Observation[]) => latestRequest(previous).id;
+
+const license = (data: Record<string, unknown>, stamp: number, hidden?: string[]): SyncAction => ({
   type: "upsert",
   model: "license",
   id: data.id as string,
-  revision,
+  stamp,
   row: toRowArray(licenseSchema.meta.license, data),
-  groups,
-  fieldGroups,
+  ...(hidden ? { hidden } : {}),
 });
 
-const scenarios: { name: string; description: string; schema?: string; load?: "lazy" | "all"; steps: StepInput[] }[] = [
-  { name: "ingest", description: "Bulk ingest creates visible rows with revisions and groups.", steps: seed },
+/** A step, or a step built from the observations so far (to answer the requests the replica asked for). */
+type ScenarioStep = StepInput | ((previous: readonly Observation[]) => StepInput);
+
+const scenarios: { name: string; description: string; schema?: string; load?: "lazy" | "all"; steps: ScenarioStep[] }[] = [
+  { name: "ingest", description: "Bulk ingest creates visible rows with their stamps.", steps: seed },
   {
     name: "create-confirm",
     description: "A local create is visible and in the outbox until confirmed; the server row becomes the base.",
     steps: [
       ...seed,
       { do: "commit", transactionId: "tx1", operations: [create("issue", issue("i9", { title: "New" }))] },
-      { do: "receive", packet: { syncId: "5", actions: [full("issue", issue("i9", { title: "New" }), 7)], confirmed: ["tx1"] } },
+      { do: "receive", packet: { syncId: "5", actions: [full("issue", issue("i9", { title: "New" }), 5)], confirmed: ["tx1"] } },
     ],
   },
   {
@@ -101,10 +161,10 @@ const scenarios: { name: string; description: string; schema?: string; load?: "l
     steps: [
       ...seed,
       { do: "commit", transactionId: "tx1", operations: [update("issue", "i1", { title: "Local" })] },
-      { do: "receive", packet: { syncId: "2", actions: [full("issue", issue("i1", { assigneeId: "u1", hidden: true }), 3)] } },
+      { do: "receive", packet: { syncId: "2", actions: [full("issue", issue("i1", { assigneeId: "u1", hidden: true }), 2)] } },
       { do: "commit", transactionId: "tx2", operations: [update("issue", "i1", { title: "Local 2" })] },
-      { do: "receive", packet: { syncId: "3", actions: [full("issue", issue("i1", { assigneeId: "u1", hidden: true, title: "Local" }), 4)], confirmed: ["tx1"] } },
-      { do: "receive", packet: { syncId: "4", actions: [full("issue", issue("i1", { assigneeId: "u1", hidden: true, title: "Local 2" }), 5)], confirmed: ["tx2"] } },
+      { do: "receive", packet: { syncId: "3", actions: [full("issue", issue("i1", { assigneeId: "u1", hidden: true, title: "Local" }), 3)], confirmed: ["tx1"] } },
+      { do: "receive", packet: { syncId: "4", actions: [full("issue", issue("i1", { assigneeId: "u1", hidden: true, title: "Local 2" }), 4)], confirmed: ["tx2"] } },
     ],
   },
   {
@@ -117,29 +177,35 @@ const scenarios: { name: string; description: string; schema?: string; load?: "l
     ],
   },
   {
-    name: "stale-revisions",
-    description: "Server rows apply only when their revision is newer.",
+    name: "stale-stamps",
+    description: "A server copy applies only when its stamp is newer than the held one; at the same stamp only an answer wins.",
     steps: [
       ...seed,
-      { do: "receive", packet: { syncId: "2", actions: [full("issue", issue("i2", { title: "v10" }), 10)] } },
-      { do: "receive", packet: { syncId: "3", actions: [full("issue", issue("i2", { title: "v5" }), 5)] } },
-      { do: "receive", packet: { syncId: "4", actions: [full("issue", issue("i2", { title: "v10 again" }), 10, ["team.member|t1"])] } },
+      { do: "receive", packet: { syncId: "10", actions: [full("issue", issue("i2", { title: "v10" }), 10)] } },
+      { do: "receive", packet: { syncId: "11", actions: [full("issue", issue("i2", { title: "v5" }), 5)] } },
+      { do: "receive", packet: { syncId: "12", actions: [full("issue", issue("i2", { title: "v10 again" }), 10)] } },
+      { do: "finishLoad", result: loaded([full("issue", issue("i2", { title: "v10 read" }), 10)], [], 10) },
     ],
   },
   {
     name: "tombstones",
-    description: "A server delete leaves a tombstone: older upserts can't resurrect the row, newer ones can.",
+    description: "A server delete leaves a tombstone: older copies can't resurrect the row, newer ones can.",
     steps: [
       ...seed,
-      { do: "receive", packet: { syncId: "2", actions: [{ type: "delete", model: "issue", id: "i1", revision: 10 }] } },
-      { do: "receive", packet: { syncId: "3", actions: [full("issue", issue("i1"), 5)] } },
-      { do: "receive", packet: { syncId: "4", actions: [full("issue", issue("i1", { title: "back" }), 11)] } },
+      { do: "receive", packet: { syncId: "10", actions: [removed("issue", "i1", 10)] } },
+      { do: "receive", packet: { syncId: "11", actions: [full("issue", issue("i1"), 5)] } },
+      { do: "finishLoad", result: loaded([full("issue", issue("i1", { title: "read before" }), 9)], [], 9) },
+      { do: "receive", packet: { syncId: "12", actions: [full("issue", issue("i1", { title: "back" }), 12)] } },
     ],
   },
   {
     name: "server-delete-cascade",
-    description: "A server delete removes the rows that cascade from it locally and tombstones them.",
-    steps: [...withComments, { do: "receive", packet: { syncId: "2", actions: [{ type: "delete", model: "issue", id: "i1", revision: 9 }] } }, { do: "receive", packet: { syncId: "3", actions: [full("comment", comment("c1", "i1"), 2)] } }],
+    description: "A server delete of a parent removes the rows readable only through it (evaluation) and tombstones them at the delete's stamp.",
+    steps: [
+      ...member,
+      { do: "receive", packet: { syncId: "9", actions: [removed("issue", "i1", 9)] } },
+      { do: "receive", packet: { syncId: "10", actions: [full("comment", comment("c1", "i1"), 8)] } },
+    ],
   },
   {
     name: "delete-cascade",
@@ -288,142 +354,178 @@ const scenarios: { name: string; description: string; schema?: string; load?: "l
     ],
   },
   {
-    name: "groups-eviction",
-    description: "Losing a group evicts rows seen only through it and rejects their pending writes with AccessLost; re-delivery restores them.",
+    name: "tokens-eviction",
+    description:
+      "Losing a token drops the rows evaluation no longer grants (tombstoned at the stream position) and rejects their pending writes with AccessLost; regaining it asks for what the token grants, and the answer restores them.",
     steps: [
-      { do: "receive", packet: { syncId: "1", actions: [{ type: "groups", add: ["team.member|t1", "team.admin|t1"], remove: [] }] } },
-      { do: "receive", packet: { syncId: "2", actions: [full("issue", issue("i1"), 3, ["team.member|t1"]), full("issue", issue("i2", { hidden: true }), 4, ["team.admin|t1"])] } },
+      access(["team.member|t1", "team.admin|t1"]),
+      { do: "receive", packet: { syncId: "2", actions: [full("team", team("t1", "A"), 2), full("issue", issue("i1"), 2), full("issue", issue("i2", { hidden: true }), 2)] } },
       { do: "commit", transactionId: "tx1", operations: [update("issue", "i2", { title: "editing" })] },
-      { do: "receive", packet: { syncId: "3", actions: [{ type: "groups", add: [], remove: ["team.admin|t1"] }] } },
-      { do: "receive", packet: { syncId: "4", actions: [{ type: "groups", add: ["team.admin|t1"], remove: [] }, full("issue", issue("i2", { hidden: true }), 4, ["team.admin|t1"])] } },
+      { do: "receive", packet: { syncId: "3", actions: [tokens([], ["team.admin|t1"])] } },
+      { do: "receive", packet: { syncId: "4", actions: [full("issue", issue("i2", { hidden: true }), 2)] } },
+      { do: "receive", packet: { syncId: "5", actions: [tokens(["team.admin|t1"])] } },
+      (previous) => ({
+        do: "answer",
+        id: lastRequest(previous),
+        result: answered(5, [{ actions: [full("issue", issue("i2", { hidden: true }), 2)] }], [...viewer, "team.member|t1", "team.admin|t1"]),
+      }),
     ],
   },
   {
     name: "restricted-fields",
     description:
-      "Restricted fields missing from fieldGroups are hidden (undefined); a same-revision re-delivery reveals them, losing every group they're read through hides them and keeps the row.",
+      "Restricted fields the server hides are undefined; a newer copy reveals them, and losing the token they're read through hides them again and keeps the row.",
     schema: "license.json",
     steps: [
+      access(["team.member|t1", "license.owner|l2"], licensePlan),
       {
         do: "ingest",
         model: "license",
         rows: [
-          [...toRowArray(licenseSchema.meta.license, { id: "l1", teamId: "t1", plan: "pro", key: null }), 1, ["team.member|t1"], {}],
-          [...toRowArray(licenseSchema.meta.license, { id: "l2", teamId: "t1", plan: "pro", key: "K-2" }), 1, ["team.member|t1"], { key: ["license.owner|l2"] }],
+          [...toRowArray(licenseSchema.meta.license, { id: "l1", teamId: "t1", plan: "pro", key: null }), 1, ["key"]],
+          [...toRowArray(licenseSchema.meta.license, { id: "l2", teamId: "t1", plan: "pro", key: "K-2" }), 1],
         ],
       },
-      { do: "receive", packet: { syncId: "1", actions: [{ type: "groups", add: ["team.member|t1", "license.owner|l2"], remove: [] }] } },
-      { do: "receive", packet: { syncId: "2", actions: [{ type: "groups", add: ["license.owner|l1"], remove: [] }, license({ id: "l1", teamId: "t1", plan: "pro", key: "K-1" }, 1, ["team.member|t1"], { key: ["license.owner|l1"] })] } },
+      { do: "receive", packet: { syncId: "1", actions: [] } },
+      { do: "receive", packet: { syncId: "2", actions: [tokens(["license.owner|l1"]), license({ id: "l1", teamId: "t1", plan: "pro", key: "K-1" }, 2)] } },
       { do: "commit", transactionId: "tx1", operations: [update("license", "l1", { plan: "team" })] },
-      { do: "receive", packet: { syncId: "3", actions: [{ type: "groups", add: [], remove: ["license.owner|l1"] }] } },
-      { do: "receive", packet: { syncId: "4", actions: [license({ id: "l2", teamId: "t1", plan: "team", key: null }, 2, ["team.member|t1"], {})] } },
-    ],
-  },
-  {
-    name: "moved-delete",
-    description: "A moved delete evicts only that row (no cascade, no tombstone).",
-    steps: [
-      ...withComments,
-      { do: "receive", packet: { syncId: "2", actions: [{ type: "delete", model: "issue", id: "i1", revision: 5, moved: true }] } },
-      { do: "receive", packet: { syncId: "3", actions: [full("issue", issue("i1", { title: "moved back" }), 6)] } },
+      { do: "receive", packet: { syncId: "3", actions: [tokens([], ["license.owner|l1"])] } },
+      { do: "receive", packet: { syncId: "4", actions: [license({ id: "l2", teamId: "t1", plan: "team", key: null }, 4, ["key"])] } },
     ],
   },
   {
     name: "reload",
-    description: "After an invalidation, rows the reload doesn't return are dropped.",
+    description:
+      "A reload (the server can't catch the replica up, e.g. after a restore) takes the first copy of each row whatever its stamp, forgets the model's removals and drops the rows it doesn't return.",
     steps: [
       ...seed,
-      { do: "receive", packet: { syncId: "2", actions: [{ type: "invalidate", model: "issue" }] } },
-      { do: "reload", model: "issue", packet: { syncId: null, actions: [full("issue", issue("i1", { title: "reloaded" }), 2)] } },
+      { do: "receive", packet: { syncId: "9", actions: [full("issue", issue("i1", { title: "after the backup" }), 9), removed("issue", "i3", 9)] } },
+      {
+        do: "reload",
+        model: "issue",
+        rows: [row("issue", issue("i1", { title: "restored" }), 4), row("issue", issue("i3", { teamId: "t2", title: "restored" }), 3), row("issue", issue("i1", { title: "older copy" }), 2)],
+      },
+      { do: "receive", packet: { syncId: "10", actions: [full("issue", issue("i1", { title: "edited after the restore" }), 5)] } },
     ],
   },
   {
     name: "lazy-upserts",
-    description: "An upsert for a lazy row not held is kept only when a coverage matches it; held rows keep updating and deletes always apply.",
+    description: "An upsert for a lazy row not held is kept only when a coverage key includes it; held rows keep updating and deletes always apply.",
     steps: [
       ...withComments,
       { do: "receive", packet: { syncId: "2", actions: [full("comment", comment("c9", "i3"), 2)] } },
       { do: "receive", packet: { syncId: "3", actions: [full("comment", comment("c8", "i1"), 3)] } },
-      { do: "receive", packet: { syncId: "4", actions: [full("comment", comment("c3", "i2", "edited"), 4), { type: "delete", model: "comment", id: "c1", revision: 5 }] } },
-      { do: "receive", packet: { syncId: "5", actions: [full("comment", comment("c3", "i3", "moved to an issue not loaded"), 6)] } },
+      { do: "receive", packet: { syncId: "5", actions: [full("comment", comment("c3", "i2", "edited"), 4), removed("comment", "c1", 5)] } },
+      { do: "receive", packet: { syncId: "6", actions: [full("comment", comment("c3", "i3", "moved to an issue not loaded"), 6)] } },
     ],
   },
   {
     name: "load-coverage",
-    description: "A load marks its covered load keys (the requested ones and the cascade's), which then let new rows in.",
+    description: "A load marks its covered load keys (the requested ones and the cascade's), which then let new rows in; its rows join the stream's interest.",
     steps: [
       ...seed,
-      { do: "beginLoad" },
-      { do: "finishLoad", result: { actions: [full("comment", comment("c1", "i1"), 1)], covered: [{ model: "comment", field: "issueId", key: "i1" }] } },
-      { do: "receive", packet: { syncId: "2", actions: [full("comment", comment("c2", "i1"), 2), full("comment", comment("c3", "i2"), 3)] } },
+      { do: "receive", packet: { syncId: "1", actions: [] } },
+      { do: "finishLoad", result: loaded([full("comment", comment("c1", "i1"), 1)], [{ model: "comment", field: "issueId", key: "i1" }], 1) },
+      { do: "receive", packet: { syncId: "3", actions: [full("comment", comment("c2", "i1"), 2), full("comment", comment("c3", "i2"), 3)] } },
     ],
   },
   {
-    name: "granted-groups-covered",
-    description: "A packet granting groups carries the load keys its rows cover: they are marked after the groups change (which drops older coverage) and before the rows, so the rows are kept and later upserts of those keys too.",
+    name: "load-stale",
+    description: "A load answer read before the viewer's tokens last changed is not applied: the shell asks again.",
     steps: [
-      ...withComments,
-      {
-        do: "receive",
-        packet: { syncId: "2", actions: [{ type: "groups", add: ["claim:staff|*"], remove: [] }, full("comment", comment("c4", "i3"), 4, ["claim:staff|*"])], covered: [{ model: "comment", field: "issueId", key: "i3" }] },
-      },
-      { do: "receive", packet: { syncId: "3", actions: [full("comment", comment("c5", "i3"), 5, ["claim:staff|*"]), full("comment", comment("c6", "i1"), 6)] } },
-    ],
-  },
-  {
-    name: "load-in-flight",
-    description: "Upserts skipped while a load is in flight apply when its coverage matches them, and are dropped when it fails.",
-    steps: [
-      ...seed,
-      { do: "beginLoad" },
-      { do: "receive", packet: { syncId: "2", actions: [full("comment", comment("c5", "i3"), 5)] } },
-      { do: "finishLoad", result: { actions: [full("comment", comment("c4", "i3"), 4)], covered: [{ model: "comment", field: "issueId", key: "i3" }] } },
-      { do: "beginLoad" },
-      { do: "receive", packet: { syncId: "3", actions: [full("comment", comment("c6", "i2"), 6)] } },
+      ...member,
+      { do: "receive", packet: { syncId: "4", actions: [tokens(["team.admin|t1"])] } },
+      { do: "finishLoad", result: loaded([full("comment", comment("c4", "i3"), 3)], [{ model: "comment", field: "issueId", key: "i3" }], 3, issuesPlan, memberTokens) },
+      { do: "finishLoad", result: loaded([full("comment", comment("c4", "i3"), 4)], [{ model: "comment", field: "issueId", key: "i3" }], 4, issuesPlan, [...memberTokens, "team.admin|t1"]) },
       { do: "finishLoad", result: null },
     ],
   },
   {
-    name: "load-in-flight-groups-lost",
-    description: "Upserts skipped while a load is in flight that reach the viewer only through groups it lost meanwhile never apply; the others still do.",
-    steps: [
-      ...seed,
-      { do: "receive", packet: { syncId: "2", actions: [{ type: "groups", add: ["claim:staff|*", "team|t2"], remove: [] }] } },
-      { do: "beginLoad" },
-      { do: "receive", packet: { syncId: "3", actions: [full("comment", comment("c5", "i3"), 5, ["claim:staff|*"]), full("comment", comment("c6", "i3"), 6, ["claim:staff|*", "team|t2"])] } },
-      { do: "receive", packet: { syncId: null, actions: [{ type: "groups", add: [], remove: ["claim:staff|*"] }] } },
-      { do: "finishLoad", result: { actions: [], covered: [{ model: "comment", field: "issueId", key: "i3" }] } },
-    ],
-  },
-  {
-    name: "moved-delete-in-flight",
-    description: "A moved delete of a row not held keeps a load answer computed before the move from bringing the row back; the row comes back at the revision it moved with.",
-    steps: [
-      ...seed,
-      { do: "beginLoad" },
-      { do: "receive", packet: { syncId: "2", actions: [{ type: "delete", model: "comment", id: "c4", revision: 6, moved: true }] } },
-      { do: "finishLoad", result: { actions: [full("comment", comment("c4", "i3"), 5)], covered: [{ model: "comment", field: "issueId", key: "i3" }] } },
-      { do: "receive", packet: { syncId: "3", actions: [full("comment", comment("c4", "i3", "back"), 6)] } },
-    ],
-  },
-  {
     name: "load-drops-missing",
-    description: "A load answer drops held rows of the keys it completes that it no longer holds, unless the server sent them after the load was asked.",
+    description:
+      "A load answer drops held rows of the keys it completes that it doesn't return, unless the server sent them after it was read; an answer read behind the stream asks for a replay of its addresses.",
     steps: [
       ...withComments,
-      { do: "beginLoad" },
-      { do: "receive", packet: { syncId: "2", actions: [full("comment", comment("c5", "i1"), 5)] } },
-      { do: "finishLoad", result: { actions: [full("comment", comment("c1", "i1"), 1)], covered: [{ model: "comment", field: "issueId", key: "i1" }] } },
+      { do: "receive", packet: { syncId: "5", actions: [full("comment", comment("c5", "i1"), 5)] } },
+      { do: "finishLoad", result: loaded([full("comment", comment("c1", "i1"), 3)], [{ model: "comment", field: "issueId", key: "i1" }], 3) },
+      { do: "replay", result: { id: "1", through: 6, actions: [full("comment", comment("c1", "i1", "edited behind the stream"), 4)] } },
+      { do: "replay", result: { id: "1", through: 6, actions: [full("comment", comment("c1", "i1", "a replay applies once"), 6)] } },
     ],
   },
   {
-    name: "replace-reload",
-    description: "A replacing reload (the server can't catch the replica up, e.g. after a restore) takes the first copy of each row whatever its revision and forgets the model's deletes.",
+    name: "replay-pruned",
+    description: "A replay the server can't answer (its log was pruned past the answer's stamp) revalidates everything held.",
     steps: [
-      ...seed,
-      { do: "receive", packet: { syncId: "2", actions: [full("issue", issue("i1", { title: "after the backup" }), 9), { type: "delete", model: "issue", id: "i3", revision: 9 }] } },
-      { do: "reload", model: "issue", replace: true, packet: { syncId: null, actions: [full("issue", issue("i1", { title: "restored" }), 4), full("issue", issue("i3", { teamId: "t2", title: "restored" }), 3), full("issue", issue("i1", { title: "older copy" }), 2)] } },
-      { do: "receive", packet: { syncId: "3", actions: [full("issue", issue("i1", { title: "edited after the restore" }), 5)] } },
+      ...withComments,
+      { do: "receive", packet: { syncId: "5", actions: [] } },
+      { do: "finishLoad", result: loaded([full("comment", comment("c4", "i3"), 3)], [{ model: "comment", field: "issueId", key: "i3" }], 3) },
+      { do: "replay", result: { id: "1", through: 6, actions: null } },
+    ],
+  },
+  {
+    name: "revalidate-digests",
+    description:
+      "An invalidation of a lazy model revalidates its coverage keys and held rows, with digests of the held rows; an item answered `same` keeps them, rows an item no longer returns are removed.",
+    steps: [
+      ...member,
+      { do: "receive", packet: { syncId: "4", actions: [{ type: "invalidate", models: ["comment"] }] } },
+      (previous) => ({
+        do: "answer",
+        id: lastRequest(previous),
+        result: answered(
+          4,
+          latestRequest(previous).request.items.map((item) => {
+            if ("key" in item && item.key.key === "i1") return { same: true };
+            if ("key" in item) return { actions: [full("comment", comment("c4", "i2"), 3)] };
+            return { actions: [full("comment", comment("c1", "i1"), 1), full("comment", comment("c2", "i1"), 1)], removed: ["c3"] };
+          }),
+        ),
+      }),
+    ],
+  },
+  {
+    name: "revalidate-stale",
+    description: "A revalidation answer read before the viewer's tokens changed is asked again; one read under the current tokens applies.",
+    steps: [
+      ...member,
+      { do: "receive", packet: { syncId: "4", actions: [{ type: "invalidate", models: ["issue"] }] } },
+      { do: "receive", packet: { syncId: "5", actions: [tokens(["team.admin|t2"])] } },
+      (previous) => ({ do: "answer", id: lastRequest(previous) - 1, result: answered(4, [{ actions: [full("issue", issue("i1", { assigneeId: "u1" }), 1)] }]) }),
+      (previous) => ({
+        do: "answer",
+        id: lastRequest(previous),
+        result: answered(6, [{ actions: [full("issue", issue("i1", { assigneeId: "u1" }), 1), full("issue", issue("i3", { teamId: "t2" }), 1)] }], [...memberTokens, "team.admin|t2"]),
+      }),
+    ],
+  },
+  {
+    name: "plan-change",
+    description: "A new plan revalidates everything held; stream packets wait for the answer, which adopts the plan, resumes the stream at its position and applies them.",
+    steps: [
+      ...member,
+      { do: "receive", packet: { syncId: "4", actions: [{ type: "plan", hash: openPlan.hash }], plan: openPlan } },
+      { do: "receive", packet: { syncId: "5", actions: [full("issue", issue("i2", { title: "while revalidating" }), 5)] } },
+      (previous) => ({
+        do: "answer",
+        id: lastRequest(previous),
+        result: answered(
+          4,
+          latestRequest(previous).request.items.map((item) =>
+            "key" in item && item.key.model === "issue" ? { actions: [full("issue", issue("i1", { assigneeId: "u1" }), 1), full("issue", issue("i2"), 1), full("issue", issue("i3", { teamId: "t2" }), 1), full("issue", issue("i4", { hidden: true }), 3)] } : { same: true },
+          ),
+          memberTokens,
+          openPlan,
+        ),
+      }),
+    ],
+  },
+  {
+    name: "missing-parent",
+    description: "A row kept only through a parent that isn't on the device is staged: the replica reads it again by id and asks for the parent.",
+    steps: [
+      ...member,
+      { do: "finishLoad", result: loaded([full("comment", comment("c7", "i7"), 1)], [{ model: "comment", field: "id", key: "c7" }], 1, issuesPlan, memberTokens) },
+      (previous) => ({ do: "answer", id: lastRequest(previous), result: answered(2, [{ actions: [], removed: ["i7"] }]) }),
     ],
   },
   {
@@ -431,21 +533,20 @@ const scenarios: { name: string; description: string; schema?: string; load?: "l
     description: "With load: lazy every model is lazy: rows come in only through loads and the coverage they mark.",
     load: "lazy",
     steps: [
-      { do: "receive", packet: { syncId: "1", actions: [{ type: "groups", add: ["g"], remove: [] }, full("team", team("t1", "A"), 1, ["g"]), full("user", user("u1", "Alice"), 1, ["g"])] } },
-      { do: "beginLoad" },
-      { do: "finishLoad", result: { actions: [full("team", team("t1", "A"), 1, ["g"])], covered: [{ model: "team", field: null, key: null }, { model: "user", field: "id", key: "u2" }] } },
-      { do: "receive", packet: { syncId: "2", actions: [full("team", team("t2", "B"), 2, ["g"]), full("user", user("u1", "Alice"), 2, ["g"]), full("user", user("u2", "Bob"), 3, ["g"])] } },
+      { do: "receive", packet: { syncId: "1", actions: [full("team", team("t1", "A"), 1), full("user", user("u1", "Alice"), 1)] } },
+      { do: "finishLoad", result: loaded([full("team", team("t1", "A"), 1)], [{ model: "team", field: null, key: null }, { model: "user", field: "id", key: "u2" }], 1) },
+      { do: "receive", packet: { syncId: "3", actions: [full("team", team("t2", "B"), 2), full("user", user("u1", "Alice"), 2), full("user", user("u2", "Bob"), 3)] } },
     ],
   },
   {
     name: "all-replica",
-    description: "With load: all every model is eager: upserts of rows of lazy models are kept without any coverage, and a whole-model invalidation reloads the model whole.",
+    description: "With load: all every model is eager: upserts of rows of lazy models are kept without any coverage, and an invalidation revalidates the model whole.",
     load: "all",
     steps: [
       ...seed,
-      { do: "receive", packet: { syncId: "1", actions: [full("comment", comment("c9", "i3"), 2)] } },
-      { do: "receive", packet: { syncId: "2", actions: [full("comment", comment("c9", "i3", "edited"), 3), { type: "delete", model: "issue", id: "i2", revision: 4 }] } },
-      { do: "receive", packet: { syncId: "3", actions: [{ type: "invalidate", model: "comment" }] } },
+      { do: "receive", packet: { syncId: "2", actions: [full("comment", comment("c9", "i3"), 2)] } },
+      { do: "receive", packet: { syncId: "4", actions: [full("comment", comment("c9", "i3", "edited"), 3), removed("issue", "i2", 4)] } },
+      { do: "receive", packet: { syncId: "5", actions: [{ type: "invalidate", models: ["comment"] }] } },
     ],
   },
   {
@@ -460,24 +561,27 @@ const scenarios: { name: string; description: string; schema?: string; load?: "l
           issue: [row("issue", issue("i1", { assigneeId: "u1" })), row("issue", issue("i2"))],
           comment: [row("comment", comment("c1", "i2")), row("comment", comment("c2", "i2"))],
         },
-        groups: ["team.member|t1"],
+        tokens: [...viewer, "team.member|t1"],
+        plan: issuesPlan,
         syncId: "42",
         outbox: [
           { clientId: "client-a", clientTransactionId: "tx1", operations: [del("issue", "i2")] },
           { clientId: "client-a", clientTransactionId: "tx2", operations: [del("user", "u1")] },
         ],
       },
-      { do: "receive", packet: { syncId: "43", actions: [{ type: "delete", model: "issue", id: "i2", revision: 50 }], confirmed: ["tx1"], rejected: [{ clientTransactionId: "tx2", code: "Forbidden", message: "no" }] } },
+      { do: "receive", packet: { syncId: "43", actions: [removed("issue", "i2", 43)], confirmed: ["tx1"], rejected: [{ clientTransactionId: "tx2", code: "Forbidden", message: "no" }] } },
     ],
   },
   {
     name: "persist-deltas",
-    description: "Only server-confirmed state is persisted, together with the sync id and groups.",
+    description: "Only server-confirmed state is persisted, together with the sync id, the tokens and the plan.",
     steps: [
-      { do: "receive", packet: { syncId: "1", actions: [{ type: "groups", add: ["g"], remove: [] }, full("team", team("t1", "A"), 1, ["g"])] } },
+      access(["team.member|t1"]),
+      { do: "receive", packet: { syncId: "1", actions: [full("team", team("t1", "A"), 1)] } },
       { do: "commit", transactionId: "tx1", operations: [update("team", "t1", { name: "B" })] },
-      { do: "receive", packet: { syncId: "2", actions: [full("team", team("t1", "B"), 2, ["g"])], confirmed: ["tx1"] } },
-      { do: "receive", packet: { syncId: "3", actions: [{ type: "delete", model: "team", id: "t1", revision: 3 }] } },
+      { do: "receive", packet: { syncId: "2", actions: [full("team", team("t1", "B"), 2)], confirmed: ["tx1"] } },
+      { do: "receive", packet: { syncId: "3", actions: [removed("team", "t1", 3)] } },
+      { do: "advance", syncId: "7" },
     ],
   },
 ];
@@ -502,12 +606,8 @@ function randomTrace(seedValue: number, length: number): StepInput[] {
   const pick = <T>(items: readonly T[]): T => items[Math.floor(rnd() * items.length)]!;
   const issues = ["i1", "i2", "i3", "i4"];
   const comments = ["c1", "c2", "c3", "c4", "c5"];
-  const steps: StepInput[] = [
-    ...seed,
-    { do: "ingest", model: "comment", rows: [row("comment", comment("c1", "i1")), row("comment", comment("c2", "i1")), row("comment", comment("c3", "i2"))] },
-  ];
+  const steps: StepInput[] = [access(["team.member|t1", "team.member|t2"]), ...withComments, { do: "receive", packet: { syncId: "10", actions: [] } }];
   let tx = 0;
-  let revision = 10;
   let sync = 10;
   const sent: string[] = [];
   for (let i = 0; i < length; i++) {
@@ -523,13 +623,23 @@ function randomTrace(seedValue: number, length: number): StepInput[] {
       for (let t = 1; t <= tx; t++) if (!sent.includes(`tx${t}`)) sent.push(`tx${t}`);
       const target = sent.shift();
       if (target) steps.push({ do: "receive", packet: { syncId: String(++sync), actions: [], ...(rnd() < 0.8 ? { confirmed: [target] } : { rejected: [{ clientTransactionId: target, code: "Conflict", message: "x" }] }) } });
-    } else if (r < 0.64) steps.push({ do: "receive", packet: { syncId: String(++sync), actions: [full("issue", issue(id, { title: `server ${i}`, hidden: rnd() < 0.3, archivedAt: rnd() < 0.2 ? i : null }), (revision += 1 + Math.floor(rnd() * 3)) - Math.floor(rnd() * 4), rnd() < 0.5 ? ["g1"] : ["g2"])] } });
-    else if (r < 0.7) steps.push({ do: "receive", packet: { syncId: String(++sync), actions: [{ type: "delete", model: pick(["issue", "comment"]), id: pick([id, pick(comments)]), revision: ++revision, ...(rnd() < 0.5 ? { moved: true } : {}) }] } });
-    else if (r < 0.76) steps.push({ do: "receive", packet: { syncId: String(++sync), actions: [{ type: "groups", add: rnd() < 0.5 ? ["g1", "g2"] : [], remove: rnd() < 0.5 ? [pick(["g1", "g2"])] : [] }] } });
-    else if (r < 0.84) steps.push({ do: "undo", transactionId: `tx${++tx}` });
+    } else if (r < 0.64) {
+      sync++;
+      steps.push({ do: "receive", packet: { syncId: String(sync), actions: [full("issue", issue(id, { title: `server ${i}`, teamId: rnd() < 0.8 ? "t1" : "t2", hidden: rnd() < 0.3, archivedAt: rnd() < 0.2 ? i : null }), sync - Math.floor(rnd() * 4))] } });
+    } else if (r < 0.7) {
+      sync++;
+      steps.push({ do: "receive", packet: { syncId: String(sync), actions: [removed(pick(["issue", "comment"]), pick([id, pick(comments)]), sync)] } });
+    } else if (r < 0.76) {
+      const team = pick(["t1", "t2"]);
+      const kind = pick(["team.member", "team.admin"]);
+      steps.push({ do: "receive", packet: { syncId: String(++sync), actions: [rnd() < 0.5 ? tokens([`${kind}|${team}`]) : tokens([], [`${kind}|${team}`])] } });
+    } else if (r < 0.84) steps.push({ do: "undo", transactionId: `tx${++tx}` });
     else if (r < 0.9) steps.push({ do: "redo", transactionId: `tx${++tx}` });
     else if (r < 0.95) steps.push({ do: "markCovered", model: "comment", field: "issueId", key: id });
-    else steps.push({ do: "receive", packet: { syncId: String(++sync), actions: [full("comment", comment(pick(comments), id, `s${i}`), ++revision)] } });
+    else {
+      sync++;
+      steps.push({ do: "receive", packet: { syncId: String(sync), actions: [full("comment", comment(pick(comments), id, `s${i}`), sync)] } });
+    }
   }
   return steps;
 }
@@ -572,7 +682,11 @@ for (const file of readdirSync(`${root}/vectors`)) rmSync(`${root}/vectors/${fil
 for (const scenario of scenarios) {
   const vector = { name: scenario.name, description: scenario.description, schema: scenario.schema ?? "issues.json", clientId: "client-a", ...(scenario.load ? { load: scenario.load } : {}) };
   const replica = createReplica(schemas[vector.schema]!, vector);
-  const steps: Step[] = scenario.steps.map((step) => ({ ...step, expect: runStep(replica, step) }));
+  const steps: Step[] = [];
+  for (const entry of scenario.steps) {
+    const step = typeof entry === "function" ? entry(steps.map((done) => done.expect!)) : entry;
+    steps.push({ ...step, expect: runStep(replica, step) });
+  }
   const out: Vector = { ...vector, steps };
   // One step per line: compact, but diffs stay readable.
   const head = JSON.stringify({ ...out, steps: [] }).slice(0, -3);

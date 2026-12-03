@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { issuesSchema } from "@clientdb/fixtures";
-import { completeRow, completeUpdate, CoreError, Replica, toRowArray, type SyncPacket } from "@clientdb/core";
+import { accessPlan, completeRow, completeUpdate, CoreError, Replica, toRowArray, type AccessPlan, type LoadResult, type SyncPacket } from "@clientdb/core";
 import { createSchema, model, t } from "@clientdb/schema";
 
 const env = { now: () => 1234, newId: () => "generated" };
@@ -109,13 +109,14 @@ describe("Replica", () => {
 describe("Replica load tracking (eviction)", () => {
   const note = model({ title: t.string(), folder: t.string().unique() });
   const schema = createSchema({ note });
-  const upsert = (id: string) => ({ type: "upsert" as const, model: "note", id, revision: 1, row: [id, id, `folder-${id}`] });
+  const upsert = (id: string) => ({ type: "upsert" as const, model: "note", id, stamp: 1, row: [id, id, `folder-${id}`] });
+  const loaded = (actions: LoadResult["actions"], covered: LoadResult["covered"]): LoadResult => ({ actions, covered, stamp: 1, tokens: [], planHash: "" });
 
   it("drops a load's rows unless another load, a permanent coverage or a pending write holds them", () => {
     const r = new Replica(schema, { clientId: "c", trackLoads: true });
-    const first = r.finishLoad(r.beginLoad(), { actions: [upsert("n1"), upsert("n2")], covered: [{ model: "note", field: "id", key: "n1" }] })!;
-    const second = r.finishLoad(r.beginLoad(), { actions: [upsert("n2"), upsert("n3")], covered: [] })!;
-    r.finishLoad(r.beginLoad(), { actions: [upsert("n4")], covered: [] });
+    const first = r.finishLoad(loaded([upsert("n1"), upsert("n2")], [{ model: "note", field: "id", key: "n1" }])).load!;
+    const second = r.finishLoad(loaded([upsert("n2"), upsert("n3")], [])).load!;
+    r.finishLoad(loaded([upsert("n4")], []));
     r.markCovered("note", "id", "n4");
     expect(r.rowCount).toBe(4);
     expect(r.trackedLoad(first)!.keys).toEqual(new Set(["note.id=n1"]));
@@ -136,48 +137,114 @@ describe("Replica load tracking (eviction)", () => {
 describe("Replica restricted fields", () => {
   const license = model({ name: t.string(), key: t.string().restricted() }, { load: "eager" });
   const schema = createSchema({ license });
-  const packet = (actions: SyncPacket["actions"]): SyncPacket => ({ syncId: null, actions });
-
-  it("stores fields the viewer doesn't read as undefined, and reveals them on a re-delivery of the same revision", () => {
+  const plan = accessPlan({ license: { read: [{ atoms: [{ t: "global", kind: "admin" }] }], fields: { key: [{ atoms: [{ t: "global", kind: "staff" }] }, { atoms: [{ t: "global", kind: "customer" }] }] } } });
+  const packet = (syncId: string, actions: SyncPacket["actions"]): SyncPacket => ({ syncId, actions });
+  const withAccess = (tokens: string[]) => {
     const r = new Replica(schema, { clientId: "c" });
-    r.receive(packet([{ type: "groups", add: ["admin|t", "staff|*"], remove: [] }]));
-    r.ingest("license", [["l1", "Seat", null, 1, ["admin|t"], {}]]);
+    r.setAccess({ tokens, planHash: plan.hash, plan });
+    return r;
+  };
+
+  it("stores fields the server hides as undefined, and reveals them with a newer copy", () => {
+    const r = withAccess(["admin|*", "staff|*"]);
+    r.ingest("license", [["l1", "Seat", null, 1, ["key"]]]);
     expect(r.get("license", "l1")!.data).toEqual(["l1", "Seat", undefined]);
-    r.receive(packet([{ type: "upsert", model: "license", id: "l1", revision: 1, row: ["l1", "Seat", "KEY"], groups: ["admin|t", "staff|*"], fieldGroups: { key: ["staff|*"] } }]));
+    r.receive(packet("2", [{ type: "upsert", model: "license", id: "l1", stamp: 2, row: ["l1", "Seat", "KEY"] }]));
     expect(r.get("license", "l1")!.data).toEqual(["l1", "Seat", "KEY"]);
-    expect(r.snapshot()).toEqual([{ model: "license", id: "l1", row: ["l1", "Seat", "KEY"], revision: 1, groups: ["admin|t", "staff|*"], fieldGroups: { key: ["staff|*"] } }]);
-    // A newer revision that hides it again.
-    r.receive(packet([{ type: "upsert", model: "license", id: "l1", revision: 2, row: ["l1", "Seat 1", null], groups: ["admin|t"], fieldGroups: {} }]));
+    expect(r.snapshot()).toEqual([{ model: "license", id: "l1", row: ["l1", "Seat", "KEY"], stamp: 2 }]);
+    r.receive(packet("3", [{ type: "upsert", model: "license", id: "l1", stamp: 3, row: ["l1", "Seat 1", null], hidden: ["key"] }]));
     expect(r.get("license", "l1")!.data).toEqual(["l1", "Seat 1", undefined]);
+    expect(r.snapshot()).toEqual([{ model: "license", id: "l1", row: ["l1", "Seat 1", undefined], stamp: 3, hidden: ["key"] }]);
   });
 
-  it("hides a field when the viewer loses every group it read it through, and keeps the row", () => {
-    const r = new Replica(schema, { clientId: "c" });
-    r.receive(packet([{ type: "groups", add: ["admin|t", "staff|*", "customer|u"], remove: [] }]));
-    r.ingest("license", [["l1", "Seat", "KEY", 1, ["admin|t"], { key: ["staff|*", "customer|u"] }]]);
-    r.receive(packet([{ type: "groups", add: [], remove: ["staff|*"] }]));
+  it("hides a field when the viewer loses every token it reads it through, and keeps the row", () => {
+    const r = withAccess(["admin|*", "staff|*", "customer|*"]);
+    r.ingest("license", [["l1", "Seat", "KEY", 1]]);
+    r.receive(packet("2", [{ type: "tokens", add: [], remove: ["staff|*"] }]));
     expect(r.get("license", "l1")!.data).toEqual(["l1", "Seat", "KEY"]);
-    r.receive(packet([{ type: "groups", add: [], remove: ["customer|u"] }]));
+    r.receive(packet("3", [{ type: "tokens", add: [], remove: ["customer|*"] }]));
     expect(r.get("license", "l1")!.data).toEqual(["l1", "Seat", undefined]);
-    expect(r.get("license", "l1")!.fieldGroups).toEqual({});
+    expect(r.get("license", "l1")!.hidden).toEqual(["key"]);
   });
 
   it("restores hidden fields from storage as hidden", () => {
     const r = new Replica(schema, { clientId: "c" });
-    r.load({ rows: { license: [["l1", "Seat", undefined, 3, ["admin|t"], {}]] }, groups: ["admin|t"], syncId: "3", outbox: [] });
+    r.load({ rows: { license: [["l1", "Seat", undefined, 3, ["key"]]] }, tokens: ["admin|*"], plan, syncId: "3", outbox: [] });
     expect(r.get("license", "l1")!.data).toEqual(["l1", "Seat", undefined]);
+    expect(r.plan).toBe(plan);
   });
 });
 
-describe("Previews (local-only transactions)", () => {
+describe("Replica access evaluation", () => {
+  const team = model({ name: t.string() }, { load: "eager" });
+  const project = model({ team: t.belongsTo("team", { inverse: "projects" }), name: t.string() }, { load: "eager" });
+  const task = model({ project: t.belongsTo("project", { inverse: "tasks" }), title: t.string() });
+  const schema = createSchema({ team, project, task });
+  const plan: AccessPlan = accessPlan({
+    team: { read: [{ atoms: [{ t: "id", kind: "team.member" }] }], fields: {} },
+    project: { read: [{ atoms: [{ t: "edge", relation: "team", column: "teamId", model: "team" }] }], fields: {} },
+    task: { read: [{ atoms: [{ t: "edge", relation: "project", column: "projectId", model: "project" }] }], fields: {} },
+  });
   const seeded = () => {
-    const r = new Replica(issuesSchema, { clientId: "c" });
-    r.ingest("issue", [[...toRowArray(issuesSchema.meta.issue, issue("i1")), 1, ["team|t1"]]]);
-    r.receive({ syncId: "1", actions: [{ type: "groups", add: ["team|t1"], remove: [] }] });
+    const r = new Replica(schema, { clientId: "c" });
+    r.setAccess({ tokens: ["user|u1", "team.member|t1"], planHash: plan.hash, plan });
+    r.ingest("team", [["t1", "A", 1]]);
+    r.ingest("project", [["p1", "t1", "Site", 1]]);
+    r.ingest("task", [["k1", "p1", "Task", 1]]);
+    r.markCovered("task", "projectId", "p1");
+    r.receive({ syncId: "1", actions: [] });
     r.take();
     return r;
   };
 
+  it("drops what a lost token supported, transitively, and tombstones it at the stream position", () => {
+    const r = seeded();
+    r.receive({ syncId: "5", actions: [{ type: "tokens", add: [], remove: ["team.member|t1"] }] });
+    expect(r.get("team", "t1")).toBeUndefined();
+    expect(r.get("project", "p1")).toBeUndefined();
+    expect(r.get("task", "k1")).toBeUndefined();
+    r.receive({ syncId: "6", actions: [{ type: "tokens", add: ["team.member|t1"], remove: [] }] });
+    // An answer read before the loss can't bring the rows back; one read after it can.
+    r.take();
+    const answer = (stamp: number) => ({ actions: [{ type: "upsert" as const, model: "team", id: "t1", stamp, row: ["t1", "A"] }], covered: [], stamp, tokens: ["user|u1", "team.member|t1"], planHash: plan.hash });
+    expect(r.finishLoad(answer(4)).retry).toBe(true);
+    expect(r.finishLoad(answer(6)).retry).toBe(false);
+    expect(r.get("team", "t1")).toBeDefined();
+  });
+
+  it("asks for the parent of a row whose parent isn't on the device, and drops the row when the parent is unreadable", () => {
+    const r = seeded();
+    r.finishLoad({ actions: [{ type: "upsert", model: "task", id: "k2", stamp: 1, row: ["k2", "p2", "Elsewhere"] }], covered: [], stamp: 1, tokens: ["user|u1", "team.member|t1"], planHash: plan.hash });
+    expect(r.get("task", "k2")).toBeDefined();
+    const requests = r.take().requests;
+    expect(requests.map((request) => request.request.items)).toEqual([[{ ids: { model: "task", ids: ["k2"] } }], [{ ids: { model: "project", ids: ["p2"] } }]]);
+    r.answer(requests[1]!.id, { stamp: 1, syncId: "1", tokens: ["user|u1", "team.member|t1"], planHash: plan.hash, items: [{ actions: [], removed: ["p2"] }] });
+    expect(r.get("task", "k2")).toBeUndefined();
+  });
+
+  it("answers a revalidation whose digest matches without touching the rows", () => {
+    const r = seeded();
+    r.receive({ syncId: "2", actions: [{ type: "invalidate", models: ["task"] }] });
+    const [request] = r.take().requests;
+    expect(request!.request.items[0]).toEqual({ key: { model: "task", field: "projectId", key: "p1" } });
+    expect(Object.keys(request!.request.digests ?? {})).toEqual(["0", "1"]);
+    const row = r.get("task", "k1");
+    r.answer(request!.id, { stamp: 2, syncId: "2", tokens: ["user|u1", "team.member|t1"], planHash: plan.hash, items: [{ same: true }, { same: true }] });
+    expect(r.get("task", "k1")).toBe(row);
+    expect(r.take().rows).toEqual([]);
+  });
+});
+
+describe("Previews (local-only transactions)", () => {
+  const plan = accessPlan({ issue: { read: [{ atoms: [{ t: "fkToken", kind: "team", column: "teamId" }] }], fields: {} } });
+  const seeded = () => {
+    const r = new Replica(issuesSchema, { clientId: "c" });
+    r.setAccess({ tokens: ["team|t1"], planHash: plan.hash, plan });
+    r.ingest("issue", [[...toRowArray(issuesSchema.meta.issue, issue("i1")), 1]]);
+    r.receive({ syncId: "1", actions: [] });
+    r.take();
+    return r;
+  };
   it("applies drafts written inside a preview at once, leaving the row's own draft unsaved", () => {
     const r = seeded();
     r.setDraft("issue", "i1", { title: "Typing" });
@@ -214,12 +281,12 @@ describe("Previews (local-only transactions)", () => {
     expect(r.get("issue", "i1")!.data[2]).toBe("i1");
   });
 
-  it("is dropped without a settlement when its rows' groups are lost or the replica is cleared", () => {
+  it("is dropped without a settlement when access to its rows is lost or the replica is cleared", () => {
     const r = seeded();
     r.commit("p1", [{ type: "update", model: "issue", id: "i1", data: { title: "Preview" } }], "preview");
     r.commit("tx1", [{ type: "update", model: "issue", id: "i1", data: { hidden: true } }]);
     r.take();
-    r.receive({ syncId: "2", actions: [{ type: "groups", add: [], remove: ["team|t1"] }] });
+    r.receive({ syncId: "2", actions: [{ type: "tokens", add: [], remove: ["team|t1"] }] });
     expect(r.take().settled.map((settled) => settled.transactionId)).toEqual(["tx1"]);
     expect(r.get("issue", "i1")).toBeUndefined();
 

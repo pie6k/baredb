@@ -1,5 +1,24 @@
 import type { AnySchema, ModelMeta } from "@clientdb/schema";
-import type { FieldGroups, LoadKey, LoadMode, LoadResult, Operation, RowData, SyncAction, SyncPacket, TransactionRejection, WireRow, WireTransaction } from "./protocol";
+import { evaluateRows, type AccessEvaluation, type AccessPlan, type AccessRow, type AccessRowSource, type Atom, type Cond } from "./access";
+import { canonicalRow, Digest } from "./digest";
+import {
+  positionStamp,
+  type LoadKey,
+  type LoadMode,
+  type LoadResult,
+  type Operation,
+  type Replay,
+  type ReplayResult,
+  type RevalidateItem,
+  type RevalidateRequest,
+  type RevalidateResult,
+  type RowData,
+  type SyncAction,
+  type SyncPacket,
+  type TransactionRejection,
+  type WireRow,
+  type WireTransaction,
+} from "./protocol";
 import { CoreError, assertNotGenerated, toRowArray, toRowObject, withoutGenerated } from "./rows";
 
 /* ------------------------------------------------------------------------------------------------
@@ -16,22 +35,22 @@ export class RowState {
   slot: unknown = undefined;
   transactions: LocalTransaction[] | undefined = undefined;
   draft: Map<number, unknown> | undefined = undefined;
-  groups: readonly string[] | null = null;
-  /** The restricted fields the viewer reads, with their groups (rows of models with restricted fields, from the server). */
-  fieldGroups: FieldGroups | null = null;
+  /** Restricted fields the viewer can't read (`undefined` in `base`); null when it reads every field. */
+  hidden: readonly string[] | null = null;
   /** Effectively archived: its own `archivedAt` is set, or a parent it cascades from (transitively) is archived. */
   archived = false;
-  /** Generation of the last model reload that saw this row. */
+  /** Generation of the last replacing reload that saw this row. */
   seen = 0;
-  /** The replica's server clock when the server last sent this row. */
-  stamp = 0;
+  /** `base` as the access plan reads it, built when evaluation first needs it. */
+  access: AccessRow | null = null;
 
   constructor(
     readonly table: Table,
     readonly id: string,
     public data: unknown[],
     public base: unknown[] | null,
-    public revision: number,
+    /** The stream position (or load head) of the server copy in `base`. */
+    public stamp: number,
     public visible: boolean,
   ) {}
 
@@ -47,7 +66,7 @@ export class Table {
   readonly archivedAt: number;
   visibleCount = 0;
   generation = 0;
-  /** The generation of a reload that replaces the server's rows whatever their revisions (0: none). */
+  /** The generation of a reload that replaces the server's rows whatever their stamps (0: none). */
   replacing = 0;
 
   constructor(readonly meta: ModelMeta) {
@@ -79,7 +98,7 @@ export class Table {
 }
 
 const EMPTY_SET: ReadonlySet<RowState> = new Set();
-const EMPTY_CHANGES: ChangeSet = Object.freeze({ rows: [], resets: [], settled: [], drafts: [], coverage: [], groups: false, reload: [], persist: null });
+const EMPTY_CHANGES: ChangeSet = Object.freeze({ rows: [], resets: [], settled: [], drafts: [], coverage: [], tokens: false, requests: [], interest: null, persist: null });
 
 function addToBucket(index: Map<unknown, Set<RowState>>, row: RowState, key: unknown) {
   let bucket = index.get(key);
@@ -151,21 +170,33 @@ export interface PersistRow {
   readonly id: string;
   /** Server-confirmed row, or null when the row is gone. */
   readonly row: readonly unknown[] | null;
-  readonly revision: number;
-  readonly groups: readonly string[] | null;
-  /** Set for rows of models with restricted fields. */
-  readonly fieldGroups?: FieldGroups;
+  readonly stamp: number;
+  /** Restricted fields the viewer can't read, when there are any. */
+  readonly hidden?: readonly string[];
 }
 
 export interface PersistDelta {
   readonly rows: readonly PersistRow[];
   readonly syncId: string | null;
-  readonly groups: readonly string[];
+  readonly tokens: readonly string[];
+  readonly plan: AccessPlan | null;
 }
 
 export interface Settled {
   readonly transactionId: string;
   readonly rejection: TransactionRejection | null;
+}
+
+/** A read the replica needs (`POST …/revalidate`): answer it with `Replica.answer(id, result)`, or `retry(id)` when it failed. */
+export interface ReplicaRequest {
+  readonly id: number;
+  readonly request: RevalidateRequest;
+}
+
+/** Addresses the stream should now send changes of, and replays of what they received behind the stream. */
+export interface InterestDelta {
+  readonly add: readonly string[];
+  readonly replays: readonly Replay[];
 }
 
 export interface ChangeSet {
@@ -176,10 +207,12 @@ export interface ChangeSet {
   /** Rows whose unsaved draft changed. */
   readonly drafts: readonly RowState[];
   readonly coverage: readonly string[];
-  /** The viewer's groups changed: what the server answered under the old ones (server queries) may be stale. */
-  readonly groups: boolean;
-  /** Models the server invalidated: re-fetch them (`startReload` … `finishReload`). */
-  readonly reload: readonly string[];
+  /** The viewer's tokens changed: what the server answered under the old ones (server queries) may be stale. */
+  readonly tokens: boolean;
+  /** Reads to send (see `ReplicaRequest`). */
+  readonly requests: readonly ReplicaRequest[];
+  /** New interest for the stream (lazy models), or null. */
+  readonly interest: InterestDelta | null;
   readonly persist: PersistDelta | null;
 }
 
@@ -218,31 +251,103 @@ interface LoadRecord extends TrackedLoad {
   lastUsed: number;
 }
 
+/** A revalidation in flight. `full`: everything held, after a plan change or a pruned log. */
+interface RequestRecord {
+  readonly id: number;
+  readonly items: readonly RevalidateItem[];
+  readonly full: boolean;
+}
+
+/** What a revalidation asks for: whole models, coverage keys (re-run), held rows by id. */
+interface Scope {
+  readonly models: readonly string[];
+  readonly keys: readonly string[];
+  readonly ids: ReadonlyMap<string, readonly string[]>;
+}
+
+/** A replay in flight: the coverage keys and rows of the answer it completes. */
+interface ReplayRecord {
+  readonly keys: readonly string[];
+  readonly rows: readonly { readonly model: string; readonly id: string }[];
+}
+
+/** The outcome of a load answer: applied (and the tracked load it recorded), or to be asked again. */
+export interface LoadOutcome {
+  readonly load: number | null;
+  /** Read before the viewer's tokens last changed, under a plan this replica left, or while everything is revalidated: ask again. */
+  readonly retry: boolean;
+}
+
+interface AccessEvents {
+  readonly appeared: readonly string[];
+  readonly gained: readonly string[];
+  readonly invalidated: ReadonlySet<string>;
+  readonly plan: boolean;
+}
+
+const NO_EVENTS: AccessEvents = { appeared: [], gained: [], invalidated: new Set(), plan: false };
+
+const rowKey = (model: string, id: string) => `${model}:${id}`;
+
+function splitRowKey(key: string): [string, string] {
+  const colon = key.indexOf(":");
+  return [key.slice(0, colon), key.slice(colon + 1)];
+}
+
 /* ------------------------------------------------------------------------------------------------
  * Replica
  * ---------------------------------------------------------------------------------------------- */
 
 /**
  * The client-side replica as a pure state machine (`spec/replica.md`). No IO, timers, promises or
- * reactivity: shells feed it local transactions and server packets and apply the returned change sets.
+ * reactivity: shells feed it local transactions, server packets and answers, apply the returned change sets and
+ * send the reads it asks for.
+ *
+ * Server rows carry the stamp of the action or load that brought them, and removals leave tombstones by stamp, so
+ * an older copy never overwrites a newer one. The replica evaluates the access plan over its own rows with the
+ * viewer's tokens after every batch (`docs/sync-architecture.md` §5.5–§5.8): rows the plan no longer grants are
+ * dropped, rows whose parent isn't on the device are staged and read again, and grants, invalidations, new parents
+ * and plan changes turn into revalidations.
  */
 export class Replica {
   readonly tables: Record<string, Table> = {};
   readonly clientId: string;
-  readonly groups = new Set<string>();
+  /** The viewer's tokens (as of `syncId`). */
+  tokens = new Set<string>();
   syncId: string | null = null;
+  /** The access plan the replica evaluates (null: none yet, nothing is evaluated). */
+  plan: AccessPlan | null = null;
+  /** Hash of the plan the stream says is current; evaluation waits while `plan` is another. */
+  planHash: string | null = null;
   private readonly pending: LocalTransaction[] = [];
   private open: LocalTransaction | null = null;
-  /** model → id → revision of the server delete. */
+  /** model → id → stamp of the last removal. */
   private readonly tombstones = new Map<string, Map<string, number>>();
-  /** model → id → revision of a moved delete: older copies of the row may still be on their way. */
-  private readonly moves = new Map<string, Map<string, number>>();
-  /** Counts server inputs; a load answer drops only rows the server sent before the load was asked. */
-  private serverClock = 0;
+  /** `model:id` of rows a read answered as missing or hidden, at the read's stamp. */
+  private readonly absent = new Map<string, number>();
+  /** Rows applied since the last evaluation. */
+  private readonly received = new Set<string>();
+  /** Rows kept only through a parent that isn't on the device: read again by id. */
+  private readonly staged = new Set<string>();
+  /** The stream position at which the tokens last changed: answers read before it are stale. */
+  private tokensChangedAt = 0;
+  /** Where evaluation removals are tombstoned: the position of the stream action just applied. */
+  private evaluatedAt = 0;
+  /** Stamp of the last full revalidation: answers read before it are stale. */
+  private baseline = 0;
+  /** A full revalidation is pending: stream packets wait for it (`queued`), other answers are asked again after it. */
+  awaitingFull = false;
+  private readonly queued: SyncPacket[] = [];
+  private readonly deferred: RequestRecord[] = [];
+  /** Plans this replica moved away from: answers computed under them are asked again. */
+  private readonly previousPlans = new Set<string>();
+  private readonly knownPlans = new Map<string, AccessPlan>();
+  private readonly inFlight = new Map<number, RequestRecord>();
+  private nextRequestId = 1;
+  private readonly replays = new Map<string, ReplayRecord>();
+  private nextReplayId = 1;
   /** Coverage key → the load it stands for. */
   private readonly covered = new Map<string, LoadKey>();
-  /** Loads requested and not answered yet. */
-  private loadsInFlight = 0;
   private readonly trackLoads: boolean;
   /** Coverage keys no eviction removes (bootstraps, `markCovered`). Only kept while tracking loads. */
   private readonly permanent = new Set<string>();
@@ -253,8 +358,6 @@ export class Replica {
   private readonly rowHolders = new Map<RowState, Set<number>>();
   private nextLoadId = 1;
   private usage = 0;
-  /** Upserts ignored while loads were in flight: a load's answer may cover them (§7). */
-  private ignoredUpserts: Extract<SyncAction, { type: "upsert" }>[] = [];
   private readonly loadMode: LoadMode;
   private readonly undoStack: UndoEntry[] = [];
   private readonly redoStack: UndoEntry[] = [];
@@ -266,8 +369,10 @@ export class Replica {
   private settled: Settled[] = [];
   private drafts = new Set<RowState>();
   private coverageChanged = new Set<string>();
-  private groupsChanged = false;
-  private reloads: string[] = [];
+  private tokensChanged = false;
+  private requests: ReplicaRequest[] = [];
+  private interestAdded = new Set<string>();
+  private replaysOut: Replay[] = [];
   private persistRows = new Set<RowState>();
   private persistDeleted: PersistRow[] = [];
   private persistMeta = false;
@@ -295,6 +400,11 @@ export class Replica {
     return row?.visible ? row : undefined;
   }
 
+  /** The stream position the replica reached (the stamp of `syncId`). */
+  get cursor(): number {
+    return positionStamp(this.syncId);
+  }
+
   /* --------------------------------------------------------------------------------------------
    * Change collection
    * ------------------------------------------------------------------------------------------ */
@@ -311,24 +421,10 @@ export class Replica {
     return this.tombstones.size ? this.tombstones.get(model)?.get(id) : undefined;
   }
 
-  private setTombstone(model: string, id: string, revision: number) {
+  private setTombstone(model: string, id: string, stamp: number) {
     let byId = this.tombstones.get(model);
     if (!byId) this.tombstones.set(model, (byId = new Map()));
-    byId.set(id, Math.max(revision, byId.get(id) ?? 0));
-  }
-
-  /** Whether a server delete or move of an unknown row supersedes this copy of it. */
-  private superseded(model: string, id: string, revision: number): boolean {
-    const tomb = this.tombstone(model, id);
-    if (tomb !== undefined && tomb >= revision) return true;
-    const moved = this.moves.size ? this.moves.get(model)?.get(id) : undefined;
-    return moved !== undefined && moved > revision;
-  }
-
-  private setMoved(model: string, id: string, revision: number) {
-    let byId = this.moves.get(model);
-    if (!byId) this.moves.set(model, (byId = new Map()));
-    byId.set(id, Math.max(revision, byId.get(id) ?? 0));
+    byId.set(id, Math.max(stamp, byId.get(id) ?? 0));
   }
 
   /** Returns everything that changed since the last call. */
@@ -339,8 +435,10 @@ export class Replica {
       this.settled.length === 0 &&
       this.drafts.size === 0 &&
       this.coverageChanged.size === 0 &&
-      !this.groupsChanged &&
-      this.reloads.length === 0 &&
+      !this.tokensChanged &&
+      this.requests.length === 0 &&
+      this.interestAdded.size === 0 &&
+      this.replaysOut.length === 0 &&
       this.persistRows.size === 0 &&
       this.persistDeleted.length === 0 &&
       !this.persistMeta
@@ -355,16 +453,18 @@ export class Replica {
     if (this.persistRows.size || this.persistDeleted.length || this.persistMeta) {
       const out: PersistRow[] = [...this.persistDeleted];
       for (const row of this.persistRows) out.push(persistRow(row));
-      persist = { rows: out, syncId: this.syncId, groups: [...this.groups] };
+      persist = { rows: out, syncId: this.syncId, tokens: [...this.tokens].sort(), plan: this.plan };
     }
+    const interest = this.interestAdded.size || this.replaysOut.length ? { add: [...this.interestAdded], replays: this.replaysOut } : null;
     const result: ChangeSet = {
       rows,
       resets: [...this.resets],
       settled: this.settled,
       drafts: [...this.drafts],
       coverage: [...this.coverageChanged],
-      groups: this.groupsChanged,
-      reload: this.reloads,
+      tokens: this.tokensChanged,
+      requests: this.requests,
+      interest,
       persist,
     };
     this.changed = new Map();
@@ -372,8 +472,10 @@ export class Replica {
     this.settled = [];
     this.drafts = new Set();
     this.coverageChanged = new Set();
-    this.groupsChanged = false;
-    this.reloads = [];
+    this.tokensChanged = false;
+    this.requests = [];
+    this.interestAdded = new Set();
+    this.replaysOut = [];
     this.persistRows = new Set();
     this.persistDeleted = [];
     this.persistMeta = false;
@@ -467,8 +569,8 @@ export class Replica {
     table.rows.delete(row.id);
   }
 
-  private newRow(table: Table, id: string, data: unknown[], base: unknown[] | null, revision: number): RowState {
-    const row = new RowState(table, id, data, base, revision, false);
+  private newRow(table: Table, id: string, data: unknown[], base: unknown[] | null, stamp: number): RowState {
+    const row = new RowState(table, id, data, base, stamp, false);
     table.rows.set(id, row);
     for (const [field, index] of table.indexes) addToBucket(index, row, data[field]);
     return row;
@@ -954,6 +1056,7 @@ export class Replica {
     if (!this.covered.has(coverageId)) {
       this.covered.set(coverageId, { model, field, key: field === null ? null : key });
       this.coverageChanged.add(coverageId);
+      if (this.isLazy(this.table(model).meta)) for (const address of this.keyAddresses(coverageId)) this.interestAdded.add(address);
     }
     if (!this.trackLoads) return;
     if (!holder) {
@@ -966,21 +1069,6 @@ export class Replica {
     let holders = this.keyHolders.get(coverageId);
     if (!holders) this.keyHolders.set(coverageId, (holders = new Set()));
     holders.add(holder.id);
-  }
-
-  /** The loads that are complete for a model (what a reload of a lazy model fetches again). */
-  coveredLoads(model: string): LoadKey[] {
-    return [...this.covered.values()].filter((load) => load.model === model);
-  }
-
-  /** What reloading a lazy model asks for: its coverage, and by id every held row no coverage includes. */
-  reloadLoads(model: string): LoadKey[] {
-    const loads = this.coveredLoads(model);
-    const table = this.table(model);
-    for (const row of table.rows.values()) {
-      if (row.base !== null && !this.coversRow(table, row.base)) loads.push({ model, field: "id", key: row.id });
-    }
-    return loads;
   }
 
   private dropCoverage() {
@@ -1087,7 +1175,7 @@ export class Replica {
       if (table.rows.get(row.id) !== row || this.rowHolders.has(row) || !this.isLazy(table.meta)) continue;
       if (row.transactions || row.draft || this.coversRow(table, row.data)) continue;
       this.drop(row);
-      this.persistDeleted.push({ model: table.name, id: row.id, row: null, revision: 0, groups: null });
+      this.persistDeleted.push({ model: table.name, id: row.id, row: null, stamp: 0 });
     }
   }
 
@@ -1116,47 +1204,51 @@ export class Replica {
   }
 
   /**
-   * A load was requested; upserts of rows it may cover are kept aside until `finishLoad`. Returns the ticket to
-   * finish it with.
+   * The answer to a load (`result`, null when it failed), read at `result.stamp`; the shell applies it once the
+   * stream reached that stamp (S22). Marks its load keys covered and applies its rows. Held rows of a key it
+   * completes that it doesn't return, and that the server sent at or before its stamp, are gone. An answer read
+   * before the viewer's tokens last changed, under a plan this replica left, or while a full revalidation is pending
+   * is not applied: ask again (`retry`). With `trackLoads`, `load` is the tracked load it recorded (`into`: add to
+   * that one while it exists).
    */
-  beginLoad(): number {
-    this.loadsInFlight++;
-    return this.serverClock;
-  }
-
-  /**
-   * The answer to a load (`result`), or null when it failed. Marks its load keys covered, applies its rows (a
-   * load's rows are always kept), then re-applies the upserts ignored meanwhile that the new coverage includes.
-   * Held rows of a key it completes that it doesn't hold, and that the server last sent before the load was asked
-   * (`ticket`), left that key or the viewer's reach: they are dropped.
-   * With `trackLoads`, returns the id of the tracked load it recorded (`into`: add to that one while it exists).
-   */
-  finishLoad(ticket: number, result: LoadResult | null, options: { into?: number } = {}): number | null {
-    let tracked: LoadRecord | null = null;
-    if (result) {
-      this.serverClock++;
-      const record = this.trackLoads ? this.recordLoad(options.into) : null;
-      for (const load of result.covered) this.cover(load.model, load.field, load.key, record);
-      const answered = new Set<RowState>();
-      for (const action of result.actions) {
-        this.receiveAction(action, false);
-        const row = action.type === "upsert" ? this.tables[action.model]?.rows.get(action.id) : undefined;
-        if (row) answered.add(row);
+  finishLoad(result: LoadResult | null, options: { into?: number; ids?: { readonly model: string; readonly ids: readonly string[] } } = {}): LoadOutcome {
+    if (!result) return { load: null, retry: false };
+    if (this.awaitingFull || this.stale(result.stamp, result.planHash)) return { load: null, retry: true };
+    const record = this.trackLoads ? this.recordLoad(options.into) : null;
+    for (const load of result.covered) this.cover(load.model, load.field, load.key, record);
+    const answered = new Set<RowState>();
+    const appeared: string[] = [];
+    const rows: { model: string; id: string }[] = [];
+    for (const action of result.actions) {
+      if (action.type !== "upsert") continue;
+      if (this.applyUpsert(action, result.stamp, true, false)) appeared.push(rowKey(action.model, action.id));
+      const row = this.tables[action.model]?.rows.get(action.id);
+      if (row?.base) {
+        answered.add(row);
+        rows.push({ model: action.model, id: action.id });
         if (record) this.holdRow(record, row);
       }
-      for (const load of result.covered) this.dropMissing(load, answered, ticket);
-      const ignored = this.ignoredUpserts;
-      this.ignoredUpserts = [];
-      for (const action of ignored) this.receiveAction(action, true);
-      if (record && record.keys.size === 0 && record.rows.size === 0) this.loads.delete(record.id);
-      else tracked = record;
     }
-    this.loadsInFlight = Math.max(0, this.loadsInFlight - 1);
-    if (this.loadsInFlight === 0) this.ignoredUpserts = [];
-    return tracked && this.loads.has(tracked.id) ? tracked.id : null;
+    for (const load of result.covered) this.dropMissing(load, answered, result.stamp);
+    if (options.ids) {
+      const returned = new Set(rows.filter((row) => row.model === options.ids!.model).map((row) => row.id));
+      for (const id of options.ids.ids) if (!returned.has(id)) this.removeHeld(options.ids.model, id, result.stamp, true);
+    }
+    const keys = result.covered.map((load) => coverageKey(load.model, load.field, load.key));
+    this.replaySince(result.stamp, result.tokens, keys, rows);
+    this.refreshIfTokensGrew(result.tokens, keys);
+    this.settleAccess({ ...NO_EVENTS, appeared });
+    const tracked = record && (record.keys.size || record.rows.size) ? record : null;
+    if (record && !tracked) this.loads.delete(record.id);
+    return { load: tracked && this.loads.has(tracked.id) ? tracked.id : null, retry: false };
   }
 
-  private dropMissing(load: LoadKey, answered: ReadonlySet<RowState>, ticket: number) {
+  /** Whether an answer read at `stamp` under `planHash` must be asked again (S2, S17). */
+  private stale(stamp: number, planHash: string): boolean {
+    return stamp < this.tokensChangedAt || stamp < this.baseline || this.previousPlans.has(planHash);
+  }
+
+  private dropMissing(load: LoadKey, answered: ReadonlySet<RowState>, stamp: number) {
     const table = this.tables[load.model];
     if (!table) return;
     const field = load.field === null ? -1 : table.meta.fieldIndex[load.field];
@@ -1166,12 +1258,9 @@ export class Replica {
     else if (field === 0) candidates = [table.rows.get(String(load.key))].filter((row) => row !== undefined);
     else candidates = [...table.bucket(field, load.key), ...[...table.rows.values()].filter((row) => row.transactions)];
     for (const row of candidates) {
-      if (row.base === null || row.stamp > ticket || answered.has(row)) continue;
+      if (row.base === null || row.stamp > stamp || answered.has(row)) continue;
       if (field !== -1 && row.base[field] !== load.key) continue;
-      row.base = null;
-      row.revision = 0;
-      this.persist(row);
-      this.recompute(row);
+      this.removeHeld(load.model, row.id, stamp, false);
     }
   }
 
@@ -1180,57 +1269,38 @@ export class Replica {
    * ------------------------------------------------------------------------------------------ */
 
   /**
-   * Bulk rows from a bootstrap or local storage: `[...fields, revision, groups]`, then `fieldGroups` for models
-   * with restricted fields. Existing rows update only when `revision` is newer, or with the same revision when
-   * the restricted fields they reveal changed. Takes ownership of the arrays (they become row data, truncated
-   * to the fields).
+   * The session's tokens and access plan, from a bootstrap's `meta` (rows follow with `ingest`, then a `receive` of
+   * the bootstrap's position evaluates).
+   */
+  setAccess(access: { readonly tokens: readonly string[]; readonly planHash: string; readonly plan?: AccessPlan | undefined }) {
+    if (access.plan) this.knownPlans.set(access.plan.hash, access.plan);
+    this.adoptPlan(access.planHash);
+    const next = new Set(access.tokens);
+    if (next.size !== this.tokens.size || [...next].some((token) => !this.tokens.has(token))) {
+      this.tokens = next;
+      this.tokensChanged = true;
+    }
+    this.persistMeta = true;
+  }
+
+  /**
+   * Bulk rows from a bootstrap or local storage: `[...fields, stamp]`, then the names of the hidden restricted fields.
+   * A held row updates only from a newer stamp (or the same one, read again). Takes ownership of the arrays (they
+   * become row data, truncated to the fields).
    */
   ingest(model: string, rows: readonly WireRow[], options: { persist?: boolean } = {}) {
     const table = this.tables[model];
     if (!table) return;
     const width = table.meta.fieldNames.length;
     const persist = options.persist !== false;
-    this.serverClock++;
     let added = false;
     for (const wire of rows) {
       const data = wire as unknown[];
-      const revision = (data[width] as number | undefined) ?? 1;
-      const groups = (data[width + 1] as string[] | null | undefined) ?? null;
-      const fieldGroups = (data[width + 2] as FieldGroups | null | undefined) ?? null;
+      const stamp = (data[width] as number | undefined) ?? 0;
+      const hidden = (data[width + 1] as string[] | null | undefined) ?? null;
       if (data.length > width) data.length = width;
-      hideRestricted(table.meta, data, fieldGroups);
-      const id = data[0] as string;
-      const existing = table.rows.get(id);
-      if (existing) {
-        if (this.applyServer(existing, data, revision)) {
-          existing.groups = groups;
-          existing.fieldGroups = fieldGroups;
-          if (persist) this.persist(existing);
-          this.recompute(existing);
-        } else if (revision === existing.revision && groups) {
-          existing.groups = groups;
-          this.redeliver(existing, data, fieldGroups);
-          if (persist) this.persist(existing);
-        }
-        continue;
-      }
-      if (this.superseded(model, id, revision)) continue;
-      const row = this.newRow(table, id, data, data, revision);
-      row.groups = groups;
-      row.fieldGroups = fieldGroups;
-      this.sighted(row);
-      row.visible = true;
-      table.visibleCount++;
-      added = true;
-      if (persist) this.persist(row);
-      if (table.archivedAt >= 0 || table.meta.cascadingParents.length > 0) {
-        const archived = this.computeArchived(row);
-        if (archived) {
-          row.archived = false;
-          this.updateArchived(row);
-        }
-      }
-      this.archiveChildren(row);
+      const existed = table.rows.get(data[0] as string)?.base != null;
+      if (this.applyServerRow(table, data[0] as string, data, stamp, hidden, true, false, persist) && !existed) added = true;
     }
     if (added) this.resets.add(model);
   }
@@ -1244,204 +1314,740 @@ export class Replica {
     }
   }
 
-  /** A row re-delivered with its revision: the restricted fields it reveals may have changed. */
-  private redeliver(row: RowState, data: unknown[], fieldGroups: FieldGroups | null) {
-    if (!fieldGroups || row.base === null) return;
-    const revealed = (groups: FieldGroups | null) => Object.keys(groups ?? {}).sort().join(",");
-    const changed = revealed(fieldGroups) !== revealed(row.fieldGroups);
-    row.fieldGroups = fieldGroups;
-    if (!changed) return;
-    row.base = data;
-    this.recompute(row);
-  }
-
-  /**
-   * Marks a row the server sent; returns whether a replacing reload sees it for the first time (its copy wins
-   * whatever the revisions).
-   */
+  /** Marks a row the server sent; returns whether a replacing reload sees it for the first time (its copy wins whatever the stamps). */
   private sighted(row: RowState): boolean {
     const table = row.table;
     const replace = table.replacing !== 0 && table.replacing === table.generation && row.seen !== table.generation;
     row.seen = table.generation;
-    row.stamp = this.serverClock;
     return replace;
   }
 
-  private applyServer(row: RowState, data: unknown[] | null, revision: number): boolean {
-    const replace = this.sighted(row);
-    if (!replace && revision <= row.revision) return false;
-    row.revision = revision;
-    row.base = data;
-    return true;
-  }
-
-  receive(packet: SyncPacket) {
-    this.serverClock++;
-    let covered = !packet.covered?.length;
-    for (const action of packet.actions) {
-      if (!covered && action.type !== "groups") {
-        covered = true;
-        for (const load of packet.covered!) this.markCovered(load.model, load.field, load.key);
-      }
-      this.receiveAction(action, true);
-    }
-    if (!covered) for (const load of packet.covered!) this.markCovered(load.model, load.field, load.key);
-    for (const id of packet.confirmed ?? []) this.settle(id, null);
-    for (const rejection of packet.rejected ?? []) this.settle(rejection.clientTransactionId, rejection);
-    if (packet.syncId !== null && packet.syncId !== this.syncId) {
-      this.syncId = packet.syncId;
-      this.persistMeta = true;
-    }
-  }
-
-  /** `filter`: an upsert of a lazy model's row this replica doesn't hold is kept only when a covered load includes it. */
-  private receiveAction(action: SyncAction, filter: boolean) {
-    if (action.type === "groups") {
-      for (const g of action.add) this.groups.add(g);
-      for (const g of action.remove) this.groups.delete(g);
-      this.persistMeta = true;
-      if (action.remove.length) {
-        this.evictUnreachable();
-        this.hideUnreachableFields();
-        this.pruneIgnoredUpserts();
-      }
-      // New groups can add rows to lazily loaded collections, so their coverage is no longer complete.
-      if (action.add.length || action.remove.length) {
-        this.dropCoverage();
-        this.groupsChanged = true;
-      }
-      return;
-    }
-    if (action.type === "invalidate") {
-      this.reloads.push(action.model);
-      return;
-    }
+  private applyUpsert(action: Extract<SyncAction, { type: "upsert" }>, stamp: number, authoritative: boolean, fromStream: boolean): boolean {
     const table = this.tables[action.model];
-    if (!table) return;
-    const row = table.rows.get(action.id);
-    if (action.type === "upsert") {
-      const tomb = this.tombstone(action.model, action.id);
-      if (tomb !== undefined && tomb >= action.revision) return;
-      const data = action.row as unknown[];
-      const fieldGroups = action.fieldGroups ?? null;
-      hideRestricted(table.meta, data, fieldGroups);
-      if (!row) {
-        if (this.superseded(action.model, action.id, action.revision)) return;
-        if (filter && this.isLazy(table.meta) && !this.coversRow(table, data)) {
-          if (this.loadsInFlight > 0) this.ignoredUpserts.push(action);
-          return;
-        }
-        const created = this.newRow(table, action.id, data, data, action.revision);
-        created.groups = action.groups ?? null;
-        created.fieldGroups = fieldGroups;
-        this.sighted(created);
-        this.persist(created);
-        this.setVisible(created, data, true);
-        this.archiveChildren(created);
-        return;
-      }
-      if (this.applyServer(row, data, action.revision)) {
-        if (action.groups) row.groups = action.groups;
-        row.fieldGroups = fieldGroups;
-        this.persist(row);
-        this.recompute(row);
-      } else if (action.revision === row.revision && action.groups) {
-        // Same revision re-delivered through another group (e.g. a newly granted one).
-        row.groups = action.groups;
-        this.redeliver(row, data, fieldGroups);
-        this.persist(row);
-      }
-      return;
-    }
-    if (action.moved) {
-      this.setMoved(action.model, action.id, action.revision);
-      if (row && action.revision > row.revision) {
-        row.base = null;
-        row.revision = action.revision;
-        this.persist(row);
-        this.recompute(row);
-      }
-      return;
-    }
-    this.setTombstone(action.model, action.id, action.revision);
-    if (row) this.serverDelete(row, action.revision);
-    else this.persistDeleted.push({ model: action.model, id: action.id, row: null, revision: action.revision, groups: null });
+    if (!table) return false;
+    return this.applyServerRow(table, action.id, action.row as unknown[], stamp, action.hidden ?? null, authoritative, fromStream, true);
   }
 
-  private serverDelete(row: RowState, revision: number) {
+  /**
+   * Applies a server copy of a row read at `stamp`. Older than the held copy or a removal it loses; at the same stamp
+   * only an answer (`authoritative`) wins. A lazy model's row the stream pushes is kept only when a coverage key
+   * includes it (`fromStream`). Returns true when the row appeared on the device, or its routing changed (its held
+   * subtree is then revalidated).
+   */
+  private applyServerRow(table: Table, id: string, data: unknown[], stamp: number, hidden: readonly string[] | null, authoritative: boolean, fromStream: boolean, persist: boolean): boolean {
+    const model = table.name;
+    const meta = table.meta;
+    let row = table.rows.get(id);
+    const replace = row ? this.sighted(row) : table.replacing !== 0 && table.replacing === table.generation;
+    if (!replace) {
+      const tomb = this.tombstone(model, id);
+      if (tomb !== undefined && (tomb > stamp || (tomb === stamp && !authoritative))) return false;
+      if (row?.base && (row.stamp > stamp || (row.stamp === stamp && !authoritative))) return false;
+    }
+    if (fromStream && this.isLazy(meta) && !row?.base && !this.wanted(table, data)) return false;
+    if (hidden?.length) for (const field of hidden) data[meta.fieldIndex[field]!] = undefined;
+    const key = rowKey(model, id);
+    this.absent.delete(key);
+    this.received.add(key);
+    const previous = row?.base ?? null;
+    if (!row) {
+      row = this.newRow(table, id, data, data, stamp);
+      row.seen = table.generation;
+      row.hidden = hidden?.length ? hidden : null;
+      if (persist) this.persist(row);
+      this.setVisible(row, data, true);
+      this.archiveChildren(row);
+    } else {
+      row.base = data;
+      row.stamp = stamp;
+      row.hidden = hidden?.length ? hidden : null;
+      row.access = null;
+      if (persist) this.persist(row);
+      this.recompute(row);
+      this.archiveChildren(row);
+    }
+    if (previous === null) {
+      if (this.isLazy(meta)) this.interestAdded.add(key);
+      return true;
+    }
+    return this.routingChanged(model, previous, data);
+  }
+
+  /** The server removed the row (deleted, or out of the viewer's reach) at `stamp`. */
+  private applyServerDelete(model: string, id: string, stamp: number) {
+    const table = this.tables[model];
+    if (!table) return;
+    const row = table.rows.get(id);
+    if (row?.base && row.stamp > stamp) return;
+    this.setTombstone(model, id, stamp);
+    this.staged.delete(rowKey(model, id));
+    if (row?.base) this.dropBase(row);
+    else this.persistDeleted.push({ model, id, row: null, stamp });
+  }
+
+  /** The server copy is gone; a pending transaction on it that the server may already have applied settles as `AccessLost`. */
+  private dropBase(row: RowState, accessLost = false) {
     row.base = null;
-    row.revision = Math.max(row.revision, revision);
+    row.access = null;
+    row.hidden = null;
     this.persist(row);
-    for (const child of row.table.meta.cascadingChildren) {
-      const childTable = this.tables[child.source]!;
-      for (const c of [...childTable.bucket(childTable.meta.fieldIndex[child.fk]!, row.id)]) {
-        this.setTombstone(child.source, c.id, Math.max(revision, c.revision));
-        this.serverDelete(c, revision);
+    if (accessLost) {
+      for (const tx of [...(row.transactions ?? [])]) {
+        if (tx.sealed && tx.base === null && tx.mode !== "preview") this.settle(tx.id, { clientTransactionId: tx.id, code: "AccessLost", message: `Lost access to ${row.model} ${row.id}` });
       }
     }
     this.recompute(row);
   }
 
-  /** Drops rows whose groups no longer intersect the viewer's (demotion, removal) and rejects their pending writes. */
-  private evictUnreachable() {
+  /** Removes a held row an answer read at `stamp` doesn't return (unless a newer copy arrived since); `absent` marks an id never held. */
+  private removeHeld(model: string, id: string, stamp: number, absent: boolean) {
+    const row = this.tables[model]?.rows.get(id);
+    const key = rowKey(model, id);
+    this.staged.delete(key);
+    if (!row?.base) {
+      if (absent) this.absent.set(key, stamp);
+      return;
+    }
+    if (row.stamp > stamp) return;
+    this.setTombstone(model, id, stamp);
+    this.dropBase(row, true);
+  }
+
+  /** Lazy: whether an unrequested pushed row belongs on the device (a coverage key includes it, or it is the parent of a covered collection). */
+  private wanted(table: Table, data: readonly unknown[]): boolean {
+    if (this.covered.size === 0) return false;
+    if (includesRow(this.covered, table, data)) return true;
+    for (const load of this.covered.values()) {
+      if (load.field !== null && String(load.key) === data[0] && relationTo(this.tables[load.model]!.meta, load.field, table.name)) return true;
+    }
+    return false;
+  }
+
+  /** Applies a stream packet (live or pulled). While a full revalidation is pending, packets wait for its answer. */
+  receive(packet: SyncPacket) {
+    if (packet.plan) this.knownPlans.set(packet.plan.hash, packet.plan);
+    if (this.awaitingFull) {
+      this.queued.push(packet);
+      return;
+    }
+    const appeared: string[] = [];
+    const gained: string[] = [];
+    const invalidated = new Set<string>();
+    let plan = false;
+    let tokens = false;
+    this.evaluatedAt = this.cursor;
+    for (const action of packet.actions) {
+      switch (action.type) {
+        case "upsert":
+          this.evaluatedAt = action.stamp;
+          if (this.applyUpsert(action, action.stamp, false, true)) appeared.push(rowKey(action.model, action.id));
+          break;
+        case "delete":
+          this.evaluatedAt = action.stamp;
+          this.applyServerDelete(action.model, action.id, action.stamp);
+          // A removed parent cascades now, before later actions could make its dependents look supported again.
+          if (this.hasDependents(action.model, action.id)) this.removeUnreadable();
+          break;
+        case "tokens":
+          tokens = true;
+          for (const token of action.add) {
+            if (!this.tokens.has(token)) gained.push(token);
+            this.tokens.add(token);
+          }
+          for (const token of action.remove) this.tokens.delete(token);
+          this.tokensChanged = true;
+          this.persistMeta = true;
+          // What depended on a lost token goes now: if it comes back in the same batch, actions routed while it was gone never reached this replica.
+          if (action.remove.length) this.removeUnreadable();
+          break;
+        case "invalidate":
+          for (const model of action.models) invalidated.add(model);
+          break;
+        case "plan":
+          this.adoptPlan(action.hash);
+          plan = true;
+          break;
+      }
+    }
+    for (const id of packet.confirmed ?? []) this.settle(id, null);
+    for (const rejection of packet.rejected ?? []) this.settle(rejection.clientTransactionId, rejection);
+    if (packet.syncId !== null && positionStamp(packet.syncId) >= this.cursor && packet.syncId !== this.syncId) {
+      this.syncId = packet.syncId;
+      this.persistMeta = true;
+    }
+    if (tokens) this.tokensChangedAt = this.cursor;
+    this.evaluatedAt = this.cursor;
+    this.settleAccess({ appeared, gained, invalidated, plan });
+  }
+
+  /** The stream reached `syncId` without anything for this replica (a barrier's answer). */
+  advance(syncId: string) {
+    if (this.awaitingFull || positionStamp(syncId) <= this.cursor) return;
+    this.syncId = syncId;
+    this.persistMeta = true;
+  }
+
+  private adoptPlan(hash: string) {
+    if (this.planHash !== null && this.planHash !== hash) this.previousPlans.add(this.planHash);
+    this.planHash = hash;
+    const plan = this.knownPlans.get(hash);
+    if (plan && this.plan !== plan) {
+      this.plan = plan;
+      this.persistMeta = true;
+    }
+  }
+
+  private hasDependents(model: string, id: string): boolean {
     for (const table of Object.values(this.tables)) {
-      for (const row of [...table.rows.values()]) {
-        if (!row.groups || row.base === null) continue;
-        if (row.groups.some((g) => this.groups.has(g))) continue;
-        // Eviction is not a server delete: a later re-delivery with the same revision must apply.
-        row.base = null;
-        row.revision = 0;
-        this.persist(row);
-        // A sent transaction may already be applied: the server's answer settles it.
-        for (const tx of [...(row.transactions ?? [])]) {
-          if (tx.sealed && tx.base === null && tx.mode !== "preview") this.settle(tx.id, { clientTransactionId: tx.id, code: "AccessLost", message: `Lost access to ${table.name} ${row.id}` });
+      for (const relation of Object.values(table.meta.forward)) {
+        if (relation.target !== model) continue;
+        for (const row of table.bucket(table.meta.fieldIndex[relation.fk]!, id)) if (row.base) return true;
+      }
+    }
+    return false;
+  }
+
+  /* --------------------------------------------------------------------------------------------
+   * Evaluation
+   * ------------------------------------------------------------------------------------------ */
+
+  /** The viewer's id, from its `user|<id>` token (null: anonymous). */
+  private get viewerId(): string | null {
+    for (const token of this.tokens) if (token.startsWith("user|")) return token.slice(5);
+    return null;
+  }
+
+  /** Whether a parent is known gone: a read answered it missing, or the server removed it, and it isn't held. */
+  private blocked(model: string, id: string): boolean {
+    if (this.tables[model]?.rows.get(id)?.base) return false;
+    return this.absent.has(rowKey(model, id)) || this.tombstone(model, id) !== undefined;
+  }
+
+  /** Held server rows as the plan reads them; a foreign key to a parent known gone reads as null, so its edge fails. */
+  private accessSource(): AccessRowSource {
+    const byModel = new Map<string, Map<string, AccessRow>>();
+    const checkParents = this.absent.size > 0 || this.tombstones.size > 0;
+    for (const table of Object.values(this.tables)) {
+      const rows = new Map<string, AccessRow>();
+      const relations = Object.values(table.meta.forward);
+      for (const row of table.rows.values()) {
+        if (!row.base) continue;
+        let access = (row.access ??= toRowObject(table.meta, row.base));
+        if (checkParents) {
+          let changed: Record<string, unknown> | null = null;
+          for (const relation of relations) {
+            const parentId = access[relation.fk];
+            if (parentId != null && this.blocked(relation.target, String(parentId))) (changed ??= { ...access })[relation.fk] = null;
+          }
+          if (changed) access = changed;
         }
+        rows.set(row.id, access);
+      }
+      byModel.set(table.name, rows);
+    }
+    return {
+      rows: (model) => byModel.get(model)?.values() ?? [],
+      get: (model, id) => byModel.get(model)?.get(id),
+    };
+  }
+
+  /** Evaluates the plan over the held rows; null without the current plan. */
+  private evaluate(): AccessEvaluation | null {
+    const plan = this.plan;
+    if (!plan || plan.hash !== this.planHash) return null;
+    const evaluation = evaluateRows(plan, this.accessSource(), { id: this.viewerId, tokens: this.tokens }, { absentParentPasses: true });
+    this.received.clear();
+    return evaluation;
+  }
+
+  /** The removal half of `settleAccess`: rows and fields the plan no longer grants are dropped. */
+  private removeUnreadable() {
+    const evaluation = this.evaluate();
+    if (!evaluation) return;
+    this.stage(evaluation);
+    this.dropUnreadable(evaluation);
+  }
+
+  /**
+   * Rows evaluation removed are unreadable as of the stream position just applied: an answer read before it can't
+   * bring them back (they may have been routed elsewhere since), later answers and actions can (S20).
+   */
+  private dropUnreadable(evaluation: AccessEvaluation) {
+    const at = Math.max(this.evaluatedAt, this.cursor);
+    for (const [model, visible] of Object.entries(evaluation.rows)) {
+      const table = this.tables[model];
+      if (!table) continue;
+      for (const row of [...table.rows.values()]) {
+        if (!row.base || visible.has(row.id)) continue;
+        this.setTombstone(model, row.id, at);
+        this.dropBase(row, true);
+      }
+      const restricted = table.meta.restrictedFields;
+      if (!restricted.length) continue;
+      const readable = evaluation.fields[model];
+      for (const row of table.rows.values()) {
+        if (!row.base) continue;
+        const fields = readable?.get(row.id);
+        const hide = restricted.filter((field) => !fields?.has(field) && !row.hidden?.includes(field));
+        if (!hide.length) continue;
+        const base = [...row.base];
+        for (const field of hide) base[table.meta.fieldIndex[field]!] = undefined;
+        row.base = base;
+        row.access = null;
+        row.hidden = [...(row.hidden ?? []), ...hide];
+        this.persist(row);
         this.recompute(row);
       }
     }
   }
 
-  /** Upserts kept aside for loads in flight reach the viewer only through the groups it still holds. */
-  private pruneIgnoredUpserts() {
-    const reachable: typeof this.ignoredUpserts = [];
-    for (const action of this.ignoredUpserts) {
-      if (action.groups && !action.groups.some((g) => this.groups.has(g))) continue;
-      if (!action.fieldGroups) {
-        reachable.push(action);
+  /**
+   * Staged rows: kept only through a parent that isn't on the device (never shipped: not removed, not known missing).
+   * While that support was uncertain the row's own changes may have been routed elsewhere, so the row itself is read
+   * again by id (the answer brings its parents) and the answer decides (S12).
+   */
+  private stage(evaluation: AccessEvaluation) {
+    for (const key of [...this.staged]) if (!evaluation.pending.has(key)) this.staged.delete(key);
+    const reread = new Map<string, string[]>();
+    for (const key of evaluation.pending) {
+      if (this.staged.has(key)) continue;
+      this.staged.add(key);
+      const [model, id] = splitRowKey(key);
+      reread.set(model, [...(reread.get(model) ?? []), id]);
+    }
+    if (reread.size) this.sendRevalidation({ models: [], keys: [], ids: reread }, false);
+  }
+
+  /** After a batch: evaluation, then the reads it calls for (missing parents, grants, invalidations, new parents, a new plan). */
+  private settleAccess(events: AccessEvents) {
+    const evaluation = this.evaluate();
+    if (evaluation) {
+      this.stage(evaluation);
+      this.dropUnreadable(evaluation);
+      const missing = new Map<string, Set<string>>();
+      for (const key of evaluation.pending) {
+        const [model, id] = splitRowKey(key);
+        const row = this.tables[model]?.rows.get(id);
+        if (!row?.base) continue;
+        for (const relation of Object.values(row.table.meta.forward)) {
+          const parentId = row.base[row.table.meta.fieldIndex[relation.fk]!];
+          if (parentId == null) continue;
+          if (this.tables[relation.target]?.rows.get(String(parentId))?.base || this.absent.has(rowKey(relation.target, String(parentId)))) continue;
+          let ids = missing.get(relation.target);
+          if (!ids) missing.set(relation.target, (ids = new Set()));
+          ids.add(String(parentId));
+        }
+      }
+      if (missing.size) this.request([...missing].map(([model, ids]) => ({ ids: { model, ids: [...ids] } })), false);
+    }
+    if (events.plan) {
+      // A new plan: earlier actions were routed under the old one; nothing more applies until everything is read again.
+      this.requestFullRevalidation(true);
+      return;
+    }
+    if (events.invalidated.size) this.requestRevalidation([...events.invalidated]);
+    if (events.gained.length) {
+      const whole = this.wholeModels();
+      if (whole.length) for (const token of events.gained) this.request([{ token, models: whole }], false);
+      const lazy = this.lazyModels();
+      if (lazy.length) this.requestRevalidation(lazy);
+    }
+    for (const key of new Set(events.appeared)) {
+      const [model, id] = splitRowKey(key);
+      if (!this.tables[model]?.rows.get(id)?.base) continue;
+      const whole = this.modelsBelow(model).filter((below) => !this.isLazy(this.tables[below]!.meta) && !this.tables[below]!.meta.serverOnly);
+      if (whole.length) this.request([{ subtree: { model, id }, models: whole }], false);
+      const below = this.heldSubtree(model, id);
+      const keys = [...this.covered.entries()].filter(([, load]) => load.field !== null && String(load.key) === id && relationTo(this.tables[load.model]!.meta, load.field, model)).map(([coverageId]) => coverageId);
+      if (keys.length || below.size) this.sendRevalidation({ models: [], keys, ids: below }, false);
+    }
+  }
+
+  /** Synced models held whole (every row the viewer reads). */
+  private wholeModels(): string[] {
+    return Object.values(this.tables)
+      .filter((table) => !table.meta.serverOnly && !this.isLazy(table.meta))
+      .map((table) => table.name);
+  }
+
+  /** Models with rows below a row of `model` through foreign keys, transitively. */
+  private modelsBelow(model: string): string[] {
+    const out = new Set<string>();
+    const pending = [model];
+    while (pending.length) {
+      const parent = pending.pop()!;
+      for (const table of Object.values(this.tables)) {
+        if (out.has(table.name) || !Object.values(table.meta.forward).some((relation) => relation.target === parent)) continue;
+        out.add(table.name);
+        pending.push(table.name);
+      }
+    }
+    return [...out];
+  }
+
+  private lazyModels(): string[] {
+    return Object.values(this.tables)
+      .filter((table) => !table.meta.serverOnly && this.isLazy(table.meta))
+      .map((table) => table.name);
+  }
+
+  /** Held rows below a row through foreign keys, transitively. */
+  private heldSubtree(model: string, id: string): Map<string, string[]> {
+    const out = new Map<string, string[]>();
+    const seen = new Set([rowKey(model, id)]);
+    const pending: [string, string][] = [[model, id]];
+    while (pending.length) {
+      const [parentModel, parentId] = pending.shift()!;
+      for (const table of Object.values(this.tables)) {
+        for (const relation of Object.values(table.meta.forward)) {
+          if (relation.target !== parentModel) continue;
+          for (const row of table.bucket(table.meta.fieldIndex[relation.fk]!, parentId)) {
+            if (!row.base || seen.has(rowKey(table.name, row.id))) continue;
+            seen.add(rowKey(table.name, row.id));
+            out.set(table.name, [...(out.get(table.name) ?? []), row.id]);
+            pending.push([table.name, row.id]);
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  /** A held row's routing columns (what the plan reads on it) changed: it may have left reach and come back between two states this replica saw. */
+  private routingChanged(model: string, previous: readonly unknown[], next: readonly unknown[]): boolean {
+    const plan = this.plan;
+    if (!plan) return false;
+    const meta = this.tables[model]!.meta;
+    for (const field of routingFields(plan, model)) {
+      const index = meta.fieldIndex[field];
+      if (index !== undefined && !Object.is(previous[index], next[index])) return true;
+    }
+    for (const field of parentConditionFields(plan, model)) {
+      const index = meta.fieldIndex[field];
+      if (index !== undefined && !Object.is(previous[index], next[index])) return true;
+    }
+    return false;
+  }
+
+  /* --------------------------------------------------------------------------------------------
+   * Revalidation
+   * ------------------------------------------------------------------------------------------ */
+
+  /** Revalidates everything held (a plan change, or a log pruned past this replica). `blocking`: stream packets wait for it. */
+  requestFullRevalidation(blocking = true) {
+    if (blocking) this.awaitingFull = true;
+    const ids = new Map<string, string[]>();
+    for (const table of Object.values(this.tables)) {
+      if (!this.isLazy(table.meta)) continue;
+      const held = [...table.rows.values()].filter((row) => row.base).map((row) => row.id);
+      if (held.length) ids.set(table.name, held);
+    }
+    this.sendRevalidation({ models: this.wholeModels(), keys: [...this.covered.keys()].filter((key) => this.isLazy(this.tables[this.covered.get(key)!.model]!.meta)), ids }, true);
+  }
+
+  private requestRevalidation(models: readonly string[]) {
+    const ids = new Map<string, string[]>();
+    const whole: string[] = [];
+    for (const model of models) {
+      const table = this.tables[model];
+      if (!table) continue;
+      if (!this.isLazy(table.meta)) {
+        whole.push(model);
         continue;
       }
-      const fieldGroups: Record<string, readonly string[]> = {};
-      for (const [field, groups] of Object.entries(action.fieldGroups)) {
-        const held = groups.filter((g) => this.groups.has(g));
-        if (held.length) fieldGroups[field] = held;
-      }
-      reachable.push({ ...action, fieldGroups });
+      const held = [...table.rows.values()].filter((row) => row.base).map((row) => row.id);
+      if (held.length) ids.set(model, held);
     }
-    this.ignoredUpserts = reachable;
+    const keys = [...this.covered.entries()].filter(([, load]) => models.includes(load.model) && this.isLazy(this.tables[load.model]!.meta)).map(([key]) => key);
+    this.sendRevalidation({ models: whole, keys, ids }, false);
   }
 
-  /** Hides restricted fields the viewer read only through groups it lost. */
-  private hideUnreachableFields() {
-    for (const table of Object.values(this.tables)) {
-      if (table.meta.restrictedFields.length === 0) continue;
+  /** Builds the request's items; the held rows of each key are read again by id too (a row a key no longer returns may have moved, S19). */
+  private sendRevalidation(scope: Scope, full: boolean) {
+    const ids = new Map<string, Set<string>>([...scope.ids].map(([model, list]) => [model, new Set(list)]));
+    const items: RevalidateItem[] = scope.models.map((model) => ({ key: { model, field: null, key: null } }));
+    for (const coverageId of scope.keys) {
+      const load = this.covered.get(coverageId);
+      if (!load) continue;
+      items.push({ key: load });
+      if (load.field === null) continue;
+      const table = this.tables[load.model]!;
+      const index = table.meta.fieldIndex[load.field]!;
       for (const row of table.rows.values()) {
-        if (!row.fieldGroups || row.base === null) continue;
-        const fieldGroups: Record<string, readonly string[]> = {};
-        let hidden = false;
-        for (const [field, groups] of Object.entries(row.fieldGroups)) {
-          const held = groups.filter((g) => this.groups.has(g));
-          if (held.length) fieldGroups[field] = held;
-          else hidden = true;
-        }
-        if (!hidden) continue;
-        row.fieldGroups = fieldGroups;
-        const base = [...row.base];
-        hideRestricted(table.meta, base, fieldGroups);
-        row.base = base;
-        this.persist(row);
-        this.recompute(row);
+        if (!row.base || row.base[index] !== load.key) continue;
+        let list = ids.get(load.model);
+        if (!list) ids.set(load.model, (list = new Set()));
+        list.add(row.id);
       }
     }
+    for (const [model, list] of ids) if (list.size) items.push({ ids: { model, ids: [...list] } });
+    if (!items.length) {
+      if (full) this.finishFull(null);
+      return;
+    }
+    this.request(items, full);
+  }
+
+  private request(items: readonly RevalidateItem[], full: boolean) {
+    const record: RequestRecord = { id: this.nextRequestId++, items, full };
+    this.inFlight.set(record.id, record);
+    this.requests.push({ id: record.id, request: this.revalidateRequest(record) });
+  }
+
+  private revalidateRequest(record: RequestRecord): RevalidateRequest {
+    const digests: Record<string, string> = {};
+    record.items.forEach((item, index) => {
+      const held = this.itemRows(item);
+      if (held) digests[String(index)] = this.digest(held);
+    });
+    return { items: record.items, ...(Object.keys(digests).length ? { digests } : {}), planHash: this.plan?.hash ?? null };
+  }
+
+  /** The held server rows an item's answer covers (null for items the server can't compare: token scopes and subtrees). */
+  private itemRows(item: RevalidateItem): RowState[] | null {
+    if ("key" in item) {
+      const table = this.tables[item.key.model];
+      if (!table) return [];
+      const index = item.key.field === null ? -1 : table.meta.fieldIndex[item.key.field];
+      if (index === undefined) return [];
+      return [...table.rows.values()].filter((row) => row.base && (index === -1 || row.base[index] === item.key.key));
+    }
+    if ("ids" in item) {
+      const table = this.tables[item.ids.model];
+      if (!table) return [];
+      return item.ids.ids.map((id) => table.rows.get(id)).filter((row): row is RowState => !!row?.base);
+    }
+    return null;
+  }
+
+  private digest(rows: readonly RowState[]): string {
+    const digest = new Digest();
+    for (const row of rows) digest.add(row.model, row.id, canonicalRow(row.table.meta.fieldNames, row.base!, row.hidden));
+    return digest.toString();
+  }
+
+  /** A request failed: send it again (with fresh digests). */
+  retry(id: number) {
+    const record = this.inFlight.get(id);
+    if (!record) return;
+    this.inFlight.delete(id);
+    this.request(record.items, record.full);
+  }
+
+  /** Requests sent and not answered yet. */
+  get requestsInFlight(): number {
+    return this.inFlight.size;
+  }
+
+  /**
+   * The answer to request `id`, read at `result.stamp`; the shell applies it once the stream reached that stamp (S22).
+   * Answers read before the last token change or full revalidation, or under a plan this replica left, are asked again;
+   * while a full revalidation is pending, other answers are asked again after it.
+   */
+  answer(id: number, result: RevalidateResult) {
+    const record = this.inFlight.get(id);
+    if (!record) return;
+    this.inFlight.delete(id);
+    if (result.plan) this.knownPlans.set(result.plan.hash, result.plan);
+    if (!record.full && this.awaitingFull) {
+      this.deferred.push(record);
+      return;
+    }
+    if (this.stale(result.stamp, result.planHash)) {
+      if (record.full) this.requestFullRevalidation(true);
+      else this.request(record.items, false);
+      return;
+    }
+    const stamp = result.stamp;
+    const returned = new Set<string>();
+    const appeared: string[] = [];
+    const rows: { model: string; id: string }[] = [];
+    const keys: string[] = [];
+    const requested = new Map<string, Set<string>>();
+    for (const item of record.items) if ("ids" in item) requested.set(item.ids.model, new Set([...(requested.get(item.ids.model) ?? []), ...item.ids.ids]));
+    record.items.forEach((item, index) => {
+      if ("key" in item) keys.push(coverageKey(item.key.model, item.key.field, item.key.key));
+      const answer = result.items[index];
+      if (!answer) return;
+      if ("same" in answer) {
+        for (const row of this.itemRows(item) ?? []) returned.add(rowKey(row.model, row.id));
+        return;
+      }
+      this.takeAnswer(answer.actions, stamp, requested, returned, appeared, rows);
+    });
+    this.replaySince(stamp, result.tokens, keys, rows);
+    this.refreshIfTokensGrew(result.tokens, keys);
+    for (const item of record.items) {
+      if ("key" in item) {
+        const table = this.tables[item.key.model];
+        if (!table) continue;
+        const index = item.key.field === null ? -1 : table.meta.fieldIndex[item.key.field];
+        if (index === undefined) continue;
+        for (const row of [...table.rows.values()]) {
+          if (!row.base || returned.has(rowKey(table.name, row.id)) || (index !== -1 && row.base[index] !== item.key.key)) continue;
+          this.removeHeld(table.name, row.id, stamp, false);
+        }
+      } else if ("ids" in item) {
+        for (const id of item.ids.ids) if (!returned.has(rowKey(item.ids.model, id))) this.removeHeld(item.ids.model, id, stamp, true);
+      }
+    }
+    const gained: string[] = [];
+    if (stamp >= this.cursor) {
+      const next = new Set(result.tokens);
+      for (const token of next) if (!this.tokens.has(token)) gained.push(token);
+      if (gained.length || [...this.tokens].some((token) => !next.has(token))) {
+        this.tokens = next;
+        this.tokensChanged = true;
+        this.persistMeta = true;
+      }
+    }
+    if (record.full) this.baseline = Math.max(this.baseline, stamp);
+    if (record.full && this.awaitingFull) {
+      this.adoptPlan(result.planHash);
+      if (stamp >= this.cursor && result.syncId !== this.syncId) {
+        this.syncId = result.syncId;
+        this.persistMeta = true;
+      }
+    }
+    this.settleAccess({ appeared, gained, invalidated: new Set(), plan: false });
+    if (record.full && this.awaitingFull) this.finishFull(stamp);
+  }
+
+  /** The full revalidation landed: deferred answers are asked again and the packets that waited apply. */
+  private finishFull(stamp: number | null) {
+    this.awaitingFull = false;
+    if (stamp !== null) this.baseline = Math.max(this.baseline, stamp);
+    for (const record of this.deferred.splice(0)) this.request(record.items, false);
+    for (const packet of this.queued.splice(0)) this.receive(packet);
+  }
+
+  /**
+   * Applies an answer's rows. Lazy models keep only what is still held, covered or asked for by id, plus the parents
+   * those rows need (the answer ships every readable ancestor); rows evicted since the request stay out.
+   */
+  private takeAnswer(actions: readonly SyncAction[], stamp: number, requested: ReadonlyMap<string, ReadonlySet<string>>, returned: Set<string>, appeared: string[], rows: { model: string; id: string }[]) {
+    const upserts = actions.filter((action): action is Extract<SyncAction, { type: "upsert" }> => action.type === "upsert" && this.tables[action.model] !== undefined);
+    const keep = (action: Extract<SyncAction, { type: "upsert" }>) => {
+      const table = this.tables[action.model]!;
+      return !this.isLazy(table.meta) || !!table.rows.get(action.id)?.base || requested.get(action.model)?.has(action.id) === true || this.wanted(table, action.row);
+    };
+    const byKey = new Map(upserts.map((action) => [rowKey(action.model, action.id), action]));
+    const kept = upserts.filter(keep);
+    const parents = new Set<string>();
+    const pending = [...kept];
+    while (pending.length) {
+      const action = pending.pop()!;
+      const meta = this.tables[action.model]!.meta;
+      for (const relation of Object.values(meta.forward)) {
+        const parentId = action.row[meta.fieldIndex[relation.fk]!];
+        if (parentId == null) continue;
+        const parentKey = rowKey(relation.target, String(parentId));
+        if (parents.has(parentKey)) continue;
+        parents.add(parentKey);
+        const parent = byKey.get(parentKey);
+        if (parent) pending.push(parent);
+      }
+    }
+    const keptKeys = new Set(kept.map((action) => rowKey(action.model, action.id)));
+    for (const action of upserts) {
+      const key = rowKey(action.model, action.id);
+      returned.add(key);
+      if (!keptKeys.has(key) && !parents.has(key)) continue;
+      if (this.applyUpsert(action, stamp, true, false)) appeared.push(key);
+      rows.push({ model: action.model, id: action.id });
+    }
+  }
+
+  /**
+   * Lazy: an answer read behind the stream misses the changes its rows received in between (the stream filtered them
+   * out, the replica had no interest yet). Asks for a replay from the answer's stamp for just those addresses (S5).
+   */
+  private replaySince(stamp: number, tokens: readonly string[], keys: readonly string[], rows: readonly { readonly model: string; readonly id: string }[]) {
+    if (stamp >= this.cursor) return;
+    const lazyRows = rows.filter((row) => this.isLazy(this.tables[row.model]!.meta));
+    const lazyKeys = keys.filter((key) => {
+      const load = this.covered.get(key);
+      return load !== undefined && this.isLazy(this.tables[load.model]!.meta);
+    });
+    if (!lazyRows.length && !lazyKeys.length) return;
+    const addresses = new Set<string>(lazyRows.map((row) => rowKey(row.model, row.id)));
+    for (const key of lazyKeys) for (const address of this.keyAddresses(key)) addresses.add(address);
+    const id = String(this.nextReplayId++);
+    this.replays.set(id, { keys: lazyKeys, rows: lazyRows });
+    for (const address of addresses) this.interestAdded.add(address);
+    this.replaysOut.push({ id, addresses: [...addresses], since: stamp, tokens: [...tokens] });
+  }
+
+  /** The answer to a replay: what its addresses received after the answer was read. */
+  applyReplay(result: ReplayResult) {
+    const record = this.replays.get(result.id);
+    if (!record) return;
+    this.replays.delete(result.id);
+    const ids = new Map<string, string[]>();
+    for (const row of record.rows) ids.set(row.model, [...(ids.get(row.model) ?? []), row.id]);
+    if (result.actions === null) {
+      this.requestFullRevalidation(false);
+      return;
+    }
+    // The tokens changed since the answer was read (even lost and regained): what it covers may have been routed elsewhere meanwhile.
+    if (result.actions.some((action) => action.type === "tokens")) this.sendRevalidation({ models: [], keys: record.keys, ids }, false);
+    const invalidated = new Set(result.actions.flatMap((action) => (action.type === "invalidate" ? action.models : [])));
+    if (invalidated.size) {
+      this.sendRevalidation(
+        {
+          models: [],
+          keys: record.keys.filter((key) => invalidated.has(this.covered.get(key)?.model ?? "")),
+          ids: new Map([...ids].filter(([model]) => invalidated.has(model))),
+        },
+        false,
+      );
+    }
+    const appeared: string[] = [];
+    // Past the replica's position the stream delivers them (the addresses are in its interest now).
+    for (const action of result.actions) {
+      if ((action.type === "upsert" || action.type === "delete") && action.stamp > this.cursor) continue;
+      if (action.type === "upsert") {
+        const table = this.tables[action.model];
+        if (!table || (!table.rows.get(action.id)?.base && !this.wanted(table, action.row))) continue;
+        if (this.applyUpsert(action, action.stamp, false, false)) appeared.push(rowKey(action.model, action.id));
+      } else if (action.type === "delete") this.applyServerDelete(action.model, action.id, action.stamp);
+    }
+    this.settleAccess({ ...NO_EVENTS, appeared });
+  }
+
+  /** Lazy: an answer computed before the viewer gained a token misses what that token grants: its keys are read again. */
+  private refreshIfTokensGrew(tokens: readonly string[], keys: readonly string[]) {
+    const lazyKeys = keys.filter((key) => {
+      const load = this.covered.get(key);
+      return load !== undefined && this.isLazy(this.tables[load.model]!.meta);
+    });
+    if (!lazyKeys.length) return;
+    const read = new Set(tokens);
+    if ([...this.tokens].some((token) => !read.has(token))) this.sendRevalidation({ models: [], keys: lazyKeys, ids: new Map() }, false);
+  }
+
+  /** A coverage key's interest addresses: the key itself and, for a collection under a parent, the parent row. */
+  private keyAddresses(coverageId: string): string[] {
+    const load = this.covered.get(coverageId);
+    if (!load) return [];
+    if (load.field === null) return [coverageKey(load.model, null, null)];
+    const out = [load.field === "id" ? rowKey(load.model, String(load.key)) : coverageId];
+    const target = relationTarget(this.tables[load.model]!.meta, load.field);
+    if (target) out.push(rowKey(target, String(load.key)));
+    return out;
+  }
+
+  /**
+   * The addresses the stream should send changes of (`Hello.interest`), or undefined when it should send everything
+   * (no model is lazy): whole models as `model:*`, held rows of lazy models, coverage keys and their parents.
+   */
+  interest(): string[] | undefined {
+    const lazy = Object.values(this.tables).filter((table) => !table.meta.serverOnly && this.isLazy(table.meta));
+    if (!lazy.length) return undefined;
+    const out = new Set<string>(this.wholeModels().map((model) => coverageKey(model, null, null)));
+    for (const table of lazy) for (const row of table.rows.values()) if (row.base) out.add(rowKey(table.name, row.id));
+    for (const key of this.covered.keys()) for (const address of this.keyAddresses(key)) out.add(address);
+    return [...out];
   }
 
   private settle(transactionId: string, rejection: TransactionRejection | null) {
@@ -1453,19 +2059,16 @@ export class Replica {
   }
 
   /**
-   * Starts re-fetching a model after `invalidate`; rows the reload doesn't see are dropped by `finishReload`. With
-   * `replace` (the server can't catch this replica up, and may have been restored from a backup), the first copy of
-   * each row the reload sees replaces the held one whatever their revisions, and the model's deletes and moves are
-   * forgotten.
+   * Starts replacing the server's rows of a model (the server can't catch this replica up and may have been
+   * restored from a backup): the first copy of each row the reload sees replaces the held one whatever their stamps,
+   * the model's removals are forgotten, and `finishReload` drops the rows it didn't see.
    */
-  startReload(model: string, options: { replace?: boolean } = {}): number {
+  startReload(model: string): number {
     const table = this.table(model);
     table.generation++;
-    if (options.replace) {
-      table.replacing = table.generation;
-      this.tombstones.delete(model);
-      this.moves.delete(model);
-    }
+    table.replacing = table.generation;
+    this.tombstones.delete(model);
+    for (const key of [...this.absent.keys()]) if (key.startsWith(`${model}:`)) this.absent.delete(key);
     return table.generation;
   }
 
@@ -1475,10 +2078,7 @@ export class Replica {
     table.replacing = 0;
     for (const row of [...table.rows.values()]) {
       if (!row.base || row.seen === generation) continue;
-      row.base = null;
-      row.revision = 0;
-      this.persist(row);
-      this.recompute(row);
+      this.dropBase(row);
     }
   }
 
@@ -1486,13 +2086,24 @@ export class Replica {
    * Persistence
    * ------------------------------------------------------------------------------------------ */
 
-  /** Restores persisted state: rows, groups, sync id, then the outbox (re-expanded against the loaded rows). */
-  load(state: { readonly rows: Readonly<Record<string, readonly WireRow[]>>; readonly groups: readonly string[]; readonly syncId: string | null; readonly outbox: readonly WireTransaction[] }) {
+  /** Restores persisted state: rows, tokens, plan, sync id, then the outbox (re-expanded against the loaded rows). */
+  load(state: {
+    readonly rows: Readonly<Record<string, readonly WireRow[]>>;
+    readonly tokens: readonly string[];
+    readonly plan: AccessPlan | null;
+    readonly syncId: string | null;
+    readonly outbox: readonly WireTransaction[];
+  }) {
     for (const table of Object.values(this.tables)) {
       const rows = state.rows[table.name];
       if (rows?.length) this.ingest(table.name, rows, { persist: false });
     }
-    for (const g of state.groups) this.groups.add(g);
+    this.received.clear();
+    for (const token of state.tokens) this.tokens.add(token);
+    if (state.plan) {
+      this.knownPlans.set(state.plan.hash, state.plan);
+      this.adoptPlan(state.plan.hash);
+    }
     this.syncId = state.syncId;
     for (const wire of state.outbox) {
       let tx: LocalTransaction | null;
@@ -1516,7 +2127,8 @@ export class Replica {
 
   /**
    * Forgets everything (sign-out, or the server reports another viewer): rows, pending transactions (settled
-   * as `AccessLost`), drafts, undo history, groups, sync id, tombstones and coverage. Emits the removals.
+   * as `AccessLost`), drafts, undo history, tokens, plan, sync id, tombstones, coverage and reads in flight. Emits
+   * the removals.
    */
   clear() {
     if (this.open) this.abort();
@@ -1528,14 +2140,29 @@ export class Replica {
     this.undoStack.length = 0;
     this.redoStack.length = 0;
     this.undoGroupEntry = null;
-    this.groups.clear();
+    this.tokens = new Set();
+    this.plan = null;
+    this.planHash = null;
     this.syncId = null;
     this.tombstones.clear();
-    this.moves.clear();
+    this.absent.clear();
+    this.received.clear();
+    this.staged.clear();
+    this.tokensChangedAt = 0;
+    this.evaluatedAt = 0;
+    this.baseline = 0;
+    this.awaitingFull = false;
+    this.queued.length = 0;
+    this.deferred.length = 0;
+    this.previousPlans.clear();
+    this.inFlight.clear();
+    this.replays.clear();
     this.dropCoverage();
     this.loads.clear();
     this.rowHolders.clear();
-    this.ignoredUpserts = [];
+    this.requests = [];
+    this.interestAdded = new Set();
+    this.replaysOut = [];
     this.persistRows.clear();
     this.persistDeleted = [];
     this.persistMeta = false;
@@ -1552,18 +2179,27 @@ export class Replica {
 }
 
 function persistRow(row: RowState): PersistRow {
-  const out = { model: row.model, id: row.id, row: row.base, revision: row.revision, groups: row.groups };
-  return row.fieldGroups ? { ...out, fieldGroups: row.fieldGroups } : out;
+  const out = { model: row.model, id: row.id, row: row.base, stamp: row.stamp };
+  return row.hidden ? { ...out, hidden: row.hidden } : out;
 }
 
-/** Hides (`undefined`) the restricted fields `fieldGroups` doesn't list; without `fieldGroups` the row is as sent. */
-function hideRestricted(meta: ModelMeta, data: unknown[], fieldGroups: FieldGroups | null) {
-  if (!fieldGroups) return;
-  for (const field of meta.restrictedFields) if (!fieldGroups[field]?.length) data[meta.fieldIndex[field]!] = undefined;
+/** A persisted row as a wire row (`[...fields, stamp, hidden?]`), for `ingest` and `load`. */
+export function persistedWireRow(row: PersistRow): WireRow {
+  return row.hidden ? [...row.row!, row.stamp, row.hidden] : [...row.row!, row.stamp];
 }
 
 export function coverageKey(model: string, field: string | null, key: unknown): string {
   return field === null ? `${model}:*` : `${model}.${field}=${String(key)}`;
+}
+
+/** The model a foreign key field points at, if it is one. */
+function relationTarget(meta: ModelMeta, field: string): string | null {
+  for (const relation of Object.values(meta.forward)) if (relation.fk === field) return relation.target;
+  return null;
+}
+
+function relationTo(meta: ModelMeta, field: string, target: string): boolean {
+  return relationTarget(meta, field) === target;
 }
 
 /** The coverage keys that include a row: its whole model, and the value of each of its load keys. */
@@ -1578,4 +2214,59 @@ function* rowCoverageKeys(table: Table, data: readonly unknown[]): Generator<str
 function includesRow(coverage: { has(coverageKey: string): boolean }, table: Table, data: readonly unknown[]): boolean {
   for (const coverageId of rowCoverageKeys(table, data)) if (coverage.has(coverageId)) return true;
   return false;
+}
+
+function conditionFields(condition: Cond, into: Set<string>) {
+  if ("items" in condition) for (const item of condition.items) conditionFields(item, into);
+  else into.add(condition.field);
+}
+
+function atomFields(atom: Atom, into: Set<string>) {
+  switch (atom.t) {
+    case "token":
+    case "fkToken":
+      into.add(atom.column);
+      break;
+    case "deny":
+      if (atom.token.t === "token" || atom.token.t === "fkToken") into.add(atom.token.column);
+      break;
+    case "local":
+      conditionFields(atom.condition, into);
+      break;
+    case "edge":
+    case "parent":
+      into.add(atom.column);
+      break;
+  }
+}
+
+const routingCache = new WeakMap<AccessPlan, Map<string, { routing: string[]; parentConditions: string[] }>>();
+
+function planFields(plan: AccessPlan, model: string): { routing: string[]; parentConditions: string[] } {
+  let byModel = routingCache.get(plan);
+  if (!byModel) routingCache.set(plan, (byModel = new Map()));
+  let fields = byModel.get(model);
+  if (!fields) {
+    const routing = new Set<string>();
+    const access = plan.models[model];
+    for (const term of [...(access?.read ?? []), ...Object.values(access?.fields ?? {}).flat()]) for (const atom of term.atoms) atomFields(atom, routing);
+    const parentConditions = new Set<string>();
+    for (const child of Object.values(plan.models)) {
+      for (const term of [...child.read, ...Object.values(child.fields).flat()]) {
+        for (const atom of term.atoms) if (atom.t === "parent" && atom.model === model) conditionFields(atom.condition, parentConditions);
+      }
+    }
+    byModel.set(model, (fields = { routing: [...routing], parentConditions: [...parentConditions] }));
+  }
+  return fields;
+}
+
+/** Fields the model's own terms read (tokens, conditions, edge columns). */
+function routingFields(plan: AccessPlan, model: string): readonly string[] {
+  return planFields(plan, model).routing;
+}
+
+/** Fields of the model that children's parent conditions read: a change may let dependents in (S9). */
+function parentConditionFields(plan: AccessPlan, model: string): readonly string[] {
+  return planFields(plan, model).parentConditions;
 }

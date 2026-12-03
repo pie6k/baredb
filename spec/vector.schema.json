@@ -2,54 +2,317 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://clientdb.com/spec/vector.schema.json",
   "title": "clientdb conformance vector",
-  "description": "A replica scenario: steps (inputs) and, after each, the observation every implementation must reproduce. See spec/replica.md §8.",
+  "description": "A replica scenario: steps (inputs) and, after each, the observation every implementation must reproduce. See spec/replica.md \u00a78.",
   "type": "object",
   "required": ["name", "description", "schema", "clientId", "steps"],
   "properties": {
-    "name": { "type": "string" },
-    "description": { "type": "string" },
-    "schema": { "type": "string", "description": "File under spec/schemas/." },
-    "clientId": { "type": "string" },
-    "undoLimit": { "type": "integer" },
-    "load": { "enum": ["lazy", "all"], "description": "Create the replica with load: \"lazy\" (every model lazy) or \"all\" (every model eager)." },
-    "steps": { "type": "array", "items": { "$ref": "#/$defs/Step" } }
+    "name": {
+      "type": "string"
+    },
+    "description": {
+      "type": "string"
+    },
+    "schema": {
+      "type": "string",
+      "description": "File under spec/schemas/."
+    },
+    "clientId": {
+      "type": "string"
+    },
+    "undoLimit": {
+      "type": "integer"
+    },
+    "load": {
+      "enum": ["lazy", "all"],
+      "description": "Create the replica with load: \"lazy\" (every model lazy) or \"all\" (every model eager)."
+    },
+    "steps": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Step"
+      }
+    }
   },
   "$defs": {
     "Step": {
       "type": "object",
       "required": ["do"],
       "properties": {
-        "do": { "enum": ["ingest", "commit", "draft", "revertDraft", "discardPreview", "save", "receive", "undo", "redo", "undoGroup", "markCovered", "beginLoad", "finishLoad", "reload", "load"] },
-        "expect": { "$ref": "#/$defs/Observation" },
-        "packet": { "$ref": "protocol.schema.json#/$defs/SyncPacket" },
-        "operations": { "type": "array", "items": { "$ref": "protocol.schema.json#/$defs/Operation" } },
-        "outbox": { "type": "array", "items": { "$ref": "protocol.schema.json#/$defs/WireTransaction" } },
-        "steps": { "type": "array", "items": { "$ref": "#/$defs/Step" } },
-        "replace": { "type": "boolean", "description": "reload: startReload with replace (the first copy of each row wins whatever its revision)." },
-        "result": { "oneOf": [{ "type": "null" }, { "$ref": "protocol.schema.json#/$defs/LoadResult" }], "description": "finishLoad: the load's answer with the requested load keys in covered, or null when it failed." }
+        "do": {
+          "enum": [
+            "ingest",
+            "commit",
+            "draft",
+            "revertDraft",
+            "discardPreview",
+            "save",
+            "receive",
+            "undo",
+            "redo",
+            "undoGroup",
+            "markCovered",
+            "access",
+            "finishLoad",
+            "answer",
+            "retry",
+            "replay",
+            "advance",
+            "reload",
+            "load"
+          ]
+        },
+        "expect": {
+          "$ref": "#/$defs/Observation"
+        },
+        "packet": {
+          "$ref": "protocol.schema.json#/$defs/SyncPacket"
+        },
+        "operations": {
+          "type": "array",
+          "items": {
+            "$ref": "protocol.schema.json#/$defs/Operation"
+          }
+        },
+        "outbox": {
+          "type": "array",
+          "items": {
+            "$ref": "protocol.schema.json#/$defs/WireTransaction"
+          }
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Step"
+          }
+        },
+        "result": {
+          "description": "finishLoad: the load's answer (null when it failed); answer: the revalidation's answer; replay: the replay's answer.",
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "protocol.schema.json#/$defs/LoadResult"
+            },
+            {
+              "$ref": "protocol.schema.json#/$defs/RevalidateResult"
+            },
+            {
+              "$ref": "protocol.schema.json#/$defs/ReplayResult"
+            }
+          ]
+        },
+        "rows": {
+          "description": "ingest, reload: wire rows of model; load: wire rows by model.",
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "protocol.schema.json#/$defs/WireRow"
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "array",
+                "items": {
+                  "$ref": "protocol.schema.json#/$defs/WireRow"
+                }
+              }
+            }
+          ]
+        },
+        "tokens": {
+          "$ref": "protocol.schema.json#/$defs/Tokens"
+        },
+        "plan": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "protocol.schema.json#/$defs/AccessPlan"
+            }
+          ]
+        },
+        "planHash": {
+          "type": "string"
+        },
+        "id": {
+          "type": ["integer", "string"],
+          "description": "draft, revertDraft: the row's id; answer, retry: the id of a request the replica asked for (Observation.requests)."
+        },
+        "syncId": {
+          "type": ["string", "null"]
+        }
       }
     },
     "Observation": {
       "type": "object",
-      "required": ["error", "visible", "archived", "drafts", "outbox", "settled", "persist", "syncId", "groups", "canUndo", "canRedo", "reload"],
+      "required": [
+        "error",
+        "visible",
+        "archived",
+        "drafts",
+        "outbox",
+        "settled",
+        "persist",
+        "syncId",
+        "tokens",
+        "canUndo",
+        "canRedo",
+        "requests",
+        "interest"
+      ],
       "properties": {
-        "error": { "enum": [null, "Validation", "Conflict", "NotFound", "Restrict", "ReadOnly"] },
-        "visible": { "type": "object", "additionalProperties": { "type": "array", "items": { "type": "array" } } },
-        "archived": { "type": "array", "items": { "type": "string" } },
-        "drafts": { "type": "object" },
-        "outbox": { "type": "array", "items": { "$ref": "protocol.schema.json#/$defs/WireTransaction" } },
+        "error": {
+          "enum": [
+            null,
+            "Validation",
+            "Conflict",
+            "NotFound",
+            "Restrict",
+            "ReadOnly"
+          ]
+        },
+        "visible": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "array"
+            }
+          }
+        },
+        "archived": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "drafts": {
+          "type": "object"
+        },
+        "outbox": {
+          "type": "array",
+          "items": {
+            "$ref": "protocol.schema.json#/$defs/WireTransaction"
+          }
+        },
         "settled": {
           "type": "array",
-          "items": { "type": "object", "required": ["transactionId", "rejection"], "properties": { "transactionId": { "type": "string" }, "rejection": { "oneOf": [{ "type": "null" }, { "$ref": "protocol.schema.json#/$defs/TransactionRejection" }] } } }
+          "items": {
+            "type": "object",
+            "required": ["transactionId", "rejection"],
+            "properties": {
+              "transactionId": {
+                "type": "string"
+              },
+              "rejection": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "protocol.schema.json#/$defs/TransactionRejection"
+                  }
+                ]
+              }
+            }
+          }
         },
-        "persist": { "type": "array" },
-        "syncId": { "type": ["string", "null"] },
-        "groups": { "type": "array", "items": { "type": "string" } },
-        "canUndo": { "type": "boolean" },
-        "canRedo": { "type": "boolean" },
-        "skipped": { "type": "array" },
-        "unloaded": { "type": "integer" },
-        "reload": { "type": "array", "items": { "type": "string" } }
+        "persist": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["model", "id", "row", "stamp"],
+            "properties": {
+              "model": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "row": {
+                "type": ["array", "null"]
+              },
+              "stamp": {
+                "$ref": "protocol.schema.json#/$defs/Stamp"
+              },
+              "hidden": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "syncId": {
+          "type": ["string", "null"]
+        },
+        "canUndo": {
+          "type": "boolean"
+        },
+        "canRedo": {
+          "type": "boolean"
+        },
+        "skipped": {
+          "type": "array"
+        },
+        "unloaded": {
+          "type": "integer"
+        },
+        "tokens": {
+          "$ref": "protocol.schema.json#/$defs/Tokens"
+        },
+        "retry": {
+          "type": "boolean",
+          "description": "finishLoad: the answer is stale; ask again."
+        },
+        "requests": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "request"],
+            "properties": {
+              "id": {
+                "type": "integer"
+              },
+              "request": {
+                "$ref": "protocol.schema.json#/$defs/RevalidateRequest"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "interest": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "required": ["add", "replays"],
+              "properties": {
+                "add": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "replays": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "protocol.schema.json#/$defs/Replay"
+                  }
+                }
+              },
+              "additionalProperties": false
+            }
+          ]
+        }
       }
     }
   }

@@ -1,4 +1,5 @@
 export * from "./protocol";
+export { Digest, EMPTY_DIGEST, canonicalRow, rowHash } from "./digest";
 export {
   AUTHENTICATED_TOKEN,
   PUBLIC_TOKEN,
@@ -36,10 +37,14 @@ export {
   RowState,
   Table,
   coverageKey,
+  persistedWireRow,
   type ChangeSet,
+  type InterestDelta,
+  type LoadOutcome,
   type PersistDelta,
   type PersistRow,
   type ReplicaOptions,
+  type ReplicaRequest,
   type RowChange,
   type Settled,
   type LocalTransaction,

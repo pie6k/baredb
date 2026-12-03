@@ -1,0 +1,336 @@
+import type { AccessPlan, Atom, Cond, Term } from "@clientdb/core";
+import type { AnySchema } from "@clientdb/schema";
+import type { CompiledAccess } from "../permissions/plan";
+import type { Permissions } from "../permissions/ir";
+import { quote } from "./ddl";
+import type { ModelSql, Queryable, Tables } from "./tables";
+
+/**
+ * Schema `clientdb`: the engine's storage, and the generic capture trigger every model table carries.
+ *
+ * - `changes`: the capture queue. Each row is one changed table row (`old` and `new` routing values, null when absent),
+ *   a bulk marker (`bulk`: one per statement over `bulkRows` rows, or per `TRUNCATE`), or the confirmation marker of a
+ *   client transaction the engine applied. The drain turns committed entries into log actions.
+ * - `log`: one action per position; `head` the last position; `transactions` the client transaction ids applied;
+ *   `viewer_tokens` every viewer's tokens as last logged; `plan` the access plan served; `version` the storage version.
+ */
+export const STORAGE_VERSION = 1;
+const CAPTURE_VERSION = 1;
+/** A bulk marker lists at most this many tokens; more make it model-wide. */
+export const BULK_TOKEN_LIMIT = 100;
+const ALIAS = "__row__";
+
+export function storageDDL(): string[] {
+  return [
+    `CREATE SCHEMA IF NOT EXISTS clientdb`,
+    `CREATE TABLE IF NOT EXISTS clientdb.version (id int PRIMARY KEY, storage int NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS clientdb.changes (id bigserial PRIMARY KEY, xid xid8 NOT NULL DEFAULT pg_current_xact_id(), tenant_id text NOT NULL, model text, row_id text, old jsonb, new jsonb, bulk jsonb, client_id text, client_transaction_id text)`,
+    `CREATE TABLE IF NOT EXISTS clientdb.log (position bigint PRIMARY KEY, nonce text NOT NULL, tenant_id text NOT NULL, action jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now())`,
+    `CREATE INDEX IF NOT EXISTS log_tenant ON clientdb.log (tenant_id, position)`,
+    `CREATE TABLE IF NOT EXISTS clientdb.head (id int PRIMARY KEY, head bigint NOT NULL, transactions_horizon bigint NOT NULL DEFAULT 0)`,
+    `INSERT INTO clientdb.head (id, head) VALUES (1, 0) ON CONFLICT DO NOTHING`,
+    `CREATE TABLE IF NOT EXISTS clientdb.transactions (tenant_id text NOT NULL, client_id text NOT NULL, client_transaction_id text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), head bigint, PRIMARY KEY (tenant_id, client_id, client_transaction_id))`,
+    `CREATE TABLE IF NOT EXISTS clientdb.viewer_tokens (tenant_id text NOT NULL, viewer_id text NOT NULL, tokens text[] NOT NULL, PRIMARY KEY (tenant_id, viewer_id))`,
+    `CREATE TABLE IF NOT EXISTS clientdb.plan (id int PRIMARY KEY, hash text NOT NULL, plan jsonb NOT NULL, version text NOT NULL, snapshot jsonb)`,
+    `CREATE TABLE IF NOT EXISTS clientdb.migrations (version int PRIMARY KEY, name text, applied_at timestamptz NOT NULL DEFAULT now())`,
+    captureFunction(),
+    `INSERT INTO clientdb.version (id, storage) VALUES (1, ${STORAGE_VERSION}) ON CONFLICT (id) DO UPDATE SET storage = EXCLUDED.storage`,
+  ];
+}
+
+/**
+ * The capture trigger function. Its arguments (`TG_ARGV`): model, the row id over `__row__`, its routing values as
+ * jsonb, its tokens as text[] (empty: bulk markers are model-wide), the bulk threshold, the tenant. A statement over
+ * the threshold writes one bulk marker per tenant; others one entry per changed row, old and new routing values
+ * joined on the key (a key change is a delete plus an insert; rows an UPDATE left as they were write nothing). The
+ * sequencer is notified only when the queue was empty: a busy drain keeps draining.
+ */
+function captureFunction(): string {
+  return `CREATE OR REPLACE FUNCTION clientdb.capture() RETURNS trigger LANGUAGE plpgsql AS $capture$
+-- clientdb capture ${CAPTURE_VERSION}
+DECLARE
+  model text := TG_ARGV[0];
+  key_sql text := TG_ARGV[1];
+  routing_sql text := TG_ARGV[2];
+  tokens_sql text := TG_ARGV[3];
+  bulk_rows int := TG_ARGV[4]::int;
+  tenant_sql text := TG_ARGV[5];
+  was_empty boolean := NOT EXISTS (SELECT 1 FROM clientdb.changes);
+  affected bigint;
+  source text;
+BEGIN
+  IF TG_OP = 'TRUNCATE' THEN
+    INSERT INTO clientdb.changes (tenant_id, model, row_id, bulk) VALUES ('*', model, '*', '{"tokens": null}'::jsonb);
+  ELSE
+    IF TG_OP = 'INSERT' THEN
+      source := 'clientdb_new';
+    ELSIF TG_OP = 'DELETE' THEN
+      source := 'clientdb_old';
+    ELSE
+      source := '(SELECT * FROM clientdb_old UNION ALL SELECT * FROM clientdb_new)';
+    END IF;
+    EXECUTE format('SELECT count(*) FROM %s ${ALIAS}', CASE WHEN TG_OP = 'UPDATE' THEN 'clientdb_new' ELSE source END) INTO affected;
+    IF affected = 0 THEN
+      RETURN NULL;
+    END IF;
+    IF affected > bulk_rows THEN
+      IF tokens_sql = '' THEN
+        EXECUTE format('INSERT INTO clientdb.changes (tenant_id, model, row_id, bulk) SELECT DISTINCT %s, $1, ''*'', ''{"tokens": null}''::jsonb FROM %s ${ALIAS}', tenant_sql, source) USING model;
+      ELSE
+        EXECUTE format('INSERT INTO clientdb.changes (tenant_id, model, row_id, bulk) SELECT tenant, $1, ''*'', jsonb_build_object(''tokens'', CASE WHEN count(DISTINCT token) > ${BULK_TOKEN_LIMIT} THEN NULL ELSE coalesce(jsonb_agg(DISTINCT token) FILTER (WHERE token IS NOT NULL), ''[]''::jsonb) END) FROM (SELECT %s AS tenant, unnest(%s) AS token FROM %s ${ALIAS}) tokens GROUP BY tenant', tenant_sql, tokens_sql, source) USING model;
+      END IF;
+    ELSIF TG_OP = 'INSERT' THEN
+      EXECUTE format('INSERT INTO clientdb.changes (tenant_id, model, row_id, new) SELECT %s, $1, %s, %s FROM clientdb_new ${ALIAS}', tenant_sql, key_sql, routing_sql) USING model;
+    ELSIF TG_OP = 'DELETE' THEN
+      EXECUTE format('INSERT INTO clientdb.changes (tenant_id, model, row_id, old) SELECT %s, $1, %s, %s FROM clientdb_old ${ALIAS}', tenant_sql, key_sql, routing_sql) USING model;
+    ELSE
+      EXECUTE format(
+        'INSERT INTO clientdb.changes (tenant_id, model, row_id, old, new) SELECT coalesce(%s, %s), $1, coalesce(%s, %s), CASE WHEN %s IS NULL THEN NULL ELSE %s END, CASE WHEN %s IS NULL THEN NULL ELSE %s END'
+        || ' FROM clientdb_old o FULL OUTER JOIN clientdb_new n ON (%s, %s) = (%s, %s) WHERE %s IS NULL OR %s IS NULL OR to_jsonb(o) IS DISTINCT FROM to_jsonb(n)',
+        replace(tenant_sql, '${ALIAS}', 'n'), replace(tenant_sql, '${ALIAS}', 'o'), replace(key_sql, '${ALIAS}', 'n'), replace(key_sql, '${ALIAS}', 'o'),
+        replace(key_sql, '${ALIAS}', 'o'), replace(routing_sql, '${ALIAS}', 'o'), replace(key_sql, '${ALIAS}', 'n'), replace(routing_sql, '${ALIAS}', 'n'),
+        replace(tenant_sql, '${ALIAS}', 'o'), replace(key_sql, '${ALIAS}', 'o'), replace(tenant_sql, '${ALIAS}', 'n'), replace(key_sql, '${ALIAS}', 'n'),
+        replace(key_sql, '${ALIAS}', 'o'), replace(key_sql, '${ALIAS}', 'n')
+      ) USING model;
+    END IF;
+  END IF;
+  IF was_empty THEN
+    PERFORM pg_notify('clientdb_changes', '');
+  END IF;
+  RETURN NULL;
+END
+$capture$`;
+}
+
+/* ------------------------------------------------------------------------------------------------
+ * What the capture trigger records per model
+ * ---------------------------------------------------------------------------------------------- */
+
+export interface CaptureSpec {
+  readonly model: string;
+  /** Fields whose old and new values the queue records. */
+  readonly routing: readonly string[];
+  /** Fields the access plan reads on this model: a change to none of them leaves the row's readers as they were. */
+  readonly signature: readonly string[];
+  /** Whether bulk markers name the rows' tokens (false: model-wide, the model has edge terms or no plan). */
+  readonly tokens: boolean;
+}
+
+function condFields(condition: Cond, into: Set<string>) {
+  if ("items" in condition) condition.items.forEach((item) => condFields(item, into));
+  else into.add(condition.field);
+}
+
+function atomFields(atom: Atom, into: Set<string>) {
+  switch (atom.t) {
+    case "token":
+    case "fkToken":
+      into.add(atom.column);
+      break;
+    case "deny":
+      if (atom.token.t === "token" || atom.token.t === "fkToken") into.add(atom.token.column);
+      break;
+    case "local":
+      condFields(atom.condition, into);
+      break;
+    case "edge":
+    case "parent":
+      into.add(atom.column);
+      break;
+  }
+}
+
+function allTerms(plan: AccessPlan, model: string): Term[] {
+  const access = plan.models[model];
+  return access ? [...access.read, ...Object.values(access.fields).flat()] : [];
+}
+
+/** What the trigger of each model records: the plan's columns, foreign keys, load keys and what viewer-side kinds read. */
+export function captureSpecs(schema: AnySchema, compiled: CompiledAccess, permissions: Permissions<any>): Map<string, CaptureSpec> {
+  const plan = compiled.plan;
+  const signature = new Map<string, Set<string>>(Object.keys(schema.meta).map((model) => [model, new Set(["id"])]));
+  for (const model of Object.keys(plan.models)) {
+    for (const term of allTerms(plan, model)) {
+      for (const atom of term.atoms) {
+        atomFields(atom, signature.get(model)!);
+        // A child's condition on its parent reads the parent's columns.
+        if (atom.t === "parent") condFields(atom.condition, signature.get(atom.model)!);
+      }
+    }
+  }
+  const whole = new Set<string>([permissions.viewerModel]);
+  for (const group of Object.values(permissions.groups)) for (const model of Object.keys(group.affects ?? {})) whole.add(model);
+  const out = new Map<string, CaptureSpec>();
+  for (const meta of Object.values(schema.meta)) {
+    const routing = new Set(signature.get(meta.name)!);
+    for (const relation of Object.values(meta.forward)) routing.add(relation.fk);
+    for (const field of meta.loadKeys) routing.add(field);
+    for (const source of compiled.membershipSources) if (source.model === meta.name) for (const field of source.fields) routing.add(field);
+    for (const kind of compiled.kinds.values()) {
+      if (kind.anchor.t !== "composed" || kind.anchor.source !== meta.name) continue;
+      routing.add(kind.anchor.fk);
+      routing.add(kind.anchor.via);
+    }
+    const fields = whole.has(meta.name) || [...compiled.kinds.values()].some((kind) => (kind.anchor.t === "members" || kind.anchor.t === "composed") && kind.anchor.source === meta.name && kind.anchor.filter)
+      ? meta.fieldNames
+      : meta.fieldNames.filter((field) => routing.has(field));
+    const terms = allTerms(plan, meta.name);
+    out.set(meta.name, {
+      model: meta.name,
+      routing: fields,
+      signature: meta.fieldNames.filter((field) => signature.get(meta.name)!.has(field)),
+      tokens: terms.length > 0 && !terms.some((term) => term.atoms.some((atom) => atom.t === "edge")),
+    });
+  }
+  return out;
+}
+
+/* ------------------------------------------------------------------------------------------------
+ * Triggers
+ * ---------------------------------------------------------------------------------------------- */
+
+const EVENTS = ["insert", "update", "delete", "truncate"] as const;
+
+/** The trigger arguments of a model's table (see `captureFunction`). */
+export function triggerArguments(sql: ModelSql, spec: CaptureSpec, plan: AccessPlan, bulkRows: number): string[] {
+  const column = (field: string) => sql.column(field, ALIAS);
+  const routing = spec.routing
+    .map((field) => sql.storedColumn(field))
+    .filter((stored): stored is string => stored !== null)
+    .map((stored) => `${literal(stored)}, ${ALIAS}.${quote(stored)}`);
+  const tokens: string[] = [];
+  if (spec.tokens) {
+    for (const term of allTerms(plan, spec.model)) {
+      for (const atom of term.atoms) {
+        switch (atom.t) {
+          case "token":
+          case "fkToken":
+            tokens.push(`${literal(`${atom.kind}|`)} || (${column(atom.column)})::text`);
+            break;
+          case "id":
+            tokens.push(`${literal(`${atom.kind}|`)} || ${sql.id(ALIAS)}`);
+            break;
+          case "global":
+            tokens.push(literal(`${atom.kind}|*`));
+            break;
+          case "claim":
+            tokens.push(literal(`claim:${atom.name}|*`));
+            break;
+          case "public":
+            tokens.push(literal("public|*"));
+            break;
+          case "authenticated":
+            tokens.push(literal("authenticated|*"));
+            break;
+        }
+      }
+    }
+  }
+  return [
+    spec.model,
+    sql.id(ALIAS),
+    `jsonb_build_object(${routing.join(", ")})`,
+    spec.tokens ? `ARRAY[${[...new Set(tokens)].join(", ")}]::text[]` : "",
+    String(bulkRows),
+    sql.tenanted ? `${ALIAS}.tenant_id` : "'default'",
+  ];
+}
+
+function literal(text: string): string {
+  return `'${text.replace(/'/g, "''")}'`;
+}
+
+function triggerStatements(table: string, args: readonly string[]): string[] {
+  const list = args.map(literal).join(", ");
+  return [
+    `CREATE TRIGGER clientdb_capture_insert AFTER INSERT ON ${table} REFERENCING NEW TABLE AS clientdb_new FOR EACH STATEMENT EXECUTE FUNCTION clientdb.capture(${list})`,
+    `CREATE TRIGGER clientdb_capture_update AFTER UPDATE ON ${table} REFERENCING OLD TABLE AS clientdb_old NEW TABLE AS clientdb_new FOR EACH STATEMENT EXECUTE FUNCTION clientdb.capture(${list})`,
+    `CREATE TRIGGER clientdb_capture_delete AFTER DELETE ON ${table} REFERENCING OLD TABLE AS clientdb_old FOR EACH STATEMENT EXECUTE FUNCTION clientdb.capture(${list})`,
+    `CREATE TRIGGER clientdb_capture_truncate AFTER TRUNCATE ON ${table} FOR EACH STATEMENT EXECUTE FUNCTION clientdb.capture(${list})`,
+  ];
+}
+
+interface InstalledTrigger {
+  readonly table: string;
+  readonly name: string;
+  readonly args: string[];
+}
+
+async function installedTriggers(q: Queryable): Promise<InstalledTrigger[]> {
+  const result = await q.query(
+    `SELECT tgrelid::regclass::text AS table, tgname AS name, tgargs AS args FROM pg_trigger WHERE tgname LIKE 'clientdb\\_capture\\_%' AND NOT tgisinternal`,
+  );
+  return result.rows.map((row) => {
+    const bytes = row.args as Buffer;
+    const args = bytes.length ? bytes.toString("utf8").split("\u0000").slice(0, -1) : [];
+    return { table: String(row.table), name: String(row.name), args };
+  });
+}
+
+/** `"t"` and `t` name the same table in `regclass` output. */
+function sameTable(installed: string, table: string): boolean {
+  const unquote = (name: string) => name.replace(/"/g, "");
+  return unquote(installed) === unquote(table);
+}
+
+export interface SetupInput {
+  readonly schema: AnySchema;
+  readonly tables: Tables;
+  readonly compiled: CompiledAccess;
+  readonly permissions: Permissions<any>;
+  readonly bulkRows: number;
+  readonly rowLevelSecurity?: boolean;
+}
+
+/** The statements that bring the database to this engine's storage and triggers: everything when `installed` is null. */
+export async function setupStatements(input: SetupInput, q: Queryable | null): Promise<string[]> {
+  const statements = [...storageDDL(), ...input.tables.modelDDL()];
+  if (input.rowLevelSecurity && input.tables.kind === "native") statements.push(...rowLevelSecurityDDL(input.schema));
+  const specs = captureSpecs(input.schema, input.compiled, input.permissions);
+  const installed = q ? await installedTriggers(q) : [];
+  const wanted = new Map<string, string[]>();
+  for (const model of Object.keys(input.schema.meta)) {
+    const sql = input.tables.sql(model);
+    wanted.set(sql.table, triggerArguments(sql, specs.get(model)!, input.compiled.plan, input.bulkRows));
+  }
+  for (const [table, args] of wanted) {
+    const current = installed.filter((trigger) => sameTable(trigger.table, table));
+    const matches = current.length === EVENTS.length && current.every((trigger) => trigger.args.length === args.length && trigger.args.every((arg, index) => arg === args[index]));
+    if (matches) continue;
+    for (const event of EVENTS) statements.push(`DROP TRIGGER IF EXISTS clientdb_capture_${event} ON ${table}`);
+    statements.push(...triggerStatements(table, args));
+  }
+  // Tables that no longer hold a model.
+  for (const trigger of installed) {
+    if ([...wanted.keys()].some((table) => sameTable(trigger.table, table))) continue;
+    statements.push(`DROP TRIGGER IF EXISTS ${quote(trigger.name)} ON ${trigger.table}`);
+  }
+  return statements;
+}
+
+/** Problems `setup: "verify"` reports: what `setupStatements` would change, beyond the idempotent DDL. */
+export async function setupProblems(input: SetupInput, q: Queryable): Promise<string[]> {
+  const problems: string[] = [];
+  const version = await q.query(`SELECT to_regclass('clientdb.version') AS t`);
+  if (!version.rows[0].t) return ["schema clientdb is missing"];
+  const stored = (await q.query(`SELECT storage FROM clientdb.version WHERE id = 1`)).rows[0]?.storage;
+  if (Number(stored) !== STORAGE_VERSION) problems.push(`schema clientdb is at version ${stored ?? "none"}, not ${STORAGE_VERSION}`);
+  const capture = await q.query(`SELECT prosrc FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'clientdb' AND p.proname = 'capture'`);
+  if (!String(capture.rows[0]?.prosrc ?? "").includes(`clientdb capture ${CAPTURE_VERSION}`)) problems.push("clientdb.capture() is missing or outdated");
+  const statements = await setupStatements(input, q);
+  const triggers = statements.filter((statement) => statement.startsWith("CREATE TRIGGER") || statement.startsWith("DROP TRIGGER"));
+  const tables = new Set(triggers.map((statement) => / ON (.+?)( REFERENCING| FOR EACH|$)/.exec(statement)?.[1] ?? statement));
+  for (const table of tables) problems.push(`capture triggers of ${table} are missing or outdated`);
+  return problems;
+}
+
+function rowLevelSecurityDDL(schema: AnySchema): string[] {
+  const tables = [...Object.keys(schema.meta).map((model) => quote(`m_${model}`)), "clientdb.viewer_tokens"];
+  const check = `current_setting('clientdb.tenant', true) IN (tenant_id, '*')`;
+  return tables.flatMap((table) => [
+    `ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`,
+    `ALTER TABLE ${table} FORCE ROW LEVEL SECURITY`,
+    `DROP POLICY IF EXISTS clientdb_tenant ON ${table}`,
+    `CREATE POLICY clientdb_tenant ON ${table} USING (${check}) WITH CHECK (${check})`,
+  ]);
+}

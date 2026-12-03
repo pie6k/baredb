@@ -1,9 +1,11 @@
+import type { AccessPlan } from "./access";
+
 /**
- * Wire protocol v2, shared by every client implementation and the server (`spec/protocol.md`,
+ * Wire protocol v3, shared by every client implementation and the server (`spec/protocol.md`,
  * `spec/protocol.schema.json`). Rows travel as arrays in schema field order; operations are keyed by field
  * name so the server can validate every name it writes.
  */
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 
 export type RowData = Record<string, unknown>;
 
@@ -29,40 +31,35 @@ export interface WireTransaction {
 }
 
 /**
- * A row as stored and bootstrapped: `[...fields, revision, groups]`, followed by its `FieldGroups` when the
- * model has restricted fields.
+ * A row as bootstrapped and stored: `[...fields, stamp]`, followed by the names of its hidden restricted fields when
+ * it has any. `stamp` is the log position of the action that carried the row, or the head a load read it at.
  */
 export type WireRow = readonly unknown[];
 
-/**
- * The restricted fields of a row the viewer reads, each with the groups through which it does. A restricted
- * field missing here is hidden: its slot in the row is null on the wire and `undefined` on the client.
- */
-export type FieldGroups = Readonly<Record<string, readonly string[]>>;
-
 export type SyncAction =
   /**
-   * Full row (schema field order), its revision and the groups through which the viewer sees it. `fieldGroups`
-   * comes with every row of a model with restricted fields.
+   * The row as the viewer reads it (schema field order) at `stamp`. `hidden` names the restricted fields the viewer
+   * can't read: null on the wire, `undefined` on the client.
    */
   | {
       readonly type: "upsert";
       readonly model: string;
       readonly id: string;
-      readonly revision: number;
+      readonly stamp: number;
       readonly row: readonly unknown[];
-      readonly groups?: readonly string[];
-      readonly fieldGroups?: FieldGroups;
+      readonly hidden?: readonly string[];
     }
+  /** The row is gone for this viewer (deleted, or out of its reach) as of `stamp`. */
+  | { readonly type: "delete"; readonly model: string; readonly id: string; readonly stamp: number }
+  /** The viewer's tokens changed. */
+  | { readonly type: "tokens"; readonly add: readonly string[]; readonly remove: readonly string[] }
   /**
-   * `moved`: the row still exists but left the viewer's groups (move-out); only that row is evicted.
-   * Otherwise it was deleted on the server, and rows that reference it with `onDelete: "cascade"` go with it.
+   * Rows of these models changed in bulk (or, `lazyOnly`, may have become readable or unreadable through a parent):
+   * revalidate what is held of them.
    */
-  | { readonly type: "delete"; readonly model: string; readonly id: string; readonly revision: number; readonly moved?: boolean }
-  /** Bulk change on the server: re-fetch every visible row of the model and drop rows no longer present. */
-  | { readonly type: "invalidate"; readonly model: string }
-  /** Group membership change for the viewer (permission deltas). */
-  | { readonly type: "groups"; readonly add: readonly string[]; readonly remove: readonly string[] };
+  | { readonly type: "invalidate"; readonly models: readonly string[]; readonly lazyOnly?: boolean }
+  /** The access plan changed to `hash`: stop pulling and revalidate everything under the new plan. */
+  | { readonly type: "plan"; readonly hash: string };
 
 /** `ReadOnly`: the session may not write (a read-only route or session, or an anonymous one); nothing was applied. */
 export type RejectionCode = "Forbidden" | "AccessLost" | "Conflict" | "Validation" | "SchemaOutdated" | "NotFound" | "ReadOnly" | "Stale";
@@ -74,15 +71,13 @@ export interface TransactionRejection {
 }
 
 export interface SyncPacket {
+  /** The position the stream reached with this packet. */
   readonly syncId: string | null;
   readonly actions: readonly SyncAction[];
-  /**
-   * Load keys the packet delivers completely: the eager-relation cascade under the rows of newly granted
-   * groups. Marked covered after the packet's `groups` actions, before its other actions.
-   */
-  readonly covered?: readonly LoadKey[];
   readonly confirmed?: readonly string[];
   readonly rejected?: readonly TransactionRejection[];
+  /** The access plan, when a `plan` action announced one the client doesn't have. */
+  readonly plan?: AccessPlan;
 }
 
 /**
@@ -105,15 +100,43 @@ export interface Hello {
   readonly clientId: string;
   /** Last applied sync id; null for a client that needs a bootstrap. */
   readonly since: string | null;
-  readonly knownGroups: readonly string[];
+  /** The viewer's tokens as of `since`. */
+  readonly knownTokens: readonly string[];
+  /** The access plan the client evaluates with. */
+  readonly planHash: string | null;
   /** Other client ids whose transactions this connection carries (multi-tab). */
   readonly clientIds?: readonly string[];
-  /** The client's load mode (absent: `"schema"`): which rows newly granted groups bring, and what the session must allow. */
+  /** The client's load mode (absent: `"schema"`): what the session must allow. */
   readonly load?: LoadMode;
+  /**
+   * The addresses whose row changes the client wants (see `spec/protocol.md`, "Interest"): `model:id`,
+   * `model.field=value`, `model:*`. Without it, the server sends every row change the viewer may read.
+   */
+  readonly interest?: readonly string[];
+}
+
+/**
+ * Changes of `addresses` the stream filtered out after `since` (a lazy answer read behind the stream): the server
+ * walks the log from `since` with the client's `tokens` as of then and returns what those addresses received.
+ */
+export interface Replay {
+  readonly id: string;
+  readonly addresses: readonly string[];
+  readonly since: number;
+  readonly tokens: readonly string[];
+}
+
+/** A replay's answer, through the stream position `through`; `actions` null: the log was pruned past `since` (revalidate). */
+export interface ReplayResult {
+  readonly id: string;
+  readonly through: number;
+  readonly actions: readonly SyncAction[] | null;
 }
 
 export interface PullRequest extends Hello {
   readonly since: string;
+  /** Replays to answer through the pull's position. */
+  readonly replays?: readonly Replay[];
   /** Pushed before pulling, in one round trip. */
   readonly transactions?: readonly WireTransaction[];
   /** Transaction ids the client awaits; the server confirms those already applied. */
@@ -142,10 +165,52 @@ export interface LoadKey {
   readonly key: unknown;
 }
 
-/** Answer to `POST …/partial`: the loaded rows (with their eager-relation cascade) and every load key they complete. */
+/**
+ * Rows read at one position: `upsert` actions with `stamp` (the head at the read), every load key they complete, the
+ * viewer's tokens at the read and the access plan it was computed under.
+ */
 export interface LoadResult {
   readonly actions: readonly SyncAction[];
   readonly covered: readonly LoadKey[];
+  readonly stamp: number;
+  readonly tokens: readonly string[];
+  readonly planHash: string;
+}
+
+/**
+ * One part of a `POST …/revalidate`: the rows of a load key (`field: null`: a whole model), rows by id, or, among the
+ * rows of `models`, those a token grants (`token`) or those below a row through foreign keys (`subtree`).
+ */
+export type RevalidateItem =
+  | { readonly key: LoadKey }
+  | { readonly ids: { readonly model: string; readonly ids: readonly string[] } }
+  | { readonly token: string; readonly models: readonly string[] }
+  | { readonly subtree: { readonly model: string; readonly id: string }; readonly models: readonly string[] };
+
+/**
+ * Body of `POST …/revalidate`. `digests`, by item index, are the client's digests (`rowsDigest`) of the
+ * server-confirmed rows it holds in that item: an item whose rows still hash the same is answered `same`.
+ */
+export interface RevalidateRequest {
+  readonly items: readonly RevalidateItem[];
+  readonly digests?: Readonly<Record<string, string>>;
+  /** The access plan the client evaluates with: the answer carries the plan when it differs. */
+  readonly planHash?: string | null;
+}
+
+/** An item's rows (`upsert` actions, required parents included); for `ids`, the requested ids it doesn't return. */
+export type RevalidateAnswer = { readonly same: true } | { readonly actions: readonly SyncAction[]; readonly removed?: readonly string[] };
+
+/** Answer to `POST …/revalidate`: every item read at `stamp`, with the viewer's tokens recomputed before reading. */
+export interface RevalidateResult {
+  readonly stamp: number;
+  /** The position at `stamp`: where a client that revalidated everything resumes its stream. */
+  readonly syncId: string;
+  readonly tokens: readonly string[];
+  readonly planHash: string;
+  /** Sent when the request's plan hash differs. */
+  readonly plan?: AccessPlan;
+  readonly items: readonly RevalidateAnswer[];
 }
 
 export type WhereOperator = "is" | "in" | "gt" | "gte" | "lt" | "lte" | "contains" | "startsWith" | "endsWith";
@@ -192,7 +257,7 @@ export interface QueryResult extends LoadResult {
   readonly cursor: QueryCursor | null;
 }
 
-/** Body of `POST …/force-sync`: rows of one model to check against the database (at most `FORCE_SYNC_MAX_IDS`). */
+/** Body of `POST …/force-sync`: rows of one model to read again from the database (at most `FORCE_SYNC_MAX_IDS`). */
 export interface ForceSyncRequest {
   readonly model: string;
   readonly ids: readonly string[];
@@ -201,28 +266,41 @@ export interface ForceSyncRequest {
 export const FORCE_SYNC_MAX_IDS = 100;
 
 /**
- * Answer to `POST …/force-sync`: the requested rows and their eager-relation cascade as the viewer reads them after
- * the repair (a `LoadResult`), the rows among them the server found out of date, and the requested ids it doesn't
- * hold: missing and hidden rows alike.
+ * Answer to `POST …/force-sync`: the requested rows and their eager-relation cascade as the viewer reads them now (a
+ * `LoadResult`), and the requested ids it doesn't return: missing and hidden rows alike.
  */
 export interface ForceSyncResult extends LoadResult {
-  readonly repaired: readonly { readonly model: string; readonly id: string }[];
   readonly missing: readonly string[];
 }
 
 /** What a session may not do (`NotAllowed`): download more than its `load`, or `forceSync`. */
 export type SessionPermission = "load" | "forceSync";
 
+/** The `meta` line of a bootstrap or pull: where the stream starts, the viewer's tokens and the access plan. */
+export type MetaMessage = {
+  readonly t: "meta";
+  readonly protocol: number;
+  readonly syncId: string;
+  readonly tokens: readonly string[];
+  readonly planHash: string;
+  /** Sent when the client's plan hash differs. */
+  readonly plan?: AccessPlan;
+  readonly schemaHash: string;
+} & SessionState;
+
 /** NDJSON lines of `GET …/bootstrap` and `POST …/pull`. */
 export type StreamMessage =
-  | ({ readonly t: "meta"; readonly protocol: number; readonly syncId: string; readonly groups: readonly string[]; readonly schemaHash: string } & SessionState)
+  | MetaMessage
   | { readonly t: "rows"; readonly model: string; readonly rows: readonly WireRow[] }
   | { readonly t: "done"; readonly model: string }
   /** Load keys the bootstrap's eager-relation cascade delivered completely. */
   | { readonly t: "covered"; readonly covered: readonly LoadKey[] }
-  /** A pull's actions; the first chunk carries `covered` (see `SyncPacket.covered`). */
-  | { readonly t: "actions"; readonly actions: readonly SyncAction[]; readonly covered?: readonly LoadKey[] }
+  | { readonly t: "actions"; readonly actions: readonly SyncAction[] }
+  | ({ readonly t: "replay" } & ReplayResult)
   | { readonly t: "end"; readonly syncId?: string; readonly confirmed?: readonly string[]; readonly rejected?: readonly TransactionRejection[] }
+  /** The server can't catch the client up from `since` (pruned past it): revalidate everything, then pull from the answer. */
+  | { readonly t: "revalidate"; readonly reason: string }
+  /** The server never issued `since` (restored from a backup): load afresh. */
   | { readonly t: "reset"; readonly reason: string }
   /** `permission` names what a `NotAllowed` error refused. */
   | { readonly t: "error"; readonly code: string; readonly message: string; readonly permission?: SessionPermission };
@@ -234,19 +312,35 @@ export type ClientMessage =
   /** A renewed sync token for a connection opened with one (before the current one expires). */
   | { readonly t: "token"; readonly token: string }
   /** A barrier: the server answers `synced` with the same id once everything committed before it is delivered. */
-  | { readonly t: "sync"; readonly id: string };
+  | { readonly t: "sync"; readonly id: string }
+  /**
+   * More addresses the client wants changes of from now on; `replay`, when the answer that brought them was read
+   * behind the stream, asks for what they received in between (answered with `replay`).
+   */
+  | { readonly t: "interest"; readonly add: readonly string[]; readonly replay?: Replay };
 export type ServerMessage =
   /** First message on a WebSocket: the session the server verified this connection as. */
   | ({ readonly t: "hello" } & SessionState)
   /** The session changed on a periodic check or a token renewal (claims, read-only). */
   | ({ readonly t: "session" } & SessionState)
   | { readonly t: "packet"; readonly packet: SyncPacket }
-  /** Answers the client's `sync` barrier: every packet it needed came before this message. */
-  | { readonly t: "synced"; readonly id: string }
+  | ({ readonly t: "replay" } & ReplayResult)
+  /** Answers the client's `sync` barrier: every packet it needed came before this message; the stream is at `syncId`. */
+  | { readonly t: "synced"; readonly id: string; readonly syncId: string | null }
+  /** Answers a `hello` the server can't catch up from `since` (pruned): revalidate, then reconnect from the answer. */
+  | { readonly t: "revalidate"; readonly reason: string }
   /**
-   * Answers a `hello` the server can't catch up (it pruned its log past `since`, or `since` is ahead of it), then
-   * closes the socket: the client loads afresh, keeping its outbox, and reconnects.
+   * Answers a `hello` whose `since` the server never issued (restored from a backup), then closes the socket: the
+   * client loads afresh, keeping its outbox, and reconnects.
    */
   | { readonly t: "reset"; readonly reason: string }
   /** `permission` names what a `NotAllowed` error refused. */
   | { readonly t: "error"; readonly code: string; readonly message: string; readonly permission?: SessionPermission };
+
+/** A position's stamp: the sequence number of `"<sequence>-<nonce>"` (`"0"`: 0). */
+export function positionStamp(position: string | null): number {
+  if (position === null) return 0;
+  const dash = position.indexOf("-");
+  const stamp = Number(dash === -1 ? position : position.slice(0, dash));
+  return Number.isFinite(stamp) ? stamp : 0;
+}
