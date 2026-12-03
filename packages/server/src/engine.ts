@@ -453,7 +453,7 @@ class TxWriter {
 
   private async create(model: string, data: RowObject) {
     const meta = this.assertModel(model);
-    const missing = storageOf(this.schema)?.models[model]?.requiredOmitted ?? [];
+    const missing = this.db.tables.kind === "external" ? (storageOf(this.schema)?.models[model]?.requiredOmitted ?? []) : [];
     if (missing.length) {
       throw new Rejection(
         "Validation",
