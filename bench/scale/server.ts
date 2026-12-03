@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import pg from "pg";
-import { createEngine, createSyncServer, requestToken } from "@clientdb/server";
+import { createEngine, createSyncServer, MemorySnapshotStore, requestToken } from "@clientdb/server";
 import { scalePermissions } from "./app";
 
 /**
@@ -15,7 +15,8 @@ if (!url) throw new Error("DATABASE_URL is required");
 const poolMax = Number(process.env.POOL_MAX ?? 20);
 
 const pool = new pg.Pool({ connectionString: url, max: poolMax });
-const engine = createEngine({ permissions: scalePermissions, database: pool });
+// `SNAPSHOTS=1`: bootstraps read per-group chunks cached in this process (`MemorySnapshotStore`).
+const engine = createEngine({ permissions: scalePermissions, database: pool, ...(process.env.SNAPSHOTS === "1" ? { snapshotStore: new MemorySnapshotStore() } : {}) });
 const sync = createSyncServer(engine, {
   session: (request) => {
     const viewer = requestToken(request);

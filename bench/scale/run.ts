@@ -18,6 +18,7 @@ import type { ClientReport, Stamp, WriterReport } from "./messages";
  * - `RATES`, `CLIENTS`, `POLL_CLIENTS`, `STORMS`: comma-separated sweeps; `RATE`, `BASE_CLIENTS`: fixed values.
  * - `WARMUP_S`, `MEASURE_S`: seconds per step (default 5 and 20). `POLL_MS`: polling interval (default 5000).
  * - `INSTANCES`: sync server processes sharing the database (default 1). `POOL_MAX`: pool size per instance.
+ * - `SNAPSHOTS=1`: the servers cache bootstrap chunks per group in memory (`MemorySnapshotStore`).
  * - `PROFILE=1`: write a `--cpu-prof` profile of each server process. `LABEL`: names the results file.
  */
 const PG = process.env.CLIENTDB_TEST_PG;
