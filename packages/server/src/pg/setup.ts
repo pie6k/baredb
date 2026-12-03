@@ -1,12 +1,12 @@
 import type { AccessPlan, Atom, Cond, Term } from "@clientdb/core";
-import type { AnySchema } from "@clientdb/schema";
+import { hashString, type AnySchema } from "@clientdb/schema";
 import type { CompiledAccess } from "../permissions/plan";
 import type { Permissions } from "../permissions/ir";
 import { quote } from "./ddl";
 import type { ModelSql, Queryable, Tables } from "./tables";
 
 /**
- * Schema `clientdb`: the engine's storage, and the generic capture trigger every model table carries.
+ * Schema `clientdb`: the engine's storage, and the capture trigger every model table carries.
  *
  * - `changes`: the capture queue. Each row is one changed table row (`old` and `new` routing values, null when absent),
  *   a bulk marker (`bulk`: one per statement over `bulkRows` rows, or per `TRUNCATE`), or the confirmation marker of a
@@ -14,8 +14,8 @@ import type { ModelSql, Queryable, Tables } from "./tables";
  * - `log`: one action per position; `head` the last position; `transactions` the client transaction ids applied;
  *   `viewer_tokens` every viewer's tokens as last logged; `plan` the access plan served; `version` the storage version.
  */
-export const STORAGE_VERSION = 1;
-const CAPTURE_VERSION = 1;
+export const STORAGE_VERSION = 2;
+const CAPTURE_VERSION = 2;
 /** A bulk marker lists at most this many tokens; more make it model-wide. */
 export const BULK_TOKEN_LIMIT = 100;
 const ALIAS = "__row__";
@@ -27,72 +27,59 @@ export function storageDDL(): string[] {
     `CREATE TABLE IF NOT EXISTS clientdb.changes (id bigserial PRIMARY KEY, xid xid8 NOT NULL DEFAULT pg_current_xact_id(), tenant_id text NOT NULL, model text, row_id text, old jsonb, new jsonb, bulk jsonb, client_id text, client_transaction_id text)`,
     `CREATE TABLE IF NOT EXISTS clientdb.log (position bigint PRIMARY KEY, nonce text NOT NULL, tenant_id text NOT NULL, action jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now())`,
     `CREATE INDEX IF NOT EXISTS log_tenant ON clientdb.log (tenant_id, position)`,
-    `CREATE TABLE IF NOT EXISTS clientdb.head (id int PRIMARY KEY, head bigint NOT NULL, transactions_horizon bigint NOT NULL DEFAULT 0)`,
+    `CREATE TABLE IF NOT EXISTS clientdb.head (id int PRIMARY KEY, head bigint NOT NULL, transactions_horizon bigint NOT NULL DEFAULT 0, drained bigint NOT NULL DEFAULT 0)`,
+    `ALTER TABLE clientdb.head ADD COLUMN IF NOT EXISTS drained bigint NOT NULL DEFAULT 0`,
     `INSERT INTO clientdb.head (id, head) VALUES (1, 0) ON CONFLICT DO NOTHING`,
     `CREATE TABLE IF NOT EXISTS clientdb.transactions (tenant_id text NOT NULL, client_id text NOT NULL, client_transaction_id text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), head bigint, PRIMARY KEY (tenant_id, client_id, client_transaction_id))`,
     `CREATE TABLE IF NOT EXISTS clientdb.viewer_tokens (tenant_id text NOT NULL, viewer_id text NOT NULL, tokens text[] NOT NULL, PRIMARY KEY (tenant_id, viewer_id))`,
     `CREATE TABLE IF NOT EXISTS clientdb.plan (id int PRIMARY KEY, hash text NOT NULL, plan jsonb NOT NULL, version text NOT NULL, snapshot jsonb)`,
     `CREATE TABLE IF NOT EXISTS clientdb.migrations (version int PRIMARY KEY, name text, applied_at timestamptz NOT NULL DEFAULT now())`,
-    captureFunction(),
     `INSERT INTO clientdb.version (id, storage) VALUES (1, ${STORAGE_VERSION}) ON CONFLICT (id) DO UPDATE SET storage = EXCLUDED.storage`,
   ];
 }
 
 /**
- * The capture trigger function. Its arguments (`TG_ARGV`): model, the row id over `__row__`, its routing values as
- * jsonb, its tokens as text[] (empty: bulk markers are model-wide), the bulk threshold, the tenant. A statement over
- * the threshold writes one bulk marker per tenant; others one entry per changed row, old and new routing values
- * joined on the key (a key change is a delete plus an insert; rows an UPDATE left as they were write nothing). The
- * sequencer is notified only when the queue was empty: a busy drain keeps draining.
+ * A table's capture function, from its trigger arguments (see `triggerArguments`): model, the row id over `__row__`, its
+ * routing values as jsonb, its tokens as text[] (empty: bulk markers are model-wide), the bulk threshold, the tenant.
+ * The SQL is static, so Postgres plans each statement once per session. A statement over the threshold writes one bulk
+ * marker per tenant; others one entry per changed row, old and new routing values joined on the key (a key change is a
+ * delete plus an insert; rows an UPDATE left as they were write nothing). The sequencer is notified only when the
+ * queue was empty: a busy drain keeps draining.
  */
-function captureFunction(): string {
-  return `CREATE OR REPLACE FUNCTION clientdb.capture() RETURNS trigger LANGUAGE plpgsql AS $capture$
--- clientdb capture ${CAPTURE_VERSION}
+function captureFunction(name: string, fingerprint: string, args: readonly string[]): string {
+  const [model, key, routing, tokens, bulkRows, tenant] = args as [string, string, string, string, string, string];
+  const as = (sql: string, alias: string) => sql.replaceAll(ALIAS, alias);
+  const modelLiteral = literal(model);
+  const bulk = (source: string) =>
+    tokens === ""
+      ? `INSERT INTO clientdb.changes (tenant_id, model, row_id, bulk) SELECT DISTINCT ${tenant}, ${modelLiteral}, '*', '{"tokens": null}'::jsonb FROM ${source} ${ALIAS};`
+      : `INSERT INTO clientdb.changes (tenant_id, model, row_id, bulk) SELECT tenant, ${modelLiteral}, '*', jsonb_build_object('tokens', CASE WHEN count(DISTINCT token) > ${BULK_TOKEN_LIMIT} THEN NULL ELSE coalesce(jsonb_agg(DISTINCT token) FILTER (WHERE token IS NOT NULL), '[]'::jsonb) END) FROM (SELECT ${tenant} AS tenant, unnest(${tokens}) AS token FROM ${source} ${ALIAS}) tokens GROUP BY tenant;`;
+  const rows = (column: "old" | "new", source: string) => `INSERT INTO clientdb.changes (tenant_id, model, row_id, ${column}) SELECT ${tenant}, ${modelLiteral}, ${key}, ${routing} FROM ${source} ${ALIAS};`;
+  const updated =
+    `INSERT INTO clientdb.changes (tenant_id, model, row_id, old, new) SELECT coalesce(${as(tenant, "n")}, ${as(tenant, "o")}), ${modelLiteral}, coalesce(${as(key, "n")}, ${as(key, "o")}), ` +
+    `CASE WHEN ${as(key, "o")} IS NULL THEN NULL ELSE ${as(routing, "o")} END, CASE WHEN ${as(key, "n")} IS NULL THEN NULL ELSE ${as(routing, "n")} END ` +
+    `FROM clientdb_old o FULL OUTER JOIN clientdb_new n ON (${as(tenant, "o")}, ${as(key, "o")}) = (${as(tenant, "n")}, ${as(key, "n")}) ` +
+    `WHERE ${as(key, "o")} IS NULL OR ${as(key, "n")} IS NULL OR to_jsonb(o) IS DISTINCT FROM to_jsonb(n);`;
+  return `CREATE OR REPLACE FUNCTION ${name}() RETURNS trigger LANGUAGE plpgsql AS $capture$
+-- clientdb capture ${fingerprint}
 DECLARE
-  model text := TG_ARGV[0];
-  key_sql text := TG_ARGV[1];
-  routing_sql text := TG_ARGV[2];
-  tokens_sql text := TG_ARGV[3];
-  bulk_rows int := TG_ARGV[4]::int;
-  tenant_sql text := TG_ARGV[5];
-  was_empty boolean := NOT EXISTS (SELECT 1 FROM clientdb.changes);
+  was_empty boolean := NOT EXISTS (SELECT 1 FROM clientdb.changes WHERE id > (SELECT drained FROM clientdb.head WHERE id = 1));
   affected bigint;
-  source text;
 BEGIN
   IF TG_OP = 'TRUNCATE' THEN
-    INSERT INTO clientdb.changes (tenant_id, model, row_id, bulk) VALUES ('*', model, '*', '{"tokens": null}'::jsonb);
+    INSERT INTO clientdb.changes (tenant_id, model, row_id, bulk) VALUES ('*', ${modelLiteral}, '*', '{"tokens": null}'::jsonb);
+  ELSIF TG_OP = 'INSERT' THEN
+    SELECT count(*) INTO affected FROM clientdb_new;
+    IF affected = 0 THEN RETURN NULL; END IF;
+    IF affected > ${Number(bulkRows)} THEN ${bulk("clientdb_new")} ELSE ${rows("new", "clientdb_new")} END IF;
+  ELSIF TG_OP = 'DELETE' THEN
+    SELECT count(*) INTO affected FROM clientdb_old;
+    IF affected = 0 THEN RETURN NULL; END IF;
+    IF affected > ${Number(bulkRows)} THEN ${bulk("clientdb_old")} ELSE ${rows("old", "clientdb_old")} END IF;
   ELSE
-    IF TG_OP = 'INSERT' THEN
-      source := 'clientdb_new';
-    ELSIF TG_OP = 'DELETE' THEN
-      source := 'clientdb_old';
-    ELSE
-      source := '(SELECT * FROM clientdb_old UNION ALL SELECT * FROM clientdb_new)';
-    END IF;
-    EXECUTE format('SELECT count(*) FROM %s ${ALIAS}', CASE WHEN TG_OP = 'UPDATE' THEN 'clientdb_new' ELSE source END) INTO affected;
-    IF affected = 0 THEN
-      RETURN NULL;
-    END IF;
-    IF affected > bulk_rows THEN
-      IF tokens_sql = '' THEN
-        EXECUTE format('INSERT INTO clientdb.changes (tenant_id, model, row_id, bulk) SELECT DISTINCT %s, $1, ''*'', ''{"tokens": null}''::jsonb FROM %s ${ALIAS}', tenant_sql, source) USING model;
-      ELSE
-        EXECUTE format('INSERT INTO clientdb.changes (tenant_id, model, row_id, bulk) SELECT tenant, $1, ''*'', jsonb_build_object(''tokens'', CASE WHEN count(DISTINCT token) > ${BULK_TOKEN_LIMIT} THEN NULL ELSE coalesce(jsonb_agg(DISTINCT token) FILTER (WHERE token IS NOT NULL), ''[]''::jsonb) END) FROM (SELECT %s AS tenant, unnest(%s) AS token FROM %s ${ALIAS}) tokens GROUP BY tenant', tenant_sql, tokens_sql, source) USING model;
-      END IF;
-    ELSIF TG_OP = 'INSERT' THEN
-      EXECUTE format('INSERT INTO clientdb.changes (tenant_id, model, row_id, new) SELECT %s, $1, %s, %s FROM clientdb_new ${ALIAS}', tenant_sql, key_sql, routing_sql) USING model;
-    ELSIF TG_OP = 'DELETE' THEN
-      EXECUTE format('INSERT INTO clientdb.changes (tenant_id, model, row_id, old) SELECT %s, $1, %s, %s FROM clientdb_old ${ALIAS}', tenant_sql, key_sql, routing_sql) USING model;
-    ELSE
-      EXECUTE format(
-        'INSERT INTO clientdb.changes (tenant_id, model, row_id, old, new) SELECT coalesce(%s, %s), $1, coalesce(%s, %s), CASE WHEN %s IS NULL THEN NULL ELSE %s END, CASE WHEN %s IS NULL THEN NULL ELSE %s END'
-        || ' FROM clientdb_old o FULL OUTER JOIN clientdb_new n ON (%s, %s) = (%s, %s) WHERE %s IS NULL OR %s IS NULL OR to_jsonb(o) IS DISTINCT FROM to_jsonb(n)',
-        replace(tenant_sql, '${ALIAS}', 'n'), replace(tenant_sql, '${ALIAS}', 'o'), replace(key_sql, '${ALIAS}', 'n'), replace(key_sql, '${ALIAS}', 'o'),
-        replace(key_sql, '${ALIAS}', 'o'), replace(routing_sql, '${ALIAS}', 'o'), replace(key_sql, '${ALIAS}', 'n'), replace(routing_sql, '${ALIAS}', 'n'),
-        replace(tenant_sql, '${ALIAS}', 'o'), replace(key_sql, '${ALIAS}', 'o'), replace(tenant_sql, '${ALIAS}', 'n'), replace(key_sql, '${ALIAS}', 'n'),
-        replace(key_sql, '${ALIAS}', 'o'), replace(key_sql, '${ALIAS}', 'n')
-      ) USING model;
-    END IF;
+    SELECT count(*) INTO affected FROM clientdb_new;
+    IF affected = 0 THEN RETURN NULL; END IF;
+    IF affected > ${Number(bulkRows)} THEN ${bulk("(SELECT * FROM clientdb_old UNION ALL SELECT * FROM clientdb_new)")} ELSE ${updated} END IF;
   END IF;
   IF was_empty THEN
     PERFORM pg_notify('clientdb_changes', '');
@@ -100,6 +87,11 @@ BEGIN
   RETURN NULL;
 END
 $capture$`;
+}
+
+/** The capture function of a table, and the fingerprint of what it records (the trigger's argument). */
+function captureFor(table: string, args: readonly string[]): { name: string; fingerprint: string } {
+  return { name: `clientdb.capture_${hashString(table)}`, fingerprint: `${CAPTURE_VERSION}:${hashString(args.join("\u0000"))}` };
 }
 
 /* ------------------------------------------------------------------------------------------------
@@ -241,13 +233,21 @@ function literal(text: string): string {
 }
 
 function triggerStatements(table: string, args: readonly string[]): string[] {
-  const list = args.map(literal).join(", ");
+  const { name, fingerprint } = captureFor(table, args);
+  const call = `${name}(${literal(fingerprint)})`;
   return [
-    `CREATE TRIGGER clientdb_capture_insert AFTER INSERT ON ${table} REFERENCING NEW TABLE AS clientdb_new FOR EACH STATEMENT EXECUTE FUNCTION clientdb.capture(${list})`,
-    `CREATE TRIGGER clientdb_capture_update AFTER UPDATE ON ${table} REFERENCING OLD TABLE AS clientdb_old NEW TABLE AS clientdb_new FOR EACH STATEMENT EXECUTE FUNCTION clientdb.capture(${list})`,
-    `CREATE TRIGGER clientdb_capture_delete AFTER DELETE ON ${table} REFERENCING OLD TABLE AS clientdb_old FOR EACH STATEMENT EXECUTE FUNCTION clientdb.capture(${list})`,
-    `CREATE TRIGGER clientdb_capture_truncate AFTER TRUNCATE ON ${table} FOR EACH STATEMENT EXECUTE FUNCTION clientdb.capture(${list})`,
+    captureFunction(name, fingerprint, args),
+    `CREATE TRIGGER clientdb_capture_insert AFTER INSERT ON ${table} REFERENCING NEW TABLE AS clientdb_new FOR EACH STATEMENT EXECUTE FUNCTION ${call}`,
+    `CREATE TRIGGER clientdb_capture_update AFTER UPDATE ON ${table} REFERENCING OLD TABLE AS clientdb_old NEW TABLE AS clientdb_new FOR EACH STATEMENT EXECUTE FUNCTION ${call}`,
+    `CREATE TRIGGER clientdb_capture_delete AFTER DELETE ON ${table} REFERENCING OLD TABLE AS clientdb_old FOR EACH STATEMENT EXECUTE FUNCTION ${call}`,
+    `CREATE TRIGGER clientdb_capture_truncate AFTER TRUNCATE ON ${table} FOR EACH STATEMENT EXECUTE FUNCTION ${call}`,
   ];
+}
+
+/** Capture functions installed: `clientdb.capture_<hash>` → the fingerprint in their source. */
+async function installedFunctions(q: Queryable): Promise<Map<string, string>> {
+  const result = await q.query(`SELECT 'clientdb.' || p.proname AS name, p.prosrc FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'clientdb' AND p.proname LIKE 'capture\\_%'`);
+  return new Map(result.rows.map((row) => [String(row.name), /-- clientdb capture (\S+)/.exec(String(row.prosrc))?.[1] ?? ""]));
 }
 
 interface InstalledTrigger {
@@ -288,14 +288,16 @@ export async function setupStatements(input: SetupInput, q: Queryable | null): P
   if (input.rowLevelSecurity && input.tables.kind === "native") statements.push(...rowLevelSecurityDDL(input.schema));
   const specs = captureSpecs(input.schema, input.compiled, input.permissions);
   const installed = q ? await installedTriggers(q) : [];
+  const functions = q ? await installedFunctions(q) : new Map<string, string>();
   const wanted = new Map<string, string[]>();
   for (const model of Object.keys(input.schema.meta)) {
     const sql = input.tables.sql(model);
     wanted.set(sql.table, triggerArguments(sql, specs.get(model)!, input.compiled.plan, input.bulkRows));
   }
   for (const [table, args] of wanted) {
+    const { name, fingerprint } = captureFor(table, args);
     const current = installed.filter((trigger) => sameTable(trigger.table, table));
-    const matches = current.length === EVENTS.length && current.every((trigger) => trigger.args.length === args.length && trigger.args.every((arg, index) => arg === args[index]));
+    const matches = functions.get(name) === fingerprint && current.length === EVENTS.length && current.every((trigger) => trigger.args.length === 1 && trigger.args[0] === fingerprint);
     if (matches) continue;
     for (const event of EVENTS) statements.push(`DROP TRIGGER IF EXISTS clientdb_capture_${event} ON ${table}`);
     statements.push(...triggerStatements(table, args));
@@ -305,6 +307,8 @@ export async function setupStatements(input: SetupInput, q: Queryable | null): P
     if ([...wanted.keys()].some((table) => sameTable(trigger.table, table))) continue;
     statements.push(`DROP TRIGGER IF EXISTS ${quote(trigger.name)} ON ${trigger.table}`);
   }
+  const names = new Set([...wanted].map(([table, args]) => captureFor(table, args).name));
+  for (const name of functions.keys()) if (!names.has(name)) statements.push(`DROP FUNCTION IF EXISTS ${name}() CASCADE`);
   return statements;
 }
 
@@ -315,8 +319,6 @@ export async function setupProblems(input: SetupInput, q: Queryable): Promise<st
   if (!version.rows[0].t) return ["schema clientdb is missing"];
   const stored = (await q.query(`SELECT storage FROM clientdb.version WHERE id = 1`)).rows[0]?.storage;
   if (Number(stored) !== STORAGE_VERSION) problems.push(`schema clientdb is at version ${stored ?? "none"}, not ${STORAGE_VERSION}`);
-  const capture = await q.query(`SELECT prosrc FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'clientdb' AND p.proname = 'capture'`);
-  if (!String(capture.rows[0]?.prosrc ?? "").includes(`clientdb capture ${CAPTURE_VERSION}`)) problems.push("clientdb.capture() is missing or outdated");
   const statements = await setupStatements(input, q);
   const triggers = statements.filter((statement) => statement.startsWith("CREATE TRIGGER") || statement.startsWith("DROP TRIGGER"));
   const tables = new Set(triggers.map((statement) => / ON (.+?)( REFERENCING| FOR EACH|$)/.exec(statement)?.[1] ?? statement));

@@ -304,11 +304,11 @@ const PRUNE_INTERVAL = 3_600_000;
 /** How often a process that doesn't drain tries to take over draining (the drainer stopped, or serves old rules). */
 const LEASE_INTERVAL = 5_000;
 /**
- * After a drain that took changes, the queue is checked again after these delays. A write sends its notification only
- * when it finds the queue empty, so one that inserted while a drain ran and committed after the drain's last read is
- * seen by these checks instead of the 250 ms fallback poll.
+ * The queue is checked again this long after the last drain that took changes (each such drain re-arms the checks, so
+ * under load they never fire). A write sends its notification only when it finds the queue empty, so one that inserted
+ * while a drain ran and committed after the drain's last read is seen by these checks instead of the 250 ms poll.
  */
-const FOLLOW_UP_MS = [2, 6, 15, 40, 100];
+const FOLLOW_UP_MS = [3, 25];
 /** Log entries one follow pass reads. */
 const FOLLOW_BATCH = 1000;
 
@@ -1162,18 +1162,14 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }
 
   private scheduleFollowUps() {
-    for (const timer of this.followUps.splice(0)) clearTimeout(timer);
+    for (const timer of this.followUps) clearTimeout(timer);
     this.followUps = FOLLOW_UP_MS.map((ms) => setTimeout(() => this.checkQueue(), ms));
   }
 
   private checkQueue() {
-    if (!this.running || !this.leader) return;
-    if (this.passRunning) {
-      this.wakeRequested = true;
-      return;
-    }
+    if (!this.running || !this.leader || this.passRunning) return;
     this.pool
-      .query(`SELECT EXISTS (SELECT 1 FROM clientdb.changes) AS queued`)
+      .query(`SELECT EXISTS (SELECT 1 FROM clientdb.changes WHERE id > (SELECT drained FROM clientdb.head WHERE id = 1)) AS queued`)
       .then((result) => {
         if (result.rows[0]?.queued) this.wake();
       })
@@ -2195,7 +2191,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         if (clientId && !system) {
           await client.query(`INSERT INTO clientdb.changes (tenant_id, client_id, client_transaction_id) VALUES ($1, $2, $3)`, [session.tenant, clientId, tx.clientTransactionId]);
           // As the capture trigger: only a queue that held nothing of other transactions needs waking.
-          await client.query(`SELECT pg_notify('clientdb_changes', '') FROM (SELECT 1) one WHERE NOT EXISTS (SELECT 1 FROM clientdb.changes WHERE xid <> pg_current_xact_id())`);
+          await client.query(`SELECT pg_notify('clientdb_changes', '') FROM (SELECT 1) one WHERE NOT EXISTS (SELECT 1 FROM clientdb.changes WHERE id > (SELECT drained FROM clientdb.head WHERE id = 1) AND xid <> pg_current_xact_id())`);
         }
         await client.query("COMMIT");
         this.wake();

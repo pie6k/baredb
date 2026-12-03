@@ -356,7 +356,8 @@ export async function drain(context: DrainContext, client: PoolClient, batchSize
     ]);
   }
   // Also without entries: a concurrent drain's snapshot must not see the taken changes as still queued.
-  await client.query(`UPDATE clientdb.head SET head = head + $1 WHERE id = 1`, [entries.length]);
+  // `drained` bounds the capture trigger's emptiness check to entries no drain deleted yet (no dead tuples to scan).
+  await client.query(`UPDATE clientdb.head SET head = head + $1, drained = GREATEST(drained, $2) WHERE id = 1`, [entries.length, Math.max(...taken.rows.map((row) => Number(row.id)))]);
   if (entries.length) await client.query(`SELECT pg_notify('clientdb_log', '')`);
   return { taken: taken.rows.length, entries };
 }
