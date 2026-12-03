@@ -76,7 +76,7 @@ describePg("engine lifecycle", () => {
     expect(stdout).toContain("clientdb: pruned (0 log entries · 0 transaction ids · archived nothing)\n");
     const client = new pg.Client({ connectionString: database });
     await client.connect();
-    expect((await client.query(`SELECT count(*)::int AS n FROM clientdb_schema`)).rows[0].n).toBe(1);
+    expect((await client.query(`SELECT id FROM clientdb_schema ORDER BY id`)).rows.map((row) => row.id)).toEqual([1, 2]);
     await client.end();
   });
 

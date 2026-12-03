@@ -151,6 +151,34 @@ export function planFingerprint(engine: SyncEngine) {
   return { kinds: hashString(stableStringify(kinds)), models };
 }
 
+/** Identifies the schema and access plan an engine serves; `migrate()` records it before re-routing. */
+export function servingVersion(engine: SyncEngine): string {
+  return hashString(stableStringify({ plan: planFingerprint(engine), schema: schemaSnapshot(engine.schema) }));
+}
+
+/**
+ * Switches the database to this engine's schema and access plan. Writes routing with another plan hold the plan
+ * lock until they commit (`assertServingPlan`), so this waits for them; the re-routing that follows sees their rows,
+ * and later ones refuse.
+ */
+async function switchServingPlan(engine: SyncEngine, snapshot: SchemaSnapshot, plan: PlanFingerprint) {
+  const client = await engine.pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext('clientdb_plan'))`);
+    await client.query(`INSERT INTO clientdb_schema (id, snapshot, plan) VALUES (2, $1, $2) ON CONFLICT (id) DO UPDATE SET snapshot = EXCLUDED.snapshot, plan = EXCLUDED.plan`, [
+      JSON.stringify(snapshot),
+      JSON.stringify({ ...plan, version: servingVersion(engine) }),
+    ]);
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 /**
  * Null when the database was migrated for this schema and access plan; otherwise what is out of date.
  * Serving an unmigrated plan would compute viewer groups that no stored row carries yet.
@@ -210,6 +238,7 @@ export async function runMigrations(engine: SyncEngine, migrations: readonly Mig
     const { snapshot, plan, changes, rerouted, viewersRecomputed: kindsChanged } = compare(engine, await storedState(lock));
     const refused = refusal(engine, changes, applied.length);
     if (refused) throw new Error(refused);
+    await switchServingPlan(engine, snapshot, plan);
     const adopted = await untrackedRows(engine, lock);
     for (const model of rerouted) await reroute(engine, model);
     for (const model of Object.keys(adopted)) if (!rerouted.includes(model)) await reroute(engine, model, 500, { untracked: true });

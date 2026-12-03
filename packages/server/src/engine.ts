@@ -548,6 +548,7 @@ class TxWriter {
 
   /** Re-routes affected rows, computes membership deltas and returns the log actions. */
   async finish(): Promise<LogAction[]> {
+    await this.engine.assertServingPlan(this.db.client, { forWrite: true });
     const plan = this.engine.plan;
     const targets = new Map<string, Set<string>>();
     const addTarget = (model: string, id: string) => {
@@ -860,6 +861,26 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   /** Called by `migrate()`: the database now matches this engine's schema and access plan. */
   markMigrated() {
     this.migrationCheck = Promise.resolve(null);
+  }
+
+  private planVersion: string | null = null;
+
+  /**
+   * Refuses to go on when another process's `migrate()` switched the database to other permission rules or another
+   * schema: routing rows or computing groups with this process's own would leave them wrong for good. `forWrite`
+   * takes the plan lock, so a `migrate()` switching plans waits for this transaction and re-routes what it wrote.
+   */
+  async assertServingPlan(client: Queryable, options: { forWrite?: boolean } = {}): Promise<void> {
+    this.planVersion ??= (await import("./migrations")).servingVersion(this);
+    if (options.forWrite) await client.query(`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock_shared(hashtext('clientdb_plan'))) AS plan_lock`);
+    const served = (await client.query(`SELECT plan->>'version' AS version FROM clientdb_schema WHERE id = 2`)).rows[0]?.version ?? null;
+    if (served === this.planVersion) return;
+    this.migrationCheck = null;
+    throw new Unavailable(
+      served === null
+        ? "engine.migrate() has never run on this database"
+        : "engine.migrate() switched the database to other permission rules or another schema than this process was built with; replace it with the new release",
+    );
   }
 
   /**
@@ -1307,6 +1328,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   /** The session's groups: those the viewer's rules give them, and those of its claims. */
   async sessionGroups(session: Session, client?: PoolClient): Promise<string[]> {
     if (!client) return this.withTenant(session.tenant, (own) => this.sessionGroups(session, own), "BEGIN READ ONLY");
+    await this.assertServingPlan(client);
     const router = new Router(this.permissions, this.plan, new PgAccess(client, this.schema, session.tenant, false, this.tables));
     const groups = await router.viewerGroups(session.viewer);
     return session.claims.length ? [...groups, ...claimGroups(this.plan, session.claims)].sort() : groups;
@@ -1665,6 +1687,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         if (error instanceof Rejection) return refuse(error.code, error.message, writer?.at ?? null, error.failedBranches);
         const code = (error as { code?: string }).code;
         if (code && RETRYABLE.has(code) && attempt < 5) continue;
+        if (error instanceof Unavailable) throw error;
         // Whether a lost COMMIT applied is unknown: the resend is deduplicated by its transaction id.
         if (isTransient(error)) throw new Unavailable(`the database failed applying transaction ${tx.clientTransactionId}; retry`, { cause: error });
         return refuse("Validation", (error as Error).message, writer?.at ?? null);
