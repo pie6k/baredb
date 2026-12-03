@@ -90,14 +90,34 @@ async function stopAll(children: Iterable<ChildProcess>) {
 
 const TICKS = 100;
 
-function processTicks(pid: number): number {
+/** Fields of /proc/<pid>/stat after the command name (index 0 is the state), or null once the process is gone. */
+function statFields(pid: number): string[] | null {
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-    return Number(fields[11]) + Number(fields[12]);
+    return stat.slice(stat.lastIndexOf(")") + 2).split(" ");
   } catch {
-    return 0;
+    return null;
   }
+}
+
+function processTicks(pid: number): number {
+  const fields = statFields(pid);
+  return fields ? Number(fields[11]) + Number(fields[12]) : 0;
+}
+
+/**
+ * CPU of the whole Postgres server since it started: the postmaster's own, its exited (reaped) backends' and its
+ * live backends'. Exact across backends that come and go, unlike summing the processes alive at two instants.
+ */
+function postgresTicks(): number {
+  const pids = postgresPids();
+  const postmaster = pids.find((pid) => !pids.includes(Number(statFields(pid)?.[1])));
+  if (postmaster === undefined) return 0;
+  let ticks = 0;
+  for (const pid of pids) if (pid !== postmaster) ticks += processTicks(pid);
+  const fields = statFields(postmaster);
+  if (fields) ticks += Number(fields[11]) + Number(fields[12]) + Number(fields[13]) + Number(fields[14]);
+  return ticks;
 }
 
 function processRss(pid: number): number {
@@ -109,7 +129,7 @@ function processRss(pid: number): number {
   }
 }
 
-/** Postgres processes (server, backends, background workers). Exited backends' CPU is lost, so this undercounts short-lived connections. */
+/** Postgres processes (server, backends, background workers). */
 function postgresPids(): number[] {
   const pids: number[] = [];
   for (const entry of readdirSync("/proc")) {
@@ -137,6 +157,7 @@ interface CpuSnapshot {
 function cpuSnapshot(groups: Record<string, number[]>): CpuSnapshot {
   const out: Record<string, number> = {};
   for (const [name, pids] of Object.entries(groups)) out[name] = pids.reduce((sum, pid) => sum + processTicks(pid), 0);
+  out.postgres = postgresTicks();
   return { at: now(), machine: machineTicks(), groups: out };
 }
 
@@ -304,7 +325,6 @@ async function measure(world: World, suite: string, step: string, rate: number, 
   if (world.statements) await world.admin.query(`SELECT pg_stat_statements_reset()`);
   const pids = () => ({
     server: world.servers.map((server) => server.child.pid!),
-    postgres: postgresPids(),
     writers: world.writers.map((writer) => writer.pid!),
     clients: world.clientWorkers.map((worker) => worker.pid!),
   });
@@ -472,7 +492,7 @@ const SUITES: Record<string, () => Promise<void>> = {
           ready.push(next(child, "ready"));
         }
         await Promise.all(ready);
-        const before = cpuSnapshot({ server: world.servers.map((server) => server.child.pid!), postgres: postgresPids() });
+        const before = cpuSnapshot({ server: world.servers.map((server) => server.child.pid!) });
         const started = now();
         let peakRss = 0;
         const sampler = setInterval(() => {
@@ -483,7 +503,7 @@ const SUITES: Record<string, () => Promise<void>> = {
         await Promise.all(finished);
         const ms = now() - started;
         clearInterval(sampler);
-        const cpu = cpuBetween(before, cpuSnapshot({ server: world.servers.map((server) => server.child.pid!), postgres: postgresPids() }));
+        const cpu = cpuBetween(before, cpuSnapshot({ server: world.servers.map((server) => server.child.pid!) }));
         const reports = await report<ClientReport>(children);
         await stopAll(children);
         const requests = new Histogram();
