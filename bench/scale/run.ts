@@ -450,7 +450,7 @@ const SUITES: Record<string, () => Promise<void>> = {
       for (const rate of list("RATES", [50, 150, 300, 600, 1000, 1500, 2000, 3000])) {
         const result = await measure(world, "rate", `${rate}/s`, rate);
         results.push(result);
-        if (result.achievedRate < rate * 0.9 || result.commitToVisible.p50 > 2000) {
+        if (result.achievedRate < rate * 0.9 || result.commitToVisible.p50 > 2000 || result.missedDeliveries > 10) {
           log(`saturated at ${rate} writes/s`);
           break;
         }
