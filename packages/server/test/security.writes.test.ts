@@ -117,4 +117,24 @@ describePg("write path security", () => {
     expect(restored).toMatchObject({ status: "rejected", rejection: { code: "Forbidden" } });
     expect(await write(engine, ids.cara, { type: "create", model: "subscription", id: generateId(), data })).toMatchObject({ status: "ok" });
   });
+
+  it("answers unknown and prototype model and field names as unknown", async () => {
+    const { engine } = await framecastEngine();
+    for (const name of ["constructor", "__proto__", "toString"]) {
+      expect(await write(engine, ids.cara, { type: "create", model: name, id: generateId(), data: {} })).toMatchObject({ status: "rejected", rejection: { code: "Validation" } });
+      expect(await write(engine, ids.cara, { type: "update", model: "subscription", id: ids.subscription, data: { [name]: 1 } })).toMatchObject({
+        status: "rejected",
+        rejection: { code: "Validation" },
+      });
+      expect(await write(engine, ids.cara, { type: "create", model: "subscription", id: generateId(), data: { customerId: ids.cara, plan: "free", seats: 1, invoiceCode: generateId(), note: null, [name]: 1 } })).toMatchObject({
+        status: "rejected",
+        rejection: { code: "Validation" },
+      });
+      const session = createSession(ids.cara, { tenant });
+      expect((await engine.partialMany(session, [{ model: name, field: null, key: null }])).actions).toEqual([]);
+      expect((await engine.partialMany(session, [{ model: "subscription", field: name, key: "x" }])).actions).toEqual([]);
+      await expect(engine.query(session, { model: name, where: [], orderBy: null, limit: 10, after: null })).rejects.toMatchObject({ code: "Validation" });
+      await expect(engine.query(session, { model: "subscription", where: [{ field: name, op: "is", value: "x" }], orderBy: null, limit: 10, after: null })).rejects.toMatchObject({ code: "Validation" });
+    }
+  });
 });

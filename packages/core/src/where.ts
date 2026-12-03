@@ -63,7 +63,7 @@ export function assertFieldValue(meta: ModelMeta, field: string, value: unknown,
 /** Throws `Validation` unless the condition names a field of the model, an operator its kind supports, and a fitting value. */
 export function validateCondition(meta: ModelMeta, condition: QueryCondition) {
   const { field, op, value, mode } = condition;
-  const config = meta.fields[field];
+  const config = Object.hasOwn(meta.fields, field) ? meta.fields[field] : undefined;
   if (!config) throw new CoreError("Validation", `Unknown field "${field}" on ${meta.name}`);
   if (!WHERE_OPERATORS.includes(op)) throw new CoreError("Validation", `Unknown operator "${op}" on ${meta.name}.${field}`);
   if (!operatorsFor(config.kind).includes(op)) throw new CoreError("Validation", `${meta.name}.${field} (${config.kind}) doesn't support "${op}"`);

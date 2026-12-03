@@ -98,8 +98,8 @@ export class RowLoader {
   async load(loads: readonly LoadKey[]): Promise<void> {
     const roots = new Map<string, string[]>();
     for (const load of loads) {
-      const meta = this.options.schema.meta[load.model];
-      if (!meta || !this.options.syncs(load.model)) continue;
+      if (!this.options.syncs(load.model)) continue;
+      const meta = this.options.schema.meta[load.model]!;
       if (load.field !== null && !meta.loadKeys.includes(load.field)) continue;
       const filter = load.field === null ? undefined : { field: load.field, values: [load.key] };
       const records = await this.options.tables.selectByGroups(this.options.client, this.options.tenantId, load.model, this.options.groups, filter);
