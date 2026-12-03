@@ -58,6 +58,7 @@
     "@clientdb/schema": "workspace:*",
     "@types/pg": "^8.23.1",
     "pg": "^8.23.1",
+    "tsx": "^4.23.15",
     "ws": "^8.23.1"
   },
   "devDependencies": {

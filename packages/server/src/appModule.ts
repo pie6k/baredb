@@ -1,19 +1,26 @@
 // Loads the app module a CLI is pointed at (`clientdb migrate <module>`, `clientdb-prisma triggers <module>`).
+import { existsSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { resolve } from "node:path";
+import { tsImport } from "tsx/esm/api";
 import { SyncEngine } from "./engine";
 
+/**
+ * Imports the app's module the way its bundler would: TypeScript, extensionless imports, and the path aliases of the
+ * nearest `tsconfig.json` above the module (`@/sync/schema`), through tsx in its own namespace.
+ */
 export async function loadAppModule(path: string): Promise<Record<string, unknown>> {
-  if (/\.(c|m)?tsx?$/.test(path)) {
-    // TypeScript modules: through tsx when it is installed; otherwise Node's own type stripping (Node 23.6+).
-    try {
-      const tsx = (await import("tsx/esm/api" as string)) as { register(): void };
-      tsx.register();
-    } catch {
-      // Not installed: Node strips types itself on recent versions.
-    }
+  const file = resolve(path);
+  const tsconfig = nearestTsconfig(dirname(file));
+  return (await tsImport(pathToFileURL(file).href, { parentURL: import.meta.url, ...(tsconfig ? { tsconfig } : {}) })) as Record<string, unknown>;
+}
+
+function nearestTsconfig(directory: string): string | null {
+  for (let current = directory; ; current = dirname(current)) {
+    const candidate = join(current, "tsconfig.json");
+    if (existsSync(candidate)) return candidate;
+    if (dirname(current) === current) return null;
   }
-  return (await import(pathToFileURL(resolve(path)).href)) as Record<string, unknown>;
 }
 
 /** Also true for an engine created by another copy of the package (e.g. the app's node_modules vs the CLI's). */
