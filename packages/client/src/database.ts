@@ -176,7 +176,8 @@ export interface DatabaseApi<S extends AnySchema, M = {}> {
   /** Stops syncing and closes storage. */
   $close(): Promise<void>;
   /**
-   * Deletes local data and pending writes (call it on sign-out). The client starts again, empty, on next use.
+   * Deletes local data and pending writes (call it on sign-out), in every tab sharing the storage. The client
+   * starts again, empty, on next use.
    */
   $clear(): Promise<void>;
   /** Sends queued transactions now instead of at the end of the current microtask. */
@@ -270,7 +271,31 @@ type TabMessage =
   | { readonly t: "status"; readonly status: SyncStatus }
   | { readonly t: "reset" }
   | { readonly t: "sync"; readonly id: string }
-  | { readonly t: "synced"; readonly id: string };
+  | { readonly t: "synced"; readonly id: string }
+  /** A follower asks the leader for its server state (after loading from storage, which can lag the leader's packets). */
+  | { readonly t: "resync"; readonly tab: string }
+  /** The leader's server state, for one tab or (`tab: null`) every follower: they replace theirs with it. */
+  | { readonly t: "snapshot"; readonly tab: string | null; readonly state: TabSnapshot }
+  /** A tab signs out: every tab stops and drops its data before that tab clears storage. */
+  | { readonly t: "clear" };
+
+interface TabSnapshot {
+  readonly rows: Readonly<Record<string, readonly WireRow[]>>;
+  readonly groups: readonly string[];
+  readonly syncId: string | null;
+  readonly session: SessionState | undefined;
+}
+
+/** Tabs sharing storage coordinate through a BroadcastChannel and a Web Lock of this name. */
+function tabsOf(options: DatabaseClientOptions<AnySchema, {}>, storage: ClientStorage | null) {
+  if (!storage || options.multiTab === false) return null;
+  const settings = typeof options.multiTab === "object" ? options.multiTab : {};
+  return {
+    name: settings.name ?? `clientdb-tabs:${(storage as { name?: string }).name ?? "default"}`,
+    BroadcastChannel: settings.BroadcastChannel ?? globalThis.BroadcastChannel,
+    locks: settings.locks ?? (globalThis.navigator as { locks?: TabLocks } | undefined)?.locks,
+  };
+}
 
 /* ------------------------------------------------------------------------------------------------
  * HTTP transport
@@ -439,7 +464,11 @@ interface Driver {
   afterSync(): Promise<void>;
   reconnectNow(): void;
   goOffline(): void;
-  close(): Promise<void>;
+  /**
+   * Stops syncing and closes storage, journaling unconfirmed transactions first unless `discard` (the data is
+   * being cleared). Resolves, and releases the leader lock, once nothing more is written.
+   */
+  close(options?: { readonly discard?: boolean }): Promise<void>;
   /** Called by the view when new local transactions exist. */
   onLocalTxs(): void;
 }
@@ -451,14 +480,19 @@ interface DriverHost {
   readonly options: DatabaseClientOptions<AnySchema, {}>;
   setStatus(status: SyncStatus): void;
   report(error: unknown): void;
+  /** Another tab signs out: drop this driver and the view's data. */
+  clearedElsewhere(): void;
+  /** Resolves once another tab's sign-out finished clearing storage. */
+  readonly cleared: Promise<void>;
 }
 
 function createDriver(host: DriverHost): Driver {
   const { view, http, storage, options } = host;
   const realtime = !!options.live;
   const lazy = options.load === "lazy";
-  const multiTab = storage && options.multiTab !== false ? { ...(typeof options.multiTab === "object" ? options.multiTab : {}) } : null;
-  const tabName = multiTab ? (multiTab.name ?? `clientdb-tabs:${(storage as { name?: string }).name ?? "default"}`) : "";
+  const multiTab = tabsOf(options, storage);
+  const tabName = multiTab?.name ?? "";
+  const tabId = randomId();
   const ready = new Deferred();
   const closedSignal = new Deferred();
   const cleanups: (() => void)[] = [];
@@ -499,6 +533,8 @@ function createDriver(host: DriverHost): Driver {
   const journaled = new Map<string, string | undefined>();
   /** Transactions this socket sent first (see `outgoing`). */
   let firstSentOnSocket: FirstSent = { own: [], others: [] };
+  /** Eager models whose stored rows were dropped: the leader fetches them before resuming, retrying until it succeeds. */
+  let staleModels: readonly string[] = [];
   const report = host.report;
 
   function setStatus(next: SyncStatus) {
@@ -630,10 +666,61 @@ function createDriver(host: DriverHost): Driver {
   function startOver(): Promise<void> {
     starting ??= view
       .replaceServerState(() => bootstrap(), (meta) => !view.replica.isLazy(meta))
+      .then(() => announce(null))
       .finally(() => {
         starting = null;
       });
     return starting;
+  }
+
+  /** A first load, or a load after the viewer changed (followers were told to `reset` and wait for it). */
+  async function freshLoad() {
+    const models = staleModels;
+    await bootstrap();
+    await refetched(models);
+    announce(null);
+  }
+
+  async function refetchStale() {
+    const models = staleModels;
+    await bootstrap(models);
+    await refetched(models);
+    announce(null);
+  }
+
+  async function refetched(models: readonly string[]) {
+    if (!models.length) return;
+    staleModels = staleModels.filter((model) => !models.includes(model));
+    await storage?.refetched(models);
+  }
+
+  /** Leader: posts its server state (eager models) to followers, which replace theirs with it. */
+  function announce(tab: string | null) {
+    if (!channel || role !== "leader") return;
+    const rows: Record<string, WireRow[]> = {};
+    for (const r of view.snapshot()) {
+      const meta = view.schema.meta[r.model];
+      if (!meta || view.replica.isLazy(meta) || r.row === null) continue;
+      (rows[r.model] ??= []).push(r.fieldGroups ? [...r.row, r.revision, r.groups, r.fieldGroups] : [...r.row, r.revision, r.groups]);
+    }
+    const state: TabSnapshot = { rows, groups: [...view.replica.groups], syncId: view.replica.syncId, session: view.session };
+    channel.postMessage({ t: "snapshot", tab, state } satisfies TabMessage);
+  }
+
+  /** Follower: replaces its server state with the leader's; lazy models reload what this tab had loaded. */
+  function adopt(state: TabSnapshot) {
+    if (state.session !== undefined) view.setSession(state.session);
+    void view
+      .replaceServerState(
+        async () => {
+          const granted = new Set(state.groups);
+          view.receive({ syncId: null, actions: [{ type: "groups", add: [...state.groups], remove: [...view.replica.groups].filter((group) => !granted.has(group)) }] });
+          for (const [model, rows] of Object.entries(state.rows)) view.ingest(model, rows);
+          view.receive({ syncId: state.syncId, actions: [] });
+        },
+        (meta) => !view.replica.isLazy(meta),
+      )
+      .catch(report);
   }
 
   function schedulePush() {
@@ -646,7 +733,8 @@ function createDriver(host: DriverHost): Driver {
   }
 
   async function pullOnce() {
-    if (view.replica.syncId === null) return bootstrap();
+    if (view.replica.syncId === null) return freshLoad();
+    if (staleModels.length) await refetchStale();
     const { transactions, firstSent } = await outgoing();
     const own = view.clientId;
     try {
@@ -670,7 +758,7 @@ function createDriver(host: DriverHost): Driver {
       }
     } catch (error) {
       if (!(error instanceof ViewerChanged)) throw error;
-      await bootstrap();
+      await freshLoad();
     }
   }
 
@@ -794,7 +882,8 @@ function createDriver(host: DriverHost): Driver {
     connecting = (async () => {
       try {
         if (starting) await starting;
-        if (view.replica.syncId === null) await bootstrap();
+        if (view.replica.syncId === null) await freshLoad();
+        else if (staleModels.length) await refetchStale();
         await open();
       } catch (error) {
         failed(error);
@@ -926,15 +1015,22 @@ function createDriver(host: DriverHost): Driver {
   async function loadData() {
     setStatus("loading");
     const state = (await storage?.load()) ?? null;
-    if (state) {
+    if (state && state.syncId !== null) {
       loadedFromStorage = true;
       storedSession = state.session;
       if (state.session !== undefined) view.setSession(state.session);
       view.restore({ rows: state.rows, groups: state.groups, syncId: state.syncId, outbox: state.outbox });
       for (const tx of state.outbox) journaled.set(tx.clientTransactionId, tx.base);
-      if (state.staleModels.length && !lazy) await bootstrap(state.staleModels).catch(report);
+      if (lazy) await storage!.refetched(state.staleModels);
+      else staleModels = state.staleModels;
       ready.resolve();
-    } else if (multiTab) {
+      return;
+    }
+    if (state) {
+      view.restore({ rows: {}, groups: [], syncId: null, outbox: state.outbox });
+      for (const tx of state.outbox) journaled.set(tx.clientTransactionId, tx.base);
+    }
+    if (multiTab) {
       // A tab that ends up a follower has no network of its own: it bootstraps here. A leader retries on failure.
       await bootstrap().catch((error: unknown) => {
         if (error instanceof SchemaOutdatedError) throw error;
@@ -968,8 +1064,7 @@ function createDriver(host: DriverHost): Driver {
   cleanups.push(view.onOutboxChange(() => void journal().catch(report)));
 
   async function startMultiTab() {
-    const BC = multiTab!.BroadcastChannel ?? globalThis.BroadcastChannel;
-    const locks = multiTab!.locks ?? (globalThis.navigator as { locks?: TabLocks } | undefined)?.locks;
+    const { BroadcastChannel: BC, locks } = multiTab!;
     if (!locks || !BC) {
       // No Web Locks or BroadcastChannel (old browsers, tests): run as a single tab.
       role = "leader";
@@ -984,10 +1079,14 @@ function createDriver(host: DriverHost): Driver {
         if (loaded) view.receive(message.packet);
         else buffered.push(message.packet);
       } else if (message.t === "reset" && role === "follower") {
+        // The leader loads the new viewer's data and announces it.
         view.clear();
         journaled.clear();
-        void sync().catch(report);
-      } else if (message.t === "outbox" && role === "leader") void deliver().catch(report);
+      } else if (message.t === "snapshot" && role === "follower") {
+        if (loaded && (message.tab === null || message.tab === tabId)) adopt(message.state);
+      } else if (message.t === "resync" && role === "leader") announce(message.tab);
+      else if (message.t === "clear") host.clearedElsewhere();
+      else if (message.t === "outbox" && role === "leader") void deliver().catch(report);
       else if (message.t === "sync" && role === "leader") {
         void sync()
           .catch(report)
@@ -1004,6 +1103,8 @@ function createDriver(host: DriverHost): Driver {
     await loadData();
     loaded = true;
     for (const packet of buffered.splice(0)) view.receive(packet);
+    // Storage can lag the leader: a packet it posted before this tab listened may not be written yet.
+    channel?.postMessage({ t: "resync", tab: tabId } satisfies TabMessage);
     void locks.request(tabName, async () => {
       if (closed) return;
       await becomeLeader();
@@ -1019,7 +1120,7 @@ function createDriver(host: DriverHost): Driver {
   function start() {
     if (started) return;
     started = true;
-    (multiTab ? startMultiTab() : startSingle()).catch((error: Error) => {
+    host.cleared.then(() => (closed ? undefined : multiTab ? startMultiTab() : startSingle())).catch((error: Error) => {
       report(error);
       ready.reject(error);
     });
@@ -1064,7 +1165,7 @@ function createDriver(host: DriverHost): Driver {
       retryTimer = null;
       socket?.close();
     },
-    async close() {
+    async close({ discard = false } = {}) {
       closed = true;
       for (const cleanup of cleanups.splice(0)) cleanup();
       if (reconnectTimer) clearTimeout(reconnectTimer);
@@ -1073,14 +1174,14 @@ function createDriver(host: DriverHost): Driver {
       setStatus("closed");
       channel?.close();
       channel = null;
-      closedSignal.resolve();
       for (const resolve of followerSyncs.values()) resolve();
       followerSyncs.clear();
       endBarriers();
       for (const waiter of syncWaiters) waiter.resolve();
       syncWaiters.clear();
-      if (started) await journal().catch(() => {});
+      if (started && !discard) await journal().catch(() => {});
       await storage?.close().catch(() => {});
+      closedSignal.resolve();
     },
   };
 }
@@ -1117,6 +1218,7 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
   let status: SyncStatus = "idle";
   let statusAtom: ReactiveAtom | null = null;
   let storage: ClientStorage | null = null;
+  let cleared: Promise<void> = Promise.resolve();
 
   const custom = options.transport;
   const view: ClientView = new ClientView(options.schema, {
@@ -1153,6 +1255,18 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
         report(error) {
           if (error instanceof SchemaOutdatedError) host!.setStatus("outdated");
           options.onError?.(error instanceof Error ? error : new Error(String(error)));
+        },
+        clearedElsewhere() {
+          const previous = driver;
+          driver = null;
+          const tabs = tabsOf(host!.options, storage);
+          // Queued behind the clearing tab's wipe: the next driver loads what is left after it.
+          if (tabs?.locks) cleared = Promise.resolve(tabs.locks.request(tabs.name, async () => {})).then(() => {});
+          void previous?.close({ discard: true }).then(() => host!.setStatus("idle"));
+          view.clear();
+        },
+        get cleared() {
+          return cleared;
         },
       }
     : null;
@@ -1240,12 +1354,23 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
     $clear: async () => {
       const previous = driver;
       driver = null;
-      await previous?.close();
-      view.clear();
       const store = storage ?? (options.storage ? options.storage(options.schema) : null);
       storage = null;
-      await store?.clear();
-      await store?.close();
+      const tabs = host ? tabsOf(host.options, store) : null;
+      await previous?.close({ discard: true });
+      view.clear();
+      const wipe = async () => {
+        await store?.clear();
+        await store?.close();
+      };
+      if (tabs?.BroadcastChannel && tabs.locks) {
+        // Queued before the other tabs hear `clear`: they release the lock once they stop writing, and restart after the wipe.
+        const wiped = tabs.locks.request(tabs.name, wipe);
+        const channel = new tabs.BroadcastChannel(tabs.name);
+        channel.postMessage({ t: "clear" } satisfies TabMessage);
+        channel.close();
+        await wiped;
+      } else await wipe();
       host?.setStatus("idle");
     },
   };

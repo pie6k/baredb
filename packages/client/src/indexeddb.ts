@@ -85,10 +85,11 @@ function indexedDbStorage(schema: AnySchema, options: IndexedDbOptions): Indexed
       const req = factory.open(name, VERSION);
       req.onupgradeneeded = () => {
         const database = req.result;
-        for (const name of [...database.objectStoreNames]) database.deleteObjectStore(name);
+        // Rows can be fetched again; the outbox holds writes the server may never have seen.
+        for (const name of [...database.objectStoreNames]) if (name !== OUTBOX) database.deleteObjectStore(name);
         database.createObjectStore(ROWS, { keyPath: ["model", "id"] }).createIndex("model", "model");
         database.createObjectStore(META);
-        database.createObjectStore(OUTBOX, { keyPath: "clientTransactionId" });
+        if (!database.objectStoreNames.contains(OUTBOX)) database.createObjectStore(OUTBOX, { keyPath: "clientTransactionId" });
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
@@ -108,11 +109,15 @@ function indexedDbStorage(schema: AnySchema, options: IndexedDbOptions): Indexed
     }
   };
 
+  /** Models whose rows were dropped and not fetched again yet: their hash stays "stale" in every meta write. */
+  let staleModels = new Set<string>();
+  const storedHashes = () => ({ ...modelHashes, ...Object.fromEntries([...staleModels].map((n) => [n, "stale"])) });
+
   const meta = (m: { syncId: string | null; groups: readonly string[] }): Meta => ({
     syncId: m.syncId,
     groups: [...m.groups],
     schemaHash: schema.hash,
-    modelHashes,
+    modelHashes: storedHashes(),
     ...(session !== undefined ? { session } : {}),
   });
 
@@ -124,8 +129,12 @@ function indexedDbStorage(schema: AnySchema, options: IndexedDbOptions): Indexed
       const database = await open();
       const stored = (await request(database.transaction(META).objectStore(META).get("meta"))) as Meta | undefined;
       session = stored?.session;
-      if (!stored || stored.syncId === null) return null;
+      if (!stored || stored.syncId === null) {
+        const outbox = ((await request(database.transaction(OUTBOX).objectStore(OUTBOX).getAll())) as OutboxEntry[]).sort((a, b) => a.at - b.at).map((e) => e.tx);
+        return outbox.length ? { rows: {}, groups: [], syncId: null, outbox, staleModels: [], session: stored?.session } : null;
+      }
       const stale = models.filter((m) => stored.modelHashes[m.name] !== m.hash).map((m) => m.name);
+      staleModels = new Set(stale);
       const gone = Object.keys(stored.modelHashes).filter((name) => !(name in modelHashes));
       if (stale.length || gone.length) {
         const tx = database.transaction([ROWS, META], "readwrite");
@@ -134,7 +143,7 @@ function indexedDbStorage(schema: AnySchema, options: IndexedDbOptions): Indexed
           const keys = await request(index.getAllKeys(name));
           for (const key of keys) tx.objectStore(ROWS).delete(key);
         }
-        tx.objectStore(META).put({ ...stored, modelHashes: { ...modelHashes, ...Object.fromEntries(stale.map((n) => [n, "stale"])) } }, "meta");
+        tx.objectStore(META).put({ ...stored, modelHashes: storedHashes() }, "meta");
         await done(tx);
       }
       const rows: Record<string, WireRow[]> = {};
@@ -191,6 +200,17 @@ function indexedDbStorage(schema: AnySchema, options: IndexedDbOptions): Indexed
       await done(tx);
     },
 
+    refetched(names) {
+      for (const name of names) staleModels.delete(name);
+      return queue(async (database) => {
+        const tx = database.transaction(META, "readwrite");
+        const store = tx.objectStore(META);
+        const current = (await request(store.get("meta"))) as Meta | undefined;
+        if (current) store.put({ ...current, modelHashes: storedHashes() }, "meta");
+        await done(tx);
+      });
+    },
+
     setSession(next) {
       session = { viewer: next.viewer, claims: [...next.claims], readOnly: next.readOnly };
       return queue(async (database) => {
@@ -204,6 +224,7 @@ function indexedDbStorage(schema: AnySchema, options: IndexedDbOptions): Indexed
 
     clear() {
       session = undefined;
+      staleModels = new Set();
       return queue(async (database) => {
         const tx = database.transaction([ROWS, META, OUTBOX], "readwrite");
         for (const store of [ROWS, META, OUTBOX]) tx.objectStore(store).clear();
