@@ -755,7 +755,15 @@ export class Connection {
   async barrier(): Promise<string> {
     await this.mutations;
     await this.engine.sequenceNow();
-    await this.enqueue(async () => {});
+    const published = this.engine.publishedThrough();
+    // Entries published so far are queued to their recipients ahead of this step: the ones this connection wasn't
+    // sent aren't for it, and it is past them too.
+    await this.enqueue(async () => {
+      if (published && published.position > this.cursor) {
+        this.cursor = published.position;
+        this.position = formatPosition(published.position, published.nonce);
+      }
+    });
     return this.position;
   }
 
@@ -1243,6 +1251,11 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     for (const connection of this.connections) if (connection.cursor > position) connection.drop(new Error("the server log was restored from a backup past this connection's position"));
     this.lastPublished = position;
     this.lastPublishedNonce = null;
+  }
+
+  /** The last log entry published to this process's connections (null: not known since a restore). */
+  publishedThrough(): { position: number; nonce: string } | null {
+    return this.lastPublishedNonce === null ? null : { position: this.lastPublished, nonce: this.lastPublishedNonce };
   }
 
   private publish(entries: readonly LogEntry[]) {

@@ -285,9 +285,20 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
    * Change sets → atoms, queries, handles, listeners
    * ------------------------------------------------------------------------------------------ */
 
+  private releasePositionWaiters() {
+    const cursor = this.replica.cursor;
+    for (const waiter of this.positionWaiters) {
+      if (waiter.stamp > cursor) continue;
+      this.positionWaiters.delete(waiter);
+      waiter.resolve();
+    }
+  }
+
   /** Applies whatever the replica changed since the last call. */
   flushChanges() {
     const changes = this.replica.take();
+    // A barrier can move the cursor without changing a row: answers waiting for that position apply now.
+    this.releasePositionWaiters();
     if (
       changes.rows.length === 0 &&
       changes.resets.length === 0 &&
@@ -301,12 +312,7 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
     )
       return;
     this.reactivity.batch(() => this.apply(changes));
-    const cursor = this.replica.cursor;
-    for (const waiter of this.positionWaiters) {
-      if (waiter.stamp > cursor) continue;
-      this.positionWaiters.delete(waiter);
-      waiter.resolve();
-    }
+    this.releasePositionWaiters();
     if (!this.replica.awaitingFull && this.revalidatedWaiters.length) for (const resolve of this.revalidatedWaiters.splice(0)) resolve();
   }
 
