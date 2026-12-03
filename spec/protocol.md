@@ -35,7 +35,7 @@ A client that must observe everything the server committed before some moment (`
 
 Every packet the barrier covers therefore arrives before `synced`. A barrier sent before the connection is ready waits for it, in order with the socket's `transactions`. When the socket closes before `synced`, the client pulls over HTTP instead.
 
-**Auth:** HTTP requests send `Authorization: Bearer <token>`. WebSocket clients send `?token=` because browsers can't set WebSocket headers. Cookies work for same-origin HTTP. The server derives the session from these credentials only, and reports it back in every `meta` (and in the WebSocket `hello`) as three fields:
+**Auth:** HTTP requests send `Authorization: Bearer <token>`. Browsers send `?token=` on the WebSocket because they can't set WebSocket headers; native clients send the header there too. The server reads `?token=` on WebSocket upgrades only, never on plain HTTP requests. POST bodies are `Content-Type: application/json`; others are refused with 415. Cookies work for same-origin HTTP and same-origin WebSockets; a WebSocket from another origin needs a sync token or an origin that `cors` allows (403 otherwise). The server derives the session from these credentials only, and reports it back in every `meta` (and in the WebSocket `hello`) as three fields:
 
 - `viewer`: `{ model, id }` for a row of the viewer model, or `null` for anonymous sessions.
 - `claims`: the names of the claims granted to the session, sorted.

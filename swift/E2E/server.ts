@@ -1,6 +1,6 @@
 /**
  * The real clientdb server (protocol v2) for the Swift end-to-end tests: the issues fixture schema and
- * permissions on a fresh Postgres database, plus query rules for comments. The bearer token (or `?token=`) is the
+ * permissions on a fresh Postgres database, plus query rules for comments. The bearer token is the
  * viewer's user id; `reader:<id>` signs that user in read-only.
  * Prints `READY <port>` once listening. Run from the repo root:
  *   CLIENTDB_TEST_PG=postgres://… node --import tsx swift/E2E/server.ts

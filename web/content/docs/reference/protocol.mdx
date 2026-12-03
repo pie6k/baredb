@@ -59,7 +59,7 @@ A client sends each transaction until it is confirmed or rejected, so the server
 
 ### Sessions
 
-**Auth:** HTTP requests send `Authorization: Bearer <token>`; WebSocket clients send `?token=`, because browsers can't set WebSocket headers. Cookies work for same-origin HTTP. The server derives the session from these credentials only, and reports it in every `meta` and in the WebSocket `hello`:
+**Auth:** HTTP requests send `Authorization: Bearer <token>`. Browsers send `?token=` on the WebSocket, because they can't set WebSocket headers; native clients send the header there too. The server reads `?token=` on WebSocket upgrades only. POST bodies are `Content-Type: application/json` (415 otherwise). Cookies work for same-origin HTTP and same-origin WebSockets; a WebSocket from another origin needs a sync token or an origin that `cors` allows (403 otherwise). The server derives the session from these credentials only, and reports it in every `meta` and in the WebSocket `hello`:
 
 - `viewer`: `{ model, id }` for a row of the viewer model, or `null` for anonymous sessions;
 - `claims`: the names of the claims granted to the session, sorted;

@@ -47,7 +47,7 @@ public protocol SyncTransport: Sendable {
   func connect(_ hello: Hello) async throws -> any LiveConnection
 }
 
-/// URLSession transport: NDJSON over HTTP with `Authorization: Bearer`, WebSocket with `?token=`.
+/// URLSession transport: NDJSON over HTTP and a WebSocket, both with `Authorization: Bearer`.
 public struct HTTPTransport: SyncTransport {
   public let baseURL: URL
   public let token: @Sendable () async throws -> String?
@@ -159,8 +159,9 @@ public struct HTTPTransport: SyncTransport {
   public func connect(_ hello: Hello) async throws -> any LiveConnection {
     var components = URLComponents(url: baseURL.appendingPathComponent("live"), resolvingAgainstBaseURL: false)!
     components.scheme = components.scheme == "https" ? "wss" : "ws"
-    if let token = try await token() { components.queryItems = [URLQueryItem(name: "token", value: token)] }
-    let task = session.webSocketTask(with: components.url!)
+    var request = URLRequest(url: components.url!)
+    if let token = try await token() { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+    let task = session.webSocketTask(with: request)
     let connection = WebSocketConnection(task: task)
     task.resume()
     try await connection.send(.hello(hello))

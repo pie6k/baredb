@@ -36,7 +36,7 @@ public struct SyncOptions: Sendable {
   }
 
   /// A clientdb server at `url` (the sync mount point, e.g. `https://app.example.com/api/sync`). `token` is sent
-  /// as `Authorization: Bearer` (and `?token=` on the WebSocket) for the server's `session()` to verify.
+  /// as `Authorization: Bearer` on every request, the WebSocket included, for the server's `session()` to verify.
   public init(
     url: URL, realtime: Bool = false, pollInterval: Duration? = .seconds(30), session: URLSession = .shared,
     token: @escaping @Sendable () async throws -> String? = { nil }
