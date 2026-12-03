@@ -149,6 +149,21 @@ export const commands: Record<string, Command> = {
 
 export const commandNames = Object.keys(commands);
 
+/** The models a model reads through (its foreign keys, transitively). */
+export function ancestors(model: string): Set<string> {
+  const out = new Set<string>();
+  const visit = (name: string) => {
+    for (const relation of Object.values(agencySchema.meta[name as keyof typeof agencySchema.meta].forward)) {
+      if (out.has(relation.target)) continue;
+      out.add(relation.target);
+      visit(relation.target);
+    }
+  };
+  visit(model);
+  return out;
+}
+
+
 export interface Viewer {
   readonly id: string | null;
   readonly client: ConnectedClient<AgencySchema>;

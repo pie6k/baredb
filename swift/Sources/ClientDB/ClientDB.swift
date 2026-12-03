@@ -814,11 +814,12 @@ public final class ClientDB {
   func fetchLoads(_ loads: [LoadKey]) async throws {
     guard let sync else { throw SyncError.notConnected }
     let clearsBefore = clears
+    let askedAt = replica.fullRevalidations
     let result = try await sync.partial(loads)
     guard await reached(result.stamp, clears: clearsBefore) else { return }
     var answer = result
     answer.covered = loads + result.covered
-    let outcome = replica.finishLoad(answer)
+    let outcome = replica.finishLoad(answer, askedAt: askedAt)
     if outcome.retry {
       flush()
       await revalidated()
@@ -858,9 +859,10 @@ public final class ClientDB {
   func runQuery(_ request: QueryRequest, into: Int?) async throws -> (result: QueryResult, load: Int?) {
     guard let sync else { throw SyncError.notConnected }
     let clearsBefore = clears
+    let askedAt = replica.fullRevalidations
     let result = try await sync.query(request)
     guard await reached(result.load.stamp, clears: clearsBefore) else { return (result, nil) }
-    let outcome = replica.finishLoad(result.load, into: into)
+    let outcome = replica.finishLoad(result.load, into: into, askedAt: askedAt)
     if outcome.retry {
       flush()
       await revalidated()
@@ -878,9 +880,10 @@ public final class ClientDB {
   public func forceSync(_ model: String, ids: [String]) async throws -> ForceSyncOutcome {
     guard let sync else { throw SyncError.notConnected }
     let clearsBefore = clears
+    let askedAt = replica.fullRevalidations
     let result = try await sync.forceSync(ForceSyncRequest(model: model, ids: ids))
     if await reached(result.load.stamp, clears: clearsBefore) {
-      let outcome = replica.finishLoad(result.load, ids: (model, ids))
+      let outcome = replica.finishLoad(result.load, ids: (model, ids), askedAt: askedAt)
       if outcome.retry {
         flush()
         await revalidated()

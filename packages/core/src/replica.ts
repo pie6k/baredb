@@ -256,6 +256,8 @@ interface RequestRecord {
   readonly id: number;
   readonly items: readonly RevalidateItem[];
   readonly full: boolean;
+  /** `fullRevalidations` when it was sent. */
+  readonly askedAt: number;
 }
 
 /** What a revalidation asks for: whole models, coverage keys (re-run), held rows by id. */
@@ -344,6 +346,11 @@ export class Replica {
   private evaluatedAt = 0;
   /** Stamp of the last full revalidation: answers read before it are stale. */
   private baseline = 0;
+  /**
+   * Full revalidations applied so far. An answer to a request sent before the last one is asked again: read before
+   * it, possibly at the same stamp, it may hold older rows. Shells pass it to `finishLoad` as `askedAt`.
+   */
+  fullRevalidations = 0;
   /** A full revalidation is pending: stream packets wait for it (`queued`), other answers are asked again after it. */
   awaitingFull = false;
   private readonly queued: SyncPacket[] = [];
@@ -1227,9 +1234,9 @@ export class Replica {
    * is not applied: ask again (`retry`). With `trackLoads`, `load` is the tracked load it recorded (`into`: add to
    * that one while it exists).
    */
-  finishLoad(result: LoadResult | null, options: { into?: number; ids?: { readonly model: string; readonly ids: readonly string[] } } = {}): LoadOutcome {
+  finishLoad(result: LoadResult | null, options: { into?: number; ids?: { readonly model: string; readonly ids: readonly string[] }; askedAt?: number } = {}): LoadOutcome {
     if (!result) return { load: null, retry: false };
-    if (this.awaitingFull || this.stale(result.stamp, result.planHash)) return { load: null, retry: true };
+    if (this.awaitingFull || this.stale(result.stamp, result.planHash) || (options.askedAt ?? this.fullRevalidations) < this.fullRevalidations) return { load: null, retry: true };
     const record = this.trackLoads ? this.recordLoad(options.into) : null;
     for (const load of result.covered) this.cover(load.model, load.field, load.key, record);
     const answered = new Set<RowState>();
@@ -1851,7 +1858,7 @@ export class Replica {
   }
 
   private request(items: readonly RevalidateItem[], full: boolean) {
-    const record: RequestRecord = { id: this.nextRequestId++, items, full };
+    const record: RequestRecord = { id: this.nextRequestId++, items, full, askedAt: this.fullRevalidations };
     this.inFlight.set(record.id, record);
     this.requests.push({ id: record.id, request: this.revalidateRequest(record) });
   }
@@ -1915,7 +1922,7 @@ export class Replica {
       this.deferred.push(record);
       return;
     }
-    if (this.stale(result.stamp, result.planHash)) {
+    if (this.stale(result.stamp, result.planHash) || (!record.full && record.askedAt < this.fullRevalidations)) {
       if (record.full) this.requestFullRevalidation(true);
       else this.request(record.items, false);
       return;
@@ -1968,13 +1975,16 @@ export class Replica {
         this.accessStale = true;
       }
     }
-    if (record.full) this.baseline = Math.max(this.baseline, stamp);
+    if (record.full) {
+      this.baseline = Math.max(this.baseline, stamp);
+      this.fullRevalidations++;
+    }
     if (record.full && this.awaitingFull) {
       this.adoptPlan(result.planHash);
       if (stamp >= this.cursor && result.syncId !== this.syncId) this.moveTo(result.syncId);
     }
     // A full revalidation read everything held: rows it brought need no reads of their own.
-    this.settleAccess({ appeared, gained, lost, invalidated: new Set(), plan: false });
+    this.settleAccess({ appeared: record.full ? [] : appeared, gained, lost, invalidated: new Set(), plan: false });
     if (record.full && this.awaitingFull) this.finishFull(stamp);
   }
 

@@ -5,7 +5,7 @@ import { createDatabaseClient, type LoadResult, type SyncAction } from "@clientd
 import { agencySchema, type AgencySchema } from "@clientdb/fixtures";
 import { clientdbHandler, RuleInterpreter, type RowObject } from "@clientdb/server";
 import { agencyPermissions } from "./agency";
-import { commandNames, commands, loadOracle, loadPartials, localRows, MODELS, tenant } from "./agencyCommands";
+import { ancestors, commandNames, commands, loadOracle, loadPartials, localRows, MODELS, tenant } from "./agencyCommands";
 import { describePg, freshEngine } from "./pg";
 import { buildWorld, worldShape } from "./world";
 
@@ -71,7 +71,9 @@ describePg("oracle property over HTTP pull (serverless, Next.js handlers)", () =
                     if (action.type !== "upsert") continue;
                     const row = data.get(action.model, action.id);
                     if (!row || (await oracle.canRead(action.model, row, { id: viewerId }))) continue;
-                    const takenAway = later.slice(position + 1).some((next) => (next.type === "delete" && next.model === action.model && next.id === action.id) || (next.type === "tokens" && next.remove.length > 0) || next.type === "plan");
+                    // Rows held through a parent leave with it: a later removal of an ancestor takes them away too.
+                    const above = ancestors(action.model);
+                    const takenAway = later.slice(position + 1).some((next) => (next.type === "delete" && (next.model === action.model ? next.id === action.id : above.has(next.model))) || (next.type === "tokens" && next.remove.length > 0) || next.type === "plan");
                     if (!takenAway) throw new Error(`[${label}] leak: ${action.model} ${action.id} to ${viewerId}`);
                   }
                 }
@@ -112,7 +114,7 @@ describePg("oracle property over HTTP pull (serverless, Next.js handlers)", () =
             }
           },
         ),
-        { numRuns: Number(process.env.ORACLE_RUNS ?? 12) },
+        { numRuns: Number(process.env.ORACLE_RUNS ?? 12), ...(process.env.ORACLE_SEED ? { seed: Number(process.env.ORACLE_SEED), path: process.env.ORACLE_PATH, endOnFailure: true } : {}) },
       );
     },
     600_000,

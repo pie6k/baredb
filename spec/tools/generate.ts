@@ -547,6 +547,31 @@ const scenarios: { name: string; description: string; schema?: string; load?: "l
     ],
   },
   {
+    name: "answer-before-full",
+    description:
+      "An answer to a request sent before the last full revalidation is asked again even at the same stamp: read before the full one, it may hold older rows.",
+    steps: [
+      ...member,
+      { do: "receive", packet: { syncId: "4", actions: [{ type: "invalidate", models: ["comment"] }] } },
+      { do: "receive", packet: { syncId: "5", actions: [{ type: "plan", hash: openPlan.hash }], plan: openPlan } },
+      (previous) => ({
+        do: "answer",
+        id: lastRequest(previous),
+        result: answered(
+          5,
+          latestRequest(previous).request.items.map(() => ({ same: true })),
+          memberTokens,
+          openPlan,
+        ),
+      }),
+      (previous) => ({
+        do: "answer",
+        id: lastRequest(previous) - 1,
+        result: answered(5, [{ actions: [full("comment", comment("c1", "i1", "older"), 1)] }, { actions: [] }], memberTokens, openPlan),
+      }),
+    ],
+  },
+  {
     name: "missing-parent",
     description: "A row kept only through a parent that isn't on the device is staged: the replica reads it again by id and asks for the parent.",
     steps: [

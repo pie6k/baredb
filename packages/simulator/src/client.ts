@@ -10,8 +10,8 @@ import { splitKey, type LoadRequest, type LoadResult, type Session, type World }
  */
 
 type Pending =
-  | { readonly kind: "load"; readonly request: LoadRequest; readonly result: LoadResult; readonly key?: string }
-  | { readonly kind: "revalidate"; readonly scope: Scope; readonly result: LoadResult; readonly keyResults: Map<string, LoadResult>; readonly full: boolean };
+  | { readonly kind: "load"; readonly request: LoadRequest; readonly result: LoadResult; readonly key?: string; readonly asked: number }
+  | { readonly kind: "revalidate"; readonly scope: Scope; readonly result: LoadResult; readonly keyResults: Map<string, LoadResult>; readonly full: boolean; readonly asked: number };
 
 interface Scope {
   /** Models whose held rows the answer is complete for ("all" clients). */
@@ -51,6 +51,9 @@ export class Client {
   private evaluatedAt = 0;
   /** Stamp of the last full revalidation: everything older is outdated as a whole. */
   private baseline = 0;
+  /** Requests are numbered; answers to requests sent before the last applied full revalidation are asked again. */
+  private asked = 0;
+  private fullAsked = 0;
   onLog: ((line: string) => void) | null = null;
 
   constructor(
@@ -156,7 +159,8 @@ export class Client {
     if (!pending) return false;
     this.onLog?.(`${this.name} answer ${pending.kind} ${pending.kind === "load" ? JSON.stringify(pending.request) : JSON.stringify(pending.scope.keys)} @${pending.result.stamp}: ${[pending.result, ...(pending.kind === "revalidate" ? pending.keyResults.values() : [])].flatMap((r) => r.rows.map((x) => `${x.model}:${x.row.id}`)).join(" ")}`);
     if (pending.kind === "load") {
-      if ((pending.result.stamp < this.tokensChangedAt || pending.result.stamp < this.baseline) && !this.flag("applyPreTokenAnswers")) {
+      // Read before the full revalidation's answer, at a stamp it can share: it may hold older data than that answer.
+      if ((pending.result.stamp < this.tokensChangedAt || pending.result.stamp < this.baseline || pending.asked < this.fullAsked) && !this.flag("applyPreTokenAnswers")) {
         // Read before the viewer's tokens last changed: rows it holds may have left (or entered) reach since, without
         // actions this client could receive. Ask again.
         this.request(pending.request, pending.key);
@@ -165,7 +169,7 @@ export class Client {
       if (pending.result.planVersion < this.planVersion || this.awaitingFull) {
         // Computed under an older access plan, or racing the full revalidation a new plan triggers: ask again.
         if (!this.flag("applyStalePlanAnswers")) {
-          this.inbox.push({ ...pending, result: this.world.load(this.session, pending.request) });
+          this.inbox.push({ ...pending, result: this.world.load(this.session, pending.request), asked: ++this.asked });
           if (!this.awaitingFull) return true;
           this.inbox.pop();
           this.deferred.push(pending);
@@ -454,7 +458,7 @@ export class Client {
   }
 
   private request(request: LoadRequest, key?: string) {
-    this.inbox.push({ kind: "load", request, result: this.world.load(this.session, request), ...(key ? { key } : {}) });
+    this.inbox.push({ kind: "load", request, result: this.world.load(this.session, request), ...(key ? { key } : {}), asked: ++this.asked });
   }
 
   private hasDependents(model: ModelName, id: string): boolean {
@@ -556,7 +560,7 @@ export class Client {
       keyResults.set(key, this.world.load(this.session, { t: "key", model, field, value }));
     }
     for (const [model, ids] of scope.ids) if (ids.length) keyResults.set(`ids:${model}`, this.world.load(this.session, { t: "ids", model, ids }));
-    this.inbox.push({ kind: "revalidate", scope, result, keyResults, full });
+    this.inbox.push({ kind: "revalidate", scope, result, keyResults, full, asked: ++this.asked });
   }
 
   private applyRevalidation(pending: Extract<Pending, { kind: "revalidate" }>) {
@@ -566,7 +570,8 @@ export class Client {
       this.deferredScopes.push(scope);
       return;
     }
-    if (result.planVersion < this.planVersion || ((result.stamp < this.tokensChangedAt || result.stamp < this.baseline) && !this.flag("applyPreTokenAnswers"))) {
+    const beforeFull = result.stamp < this.baseline || (!pending.full && pending.asked < this.fullAsked);
+    if (result.planVersion < this.planVersion || ((result.stamp < this.tokensChangedAt || beforeFull) && !this.flag("applyPreTokenAnswers"))) {
       // Computed under an access plan this client already moved past, or before its tokens last changed: ask again.
       if (pending.full) {
         this.awaitingFull = false;
@@ -628,7 +633,10 @@ export class Client {
     // Tokens: the answer's set is the truth at `stamp`; later stream deltas follow it.
     const gained = stamp >= this.cursor ? [...result.tokens].filter((token) => !this.tokens.has(token)) : [];
     if (stamp >= this.cursor) this.tokens = new Set(result.tokens);
-    if (pending.full) this.baseline = Math.max(this.baseline, stamp);
+    if (pending.full) {
+      this.baseline = Math.max(this.baseline, stamp);
+      this.fullAsked = Math.max(this.fullAsked, pending.asked);
+    }
     if (pending.full && this.awaitingFull) {
       this.awaitingFull = false;
       this.planVersion = Math.max(this.planVersion, result.planVersion);
@@ -636,6 +644,7 @@ export class Client {
       for (const deferred of this.deferredScopes.splice(0)) this.sendRevalidation(deferred, false);
       this.cursor = Math.max(this.cursor, stamp);
     }
-    this.settle({ appeared, gained, invalidated: [], plan: false });
+    // A full revalidation read everything held: rows it brought need no reads of their own.
+    this.settle({ appeared: pending.full ? [] : appeared, gained, invalidated: [], plan: false });
   }
 }

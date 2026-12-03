@@ -653,9 +653,10 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
    */
   private async fetchLoads(loads: readonly LoadKey[]): Promise<void> {
     const clears = this.clears;
+    const askedAt = this.replica.fullRevalidations;
     const result = await this.options.loader!(loads);
     if (!(await this.reached(result.stamp, clears))) return;
-    const outcome = this.replica.finishLoad({ ...result, covered: [...loads, ...result.covered] });
+    const outcome = this.replica.finishLoad({ ...result, covered: [...loads, ...result.covered] }, { askedAt });
     if (outcome.retry) {
       this.flushChanges();
       await this.revalidated();
@@ -788,9 +789,10 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
   /** One page; asked again when the replica can't apply it (see `fetchLoads`). */
   async runQuery(request: QueryRequest, into: number | null): Promise<{ result: QueryResult; load: number | null }> {
     const clears = this.clears;
+    const askedAt = this.replica.fullRevalidations;
     const result = await this.options.query!(request);
     if (!(await this.reached(result.stamp, clears))) return { result, load: null };
-    const outcome = this.replica.finishLoad(result, into === null ? {} : { into });
+    const outcome = this.replica.finishLoad(result, into === null ? { askedAt } : { into, askedAt });
     if (outcome.retry) {
       this.flushChanges();
       await this.revalidated();
@@ -824,9 +826,10 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
   async forceSync(model: string, ids: readonly string[]): Promise<ForceSyncOutcome> {
     if (!this.options.forceSync) throw new Error("forceSync needs a server: this client has no network");
     const clears = this.clears;
+    const askedAt = this.replica.fullRevalidations;
     const result = await this.options.forceSync({ model, ids });
     if (await this.reached(result.stamp, clears)) {
-      const outcome = this.replica.finishLoad(result, { ids: { model, ids } });
+      const outcome = this.replica.finishLoad(result, { ids: { model, ids }, askedAt });
       if (outcome.retry) {
         this.flushChanges();
         await this.revalidated();

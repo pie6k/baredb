@@ -36,6 +36,7 @@ The replica also holds:
 - tombstones (`model:id` → stamp of the last removal) and absent marks (`model:id` → the stamp of a read that answered the id missing);
 - *staged* rows (kept only through a parent that isn't on the device, §7.3);
 - `tokensChangedAt` (the position where the tokens last changed) and `baseline` (the stamp of the last full revalidation): answers read before either are stale;
+- `fullRevalidations`, the number of full revalidations applied: an answer to a request sent before the last one is stale even at the same stamp (it may have been read before the full one and hold older rows);
 - whether a full revalidation is pending, the packets waiting for it, and the revalidations deferred behind it;
 - revalidation requests and replays in flight, coverage keys (§7.6), the pending transactions in commit order, and the undo and redo stacks (§6).
 
@@ -203,12 +204,12 @@ What triggers a revalidation, after evaluation:
 - a **plan change**: a *full* revalidation, which blocks the stream (packets wait) and covers the eager models whole, every lazy coverage key and every held lazy row by id;
 - an **invalidation**, or lost tokens that a deny atom names (rows it kept out may be readable now): those models, eager ones whole, lazy ones by coverage key and held id (each key's held rows are read by id too: a row a key no longer returns may have moved);
 - **gained tokens**: for each, the rows of the eager models it grants (`token` item), and every lazy model's coverage keys and held rows;
-- **appeared** rows: the eager models below them (`subtree` items, one request per batch), and their held subtrees and the coverage keys of collections under them (by id and key, one request per batch).
+- **appeared** rows: the eager models below them (`subtree` items, one request per batch), and their held subtrees and the coverage keys of collections under them (by id and key, one request per batch). Rows a full revalidation brought are exempt: it read everything held, and answers to requests sent before it are asked again.
 
 **answer(id, result)** applies an answer read at `result.stamp`, once the shell saw the stream reach that stamp:
 
 - while a full revalidation is pending, other answers are deferred and asked again after it;
-- a **stale** answer (read before `tokensChangedAt` or `baseline`, under a plan the replica moved away from, or while a token change waits for its position) is asked again;
+- a **stale** answer (read before `tokensChangedAt` or `baseline`, to a request sent before the last full revalidation, under a plan the replica moved away from, or while a token change waits for its position) is asked again;
 - otherwise each item's rows apply authoritatively. For lazy models an answer keeps only rows still held, covered, asked for by id, or wanted, plus the ancestors they need (the answer ships every readable ancestor). Held rows of a key item that the answer doesn't return, and requested ids it doesn't return, are removed: tombstoned at the answer's stamp, unless a newer copy arrived since; an id never held gets an absent mark. A `same` item keeps its rows. The answer's `covered` keys of lazy models are marked covered before its rows apply, so the rows of those cascades are kept;
 - when `stamp` ≥ the cursor, the answer's tokens replace the viewer's (gained and lost tokens act as in §7.2);
 - a full revalidation sets `baseline`, adopts the answer's plan and moves `syncId` to the answer's position; then the deferred requests are asked again and the waiting packets apply.
@@ -223,7 +224,7 @@ A request that failed is sent again with `retry(id)` (with fresh digests).
 
 **Coverage:** `markCovered(model, field, key)` records that every visible row of `(model, field = key)` is present (`field` null means the whole model); which coverage a read needs is in §1.
 
-**finishLoad(result, { into?, ids? })** applies a load's answer (`LoadResult`: upserts, `covered`, `stamp`, the viewer's `tokens` at the read, `planHash`), once the stream reached `stamp`. A null result (the fetch failed) does nothing. While a full revalidation is pending, or when the answer is stale, nothing applies and the outcome is `retry`. Otherwise every `covered` key is marked covered, the upserts apply authoritatively, and held rows of a covered key the answer doesn't return that the server sent at or before `stamp` are removed. `ids` (force sync) removes the requested ids it doesn't return, as for an ids item.
+**finishLoad(result, { into?, ids?, askedAt? })** applies a load's answer (`LoadResult`: upserts, `covered`, `stamp`, the viewer's `tokens` at the read, `planHash`), once the stream reached `stamp`. A null result (the fetch failed) does nothing. While a full revalidation is pending, or when the answer is stale (including `askedAt`, the `fullRevalidations` the shell read when it sent the load, below the current count), nothing applies and the outcome is `retry`. Otherwise every `covered` key is marked covered, the upserts apply authoritatively, and held rows of a covered key the answer doesn't return that the server sent at or before `stamp` are removed. `ids` (force sync) removes the requested ids it doesn't return, as for an ids item.
 
 **Interest** (lazy models): the stream sends a lazy client only changes of the **addresses** it wants: `model:id` for held and locally created rows, coverage keys (`model:*`, `model.field=value`), and for a collection under a parent, the parent row. The replica reports addresses it adds in the change set; `interest()` returns the whole set (or undefined when no model is lazy).
 

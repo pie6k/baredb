@@ -299,6 +299,8 @@ private struct RequestRecord {
   let id: Int
   let items: [RevalidateItem]
   let full: Bool
+  /// `fullRevalidations` when it was sent.
+  let askedAt: Int
 }
 
 /// What a revalidation asks for: whole models, coverage keys (re-run), held rows by id.
@@ -380,6 +382,9 @@ public final class Replica {
   private var evaluatedAt = 0
   /// Stamp of the last full revalidation: answers read before it are stale.
   private var baseline = 0
+  /// Full revalidations applied so far. An answer to a request sent before the last one is asked again: read before
+  /// it, possibly at the same stamp, it may hold older rows. Shells pass it to `finishLoad` as `askedAt`.
+  public private(set) var fullRevalidations = 0
   /// A full revalidation is pending: stream packets wait for it, other answers are asked again after it.
   public private(set) var awaitingFull = false
   private var queued: [SyncPacket] = []
@@ -1180,9 +1185,9 @@ public final class Replica {
   /// tokens last changed, under a plan this replica left, or while a full revalidation is pending is not applied: ask
   /// again (`retry`). With `trackLoads`, `load` is the tracked load it recorded (`into`: add to that one while it exists).
   @discardableResult
-  public func finishLoad(_ result: LoadResult?, into: Int? = nil, ids requested: (model: String, ids: [String])? = nil) -> LoadOutcome {
+  public func finishLoad(_ result: LoadResult?, into: Int? = nil, ids requested: (model: String, ids: [String])? = nil, askedAt: Int? = nil) -> LoadOutcome {
     guard let result else { return LoadOutcome(load: nil, retry: false) }
-    if awaitingFull || stale(result.stamp, result.planHash) { return LoadOutcome(load: nil, retry: true) }
+    if awaitingFull || stale(result.stamp, result.planHash) || (askedAt ?? fullRevalidations) < fullRevalidations { return LoadOutcome(load: nil, retry: true) }
     let record = trackLoads ? recordLoad(into: into) : nil
     for load in result.covered { cover(load, holder: record) }
     var answered = Set<RowState>()
@@ -1787,7 +1792,7 @@ public final class Replica {
   }
 
   private func request(_ items: [RevalidateItem], full: Bool) {
-    let record = RequestRecord(id: nextRequestId, items: items, full: full)
+    let record = RequestRecord(id: nextRequestId, items: items, full: full, askedAt: fullRevalidations)
     nextRequestId += 1
     inFlight[record.id] = record
     requests.append(ReplicaRequest(id: record.id, request: revalidateRequest(record)))
@@ -1844,7 +1849,7 @@ public final class Replica {
       deferred.append(record)
       return
     }
-    if stale(result.stamp, result.planHash) {
+    if stale(result.stamp, result.planHash) || (!record.full && record.askedAt < fullRevalidations) {
       if record.full { requestFullRevalidation(blocking: true) } else { request(record.items, full: false) }
       return
     }
@@ -1893,7 +1898,8 @@ public final class Replica {
       default: break
       }
     }
-    var events = AccessEvents(appeared: appeared)
+    // A full revalidation read everything held: rows it brought need no reads of their own.
+    var events = AccessEvents(appeared: record.full ? [] : appeared)
     if stamp >= cursor {
       let next = Set(result.tokens)
       let current = Set(tokens.elements)
@@ -1907,7 +1913,10 @@ public final class Replica {
         accessStale = true
       }
     }
-    if record.full { baseline = max(baseline, stamp) }
+    if record.full {
+      baseline = max(baseline, stamp)
+      fullRevalidations += 1
+    }
     if record.full && awaitingFull {
       adoptPlan(result.planHash)
       if stamp >= cursor && result.syncId != syncId { move(to: result.syncId) }

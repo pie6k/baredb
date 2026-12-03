@@ -108,10 +108,11 @@ Inline drains from many instances serialize on a transaction-scoped advisory loc
 
 | Metric | Engine-owned tables | Prisma-managed tables |
 |---|---|---|
-| Bootstrap of a team member (20,000 rows), in process | 424 ms | 378 ms |
-| Client update, confirmed, p50 / p99 | 3.39 / 7.06 ms | 2.80 / 7.16 ms |
-| Setting up the database (`engine.setup()`) | n/a | 41 ms |
-| App write with Prisma, p50 (captured by the trigger) | n/a | 1.28 ms |
+| Bootstrap of a team member (20,000 rows), in process | 408 ms | 391 ms |
+| Client update, confirmed, p50 / p99 | 3.06 / 5.67 ms | 2.96 / 8.38 ms |
+| Client create until the replica is idle, p50 | 23 ms | 22 ms |
+| Setting up the database (`engine.setup()`) | n/a | 44 ms |
+| App write with Prisma, p50 (captured by the trigger) | n/a | 1.22 ms |
 
 ## Client
 

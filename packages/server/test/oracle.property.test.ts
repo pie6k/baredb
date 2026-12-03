@@ -3,24 +3,10 @@ import { expect, it } from "vitest";
 import type { SyncPacket } from "@clientdb/client";
 import { agencySchema } from "@clientdb/fixtures";
 import { connectClient, RuleInterpreter, type Connection, type RowObject } from "@clientdb/server";
-import { commandNames, commands, loadOracle, loadPartials, localRows, MODELS, tenant, type Viewer } from "./agencyCommands";
+import { ancestors, commandNames, commands, loadOracle, loadPartials, localRows, MODELS, tenant, type Viewer } from "./agencyCommands";
 import { agencyPermissions } from "./agency";
 import { describePg, freshEngine } from "./pg";
 import { buildWorld, worldShape } from "./world";
-
-/** The models a model reads through (its foreign keys, transitively). */
-function ancestors(model: string): Set<string> {
-  const out = new Set<string>();
-  const visit = (name: string) => {
-    for (const relation of Object.values(agencySchema.meta[name as keyof typeof agencySchema.meta].forward)) {
-      if (out.has(relation.target)) continue;
-      out.add(relation.target);
-      visit(relation.target);
-    }
-  };
-  visit(model);
-  return out;
-}
 
 describePg("oracle property: every client sees exactly what the rules allow, and nothing leaks", () => {
   it(
