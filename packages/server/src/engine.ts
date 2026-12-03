@@ -309,6 +309,18 @@ function internToken(token: string): string {
   return token;
 }
 
+const TOKEN_CACHE_SIZE = 100_000;
+
+/** Why a client can't resume from `since` (see `resumeProblem`), from the head, the oldest logged position and `since`'s nonce. */
+function resumeProblemOf(since: { position: number; nonce: string } | null, head: number, oldest: number | null, sinceNonce: string | null): { kind: "reset" | "revalidate"; reason: string } | null {
+  if (since === null) return { kind: "reset", reason: "the client's position is not one this server issued" };
+  if (since.position > head) return { kind: "reset", reason: "the client is ahead of the server log (restored from a backup?)" };
+  const pruned = { kind: "revalidate" as const, reason: "the server pruned its log past the client's position (retention.log)" };
+  if (since.position === 0) return oldest === null || oldest === 1 ? null : pruned;
+  if (oldest === null || since.position < oldest) return pruned;
+  return sinceNonce === since.nonce ? null : { kind: "reset", reason: "the server log no longer holds the client's position (restored from a backup?)" };
+}
+
 const DRAIN_LOCK = "hashtext('clientdb_drain')";
 const RETRYABLE = new Set(["40P01", "40001"]);
 /** Captured changes one drain step takes. */
@@ -1349,6 +1361,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
    */
   private rewind(position: number) {
     this.recentLog.clear();
+    this.tokenCache.clear();
     for (const connection of this.connections) if (connection.cursor > position) connection.drop(new Error("the server log was restored from a backup past this connection's position"));
     this.lastPublished = position;
     this.lastPublishedNonce = null;
@@ -1371,7 +1384,11 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       this.lastPublished = entry.position;
       this.lastPublishedNonce = entry.nonce;
       this.recentLog.append(entry);
-      if (entry.action.kind === "tokens") for (const connection of this.fanout.viewerConnections(entry.tenantId, entry.action.viewer)) connection.expectTokens(entry.action.add);
+      if (entry.action.kind === "tokens") {
+        this.tokensChangedAt.set(`${entry.tenantId}\u0000${entry.action.viewer}`, entry.position);
+        for (const connection of this.fanout.viewerConnections(entry.tenantId, entry.action.viewer)) connection.expectTokens(entry.action.add);
+      }
+      if (entry.action.kind === "plan") this.allTokensChangedAt = entry.position;
       recipients.clear();
       this.fanout.recipients(entry, recipients);
       for (const connection of recipients) {
@@ -1389,6 +1406,10 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
    * packet (and so its serialization and encoded frame).
    */
   private readonly packets = new Map<string, SyncPacket>();
+  /** Viewers' tokens as read at a position (see `sessionTokens`), and where tokens actions last changed them. */
+  private readonly tokenCache = new Map<string, { readonly tokens: string[]; readonly at: number }>();
+  private readonly tokensChangedAt = new Map<string, number>();
+  private allTokensChangedAt = 0;
   private readonly positions = new WeakMap<LogEntry, string>();
 
   /** An entry's position as a sync id, formatted once for all its recipients. */
@@ -1527,13 +1548,49 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     this.storedViewers.add(key);
   }
 
-  /** The session's tokens inside the caller's snapshot: the viewer's stored ones and its claims'. */
-  async sessionTokens(session: Session, client: Queryable): Promise<string[]> {
+  /**
+   * The session's tokens inside the caller's snapshot at `head`: the viewer's stored ones and its claims'. Stored tokens
+   * change only with a logged tokens action (or a new plan), so a copy read at another position serves while this
+   * process has published past both and no such action for the viewer came after the earlier of the two.
+   */
+  async sessionTokens(session: Session, client: Queryable, head = Infinity): Promise<string[]> {
     const own = sessionTokens(session.viewer, session.claims);
     if (session.viewer === null) return own.sort();
+    const viewer = `${session.tenant}\u0000${session.viewer}`;
+    const key = `${viewer}\u0000${session.claims.join("\u0000")}`;
+    const published = this.lastPublishedNonce !== null && head <= this.lastPublished;
+    const cached = this.tokenCache.get(key);
+    const changed = Math.max(this.tokensChangedAt.get(viewer) ?? 0, this.allTokensChangedAt);
+    if (cached && published && changed <= Math.min(cached.at, head)) return cached.tokens;
     const stored = await client.query(`SELECT tokens FROM clientdb.viewer_tokens WHERE tenant_id = $1 AND viewer_id = $2`, [session.tenant, session.viewer]);
-    const tokens = (stored.rows[0]?.tokens as string[] | undefined) ?? (await viewerTokens(this.compiled, this.permissions, new PgAccess(client, this.schema, session.tenant, false, this.tables), { id: session.viewer }));
-    return [...new Set([...tokens, ...own])].sort();
+    const read = (stored.rows[0]?.tokens as string[] | undefined) ?? (await viewerTokens(this.compiled, this.permissions, new PgAccess(client, this.schema, session.tenant, false, this.tables), { id: session.viewer }));
+    const tokens = [...new Set([...read, ...own])].sort().map(internToken);
+    if (stored.rows[0] && published) {
+      if (this.tokenCache.size >= TOKEN_CACHE_SIZE) this.tokenCache.clear();
+      this.tokenCache.set(key, { tokens, at: head });
+    }
+    return tokens;
+  }
+
+  /**
+   * The start of a read in the caller's snapshot, in one round trip: checks the plan the database serves, and returns
+   * the head, its position and, for a client resuming from `since`, why it can't (as `resumeProblem`).
+   */
+  private async readStart(client: Queryable, since?: { position: number; nonce: string } | null): Promise<{ head: number; position: string; problem: { kind: "reset" | "revalidate"; reason: string } | null }> {
+    await this.loadServedVersion();
+    const row = (
+      await client.query(
+        `SELECT (SELECT version FROM clientdb.plan WHERE id = 1) AS version, h.head, (SELECT nonce FROM clientdb.log WHERE position = h.head) AS head_nonce,
+          (SELECT min(position) FROM clientdb.log) AS oldest, (SELECT nonce FROM clientdb.log WHERE position = $1) AS since_nonce
+        FROM clientdb.head h WHERE h.id = 1`,
+        [since?.position ?? 0],
+      )
+    ).rows[0];
+    this.assertServedVersion(row.version ?? null);
+    const head = Number(row.head);
+    const position = formatPosition(head, row.head_nonce ?? "");
+    if (since === undefined) return { head, position, problem: null };
+    return { head, position, problem: resumeProblemOf(since, head, row.oldest === null ? null : Number(row.oldest), row.since_nonce ?? null) };
   }
 
   /** The head (inside the caller's snapshot) and its position. */
@@ -1568,20 +1625,19 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     return this.withTenant(
       session.tenant,
       async (client) => {
-        await this.assertServingPlan(client);
-        const { head, position } = await this.headPosition(client);
-        return fn(this.reader(client, session, await this.sessionTokens(session, client), head), position);
+        const { head, position } = await this.readStart(client);
+        return fn(this.reader(client, session, await this.sessionTokens(session, client, head), head), position);
       },
       "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
     );
   }
 
-  private meta(session: Session, position: string, tokens: readonly string[], planHash: string | null | undefined): MetaMessage {
+  private meta(session: Session, position: string, tokens: readonly string[] | null, planHash: string | null | undefined): MetaMessage {
     return {
       t: "meta",
       protocol: PROTOCOL_VERSION,
       syncId: position,
-      tokens,
+      ...(tokens ? { tokens } : {}),
       planHash: this.plan.hash,
       ...(planHash !== this.plan.hash ? { plan: this.plan } : {}),
       schemaHash: this.schema.hash,
@@ -1608,9 +1664,8 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     try {
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
       await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [this.tenantScope(session.tenant)]);
-      await this.assertServingPlan(client);
-      const { head, position } = await this.headPosition(client);
-      const tokens = await this.sessionTokens(session, client);
+      const { head, position } = await this.readStart(client);
+      const tokens = await this.sessionTokens(session, client, head);
       yield this.meta(session, position, tokens, options.planHash);
       const reader = this.reader(client, session, tokens, head, new Set(wholeModels));
       const counts = new Map<string, number>();
@@ -1800,14 +1855,9 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
    * so the entry at `since` is there to check its nonce.
    */
   private async resumeProblem(client: Queryable, since: { position: number; nonce: string } | null, head: number): Promise<{ kind: "reset" | "revalidate"; reason: string } | null> {
-    if (since === null) return { kind: "reset", reason: "the client's position is not one this server issued" };
-    if (since.position > head) return { kind: "reset", reason: "the client is ahead of the server log (restored from a backup?)" };
-    const oldest = (await client.query(`SELECT min(position) AS oldest FROM clientdb.log`)).rows[0].oldest;
-    const pruned = { kind: "revalidate" as const, reason: "the server pruned its log past the client's position (retention.log)" };
-    if (since.position === 0) return oldest === null || Number(oldest) === 1 ? null : pruned;
-    if (oldest === null || since.position < Number(oldest)) return pruned;
-    const entry = (await client.query(`SELECT nonce FROM clientdb.log WHERE position = $1`, [since.position])).rows[0];
-    return entry?.nonce === since.nonce ? null : { kind: "reset", reason: "the server log no longer holds the client's position (restored from a backup?)" };
+    if (since === null || since.position > head) return resumeProblemOf(since, head, null, null);
+    const row = (await client.query(`SELECT (SELECT min(position) FROM clientdb.log) AS oldest, (SELECT nonce FROM clientdb.log WHERE position = $1) AS since_nonce`, [since.position])).rows[0];
+    return resumeProblemOf(since, head, row.oldest === null ? null : Number(row.oldest), row.since_nonce ?? null);
   }
 
   /** The tenant's log entries with `since < position <= head`, from memory when this process published the range. */
@@ -1869,15 +1919,15 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         client = await this.pool.connect();
         await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
         await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [this.tenantScope(session.tenant)]);
-        await this.assertServingPlan(client);
-        const { head, position } = await this.headPosition(client);
         const since = options.since == null ? null : parsePosition(options.since);
-        problem = options.since == null ? null : await this.resumeProblem(client, since, head);
+        const start = await this.readStart(client, options.since == null ? undefined : since);
+        const { head, position } = start;
+        problem = start.problem;
         if (problem) {
           await client.query("COMMIT");
           return;
         }
-        const tokens = await this.sessionTokens(session, client);
+        const tokens = await this.sessionTokens(session, client, head);
         if (since) for (const token of options.knownTokens ?? []) connection.stream.walk.add(internToken(token));
         const caught = await this.catchUp(client, session, connection.stream, since?.position ?? null, head, tokens);
         connection.cursor = head;
@@ -1975,17 +2025,16 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     try {
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
       await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [this.tenantScope(input.session.tenant)]);
-      await this.assertServingPlan(client);
-      const { head, position } = await this.headPosition(client);
-      const problem = await this.resumeProblem(client, since, head);
+      const { head, position, problem } = await this.readStart(client, since);
       if (problem || since === null) {
         await client.query("COMMIT");
         committed = true;
         yield { t: problem?.kind ?? "reset", reason: problem?.reason ?? "" };
         return;
       }
-      const tokens = await this.sessionTokens(input.session, client);
-      yield this.meta(input.session, position, tokens, input.planHash);
+      const tokens = await this.sessionTokens(input.session, client, head);
+      // Without tokens: the client gets changes to its own (`knownTokens`) as actions.
+      yield this.meta(input.session, position, null, input.planHash);
       const state: StreamState = {
         tenantId: input.session.tenant,
         viewerId: input.session.viewer,

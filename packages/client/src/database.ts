@@ -794,7 +794,7 @@ function createDriver(host: DriverHost): Driver {
         await verifiedSession(sessionOf(message), false);
         if (models) continue;
         syncId = message.syncId;
-        view.setAccess({ tokens: message.tokens, planHash: message.planHash, plan: message.plan });
+        view.setAccess({ tokens: message.tokens ?? [], planHash: message.planHash, plan: message.plan });
       } else if (message.t === "rows") view.ingest(message.model, message.rows);
       else if (message.t === "covered") view.markLoaded(message.covered);
       else if (message.t === "end" && !models) view.receive({ syncId, actions: [] });

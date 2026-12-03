@@ -201,7 +201,7 @@ describePg("tokens that change", () => {
     expect(client.db.project.get(ids.secretB)!.tasks.all.map((row) => row.title)).toEqual(["S1"]);
 
     const pulled: StreamMessage[] = [];
-    for await (const message of engine.pull({ session, clientId: "puller", since: meta!.syncId, knownTokens: meta!.tokens, planHash: meta!.planHash })) pulled.push(message);
+    for await (const message of engine.pull({ session, clientId: "puller", since: meta!.syncId, knownTokens: meta!.tokens ?? [], planHash: meta!.planHash })) pulled.push(message);
     // A pulling client learns the token; it asks for the rows the token grants (a token revalidation).
     const gained = pulled.flatMap((message) => (message.t === "actions" ? message.actions : [])).find((action) => action.type === "tokens" && action.add.length);
     expect(gained).toBeDefined();

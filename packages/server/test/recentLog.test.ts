@@ -111,7 +111,7 @@ describePg("catch-up from the recent log", () => {
   /** Where a bootstrap leaves a client: its position, tokens and plan. */
   const position = async (engine: SyncEngine, session: ReturnType<typeof createSession>) => {
     for await (const message of engine.bootstrap(session, { sequenceInline: false })) {
-      if (message.t === "meta") return { since: message.syncId, knownTokens: message.tokens, planHash: message.planHash };
+      if (message.t === "meta") return { since: message.syncId, knownTokens: message.tokens ?? [], planHash: message.planHash };
     }
     throw new Error("no meta");
   };

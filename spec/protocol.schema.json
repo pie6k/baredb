@@ -525,7 +525,6 @@
             "t",
             "protocol",
             "syncId",
-            "tokens",
             "planHash",
             "schemaHash",
             "viewer",

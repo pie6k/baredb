@@ -299,7 +299,8 @@ export type MetaMessage = {
   readonly t: "meta";
   readonly protocol: number;
   readonly syncId: string;
-  readonly tokens: readonly string[];
+  /** The viewer's tokens; absent in a pull's meta (changes reach the client as `tokens` actions). */
+  readonly tokens?: readonly string[];
   readonly planHash: string;
   /** Sent when the client's plan hash differs. */
   readonly plan?: AccessPlan;
