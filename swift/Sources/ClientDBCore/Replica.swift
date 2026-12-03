@@ -92,7 +92,10 @@ public final class Table {
   }
 
   /// Known rows (visible or not) whose `field` equals `key`, in insertion order.
-  public func bucket(_ field: Int, _ key: JSONValue) -> [RowState] { ensureIndex(field).buckets[key]?.elements ?? [] }
+  public func bucket(_ field: Int, _ key: JSONValue) -> [RowState] {
+    if field == 0 { return key.stringValue.flatMap { rows[$0] }.map { [$0] } ?? [] }
+    return ensureIndex(field).buckets[key]?.elements ?? []
+  }
 
   public func bucket(_ field: String, _ key: JSONValue) -> [RowState] {
     guard let index = meta.fieldIndex[field] else { return [] }

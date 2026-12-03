@@ -786,7 +786,7 @@ public final class ClientDB {
   /// A server query, interned by request while someone holds it.
   func serverQuery<T: Entity>(_ type: T.Type, _ request: QueryRequest) -> ServerQuery<T> {
     if let existing = serverQueries[request]?.value as? ServerQuery<T> { return existing }
-    var spec = QuerySpec(model: T.modelName).adding(request.conditions)
+    var spec = QuerySpec(model: T.modelName).adding(request.clauses)
     spec = spec.sorted(by: request.order?.field ?? "id", request.order?.descending == true ? .descending : .ascending)
     let query = ServerQuery<T>(db: self, base: live(Query(spec: spec)), request: request)
     serverQueries[request] = WeakServerQuery(value: query)
@@ -925,16 +925,16 @@ public struct ModelCollection<T: Entity> {
   private func serverQuery(_ predicates: [Predicate<T>], order: QueryOrder?, limit: Int) -> ServerQuery<T> {
     precondition(limit >= 1, "query on \(T.modelName): limit must be a positive integer")
     let meta = db.schema[T.modelName]!
-    let conditions = predicates.map(\.condition)
+    let clauses = predicates.map(\.clause)
     do {
-      for condition in conditions { try Where.validate(condition, in: meta) }
+      for clause in clauses { try Where.validate(clause, in: meta) }
       if let order, let field = meta.field(order.field), !Where.isOrderable(field.kind) {
         throw CoreError(.validation, "\(T.modelName) can't be ordered by \(order.field)")
       }
     } catch {
       preconditionFailure("Invalid query on \(T.modelName): \(error)")
     }
-    return db.serverQuery(T.self, QueryRequest(model: T.modelName, conditions: conditions, order: order, limit: limit))
+    return db.serverQuery(T.self, QueryRequest(model: T.modelName, clauses: clauses, order: order, limit: limit))
   }
 
   /// Creates a row (visible immediately). Fields left nil take their schema default.

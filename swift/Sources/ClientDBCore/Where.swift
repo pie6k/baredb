@@ -119,12 +119,25 @@ public enum Where {
     }
   }
 
-  /// All conditions as one test of a row (field values in schema order).
-  public static func rowMatcher(_ conditions: [QueryCondition], in meta: ModelMeta) -> ([JSONValue]) -> Bool {
-    let tests = conditions.map { condition -> ([JSONValue]) -> Bool in
+  /// Throws `Validation` unless every condition of the clause (alternatives included) is valid.
+  public static func validate(_ clause: QueryClause, in meta: ModelMeta) throws {
+    for condition in clause.conditions { try validate(condition, in: meta) }
+  }
+
+  /// All clauses as one test of a row (field values in schema order): every condition, and one alternative of each `or`.
+  public static func rowMatcher(_ clauses: [QueryClause], in meta: ModelMeta) -> ([JSONValue]) -> Bool {
+    func test(_ condition: QueryCondition) -> ([JSONValue]) -> Bool {
       let index = meta.fieldIndex[condition.field]!
       let test = matcher(condition, kind: meta.fields[index].kind)
       return { test($0[index]) }
+    }
+    let tests = clauses.map { clause -> ([JSONValue]) -> Bool in
+      switch clause {
+      case .condition(let condition): return test(condition)
+      case .or(let alternatives):
+        let lists = alternatives.map { $0.map(test) }
+        return { data in lists.contains { list in list.allSatisfy { $0(data) } } }
+      }
     }
     return { data in tests.allSatisfy { $0(data) } }
   }

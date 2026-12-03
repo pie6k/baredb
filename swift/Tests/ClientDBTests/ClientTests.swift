@@ -819,6 +819,29 @@ struct SyncTests {
     #expect(stored?.clientId == offline.clientId)
   }
 
+  @Test func serverQueriesTakeAlternatives() async throws {
+    let server = FakeServer(schema: .generated)
+    await server.seed("team", ["id": "t1", "name": "Core"])
+    await seedIssue(server, "i1")
+    for (index, body) in ["apple", "banana", "avocado", "cherry"].enumerated() {
+      await server.seed("comment", ["id": .string("c\(index)"), "issueId": "i1", "body": .string(body)])
+    }
+    let db = try await open(server)
+    try await db.ready()
+    let query = db.comments.query(where: .or([.startsWith(\.body, "ban")], [.contains(\.body, "RR", caseInsensitive: true)]), sortedBy: \.body, limit: 5)
+    await eventually { query.status == .complete }
+    #expect(query.rows.map(\.body) == ["banana", "cherry"])
+    let request = try #require(await server.queries.last)
+    #expect(request.json["where"] == [["or": [[["field": "body", "op": "startsWith", "value": "ban"]], [["field": "body", "op": "contains", "value": "RR", "mode": "insensitive"]]]]])
+    // A read by id loads that row, not the whole (lazy) model.
+    let byId = db.comments.where(\.id == "c2")
+    await eventually { byId.rows.map(\.body) == ["avocado"] }
+    let partials = await server.partialRequests
+    #expect(partials.last == ["comment.id=c2"], "\(partials)")
+    #expect(db.comments.where(.or([\.body == "banana"], [\.body == "cherry"])).rows.count == 2)
+    await db.close()
+  }
+
   @Test func serverQueriesPageThroughTheServer() async throws {
     let server = FakeServer(schema: .generated)
     await server.seed("team", ["id": "t1", "name": "Core"])
@@ -839,7 +862,7 @@ struct SyncTests {
     #expect(!query.hasMore)
     let requests = await server.queries
     #expect(requests.count == 2)
-    #expect(requests[0].conditions == [QueryCondition(field: "body", op: .startsWith, value: "a")])
+    #expect(requests[0].clauses == [.condition(QueryCondition(field: "body", op: .startsWith, value: "a"))])
     #expect(requests[0].order == QueryOrder(field: "body"))
     #expect(requests[1].after == QueryCursor(value: "apricot", id: "c3"))
 

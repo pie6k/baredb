@@ -17,11 +17,27 @@ public enum ArchivedFilter: Sendable, Hashable {
 /// (`spec/replica.md` §9): equality for booleans, ranges for numbers, timestamps and decimals, everything for text.
 @MainActor
 public struct Predicate<T: Entity> {
-  public let condition: QueryCondition
+  public let clause: QueryClause
 
   init<V>(_ keyPath: KeyPath<T, V>, _ op: WhereOperator, _ value: JSONValue, caseInsensitive: Bool = false) {
     guard let field = T.fieldNames[keyPath] else { preconditionFailure("\(keyPath) is not a stored field of \(T.modelName)") }
-    condition = QueryCondition(field: field, op: op, value: value, caseInsensitive: caseInsensitive)
+    clause = .condition(QueryCondition(field: field, op: op, value: value, caseInsensitive: caseInsensitive))
+  }
+
+  private init(clause: QueryClause) { self.clause = clause }
+
+  /// Alternatives: at least one list of predicates holds entirely, e.g. "name or email contains":
+  /// `.or([.contains(\.name, text, caseInsensitive: true)], [.contains(\.email, text, caseInsensitive: true)])`.
+  /// No `or` inside an `or`.
+  public static func or(_ alternatives: [Predicate]...) -> Predicate {
+    Predicate(
+      clause: .or(
+        alternatives.map { list in
+          list.map { predicate in
+            guard case .condition(let condition) = predicate.clause else { preconditionFailure("an or can't hold another or") }
+            return condition
+          }
+        }))
   }
 
   /// `field IN values`.
@@ -65,7 +81,7 @@ public struct Predicate<T: Entity> {
 /// The model-independent part of a local query: plain data, comparable, used to intern live queries.
 public struct QuerySpec: Sendable, Hashable {
   public var model: String
-  public var conditions: [QueryCondition] = []
+  public var clauses: [QueryClause] = []
   public var order: [Sort] = []
   public var limit: Int?
   public var archived: ArchivedFilter = .exclude
@@ -77,9 +93,9 @@ public struct QuerySpec: Sendable, Hashable {
 
   public init(model: String) { self.model = model }
 
-  func adding(_ conditions: [QueryCondition]) -> QuerySpec {
+  func adding(_ clauses: [QueryClause]) -> QuerySpec {
     var spec = self
-    spec.conditions.append(contentsOf: conditions)
+    spec.clauses.append(contentsOf: clauses)
     return spec
   }
 
@@ -108,7 +124,7 @@ public struct Query<T: Entity>: Hashable {
 
   public func `where`(_ predicates: Predicate<T>...) -> Query { adding(predicates) }
 
-  func adding(_ predicates: [Predicate<T>]) -> Query { Query(spec: spec.adding(predicates.map(\.condition))) }
+  func adding(_ predicates: [Predicate<T>]) -> Query { Query(spec: spec.adding(predicates.map(\.clause))) }
 
   public func sorted<V: FieldValue>(by keyPath: KeyPath<T, V>, _ order: SortOrder = .ascending) -> Query {
     guard let field = T.fieldNames[keyPath] else { preconditionFailure("\(keyPath) is not a stored field of \(T.modelName)") }
@@ -145,7 +161,7 @@ struct CompiledQuery {
 
   init(_ spec: QuerySpec, meta: ModelMeta) throws {
     self.spec = spec
-    for condition in spec.conditions { try Where.validate(condition, in: meta) }
+    for clause in spec.clauses { try Where.validate(clause, in: meta) }
     order = try spec.order.map { sort in
       guard let index = meta.fieldIndex[sort.field] else { throw CoreError(.validation, "Unknown field \"\(sort.field)\" on \(meta.name)") }
       let kind = meta.fields[index].kind
@@ -155,13 +171,14 @@ struct CompiledQuery {
     archivedApplies = meta.archivable || !meta.cascadingParents.isEmpty
     let indexed = Set(meta.indexes.map { $0[0] })
     var bucket: QueryCondition?
-    for condition in spec.conditions where condition.op == .is && indexed.contains(condition.field) && meta.field(condition.field)?.kind != .decimal {
+    for case .condition(let condition) in spec.clauses
+    where condition.op == .is && (condition.field == "id" || indexed.contains(condition.field)) && meta.field(condition.field)?.kind != .decimal {
       let better = bucket.map { !meta.loadKeys.contains($0.field) && meta.loadKeys.contains(condition.field) } ?? true
       if better { bucket = condition }
     }
     source = bucket.map { (meta.fieldIndex[$0.field]!, $0.value) }
     coverage = bucket.map { ($0.field, $0.value) } ?? (nil, .null)
-    conditionsMatch = Where.rowMatcher(spec.conditions, in: meta)
+    conditionsMatch = Where.rowMatcher(spec.clauses, in: meta)
   }
 
   func matches(_ data: [JSONValue], visible: Bool, archived: Bool) -> Bool {

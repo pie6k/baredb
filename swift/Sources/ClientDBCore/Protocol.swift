@@ -427,6 +427,28 @@ public struct QueryCondition: Sendable, Hashable {
   }
 }
 
+/// One clause of a `where`: a condition, or alternatives (lists of conditions, at least one of which holds entirely).
+/// A `where` holds when every clause does.
+public enum QueryClause: Sendable, Hashable {
+  case condition(QueryCondition)
+  case or([[QueryCondition]])
+
+  /// Every condition of the clause, those inside alternatives included.
+  public var conditions: [QueryCondition] {
+    switch self {
+    case .condition(let condition): [condition]
+    case .or(let alternatives): alternatives.flatMap { $0 }
+    }
+  }
+
+  public var json: JSONValue {
+    switch self {
+    case .condition(let condition): condition.json
+    case .or(let alternatives): ["or": .array(alternatives.map { .array($0.map(\.json)) })]
+    }
+  }
+}
+
 /// A query's order: one field, then the id.
 public struct QueryOrder: Sendable, Hashable {
   public let field: String
@@ -458,19 +480,19 @@ public struct QueryCursor: Sendable, Hashable {
   public var json: JSONValue { ["value": value, "id": .string(id)] }
 }
 
-/// Body of `POST …/query`: one page of the rows of `model` matching every condition, in order.
+/// Body of `POST …/query`: one page of the rows of `model` matching every clause, in order.
 public struct QueryRequest: Sendable, Hashable {
   public var model: String
-  public var conditions: [QueryCondition]
+  public var clauses: [QueryClause]
   /// Ties, and queries without an order, are ordered by id.
   public var order: QueryOrder?
   public var limit: Int
   /// The page after this position (the previous page's `cursor`), or nil for the first page.
   public var after: QueryCursor?
 
-  public init(model: String, conditions: [QueryCondition], order: QueryOrder?, limit: Int, after: QueryCursor? = nil) {
+  public init(model: String, clauses: [QueryClause], order: QueryOrder?, limit: Int, after: QueryCursor? = nil) {
     self.model = model
-    self.conditions = conditions
+    self.clauses = clauses
     self.order = order
     self.limit = limit
     self.after = after
@@ -478,7 +500,7 @@ public struct QueryRequest: Sendable, Hashable {
 
   public var json: JSONValue {
     [
-      "model": .string(model), "where": .array(conditions.map(\.json)), "orderBy": order?.json ?? .null, "limit": .number(Double(limit)),
+      "model": .string(model), "where": .array(clauses.map(\.json)), "orderBy": order?.json ?? .null, "limit": .number(Double(limit)),
       "after": after?.json ?? .null,
     ]
   }

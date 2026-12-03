@@ -288,7 +288,7 @@ actor FakeServer: SyncTransport {
   private func queryResult(_ request: QueryRequest) -> QueryResult {
     queries.append(request)
     let meta = schema[request.model]!
-    let matches = Where.rowMatcher(request.conditions, in: meta)
+    let matches = Where.rowMatcher(request.clauses, in: meta)
     let order = request.order.map { (meta.fieldIndex[$0.field]!, $0.descending) } ?? (0, false)
     let kind = meta.fields[order.0].kind
     func less(_ left: [JSONValue], _ right: [JSONValue]) -> Bool {
