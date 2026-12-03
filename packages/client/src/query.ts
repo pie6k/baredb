@@ -43,7 +43,7 @@ export function narrowSpec(table: Table, spec: QuerySpec, conditions: readonly Q
   for (const condition of conditions) {
     const field = meta.fieldIndex[condition.field]!;
     const better = !bucket || (meta.loadKeys.includes(condition.field) && !meta.loadKeys.includes(meta.fieldNames[bucket.field]!));
-    if (condition.op === "is" && table.indexes.has(field) && better) {
+    if (condition.op === "is" && (field === 0 || table.indexes.has(field)) && better) {
       if (bucket) rest.push({ field: meta.fieldNames[bucket.field]!, op: "is", value: bucket.key });
       bucket = { field, key: condition.value };
     } else rest.push(condition);

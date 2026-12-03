@@ -70,6 +70,10 @@ export class Table {
   }
 
   bucket(field: number, key: unknown): ReadonlySet<RowState> {
+    if (field === 0) {
+      const row = typeof key === "string" ? this.rows.get(key) : undefined;
+      return row ? new Set([row]) : EMPTY_SET;
+    }
     return this.ensureIndex(field).get(key) ?? EMPTY_SET;
   }
 }

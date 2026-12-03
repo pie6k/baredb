@@ -197,6 +197,18 @@ describe("lazy models", () => {
     expect(calls).toHaveLength(1);
   });
 
+  it("where({ id }) loads that row, not the whole model", async () => {
+    const { db, calls } = lazySetup();
+    const byId = db.account.where({ id: "a2" });
+    expect(byId.first).toBeNull();
+    await issue_settle();
+    expect(calls.map((batch) => batch.map((load) => [load.model, load.field, load.key]))).toEqual([[["account", "id", "a2"]]]);
+    expect(byId.status).toBe("complete");
+    expect(byId.first?.name).toBe("Bob");
+    expect(db.account.where({ id: "a2", name: "Ann" }).first).toBeNull();
+    expect(db.$view.replica.tables.account!.rows.size).toBe(1);
+  });
+
   it("load by a unique field, by a foreign key, and as a whole for any other read", async () => {
     const { db, calls } = lazySetup();
     const byEmail = db.account.where({ email: "bob@example.com" });
