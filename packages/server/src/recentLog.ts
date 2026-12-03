@@ -33,15 +33,24 @@ function post(index: Map<string, Postings>, key: string, syncId: number, positio
 const groupKey = (tenantId: string, group: string) => `${tenantId}\u0000${group}`;
 const rowKey = (tenantId: string, model: string, id: string) => `${tenantId}\u0000${model}\u0000${id}`;
 
+/** What a batch counts against the limit: its actions, and the batch itself so empty ones count too. */
+const weight = (batch: LogBatch) => {
+  return batch.actions.length + 1;
+};
+
 /**
- * The last `limit` log batches this process published, in sync-id order without gaps, indexed by the groups their
- * row actions route to (new and old), by row and by client id. Catch-ups (polls, reconnects) whose range it holds
- * read it instead of the log table, and visit only the actions of rows that touched the viewer's groups. Published
- * batches are committed and the log never changes below its head, so a held range is exactly what the table holds.
+ * The newest log batches this process published, up to `limit` actions, in sync-id order without gaps, indexed by
+ * the groups their row actions route to (new and old), by row and by client id. Catch-ups (polls, reconnects) whose
+ * range it holds read it instead of the log table, and visit only the actions of rows that touched the viewer's
+ * groups. Published batches are committed and the log never changes below its head, so a held range is exactly
+ * what the table holds.
  */
 export class RecentLog {
   private batches: LogBatch[] = [];
   private start = 0;
+  /** Weight of the batches from `start`, and of the evicted ones before it that the arrays and indexes still hold. */
+  private held = 0;
+  private evicted = 0;
   private byGroup = new Map<string, Postings>();
   private byRow = new Map<string, Postings>();
   private byClient = new Map<string, Postings>();
@@ -49,18 +58,25 @@ export class RecentLog {
 
   constructor(private readonly limit: number) {}
 
-  /** Batches must come in order; one after a gap starts over from it. */
+  /** Batches must come in order; one after a gap, or one heavier than the limit, starts over. */
   append(batch: LogBatch) {
     if (this.limit <= 0) return;
     const last = this.batches[this.batches.length - 1];
-    if (last && batch.syncId !== last.syncId + 1) this.clear();
+    if ((last && batch.syncId !== last.syncId + 1) || weight(batch) > this.limit) this.clear();
+    if (weight(batch) > this.limit) return;
     this.batches.push(batch);
     this.index(batch);
-    if (this.batches.length - this.start > this.limit) this.start++;
-    // Amortized O(1) trimming: drop the evicted prefix once it's as long as what's kept, and index the rest again.
-    if (this.start >= this.limit) {
+    this.held += weight(batch);
+    while (this.held > this.limit) {
+      const dropped = weight(this.batches[this.start++]!);
+      this.held -= dropped;
+      this.evicted += dropped;
+    }
+    // Amortized O(1) trimming: drop the evicted prefix once it's as heavy as what's kept, and index the rest again.
+    if (this.evicted >= this.held) {
       this.batches = this.batches.slice(this.start);
       this.start = 0;
+      this.evicted = 0;
       this.clearIndexes();
       for (const kept of this.batches) this.index(kept);
     }
@@ -68,12 +84,19 @@ export class RecentLog {
 
   /** The last batch appended, if it still holds it. */
   get last(): LogBatch | undefined {
-    return this.batches[this.batches.length - 1];
+    return this.batches.length > this.start ? this.batches[this.batches.length - 1] : undefined;
+  }
+
+  /** Actions held, plus one per batch: never above the limit. */
+  get size(): number {
+    return this.held;
   }
 
   clear() {
     this.batches = [];
     this.start = 0;
+    this.held = 0;
+    this.evicted = 0;
     this.clearIndexes();
   }
 

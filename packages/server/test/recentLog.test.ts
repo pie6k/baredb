@@ -23,7 +23,7 @@ const upsert = (id: string, groups: string[], oldGroups: string[] = []): LogActi
 
 describe("recent log", () => {
   it("selects a range only when it holds all of it, across evictions and gaps", () => {
-    const recent = new RecentLog(4);
+    const recent = new RecentLog(8);
     for (let syncId = 1; syncId <= 100; syncId++) recent.append(batch(syncId, [upsert(`n${syncId}`, ["a"])]));
     expect(recent.select("t", 96, 100, ["a"], [])!.actions.map((action) => action.kind === "row" && action.id)).toEqual(["n97", "n98", "n99", "n100"]);
     expect(recent.select("t", 95, 100, ["a"], [])).toBeNull();
@@ -35,6 +35,22 @@ describe("recent log", () => {
     const off = new RecentLog(0);
     off.append(batch(1));
     expect(off.select("t", 0, 1, [], [])).toBeNull();
+  });
+
+  it("holds at most its limit of actions, and nothing of a batch heavier than that", () => {
+    const recent = new RecentLog(100);
+    for (let syncId = 1; syncId <= 1_000; syncId++) {
+      recent.append(batch(syncId, Array.from({ length: syncId % 7 }, (_, index) => upsert(`n${syncId}.${index}`, ["a"]))));
+      expect(recent.size).toBeLessThanOrEqual(100);
+    }
+    expect(recent.size).toBeGreaterThan(90);
+    expect(recent.select("t", 990, 1_000, ["a"], [])).not.toBeNull();
+    recent.append(batch(1_001, Array.from({ length: 100 }, (_, index) => upsert(`heavy${index}`, ["a"]))));
+    expect(recent.size).toBe(0);
+    expect(recent.select("t", 1_000, 1_001, ["a"], [])).toBeNull();
+    recent.append(batch(1_002, [upsert("after", ["a"])]));
+    expect(recent.select("t", 1_000, 1_002, ["a"], [])).toBeNull();
+    expect(recent.select("t", 1_001, 1_002, ["a"], [])!.actions).toHaveLength(1);
   });
 
   it("compacts to what the whole range compacts to, for any history, viewer and range", () => {
@@ -55,11 +71,13 @@ describe("recent log", () => {
           return batch(index + 1, actions, { tenantId: entry.tenantId, clientId: entry.clientId });
         });
         for (const each of batches) recent.append(each);
+        let firstHeld = batches.length + 1;
+        for (let total = 0; firstHeld > 1 && (total += batches[firstHeld - 2]!.actions.length + 1) <= limit; firstHeld--);
         const since = Math.min(sinceOffset, batches.length);
         const head = Math.min(since + length, batches.length);
         const visible = new Set(viewerGroups);
         const selected = recent.select("t", since, head, visible, ["c1"]);
-        if (since + 1 < batches.length - limit + 1 && head > since) {
+        if (since + 1 < firstHeld && head > since) {
           expect(selected).toBeNull();
           return;
         }
@@ -114,7 +132,7 @@ describePg("catch-up from the recent log", () => {
     await engine.systemWrite([{ type: "update", model: "issue", id: ids.issue, data: { title: "Fourth" } }], { tenant });
     await engine.idle();
 
-    const fromTable = env.another(issuesPermissions, { recentLogSize: 0 });
+    const fromTable = env.another(issuesPermissions, { recentLogActions: 0 });
     const select = vi.spyOn((engine as unknown as { recentLog: RecentLog }).recentLog, "select");
     const input = { session, clientId: "alice", since: start.syncId, knownGroups: meta.groups };
     const fromMemory = await pullAll(engine, input);
@@ -137,7 +155,7 @@ describePg("catch-up from the recent log", () => {
     const sequencing = env.another(issuesPermissions);
     const following = env.another(issuesPermissions);
     const follow = () => (following as unknown as { followAll(): Promise<void> }).followAll();
-    const fromTable = env.another(issuesPermissions, { recentLogSize: 0 });
+    const fromTable = env.another(issuesPermissions, { recentLogActions: 0 });
     const ids = { alice: generateId(), team: generateId(), issue: generateId() };
     const rename = async (title: string) => {
       await sequencing.systemWrite([{ type: "update", model: "issue", id: ids.issue, data: { title } }], { tenant });

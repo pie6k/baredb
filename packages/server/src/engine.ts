@@ -240,10 +240,11 @@ export interface EngineOptions<S extends AnySchema = AnySchema> {
    */
   readonly retention?: RetentionOptions;
   /**
-   * Log batches kept in memory after publishing (default 10,000), so catch-ups of recent positions (polls,
-   * reconnects) don't read the log table. 0 turns it off.
+   * How many of the newest published log actions to keep in memory (default 50,000), so catch-ups of recent
+   * positions (polls, reconnects) don't read the log table. Memory is about twice that many actions' rows. 0 turns
+   * it off.
    */
-  readonly recentLogSize?: number;
+  readonly recentLogActions?: number;
   /** Test hook: observe every packet delivered to every connection. */
   readonly onDeliver?: (connection: Connection, packet: SyncPacket) => void;
 }
@@ -967,7 +968,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     this.plan = compileAccess(options.permissions);
     const storage = storageOf(this.schema);
     this.tables = options.tables ?? (storage ? new ExternalTables(this.schema, storage) : new NativeTables(this.schema));
-    this.recentLog = new RecentLog(options.recentLogSize ?? 10_000);
+    this.recentLog = new RecentLog(options.recentLogActions ?? 50_000);
     for (const meta of Object.values(this.schema.meta)) {
       if (!this.syncs(meta.name)) continue;
       for (const relation of Object.values(meta.forward)) {
