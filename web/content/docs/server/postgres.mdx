@@ -47,7 +47,7 @@ After upgrading clientdb, run `npx clientdb-prisma models` again and migrate: `c
 
 Engine-owned tables are multi-tenant: every row, log entry and membership carries a tenant. Your session callback sets it, `session: async (request) => { return { viewer: user.id, tenant: user.orgId }; }`, and bootstraps, pulls, groups and the log are all scoped by it. Server writes name it: `engine.systemWrite(operations, { tenant })`.
 
-Prisma tables use a single tenant, and you never pass one. Teams or workspaces inside your app are separated by your permission rules.
+Prisma tables use a single tenant, and you never pass one: the engine refuses a session or write naming another tenant, loudly, rather than serve the one set of rows to both. Teams or workspaces inside your app are separated by your permission rules.
 
 ## Row-level security
 

@@ -881,8 +881,22 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     return message;
   }
 
+  /**
+   * The tenant a transaction is scoped to, checked: external tables map models onto the app's own tables, which
+   * hold one set of rows, so they serve the default tenant only.
+   */
+  tenantScope(tenantId: string): string {
+    if (this.tables.kind === "external" && tenantId !== DEFAULT_TENANT && tenantId !== "*") {
+      throw new Error(
+        `clientdb: refusing tenant "${tenantId}": external tables hold the rows of the default tenant only. Serve tenants with engine-owned tables, or keep \`tenant\` out of sessions.`,
+      );
+    }
+    return tenantId;
+  }
+
   /** Runs `fn` in a transaction scoped to `tenantId` (`"*"` for system jobs across tenants). */
   async withTenant<T>(tenantId: string, fn: (client: PoolClient) => Promise<T>, begin = "BEGIN"): Promise<T> {
+    this.tenantScope(tenantId);
     const client = await this.pool.connect();
     try {
       await client.query(begin);
@@ -1175,7 +1189,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
-      await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [tenantId]);
+      await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [this.tenantScope(tenantId)]);
       const head = Number((await client.query(`SELECT head FROM clientdb_head WHERE id = 1`)).rows[0].head);
       const groups = await this.sessionGroups(session, client);
       const visible = new Set(groups);
@@ -1313,7 +1327,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       try {
         client = await this.pool.connect();
         await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
-        await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [session.tenant]);
+        await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [this.tenantScope(session.tenant)]);
         const head = Number((await client.query(`SELECT head FROM clientdb_head WHERE id = 1`)).rows[0].head);
         reset = options.since == null ? null : await this.resumeProblem(client, options.since, head);
         if (reset) {
@@ -1473,7 +1487,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
-      await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [input.session.tenant]);
+      await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [this.tenantScope(input.session.tenant)]);
       const head = Number((await client.query(`SELECT head FROM clientdb_head WHERE id = 1`)).rows[0].head);
       const reset = await this.resumeProblem(client, input.since, head);
       if (reset) {
@@ -1609,6 +1623,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       });
       return { ok: false as const, rejection: { clientTransactionId: tx.clientTransactionId, code, message } };
     };
+    this.tenantScope(session.tenant);
     if (session.readOnly && !system) return refuse("ReadOnly", session.viewer === null ? "anonymous sessions are read-only" : "this session is read-only", null);
     for (let attempt = 0; ; attempt++) {
       let client: PoolClient | null = null;
@@ -1669,7 +1684,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     const tenantId = options.tenant ?? "default";
     const changes = Object.entries(rows as Record<string, readonly string[] | undefined>).flatMap(([model, ids]) => (ids ?? []).map((id) => ({ model, id })));
     if (!options.transaction) return this.withTenant(tenantId, (client) => this.recordChanges(client, tenantId, changes));
-    await options.transaction.query(`SELECT set_config('clientdb.tenant', $1, true)`, [tenantId]);
+    await options.transaction.query(`SELECT set_config('clientdb.tenant', $1, true)`, [this.tenantScope(tenantId)]);
     return this.recordChanges(options.transaction, tenantId, changes);
   }
 
@@ -1842,7 +1857,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         const client = await this.pool.connect();
         try {
           await client.query("BEGIN");
-          await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [tenantId]);
+          await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [this.tenantScope(tenantId)]);
           const page = await this.tables.page(client, model, after, 1000, { tenantId, forUpdate: true });
           if (page.length === 0) {
             if (invalidate) await client.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, NULL, NULL, $2)`, [tenantId, JSON.stringify([{ kind: "invalidate", model, groups: [...seenGroups] }])]);

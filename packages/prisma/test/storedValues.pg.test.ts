@@ -92,6 +92,19 @@ describePg("rows written through the engine to Prisma-managed tables", () => {
     expect(await snapshot(id)).toEqual(updated);
   });
 
+  it("refuses to serve a tenant other than the default one: the mapped tables hold a single tenant's rows", async () => {
+    const id = generateId();
+    await engine.systemWrite([{ type: "create", model: "invoice", id, data: { id, number: null, reference: null, total: "5", code: "t-1" } }]);
+    const acme = { viewer: "user-1", tenant: "acme", claims: ["accounting"], readOnly: false };
+    const refusal = /tenant "acme".*external tables hold the rows of the default tenant only/;
+    await expect(engine.mutate({ session: acme, clientId: "c" }, { clientId: "c", clientTransactionId: "t", operations: [{ type: "update", model: "invoice", id, data: { total: "6" } }] })).rejects.toThrow(refusal);
+    await expect(engine.systemWrite([{ type: "update", model: "invoice", id, data: { total: "6" } }], { tenant: "acme" })).rejects.toThrow(refusal);
+    await expect(engine.partialMany(acme, [{ model: "invoice", field: "id", key: id }])).rejects.toThrow(refusal);
+    await expect(engine.connect({ session: acme, clientId: "c", send: () => {} })).rejects.toThrow(refusal);
+    await expect(engine.changed({ invoice: [id] }, { tenant: "acme" })).rejects.toThrow(refusal);
+    expect(await stored(id)).toMatchObject({ total: "5.00" });
+  });
+
   it("logs and snapshots a create as the table stored it", async () => {
     const id = generateId();
     await engine.systemWrite([{ type: "create", model: "invoice", id, data: { id, number: null, reference: null, total: "1.005", code: "c-3" } }]);
