@@ -277,6 +277,10 @@ export class Query<E> implements Collection<E> {
     if (this.active) return this.window().length;
     const { table, spec } = this;
     const limit = Math.min(upTo, spec.limit ?? Infinity);
+    if (!spec.bucket && !spec.conditions.length) {
+      const whole = spec.archived === "exclude" ? table.visibleCount - table.archivedCount : spec.archived === "only" ? table.archivedCount : table.visibleCount;
+      return Math.min(whole, limit);
+    }
     const source: Iterable<RowState> = spec.bucket ? table.bucket(spec.bucket.field, spec.bucket.key) : table.rows.values();
     let count = 0;
     for (const row of source) if (this.passes(row) && ++count >= limit) break;

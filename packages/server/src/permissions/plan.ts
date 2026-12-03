@@ -582,6 +582,27 @@ export function compilePlan(schema: AnySchema, permissions: Permissions<any>): C
  * The tokens a viewer holds: the session's (`public|*`, `authenticated|*`, `user|<id>`, `claim:<name>|*`), and
  * `${kind}|${anchor}` for every viewer-side kind it belongs to, read from `db`.
  */
+/** Reads repeated while computing one viewer's tokens (kinds over the same memberships) run once. */
+function memoized(db: DataAccess): DataAccess {
+  const gets = new Map<string, Promise<RowObject | null>>();
+  const finds = new Map<string, Promise<RowObject[]>>();
+  return {
+    get(model, id) {
+      const key = `${model}\u0000${id}`;
+      let read = gets.get(key);
+      if (!read) gets.set(key, (read = Promise.resolve(db.get(model, id))));
+      return read;
+    },
+    find(model, field, value) {
+      const key = `${model}\u0000${field}\u0000${JSON.stringify(value)}`;
+      let read = finds.get(key);
+      if (!read) finds.set(key, (read = Promise.resolve(db.find(model, field, value))));
+      return read;
+    },
+    ...(db.prefetch ? { prefetch: db.prefetch.bind(db) } : {}),
+  };
+}
+
 export async function viewerTokens(
   compiled: CompiledAccess,
   permissions: Permissions<any>,
@@ -589,6 +610,7 @@ export async function viewerTokens(
   viewer: { readonly id: string | null; readonly claims?: Iterable<string> },
 ): Promise<string[]> {
   const out = new Set(sessionTokens(viewer.id, viewer.claims));
+  db = memoized(db);
   const viewerRow = viewer.id === null ? null : await db.get(permissions.viewerModel, viewer.id);
   if (viewer.id === null || !viewerRow) return [...out].sort();
   const interpreter = new RuleInterpreter(permissions, db);

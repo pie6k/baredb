@@ -70,6 +70,8 @@ export class Table {
   readonly indexes = new Map<number, Map<unknown, Set<RowState>>>();
   readonly archivedAt: number;
   visibleCount = 0;
+  /** Visible rows that are archived (their own `archivedAt`, or a cascading parent's). */
+  archivedCount = 0;
   generation = 0;
   /** The generation of a reload that replaces the server's rows whatever their stamps (0: none). */
   replacing = 0;
@@ -585,6 +587,7 @@ export class Replica {
     if (next === row.archived) return;
     this.touch(row);
     row.archived = next;
+    row.table.archivedCount += next ? 1 : -1;
     for (const child of row.table.meta.cascadingChildren) {
       const childTable = this.tables[child.source]!;
       for (const c of childTable.bucket(childTable.meta.fieldIndex[child.fk]!, row.id)) this.updateArchived(c);

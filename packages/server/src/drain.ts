@@ -345,10 +345,8 @@ export async function drain(context: DrainContext, client: PoolClient, batchSize
   for (const tenantId of [...recompute.keys()].sort()) {
     if (tenantId === "*") continue;
     const access = new PgAccess(client, context.schema, tenantId, false, context.tables);
-    for (const viewer of [...recompute.get(tenantId)!].sort()) {
-      const delta = await recomputeViewer(context, client, access, tenantId, viewer);
-      if (delta) out.push({ tenantId, action: { kind: "tokens", viewer, add: delta.add, remove: delta.remove } });
-    }
+    const deltas = await recomputeViewers(context, client, access, tenantId, [...recompute.get(tenantId)!].sort());
+    for (const [viewer, delta] of deltas) out.push({ tenantId, action: { kind: "tokens", viewer, add: delta.add, remove: delta.remove } });
   }
 
   const nonce = randomBytes(6).toString("base64url");
@@ -411,27 +409,41 @@ function affectedViewers(
 }
 
 /**
- * Recomputes one viewer's tokens under the stored row's lock and stores them; returns the delta, or null when nothing
- * changed or no session of the viewer has been served (then there is nothing to tell, only the tokens to keep).
+ * Recomputes viewers' tokens under their stored rows' locks (taken together, in viewer order) and stores them;
+ * returns the deltas in viewer order, leaving out viewers whose tokens didn't change and those no session has been
+ * served for (then there is nothing to tell, only the tokens to keep).
  */
-export async function recomputeViewer(
+export async function recomputeViewers(
   context: Pick<DrainContext, "compiled" | "permissions">,
   client: PoolClient,
   access: PgAccess,
   tenantId: string,
-  viewer: string,
-): Promise<{ add: string[]; remove: string[] } | null> {
-  const lock = await client.query(`SELECT tokens FROM clientdb.viewer_tokens WHERE tenant_id = $1 AND viewer_id = $2 FOR UPDATE`, [tenantId, viewer]);
-  const fresh = await viewerTokens(context.compiled, context.permissions, access, { id: viewer });
-  if (lock.rows.length === 0) {
-    await client.query(`INSERT INTO clientdb.viewer_tokens (tenant_id, viewer_id, tokens) VALUES ($1, $2, $3) ON CONFLICT (tenant_id, viewer_id) DO UPDATE SET tokens = EXCLUDED.tokens`, [tenantId, viewer, fresh]);
-    return null;
+  viewers: readonly string[],
+): Promise<[string, { add: string[]; remove: string[] }][]> {
+  const locked = await client.query(`SELECT viewer_id, tokens FROM clientdb.viewer_tokens WHERE tenant_id = $1 AND viewer_id = ANY($2::text[]) ORDER BY viewer_id FOR UPDATE`, [tenantId, viewers]);
+  const storedBy = new Map<string, string[]>(locked.rows.map((row) => [String(row.viewer_id), row.tokens as string[]]));
+  const deltas: [string, { add: string[]; remove: string[] }][] = [];
+  const writes: { viewer: string; tokens: string[] }[] = [];
+  for (const viewer of viewers) {
+    const fresh = await viewerTokens(context.compiled, context.permissions, access, { id: viewer });
+    const held = storedBy.get(viewer);
+    if (!held) {
+      writes.push({ viewer, tokens: fresh });
+      continue;
+    }
+    const stored = new Set(held);
+    const next = new Set(fresh);
+    const add = fresh.filter((token) => !stored.has(token));
+    const remove = held.filter((token) => !next.has(token)).sort();
+    if (!add.length && !remove.length) continue;
+    writes.push({ viewer, tokens: fresh });
+    deltas.push([viewer, { add, remove }]);
   }
-  const stored = new Set<string>(lock.rows[0].tokens as string[]);
-  const next = new Set(fresh);
-  const add = fresh.filter((held) => !stored.has(held));
-  const remove = [...stored].filter((held) => !next.has(held)).sort();
-  if (!add.length && !remove.length) return null;
-  await client.query(`UPDATE clientdb.viewer_tokens SET tokens = $3 WHERE tenant_id = $1 AND viewer_id = $2`, [tenantId, viewer, fresh]);
-  return { add, remove };
+  if (writes.length) {
+    await client.query(
+      `INSERT INTO clientdb.viewer_tokens (tenant_id, viewer_id, tokens) SELECT $1, w.viewer, ARRAY(SELECT jsonb_array_elements_text(w.tokens)) FROM jsonb_to_recordset($2::jsonb) AS w(viewer text, tokens jsonb) ON CONFLICT (tenant_id, viewer_id) DO UPDATE SET tokens = EXCLUDED.tokens`,
+      [tenantId, JSON.stringify(writes)],
+    );
+  }
+  return deltas;
 }

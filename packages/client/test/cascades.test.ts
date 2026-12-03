@@ -85,6 +85,31 @@ describe('onDelete: "cascade" in the TypeScript schema', () => {
     expect(db.cardComment.get("n1")!.isArchived).toBe(false);
   });
 
+  it("counts whole models without scanning, in step with their rows through archives, deletes and undo", () => {
+    const { db } = setup();
+    const check = () => {
+      for (const model of ["board", "person", "card", "cardComment"] as const) {
+        expect(db[model].count, model).toBe(db[model].all.length);
+        expect(db[model].includeArchived().count, `${model} with archived`).toBe(db[model].includeArchived().all.length);
+        expect(db[model].isEmpty, `${model} empty`).toBe(db[model].all.length === 0);
+      }
+    };
+    check();
+    db.board.get("b1")!.archive();
+    check();
+    db.person.get("p1")!.archive();
+    check();
+    db.board.get("b1")!.unarchive();
+    check();
+    const deleted = db.person.get("p1")!.delete();
+    check();
+    db.card.create({ boardId: "b2", assigneeId: null, title: "new" });
+    check();
+    db.$undo();
+    check();
+    void deleted;
+  });
+
   it("deletes from either cascading parent, and undo restores the whole subtree", () => {
     const { db } = setup();
     const byAssignee = db.person.get("p1")!.delete();

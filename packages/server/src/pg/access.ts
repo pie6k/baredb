@@ -8,6 +8,8 @@ import { NativeTables, type Queryable, type Tables } from "./tables";
  */
 export class PgAccess implements DataAccess {
   private readonly cache = new Map<string, RowObject | null>();
+  /** `find` results as row ids, per model; a write to the model forgets them. */
+  private readonly found = new Map<string, Map<string, string[]>>();
   readonly tables: Tables;
 
   constructor(
@@ -45,8 +47,14 @@ export class PgAccess implements DataAccess {
 
   async find(model: string, field: string, value: unknown): Promise<RowObject[]> {
     if (value === null || value === undefined) return [];
+    const key = `${field}\u0000${JSON.stringify(value)}`;
+    const ids = this.found.get(model)?.get(key);
+    if (ids) return ids.map((id) => this.cache.get(`${model}:${id}`)).filter((row): row is RowObject => row != null);
     const rows = await this.tables.find(this.client, this.tenantId, model, field, value);
     for (const row of rows) this.cache.set(`${model}:${row.id}`, row);
+    let byKey = this.found.get(model);
+    if (!byKey) this.found.set(model, (byKey = new Map()));
+    byKey.set(key, rows.map((row) => String(row.id)));
     return rows;
   }
 
@@ -58,6 +66,7 @@ export class PgAccess implements DataAccess {
   /** Returns the row as stored, with the values the database generated. */
   async insert(model: string, row: RowObject): Promise<RowObject> {
     const stored = await this.tables.insert(this.client, this.tenantId, model, row);
+    this.found.delete(model);
     this.cache.set(`${model}:${stored.id}`, { ...stored });
     return stored;
   }
@@ -65,12 +74,15 @@ export class PgAccess implements DataAccess {
   /** Returns the row as stored. */
   async update(model: string, id: string, data: RowObject): Promise<RowObject> {
     const stored = await this.tables.update(this.client, this.tenantId, model, id, data);
+    this.found.delete(model);
     this.cache.set(`${model}:${id}`, { ...stored });
     return stored;
   }
 
   async delete(model: string, id: string) {
     await this.tables.delete(this.client, this.tenantId, model, id);
+    // A foreign key's ON DELETE may remove or change rows of other models.
+    this.found.clear();
     this.cache.set(`${model}:${id}`, null);
   }
 }
