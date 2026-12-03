@@ -255,11 +255,12 @@ struct ClientTests {
 @MainActor
 @Suite("Sync driver")
 struct SyncTests {
-  func open(_ server: FakeServer, storage: any ClientStorage = MemoryStorage(), readOnly: Bool = false, load: LoadMode = .eager) async throws
-    -> ClientDB
-  {
+  func open(
+    _ server: FakeServer, storage: any ClientStorage = MemoryStorage(), readOnly: Bool = false, load: LoadMode = .eager,
+    environment: ClientEnvironment = testEnvironment()
+  ) async throws -> ClientDB {
     try await ClientDB.open(
-      schema: .generated, storage: storage, sync: SyncOptions(transport: server, pollInterval: nil, pushDelay: .zero), environment: testEnvironment(),
+      schema: .generated, storage: storage, sync: SyncOptions(transport: server, pollInterval: nil, pushDelay: .zero), environment: environment,
       readOnly: readOnly, load: load)
   }
 
@@ -548,6 +549,64 @@ struct SyncTests {
     #expect(await server.field("team", "t1", 1) == "Renamed")
     #expect(await server.bootstraps.count == 2)
     await db.close()
+  }
+
+  /// Framecast: Olga renames a team on a train; the server applies it but the answer is lost. Max renames it after
+  /// her. By the time Olga is back the server pruned its log and the ids of applied transactions.
+  @Test func aResendTheServerMayHaveAppliedIsStaleNeverAppliedTwice() async throws {
+    let server = FakeServer(schema: .generated)
+    await server.seed("team", ["id": "t1", "name": "Core"])
+    let storage = MemoryStorage()
+    let olga = try await open(server, storage: storage)
+    try await olga.ready()
+    let max = try await open(server, environment: ClientEnvironment(now: { 1_000_000 }, newId: { UUID().uuidString }))
+    try await max.ready()
+
+    await server.setLosesAnswers(true)
+    let rename = try olga.teams["t1"]!.update { $0.name = "Olga's name" }
+    await eventually(on: server) { $0.field("team", "t1", 1) == "Olga's name" }
+    #expect(rename.isPending)
+    let stored = await storage.load()?.snapshot.outbox.first { $0.clientTransactionId == rename.transactionId }
+    #expect(stored?.base != nil, "stored with its base before it was sent")
+    await server.setLosesAnswers(false)
+
+    try await max.teams["t1"]!.update { $0.name = "Max's name" }.confirmed()
+    await server.pruneLog()
+    await server.pruneTransactions()
+
+    try await olga.sync()
+    do {
+      try await rename.confirmed()
+      Testing.Issue.record("the resend was confirmed")
+    } catch let rejection as TransactionRejection {
+      #expect(rejection.code == "Stale")
+    }
+    #expect(await server.field("team", "t1", 1) == "Max's name", "Olga's rename is not applied a second time over Max's")
+    #expect(olga.teams["t1"]?.name == "Max's name")
+    #expect(olga.pendingCount == 0)
+    await olga.close()
+    await max.close()
+  }
+
+  /// A write first sent in a pull the server answers `reset` was not applied: it is sent again from the fresh position.
+  @Test func aWriteFirstSentInAResetPullIsApplied() async throws {
+    let server = FakeServer(schema: .generated)
+    await server.seed("team", ["id": "t1", "name": "Core"])
+    let olga = try await open(server)
+    try await olga.ready()
+    let max = try await open(server, environment: ClientEnvironment(now: { 1_000_000 }, newId: { UUID().uuidString }))
+    try await max.ready()
+    try await max.teams["t1"]!.update { $0.name = "Max's name" }.confirmed()
+    await server.pruneLog()
+    await server.pruneTransactions()
+
+    let rename = try olga.teams["t1"]!.update { $0.name = "Olga's name" }
+    try await olga.sync()
+    try await rename.confirmed()
+    #expect(await server.field("team", "t1", 1) == "Olga's name")
+    #expect(await server.bootstraps.count > 2, "Olga loaded afresh")
+    await olga.close()
+    await max.close()
   }
 
   @Test func realtimeConnection() async throws {

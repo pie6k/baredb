@@ -75,6 +75,8 @@ final class SyncClient {
   private var liveReady = false
   private var barriers: [String: CheckedContinuation<Bool, Never>] = [:]
   private var sentTransactionIds = Set<String>()
+  /// Transactions first sent on the current socket (their `base` is dropped if the server answers `reset`).
+  private var firstSentOnSocket: [String] = []
   private var attempt = 0
   private var realtimeUnavailable = false
   private var mainTask: Task<Void, Never>?
@@ -320,7 +322,7 @@ final class SyncClient {
     if db.replica.syncId == nil { return try await bootstrap(models: nil) }
     if let startingOver { try await startingOver.value }
     if live == nil { setStatus(.syncing) }
-    let outbox = live == nil ? db.replica.outbox() : []
+    let (outbox, firstSent) = live == nil ? await db.outgoing() : ([], [])
     var hello = hello(outbox)
     hello.since = db.replica.syncId ?? "0"
     do {
@@ -334,6 +336,7 @@ final class SyncClient {
         case .end(let syncId, let confirmed, let rejected):
           db.receive(SyncPacket(syncId: syncId, confirmed: confirmed, rejected: rejected))
         case .reset:
+          await db.unsend(firstSent)
           try await startOver()
           // The outbox stays: send it now, so its confirmations come from the new position.
           return try await pullOnce()
@@ -370,7 +373,9 @@ final class SyncClient {
 
   private func sendOutbox() async {
     guard let db, let live else { return }
-    let transactions = db.replica.outbox().filter { !sentTransactionIds.contains($0.clientTransactionId) }
+    let (outbox, firstSent) = await db.outgoing()
+    firstSentOnSocket.append(contentsOf: firstSent)
+    let transactions = outbox.filter { !sentTransactionIds.contains($0.clientTransactionId) }
     guard !transactions.isEmpty else { return }
     for transaction in transactions { sentTransactionIds.insert(transaction.clientTransactionId) }
     do {
@@ -409,6 +414,7 @@ final class SyncClient {
     liveReady = true
     db.isLive = true
     sentTransactionIds = []
+    firstSentOnSocket = []
     defer {
       live = nil
       liveReady = false
@@ -418,7 +424,7 @@ final class SyncClient {
     }
     setStatus(.online)
     attempt = 0
-    // Exactly-once on the server makes resending everything after a reconnect safe.
+    // The server applies a transaction at most once, so resending everything after a reconnect is safe.
     await sendOutbox()
     // A `sync()` whose pull failed is still waiting for one.
     if !syncCallers.isEmpty || !syncWaiters.isEmpty { Task { try? await self.sync() } }
@@ -432,6 +438,8 @@ final class SyncClient {
       case .synced(let id):
         barriers.removeValue(forKey: id)?.resume(returning: true)
       case .reset:
+        // The server answers `reset` before applying anything sent on this socket.
+        await db.unsend(firstSentOnSocket)
         // The server closes the socket; the reconnect resumes from where the fresh load ends.
         try await startOver()
         return

@@ -108,20 +108,30 @@ public struct WireTransaction: Sendable, Hashable {
   public let clientId: String
   public let clientTransactionId: String
   public let operations: [WriteOperation]
+  /// The sync id the client had when it first sent the transaction (nil until then). The server applied it, if ever,
+  /// at that position or later, so once it no longer keeps the transaction's id it can tell a resend it may have
+  /// applied (refused as `Stale`) from one it never saw.
+  public let base: String?
 
-  public init(clientId: String, clientTransactionId: String, operations: [WriteOperation]) {
+  public init(clientId: String, clientTransactionId: String, operations: [WriteOperation], base: String? = nil) {
     self.clientId = clientId
     self.clientTransactionId = clientTransactionId
     self.operations = operations
+    self.base = base
   }
 
   public init(json: JSONValue) throws {
     clientId = try string(json, "clientId")
     clientTransactionId = try string(json, "clientTransactionId")
     operations = try (json["operations"]?.arrayValue ?? []).map(WriteOperation.init(json:))
+    base = json["base"]?.stringValue
   }
 
-  public var json: JSONValue { ["clientId": .string(clientId), "clientTransactionId": .string(clientTransactionId), "operations": .array(operations.map(\.json))] }
+  public var json: JSONValue {
+    var object: JSONObject = ["clientId": .string(clientId), "clientTransactionId": .string(clientTransactionId), "operations": .array(operations.map(\.json))]
+    if let base { object["base"] = .string(base) }
+    return .object(object)
+  }
 }
 
 public enum SyncAction: Sendable, Hashable {
@@ -169,7 +179,7 @@ public enum SyncAction: Sendable, Hashable {
 
 public struct TransactionRejection: Sendable, Hashable, Error {
   public let clientTransactionId: String
-  /// `Forbidden`, `AccessLost`, `Conflict`, `Validation`, `SchemaOutdated`, `NotFound` or `ReadOnly`.
+  /// `Forbidden`, `AccessLost`, `Conflict`, `Validation`, `SchemaOutdated`, `NotFound`, `ReadOnly` or `Stale`.
   public let code: String
   public let message: String
 

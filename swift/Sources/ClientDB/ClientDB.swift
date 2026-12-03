@@ -484,6 +484,30 @@ public final class ClientDB {
     for transaction in replica.outbox() { try? await waitForSettlement(transaction.clientTransactionId) }
   }
 
+  /// The outbox to send, with a `base` on every transaction. A transaction sent for the first time is stored with its
+  /// base before it leaves: a restart must resend it with the same one. Returns the ids sent for the first time.
+  func outgoing() async -> (transactions: [WireTransaction], firstSent: [String]) {
+    let firstSent = replica.stampBases()
+    journal(firstSent)
+    await flushStorage()
+    return (replica.outbox(), firstSent)
+  }
+
+  /// The request that first sent these was answered `reset` without applying anything: they count as never sent.
+  func unsend(_ transactionIds: [String]) async {
+    guard !transactionIds.isEmpty else { return }
+    replica.unstampBases(transactionIds)
+    journal(transactionIds)
+    await flushStorage()
+  }
+
+  private func journal(_ transactionIds: [String]) {
+    let ids = Set(transactionIds)
+    for wire in replica.outbox() where ids.contains(wire.clientTransactionId) {
+      enqueueStorage { try await $0.outboxPut(wire) }
+    }
+  }
+
   // MARK: Change sets
 
   /// Applies the replica's pending change set to entities, queries, storage and sync.

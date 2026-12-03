@@ -132,6 +132,8 @@ public final class LocalTransaction {
   public let mode: TransactionMode
   public internal(set) var undoable = true
   public internal(set) var sealed = false
+  /// The sync id when it was first sent (`WireTransaction.base`); nil until then.
+  public internal(set) var base: String?
 
   init(id: String, clientId: String, mode: TransactionMode) {
     self.id = id
@@ -744,7 +746,25 @@ public final class Replica {
 
   /// Sealed transactions not yet confirmed or rejected, in commit order.
   public func outbox() -> [WireTransaction] {
-    unsettled.map { WireTransaction(clientId: $0.clientId, clientTransactionId: $0.id, operations: $0.operations) }
+    unsettled.map { WireTransaction(clientId: $0.clientId, clientTransactionId: $0.id, operations: $0.operations, base: $0.base) }
+  }
+
+  /// About to send the outbox: every transaction not sent before takes the current sync id as its `base`. Returns
+  /// their ids (none while there is no sync id: nothing is sent before the first bootstrap).
+  public func stampBases() -> [String] {
+    guard let syncId else { return [] }
+    var stamped: [String] = []
+    for transaction in unsettled where transaction.base == nil {
+      transaction.base = syncId
+      stamped.append(transaction.id)
+    }
+    return stamped
+  }
+
+  /// The server refused, unapplied, the request that first sent these transactions: they count as never sent.
+  public func unstampBases(_ transactionIds: [String]) {
+    let ids = Set(transactionIds)
+    for transaction in unsettled where ids.contains(transaction.id) { transaction.base = nil }
   }
 
   public var pendingCount: Int { unsettled.count }
@@ -1303,16 +1323,18 @@ public final class Replica {
     for group in state.groups { groups.insert(group) }
     syncId = state.syncId
     for wire in state.outbox {
+      let transaction: LocalTransaction?
       do {
-        try commit(wire.clientTransactionId, wire.operations, mode: .replay, clientId: wire.clientId)
+        transaction = try commit(wire.clientTransactionId, wire.operations, mode: .replay, clientId: wire.clientId)
       } catch {
         // An op that no longer applies locally (e.g. its row is gone) is still sent; the server decides.
         try? begin(wire.clientTransactionId, mode: .replay, clientId: wire.clientId)
         for operation in wire.operations {
           do { try apply(operation) } catch { open!.operations.append(operation) }
         }
-        _ = try? seal()
+        transaction = try? seal()
       }
+      transaction?.base = wire.base
     }
   }
 

@@ -11,7 +11,12 @@ actor FakeServer: SyncTransport {
   var syncId = 0
   /// Pulls from a position before this answer `reset` (the log was pruned).
   var prunedBefore = 0
-  var applied = Set<String>()
+  /// Applied transaction ids, each with the sync id it was applied at.
+  var applied: [String: Int] = [:]
+  /// Transactions first sent from a position before this may have been applied and forgotten: refused `Stale`.
+  var transactionsHorizon = 0
+  /// Pulls apply what they carry, then fail before the client sees the answer.
+  var losesAnswers = false
   var groups = ["g1"]
   var reject: @Sendable (WireTransaction) -> String? = { _ in nil }
   var pulls: [PullRequest] = []
@@ -38,6 +43,14 @@ actor FakeServer: SyncTransport {
     syncId += 1
     prunedBefore = syncId
   }
+
+  /// Forgets the ids of every transaction applied so far.
+  func pruneTransactions() {
+    transactionsHorizon = max(transactionsHorizon, (applied.values.max() ?? -1) + 1)
+    applied = [:]
+  }
+
+  func setLosesAnswers(_ loses: Bool) { losesAnswers = loses }
 
   func invalidate(_ model: String) {
     syncId += 1
@@ -147,18 +160,24 @@ actor FakeServer: SyncTransport {
 
   nonisolated func pull(_ request: PullRequest) async throws -> AsyncThrowingStream<StreamMessage, Error> {
     if let failure = await pullFailure { throw failure }
-    return await pullMessages(request)
+    let messages = await pullMessages(request)
+    if await losesAnswers { throw URLError(.networkConnectionLost) }
+    return messages
   }
 
   private func settle(_ transactions: [WireTransaction]) -> (confirmed: [String], rejected: [TransactionRejection]) {
     var confirmed: [String] = []
     var rejected: [TransactionRejection] = []
     for transaction in transactions {
-      if applied.contains(transaction.clientTransactionId) {
+      if applied[transaction.clientTransactionId] != nil {
         confirmed.append(transaction.clientTransactionId)
         continue
       }
-      applied.insert(transaction.clientTransactionId)
+      if transactionsHorizon > 0, (transaction.base.flatMap { Int($0) } ?? 0) < transactionsHorizon {
+        rejected.append(TransactionRejection(clientTransactionId: transaction.clientTransactionId, code: "Stale", message: "may have been applied already"))
+        continue
+      }
+      applied[transaction.clientTransactionId] = syncId
       if let rejection = apply(transaction) { rejected.append(rejection) } else { confirmed.append(transaction.clientTransactionId) }
     }
     return (confirmed, rejected)
@@ -257,6 +276,11 @@ actor FakeServer: SyncTransport {
   private func open(_ hello: Hello) throws -> FakeLive {
     guard liveEnabled else { throw NSError(domain: NSURLErrorDomain, code: NSURLErrorUnsupportedURL) }
     let live = FakeLive(server: self)
+    if Int(hello.since ?? "0") ?? 0 < prunedBefore {
+      live.resetting = true
+      live.continuation.yield(.reset(reason: "pruned"))
+      return live
+    }
     live.continuation.yield(.hello(session))
     lives.append((live, Int(hello.since ?? "0") ?? 0))
     broadcast()
@@ -264,6 +288,7 @@ actor FakeServer: SyncTransport {
   }
 
   func received(_ message: ClientMessage, from live: FakeLive) {
+    if live.resetting { return }
     switch message {
     case .transactions(let transactions):
       let (confirmed, rejected) = settle(transactions)
@@ -306,6 +331,8 @@ final class FakeLive: LiveConnection, @unchecked Sendable {
   let server: FakeServer
   let messages: AsyncThrowingStream<ServerMessage, Error>
   let continuation: AsyncThrowingStream<ServerMessage, Error>.Continuation
+  /// Answered `reset`: everything sent on it is dropped unapplied.
+  var resetting = false
 
   init(server: FakeServer) {
     self.server = server
