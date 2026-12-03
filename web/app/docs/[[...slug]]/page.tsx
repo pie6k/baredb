@@ -20,6 +20,7 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
   return {
     title: doc.slug ? doc.title : "Documentation",
     description: doc.description,
+    alternates: { canonical: doc.slug ? `/docs/${doc.slug}` : "/docs" },
   };
 }
 

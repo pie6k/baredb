@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import { Clients } from "../components/marketing/Clients";
 import { ClosingCta } from "../components/marketing/ClosingCta";
 import { Faq } from "../components/marketing/Faq";
@@ -16,6 +17,8 @@ import { Speed } from "../components/marketing/Speed";
 import { SiteFooter } from "../components/SiteFooter";
 import { SiteHeader } from "../components/SiteHeader";
 import { highlight } from "../lib/highlight";
+
+export const metadata: Metadata = { alternates: { canonical: "/" } };
 
 async function highlightSnippets(): Promise<HighlightedSnippets> {
   const entries = await Promise.all(
