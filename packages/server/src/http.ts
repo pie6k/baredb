@@ -3,7 +3,7 @@ import type { Http2ServerRequest, Http2ServerResponse } from "node:http2";
 import { Readable, type Duplex } from "node:stream";
 import { WebSocketServer, type WebSocket } from "ws";
 import { PROTOCOL_VERSION, type ClientMessage, type ServerMessage, type SyncPacket } from "@clientdb/core";
-import { loadRefusal, NotAllowedError, ResetRequired, RevalidateRequired, type Connection, type SyncEngine } from "./engine";
+import { loadRefusal, NotAllowedError, ResetRequired, RevalidateRequired, type Connection, type ConnectOptions, type SyncEngine } from "./engine";
 import { assertSecret, DEFAULT_TOKEN_TTL_SECONDS, isLoadMode, requestToken, resolveSession, verifySyncToken, type Session } from "./auth";
 import { createFetchHandler, DEFAULT_BODY_LIMIT, originAllowed, type CorsOptions, type SessionOptions } from "./fetch";
 
@@ -72,6 +72,15 @@ function packetMessage(packet: SyncPacket): string {
     packetMessages.set(packet, message);
   }
   return message;
+}
+
+const packetFrames = new WeakMap<SyncPacket, Buffer>();
+
+/** A packet's socket message as UTF-8 bytes, encoded once however many sockets receive the same packet. */
+function packetFrame(packet: SyncPacket): Buffer {
+  let frame = packetFrames.get(packet);
+  if (!frame) packetFrames.set(packet, (frame = Buffer.from(packetMessage(packet))));
+  return frame;
 }
 
 /** Whether a WebSocket upgrade's `Origin` names the host it was sent to (an opaque `null` origin never does). */
@@ -404,6 +413,15 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
     };
     if (live.expiresAt !== null || options.session) schedule(live.expiresAt);
 
+    // Outside the message handler: callbacks the connection keeps must not keep the hello (its token and interest lists).
+    const transport: Pick<ConnectOptions, "send" | "sendReplay" | "abort"> = {
+      send: (packet) => {
+        if (ws.readyState === ws.OPEN) ws.send(packetFrame(packet), { binary: false });
+      },
+      sendReplay: (result) => send({ t: "replay", ...result }),
+      abort: () => ws.close(1011, "server error, reconnect"),
+    };
+
     ws.on("message", async (raw) => {
       let message: ClientMessage;
       try {
@@ -430,11 +448,7 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
             planHash: typeof message.planHash === "string" ? message.planHash : null,
             clientIds: message.clientIds,
             interest: Array.isArray(message.interest) ? message.interest : undefined,
-            send: (packet) => {
-              if (ws.readyState === ws.OPEN) ws.send(packetMessage(packet));
-            },
-            sendReplay: (result) => send({ t: "replay", ...result }),
-            abort: () => ws.close(1011, "server error, reconnect"),
+            ...transport,
           });
         } catch (error) {
           if (error instanceof ResetRequired || error instanceof RevalidateRequired) {

@@ -294,6 +294,21 @@ class Rejection extends Error {
   }
 }
 
+/**
+ * One string per token for all connections: a viewer holds hundreds (a teammate rule names each teammate), and each
+ * connection's copies came from its own parse. Forgotten in bulk when it grows past a bound.
+ */
+const internedTokens = new Map<string, string>();
+const INTERNED_TOKENS = 1_000_000;
+
+function internToken(token: string): string {
+  const known = internedTokens.get(token);
+  if (known !== undefined) return known;
+  if (internedTokens.size >= INTERNED_TOKENS) internedTokens.clear();
+  internedTokens.set(token, token);
+  return token;
+}
+
 const DRAIN_LOCK = "hashtext('clientdb_drain')";
 const RETRYABLE = new Set(["40P01", "40001"]);
 /** Captured changes one drain step takes. */
@@ -651,10 +666,15 @@ export class Connection {
   session: Session;
   readonly load: LoadMode;
 
+  /** What the connection needs once connected (not the hello's token and interest lists). */
+  readonly options: Pick<ConnectOptions, "session" | "clientId" | "send" | "sendReplay" | "applied" | "abort">;
+
   constructor(
     private readonly engine: SyncEngine,
-    readonly options: ConnectOptions,
+    options: ConnectOptions,
   ) {
+    const { session, clientId, send, sendReplay, applied, abort } = options;
+    this.options = { session, clientId, send, sendReplay, applied, abort };
     this.clientIds = new Set([options.clientId, ...(options.clientIds ?? [])]);
     this.session = options.session;
     this.load = options.load ?? "schema";
@@ -689,6 +709,24 @@ export class Connection {
     };
     this.queue = (this.pending++ === 0 ? run() : this.queue.then(run)).catch((error) => this.drop(error));
     return this.queue;
+  }
+
+  /** `enqueue` for a task that is usually synchronous: run in place when nothing is pending (most deliveries). */
+  enqueueNow(task: () => void | Promise<void>) {
+    if (this.pending !== 0) {
+      void this.enqueue(async () => task());
+      return;
+    }
+    if (this.closed) return;
+    let result: void | Promise<void>;
+    try {
+      result = task();
+    } catch (error) {
+      this.drop(error);
+      return;
+    }
+    // A task that turned out asynchronous holds later deliveries until it settles.
+    if (result instanceof Promise) void this.enqueue(() => result);
   }
 
   /** A published tokens action will give the connection these tokens: entries after it must reach the connection. */
@@ -1342,15 +1380,44 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         else byConnection.set(connection, [entry]);
       }
     }
-    for (const [connection, entries] of byConnection) connection.enqueue(() => this.deliverTo(connection, entries));
+    this.packets.clear();
+    for (const [connection, entries] of byConnection) connection.enqueueNow(() => this.deliverTo(connection, entries));
   }
 
-  private async deliverTo(connection: Connection, entries: readonly LogEntry[]) {
+  /**
+   * Packets of the latest publish by content: recipients that get the same actions at the same position share one
+   * packet (and so its serialization and encoded frame).
+   */
+  private readonly packets = new Map<string, SyncPacket>();
+  private readonly positions = new WeakMap<LogEntry, string>();
+
+  /** An entry's position as a sync id, formatted once for all its recipients. */
+  private positionOf(entry: LogEntry): string {
+    let position = this.positions.get(entry);
+    if (position === undefined) this.positions.set(entry, (position = formatPosition(entry.position, entry.nonce)));
+    return position;
+  }
+  private readonly actionIds = new WeakMap<object, number>();
+  private nextActionId = 0;
+
+  private sharedPacket(syncId: string, out: Delivered, plan: AccessPlan | null): SyncPacket {
+    let key = `${syncId}\u0000${plan ? "p" : ""}\u0000${out.confirmed.join(",")}\u0000`;
+    for (const action of out.actions) {
+      let id = this.actionIds.get(action);
+      if (id === undefined) this.actionIds.set(action, (id = this.nextActionId++));
+      key += `${id},`;
+    }
+    let packet = this.packets.get(key);
+    if (!packet) this.packets.set(key, (packet = { syncId, actions: out.actions, confirmed: out.confirmed, ...(plan ? { plan } : {}) }));
+    return packet;
+  }
+
+  private deliverTo(connection: Connection, entries: readonly LogEntry[]) {
     for (const entry of entries) {
       const action = entry.action;
       if (action.kind === "tokens" && action.viewer === connection.viewerId && entry.tenantId === connection.tenantId) connection.unexpect(action.add);
     }
-    const pending = entries.filter((entry) => entry.position > connection.cursor);
+    const pending = entries[0]!.position > connection.cursor ? entries : entries.filter((entry) => entry.position > connection.cursor);
     if (!pending.length) {
       connection.reindex();
       return;
@@ -1361,15 +1428,15 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     deliver(this.schema, this.plan, pending, connection.stream, out);
     const last = pending[pending.length - 1]!;
     connection.cursor = last.position;
-    connection.position = formatPosition(last.position, last.nonce);
+    connection.position = this.positionOf(last);
     if (before) {
       connection.reindex();
       const removed = [...before].filter((token) => !connection.stream.walk.has(token));
       if (removed.length) this.accessRemoved(connection.session, removed, "rules");
     }
     if (out.actions.length || out.confirmed.length) {
-      const plan = out.actions.some((action) => action.type === "plan" && action.hash === this.plan.hash) ? { plan: this.plan } : {};
-      connection.send({ syncId: connection.position, actions: out.actions, confirmed: out.confirmed, ...plan });
+      const plan = out.actions.some((action) => action.type === "plan" && action.hash === this.plan.hash) ? this.plan : null;
+      connection.send(this.sharedPacket(connection.position, out, plan));
     }
   }
 
@@ -1390,7 +1457,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       const remove = before.filter((token) => !after.includes(token));
       const add = after.filter((token) => !before.includes(token));
       for (const token of remove) connection.stream.walk.delete(token);
-      for (const token of add) connection.stream.walk.add(token);
+      for (const token of add) connection.stream.walk.add(internToken(token));
       connection.reindex();
       if (!add.length && !remove.length) return;
       if (remove.length) this.accessRemoved(session, remove, "claim");
@@ -1768,7 +1835,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     if (add.length || remove.length) {
       out.actions.push({ type: "tokens", add, remove });
       state.walk.clear();
-      for (const token of tokens) state.walk.add(token);
+      for (const token of tokens) state.walk.add(internToken(token));
       const claims = new Set(session.claims.map(claimToken));
       const lostClaims = remove.filter((token) => claims.has(token) || token.startsWith("claim:"));
       const lostRules = remove.filter((token) => !lostClaims.includes(token));
@@ -1811,7 +1878,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
           return;
         }
         const tokens = await this.sessionTokens(session, client);
-        if (since) for (const token of options.knownTokens ?? []) connection.stream.walk.add(token);
+        if (since) for (const token of options.knownTokens ?? []) connection.stream.walk.add(internToken(token));
         const caught = await this.catchUp(client, session, connection.stream, since?.position ?? null, head, tokens);
         connection.cursor = head;
         connection.position = position;
