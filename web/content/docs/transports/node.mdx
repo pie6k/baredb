@@ -167,7 +167,7 @@ export const db = createDatabaseClient({
 });
 ```
 
-`origin` takes one origin, a list, `"*"` or a function of the `Origin` header. Add `credentials: true` only if cross-origin requests carry cookies (it needs explicit origins). With `cors` set, WebSockets opened by pages on origins it doesn't allow are refused as well.
+`origin` takes one origin, a list, `"*"` or a function of the `Origin` header. Add `credentials: true` only if cross-origin requests carry cookies (it needs explicit origins). With `cors` set, WebSockets opened by pages on origins it doesn't allow are refused as well. Without it, a page on another origin may open the WebSocket only with a [sync token](/docs/transports/websocket#live-updates-on-another-host), never on the viewer's cookies: browsers attach cookies to WebSockets any site opens.
 
 ## Graceful shutdown
 

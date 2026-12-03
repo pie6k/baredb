@@ -52,7 +52,7 @@ export const db = createDatabaseClient({
 });
 ```
 
-Browsers can't set headers on WebSockets, so the token travels as a query parameter there; the server reads either form.
+Browsers can't set headers on WebSockets, so the token travels as a query parameter there. The server reads `?token=` on WebSocket upgrades only, never on plain HTTP requests, since URLs end up in logs. Keep query strings of the `/live` path out of your proxy's access logs, or use short-lived sync tokens (below) so a logged token expires within minutes.
 
 ## Live updates on another host
 
