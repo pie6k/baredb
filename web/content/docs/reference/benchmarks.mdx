@@ -1,9 +1,41 @@
 ---
 title: "Benchmarks"
-description: "Client, server, socket-free and Prisma numbers from bench/RESULTS.md: single machine, local Postgres 16, Node 22."
+description: "Scale, server, socket-free, Prisma and client numbers: single machine, local Postgres 16, Node 22."
 ---
 
-Everything runs on one machine with no network latency, so the numbers measure engine and database work, not the network. Throughput is bounded by the single local Postgres and varies by roughly ±20% between runs.
+Everything runs on one machine with no network latency, so the numbers measure engine and database work, not the network. All of them were measured on the same 4-core VM (16 GB, Node 22, Postgres 16 on the same machine). Throughput is bounded by the single local Postgres and varies by roughly ±10% between runs.
+
+## At scale: Prisma writes fanned out to thousands of clients
+
+`CLIENTDB_TEST_PG=… yarn bench:scale` (`bench/scale/`, described in `bench/README.md`): an issue tracker in Prisma-managed tables with capture triggers and a `defineRule` membership rule (a viewer reads the teams it belongs to; every user is in two of 200 teams). Writers (55% issue updates, 30% new comments, 10% new issues, 5% both in one transaction) go through Prisma Client at a fixed rate; the sync server runs `engine.start()`; simulated clients speak the wire protocol from separate processes, and 20 real clients with full replicas confirm the simulated latencies (p50 / p99 3.2 / 6.2 ms simulated, 3.3 / 6.6 ms real at 300 writes/s).
+
+Everything shares one 4-core VM (16 GB) with Postgres 16: `shared_buffers` 2 GB, `random_page_cost` 1.1, `synchronous_commit` and `fsync` on. **Commit → visible** is from the writer's commit to the client receiving the change, on loopback. 10,000 users, 130,000 rows, ~1,400 rows per viewer unless noted.
+
+| Write rate, 1,000 WebSocket clients | Commit → visible p50 / p95 / p99 | Server CPU | Postgres CPU |
+|---|---|---|---|
+| 300 writes/s | 3.3 / 5.3 / 6.6 ms | 26% | 57% |
+| 1,000 writes/s | 6.2 / 8.8 / 10.2 ms | 41% | 88% |
+| 3,000 writes/s | 20.3 / 31.9 / 48.9 ms | 50% | 128% |
+| 5,000 writes/s (saturated: 4,297 achieved) | 70.6 / 106 / 122 ms | 52% | 150% |
+
+CPU is in percent of one core. Postgres is the limit, at about 4,300 Prisma writes/s on this machine.
+
+| Connected clients, 300 writes/s | Commit → visible p50 / p99 | Server CPU |
+|---|---|---|
+| 1,000 WebSocket | 3.2 / 6.1 ms | 25% |
+| 10,000 WebSocket | 4.0 / 12.4 ms | 50% |
+| 20,000 WebSocket | 10.7 / 23.6 ms | 77% |
+| 5,000 polling over HTTP every 5 s | 2.6 / 5.0 s | 56% |
+| 10,000 polling every 5 s | 3.0 / 5.9 s | 87% |
+
+| Other | Result |
+|---|---|
+| 1,000 clients bootstrapping at once (~1,300 rows each) | 8.4 s; 3.4 s with `MemorySnapshotStore` |
+| One bootstrap, warm database / first after a fresh database copy | 50–60 ms / ~1.1 s |
+| 300 writes/s with 24,000 rows per viewer (500 members per team, 30,000 deliveries/s) | p50 / p99 3.9 / 8.0 ms |
+| 1m-row tables, same rows per viewer: 300 / 3,000 writes/s, p50 | 3.1 / 17.8 ms |
+| 10m-row tables, same rows per viewer: 300 / 3,000 writes/s, p50 | 3.3 / 21.5 ms |
+| Adopting existing rows (`engine.migrate()`): 1m / 10m rows | 84 s / 9.1 min |
 
 ## Server
 
@@ -11,18 +43,18 @@ Everything runs on one machine with no network latency, so the numbers measure e
 
 | Metric | Result |
 |---|---|
-| Seeding through the engine (routing + outbox, 500 rows/tx) | 1,994 rows/s |
-| Cold bootstrap in process, admin (25,000 issues) | 151.1 ms |
-| Cold bootstrap in process, member (20,000 issues) | 105.6 ms |
-| HTTP NDJSON bootstrap into a client, admin: cold / warm snapshot cache | 195.9 / 92.1 ms |
-| Write latency (permission checks + routing + outbox), p50 / p99 | 1.17 / 2.74 ms |
-| Commit → visible on another client (WebSocket), p50 / p99 | 1.95 / 4.89 ms |
-| Throughput, background sequencer, 16 concurrent writers: committed / delivered | 2,855 / 2,848 tx/s |
-| Catch-up after 1,000 changes offline (WebSocket reconnect) | 7.1 ms |
-| Promote → all 5,000 hidden issues usable on the member's client | 31.5 ms |
-| Demote → hidden issues evicted | 12 ms |
-| Hide one issue → move-out on the member's client | 3.6 ms |
-| Hide an issue with 2,000 comments: per-row re-route / set-based subtree re-tag | 357.6 / 50.5 ms |
+| Seeding through the engine (routing + outbox, 500 rows/tx) | 4,214 rows/s |
+| Cold bootstrap in process, admin (25,000 issues) | 195.8 ms |
+| Cold bootstrap in process, member (20,000 issues) | 134.8 ms |
+| HTTP NDJSON bootstrap into a client, admin: cold / warm snapshot cache | 198.2 / 78.3 ms |
+| Write latency (permission checks + routing + outbox), p50 / p99 | 1.70 / 3.90 ms |
+| Commit → visible on another client (WebSocket), p50 / p99 | 2.63 / 5.49 ms |
+| Throughput, background sequencer, 16 concurrent writers: committed / delivered | 1,965 / 1,962 tx/s |
+| Catch-up after 1,000 changes offline (WebSocket reconnect) | 7.6 ms |
+| Promote → all 5,000 hidden issues usable on the member's client | 51.6 ms |
+| Demote → hidden issues evicted | 18.7 ms |
+| Hide one issue → move-out on the member's client | 3.9 ms |
+| Hide an issue with 2,000 comments: per-row re-route / set-based subtree re-tag | 63.5 / 43.2 ms |
 
 ## Socket-free mode
 
@@ -30,11 +62,11 @@ No `engine.start()`, sequencing inline in requests. Measured through the fetch-s
 
 | Metric | Result |
 |---|---|
-| Push of one transaction incl. inline sequencing, p50 / p99 | 2.21 / 4.23 ms |
-| Pull with nothing new, p50 / p99 | 0.76 / 2.47 ms |
-| Push + pull in one request, p50 / p99 | 2.78 / 6.45 ms |
-| Pull after 1,000 changes (compacted, streamed) | 12.6 ms, 274 KB |
-| Throughput, 8 concurrent serverless instances | 1,399 tx/s |
+| Push of one transaction incl. inline sequencing, p50 / p99 | 2.69 / 4.43 ms |
+| Pull with nothing new, p50 / p99 | 1.01 / 1.95 ms |
+| Push + pull in one request, p50 / p99 | 3.76 / 5.58 ms |
+| Pull after 1,000 changes (compacted, streamed) | 12.9 ms, 273 KB |
+| Throughput, 8 concurrent serverless instances | 1,184 tx/s |
 
 Inline sequencing passes are serialized by a transaction-scoped advisory lock (that keeps ids in commit order), which caps throughput below the background sequencer.
 
@@ -44,11 +76,11 @@ Inline sequencing passes are serialized by a transaction-scoped advisory lock (t
 
 | Metric | Engine-owned tables | Prisma-managed tables |
 |---|---|---|
-| Bootstrap of a team member (20,000 rows) | 148.5 ms | 153.6 ms |
-| Client update, confirmed, p50 / p99 | 1.91 / 3.76 ms | 2.45 / 4.87 ms |
-| Client create until sequenced, p50 | 1.72 ms | 2.74 ms |
-| Adopting 20,000 existing rows (`engine.migrate()`) | n/a | 1.95 s |
-| App write with Prisma, p50: plain / with `engine.changed` | n/a | 1.34 / 4.67 ms |
+| Bootstrap of a team member (20,000 rows) | 254.9 ms | 273.2 ms |
+| Client update, confirmed, p50 / p99 | 2.76 / 4.36 ms | 3.46 / 7.78 ms |
+| Client create until sequenced, p50 | 0.98 ms | 3.35 ms |
+| Adopting 20,000 existing rows (`engine.migrate()`) | n/a | 1.61 s |
+| App write with Prisma, p50: plain / with `engine.changed` | n/a | 1.31 / 5.25 ms |
 
 On Prisma tables each write also updates a side-table row and each read joins it, about 0.5 to 1 ms per write.
 
@@ -58,12 +90,12 @@ On Prisma tables each write also updates a side-table row and each read joins it
 
 | Backend | Rows | Ingest µs/row | Create µs/row | Heap B/row | First indexed query ms | 100 indexed queries ms | Observed field write µs |
 |---|---|---|---|---|---|---|---|
-| signals | 10,000 | 0.77 | 9.34 (30.98) | 195 (8,531) | 0.17 (18.8) | 7.32 (22.9) | 11.6 |
-| signals | 50,000 | 0.63 | 10.14 (30.47) | 177 (8,517) | 0.15 (116.8) | 6.41 (372.8) | 11.8 |
-| signals | 100,000 | 1.11 | 10.19 (26.61) | 177 (4,321) | 0.21 (236.5) | 12 (1,499.5) | 18.9 |
-| mobx | 10,000 | 0.42 | 11.09 (30.98) | 192 (8,531) | 0.1 (18.8) | 2.05 (22.9) | 10.6 |
-| mobx | 50,000 | 0.80 | 10.22 (30.47) | 177 (8,517) | 0.18 (116.8) | 6.4 (372.8) | 14.1 |
-| mobx | 100,000 | 0.89 | 12.53 (26.61) | 177 (4,321) | 0.21 (236.5) | 12.1 (1,499.5) | 25.4 |
+| signals | 10,000 | 0.81 | 9.39 (30.98) | 209 (8,531) | 3.89 (18.8) | 1.25 (22.9) | 12.1 |
+| signals | 50,000 | 0.50 | 9.25 (30.47) | 193 (8,517) | 0.09 (116.8) | 7.35 (372.8) | 10.8 |
+| signals | 100,000 | 0.88 | 10.05 (26.61) | 193 (4,321) | 0.15 (236.5) | 12.2 (1,499.5) | 16.1 |
+| mobx | 10,000 | 0.50 | 10.99 (30.98) | 203 (8,531) | 0.08 (18.8) | 5.32 (22.9) | 11.2 |
+| mobx | 50,000 | 0.73 | 10.45 (30.47) | 193 (8,517) | 0.21 (116.8) | 11.4 (372.8) | 10.9 |
+| mobx | 100,000 | 1.07 | 10.92 (26.61) | 193 (4,321) | 0.21 (236.5) | 16.4 (1,499.5) | 23.8 |
 
 - **Ingest** is the bootstrap path: rows as arrays, no entity objects.
 - **Create** is an optimistic local create: a transaction, an outbox entry and an undo record per call.
@@ -75,4 +107,5 @@ On Prisma tables each write also updates a side-table row and each read joins it
 yarn bench                                  # client
 CLIENTDB_TEST_PG=postgres://… yarn bench:server
 CLIENTDB_TEST_PG=postgres://… yarn bench:prisma
+CLIENTDB_TEST_PG=postgres://… yarn bench:scale   # DATASET=1m|10m|wide, SUITES=rate,clients,poll,bootstrap,full
 ```
