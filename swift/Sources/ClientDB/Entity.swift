@@ -110,6 +110,12 @@ extension Entity {
     }
   }
 
+  /// Asks the server to repair this row and its eager-relation children from its database, for when a backend
+  /// changed them without clientdb noticing: every device that can see them receives the fix. Returns once the
+  /// repaired rows are on this device. Needs `forceSync: true` on the server's session (`SyncError.notAllowed`).
+  @discardableResult
+  public func forceSync() async throws -> ForceSyncOutcome { try await db.forceSync(Self.modelName, ids: [id]) }
+
   /// Commits an update built with typed setters: `try issue.update { $0.title = "New" }`.
   @discardableResult
   public func update(_ change: (inout Changes) throws -> Void) throws -> Mutation {

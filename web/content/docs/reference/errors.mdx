@@ -26,6 +26,7 @@ A transaction the server refuses is dropped from the device's pending changes (t
 |---|---|---|
 | `ReadOnlyError` | a write on a read-only client: `This client is read-only (createDatabaseClient({ readOnly: true }))`, `(anonymous session)` or `(the server's session is read-only)` | check `db.$session.readOnly` before showing write controls |
 | `SyncRequestError` | the server answered a sync request with an error status; `status` holds it, and `unauthorized` is true for 401 and 403. `db.$ready()` rejects with it when the server refuses the session | sign in again; for other statuses the client retries |
+| `NotAllowedError` | the server's session may not do what the client asked (403 `NotAllowed`); `permission` says what: `"load"`, a `load` beyond the session's (the client stops syncing and `$ready()` rejects), or `"forceSync"`, a `forceSync()` from a session without `forceSync: true`. It extends `SyncRequestError` | return a larger `load` (or `forceSync: true`) from `session()` for sessions that may, or create the client with a smaller `load`; see [Load modes](/docs/guides/load-modes) and [Force sync](/docs/guides/force-sync) |
 | `SyncRequestError` from `query()` | `query failed: 403 Forbidden: todo.title isn't queryable: list it in todo's query.fields`, or 400 `Validation` for a `limit` over `maxLimit` or a malformed query | list the field and operator in the model's [`query` rules](/docs/server/permissions#server-queries) |
 | `SchemaOutdatedError` | a bootstrap or pull reports another schema hash; `db.$status` becomes `"outdated"` | reload; ship clients and server together |
 | `ProtocolMismatch` | the server speaks another protocol version | reload |
@@ -44,6 +45,9 @@ A transaction the server refuses is dropped from the device's pending changes (t
 | `403` on the WebSocket | a page on another origin opened it with the viewer's cookies: without `cors`, other origins need a sync token, and with `cors`, an origin it allows | serve the page from the sync server's origin, add the page's origin to `cors`, or use [sync tokens](/docs/transports/websocket) |
 | `…: the secret must be at least 32 characters` | `tokens.secret` or `verifyJwt({ secret })` is short enough to guess from a token | generate one with `openssl rand -base64 32` |
 | `403` / `400` on `POST /query` (`RequestError`) | a query outside the model's `query` rules, or malformed | see the client's `SyncRequestError` above |
+| `400` on `POST /force-sync` (`RequestError`) | more than 100 ids, no ids, or a model that doesn't sync | split the call; force sync synced models only |
+| `403` with code `NotAllowed` (`NotAllowedError`) | the session's `load` is smaller than the client's, a `"lazy"` session read a model whole, or a session without `forceSync: true` forced a sync | see the client's `NotAllowedError` above |
+| `clientdb: session() returned load: …` | the session callback returned a `load` other than `"lazy"`, `"schema"` or `"all"` | return one of those |
 | `503` with code `NotMigrated` | `clientdb: refusing to serve clients: …. Run \`await engine.migrate()\` (e.g. in your deploy step) and retry.` The route refuses to serve until `engine.migrate()` has run against the current schema and rules | run `npx clientdb migrate` in your deploy step; after upgrading clientdb, run `npx clientdb-prisma models` and migrate first |
 | `503` with code `Unavailable` (`Unavailable`) | the database failed in a way a retry can fix (lost connection, shutdown, timeout, contention), or another process's `migrate()` switched the database to other rules or another schema than this process was built with. Nothing was refused: clients keep their writes and retry, and live sockets close with code 1011 and reconnect | transient errors need nothing; a process still running the previous release keeps answering this until it is replaced |
 | `clientdb: refusing tenant "…": external tables hold the rows of the default tenant only` | a session or server write names a tenant while the engine serves Prisma-managed tables | keep `tenant` out of sessions, or serve tenants with engine-owned tables |
@@ -106,6 +110,6 @@ clientdb: some read rules use $.public, but this handler answers signed-out requ
 clientdb: a bootstrap for viewer u_42 sent 31,200 eager rows (todo: 28,000, comment: 3,200). Make large models lazy, or raise bootstrapRowWarning.
 ```
 
-See [Load modes](/docs/schema#load-modes).
+With `load: "all"` clients the warning reads `a load: "all" bootstrap … sent 48,210 rows`. See [Load modes](/docs/schema#load-modes) and, for whole-account downloads, [Load modes guarded by the server](/docs/guides/load-modes).
 
 **`verifyJwt` without `audience`** (outside production): a JWKS-verified token without an audience check accepts tokens your auth provider issued for your other apps. Pass the audience your app's tokens carry.

@@ -1,0 +1,122 @@
+---
+title: "Force sync: repair rows a backend wrote wrong"
+navTitle: "Force sync"
+description: "When a backend endpoint changes rows without clientdb noticing, staff can force a sync: the server re-reads the rows from Postgres, records what changed, and every device that can see them receives the fix."
+---
+
+clientdb learns about writes made outside it through capture triggers (see [Writes made outside clientdb](/docs/guides/untracked-rows)). Some still slip past: a table whose trigger migration hasn't run yet, a script that disabled triggers, a restored backup, raw SQL on engine-owned tables. Devices then keep showing the old rows, and access computed from them stays stale.
+
+`forceSync` is the repair button for those cases. The server reads the rows straight from the database, compares them with what clientdb last synced, and records every difference as an ordinary change, so every device that can see the rows receives it. It also routes the rows again, so who may read them, and their restricted fields, is computed afresh. It's not a refresh: it fixes the server's state, for everyone.
+
+The examples use Framecast from the [API overview](/docs/public-api-overview): staff run the admin panel (`adminDb`), customers the dashboard (`dashboardDb`).
+
+## Allow it in the session
+
+Force sync is off for every session until your session callback allows it:
+
+```ts title="src/sync/session.ts"
+import type { SyncSession } from "@clientdb/server";
+import { auth } from "@/lib/auth";
+import { getStaffLogin } from "@/lib/staff";
+import { $staff } from "./claims";
+
+export async function getSyncSession(request: Request, options: { asStaff: boolean }): Promise<SyncSession | null> {
+  const session = await auth.api.getSession({ headers: request.headers });
+  if (!session) {
+    return null;
+  }
+  const staffLogin = options.asStaff ? await getStaffLogin(session.user.id) : null;
+  const isStaff = staffLogin !== null;
+  return {
+    viewer: session.user.id,
+    claims: [$staff(isStaff)],
+    load: isStaff ? "lazy" : "all", // see Load modes
+    forceSync: isStaff,
+  };
+}
+```
+
+Why it's opt-in:
+
+- Each call opens a write transaction, routes rows again and may write the sync log: work no reader should be able to trigger in a loop.
+- It repairs backend bugs. Customers get correct rows through the triggers; it's staff who need to make sure what they see is current.
+
+## Call it from the admin panel
+
+```tsx title="src/app/admin/customers/[email]/ForceSyncButton.tsx"
+"use client";
+import { observer } from "mobx-react-lite";
+import { toast } from "@/components/toast";
+import type { AdminUser } from "@/sync/types";
+
+export const ForceSyncButton = observer(function ForceSyncButton({ customer }: { customer: AdminUser }) {
+  return (
+    <button
+      onClick={async () => {
+        const { repaired } = await customer.forceSync();
+        toast.success(repaired.length ? `Fixed ${repaired.length} out-of-date rows` : "Everything was up to date");
+      }}
+    >
+      Force sync
+    </button>
+  );
+});
+```
+
+`customer.forceSync()` checks the customer and every row under them through `eager: true` relations: the same rows that loading the customer delivers (their memberships, subscriptions, licenses, devices, payments and refunds). Rows inserted or deleted behind clientdb's back are found too: the server looks for children both in the table and among the rows it last synced.
+
+For rows you have ids of, whether they're on the device or not:
+
+```ts title="src/app/admin/payments/forceSyncPayments.ts"
+import { adminDb } from "@/sync/adminDb";
+
+export async function forceSyncPayments(paymentIds: string[]) {
+  const { repaired, missing } = await adminDb.payment.forceSync(paymentIds); // at most 100 ids
+  return { repaired, missing };
+}
+```
+
+Both resolve once the repaired rows are on this device, with:
+
+| Field | Meaning |
+|---|---|
+| `repaired` | `{ model, id }` of every row the server found out of date and fixed (changed data, or changed access), among the rows this viewer reads |
+| `missing` | requested ids that don't exist, or that this viewer can't read: the server answers both alike, so a hidden row can't be told from a missing one |
+
+Both methods exist on read-only clients: repairing isn't a write by the viewer.
+
+## What the server does
+
+1. Refuses unless the session has `forceSync: true` (403 `NotAllowed`; the client rejects with `NotAllowedError`, `permission: "forceSync"`). More than 100 ids is refused with `400 Validation`.
+2. Reads the rows and, down `eager: true` relations, their children, up to `cascadeRowLimit` (5,000 by default).
+3. In one transaction: records each row whose table row differs from clientdb's synced copy, as the capture triggers would have; routes every checked row again; and recomputes the groups of viewers whose membership those rows define (a team member row, say).
+4. Answers with the requested rows and their eager children as the caller reads them now. The client applies that answer, drops rows that are gone, then syncs, so changes to other rows arrive too.
+
+Calls from one viewer run one after another on each server process. Rate-limit `POST …/force-sync` at your proxy along with the other routes (see [Security](/docs/guides/security)).
+
+On engine-owned tables (no Prisma) there's no separate synced copy to compare with: every checked row is sent again with a new revision, and `repaired` lists only rows whose access changed. Rows deleted from those tables by SQL can't be found by id.
+
+## From server code
+
+The same repair from a job or a test, with any session that allows it:
+
+```ts title="scripts/repairCustomer.ts"
+import { createSession } from "@clientdb/server";
+import { engine } from "@/sync/engine";
+
+export async function repairSubscription(subscriptionId: string, staffUserId: string) {
+  const session = createSession(staffUserId, { forceSync: true });
+  return engine.forceSync(session, { model: "subscription", ids: [subscriptionId] });
+}
+```
+
+To repair whole tables instead, use [`engine.reconcile()`](/docs/guides/untracked-rows#safety-net-enginereconcile) from a job.
+
+## Swift
+
+```swift
+let outcome = try await customer.forceSync()
+let payments = try await db.payments.forceSync(paymentIds) // at most 100 ids
+```
+
+A refused call throws `SyncError.notAllowed(permission: .forceSync, message:)`.

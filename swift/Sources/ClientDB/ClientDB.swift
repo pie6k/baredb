@@ -39,7 +39,9 @@ public final class ClientDB {
   private var verifiedSession: SessionState?
   /// Opened with `readOnly: true`: every write throws before anything changes.
   @ObservationIgnored public let isReadOnly: Bool
-  /// `.lazy`: no eager bootstrap; every model loads when it is read, and the database keeps only rows it loaded.
+  /// How much the database downloads up front: `.schema`, the schema's eager models; `.lazy`, nothing (every model
+  /// loads when it is read, and the database keeps only rows it loaded); `.all`, every model the session can read.
+  /// The server refuses a mode its session doesn't allow (`SyncError.notAllowed`).
   @ObservationIgnored public let load: LoadMode
   /// The most rows kept in memory; past it the loads used longest ago are dropped (see `Eviction`).
   @ObservationIgnored public let eviction: Eviction?
@@ -78,7 +80,7 @@ public final class ClientDB {
 
   /// An in-memory database (tests, previews). Use `open` for persistence and sync.
   public init(
-    schema: Schema, clientId: String? = nil, environment: ClientEnvironment = .live, undoLimit: Int = 100, readOnly: Bool = false, load: LoadMode = .eager
+    schema: Schema, clientId: String? = nil, environment: ClientEnvironment = .live, undoLimit: Int = 100, readOnly: Bool = false, load: LoadMode = .schema
   ) {
     self.schema = schema
     self.environment = environment
@@ -86,7 +88,7 @@ public final class ClientDB {
     isReadOnly = readOnly
     self.load = load
     eviction = nil
-    replica = Replica(schema: schema, clientId: self.clientId, undoLimit: undoLimit, allLazy: load == .lazy)
+    replica = Replica(schema: schema, clientId: self.clientId, undoLimit: undoLimit, load: load)
     storage = nil
   }
 
@@ -101,16 +103,20 @@ public final class ClientDB {
     self.load = load
     self.eviction = eviction
     self.storage = storage
-    replica = Replica(schema: schema, clientId: clientId, undoLimit: undoLimit, allLazy: load == .lazy, trackLoads: eviction != nil)
+    replica = Replica(schema: schema, clientId: clientId, undoLimit: undoLimit, load: load, trackLoads: eviction != nil)
   }
 
   /// Opens a database: restores the stored rows, session and outbox, then starts syncing when `sync` is given.
-  /// `readOnly`: every write throws. `load: .lazy`: no eager bootstrap; every model loads when it is read.
-  /// `eviction`: keep at most that many rows in memory (`Eviction`).
+  /// `readOnly`: every write throws. `load`: how much it downloads up front (`.lazy`: nothing, every model loads
+  /// when it is read; `.all`: every model the session can read). `eviction`: keep at most that many rows in memory
+  /// (`Eviction`); not with `load: .all`, which keeps every model whole.
   public static func open(
     schema: Schema, storage: any ClientStorage = MemoryStorage(), sync options: SyncOptions? = nil, environment: ClientEnvironment = .live,
-    undoLimit: Int = 100, readOnly: Bool = false, load: LoadMode = .eager, eviction: Eviction? = nil
+    undoLimit: Int = 100, readOnly: Bool = false, load: LoadMode = .schema, eviction: Eviction? = nil
   ) async throws -> ClientDB {
+    if eviction != nil && load == .all {
+      throw CoreError(.validation, "load: .all keeps every model whole, so nothing could be evicted: drop eviction, or load lazily")
+    }
     let stored = try await storage.load()
     let clientId = stored?.clientId ?? environment.newId()
     let db = ClientDB(
@@ -118,8 +124,9 @@ public final class ClientDB {
       storage: storage)
     var refetch: [String] = []
     if var stored {
-      if stored.schemaHash != schema.hash {
-        refetch = schema.models.filter { stored.modelHashes[$0.name] != $0.hash }.map(\.name)
+      // A model held otherwise than before (a schema change, or another load mode) is fetched again.
+      refetch = schema.models.filter { stored.modelHashes[$0.name] != db.storedHash($0) }.map(\.name)
+      if !refetch.isEmpty {
         try await storage.dropModels(refetch)
         for model in refetch { stored.snapshot.rows[model] = nil }
       }
@@ -143,9 +150,16 @@ public final class ClientDB {
   /// the stored identity so a restart before the refetch still knows to refetch them.
   @ObservationIgnored var pendingRefetch: [String] = []
 
+  /// The model's hash as stored: a model held otherwise than its schema says (every row of a lazy model, or loads
+  /// of an eager one) stores under another hash, so a change of load mode refetches it.
+  func storedHash(_ meta: ModelMeta) -> String {
+    let held: ModelLoad = replica.isLazy(meta) ? .lazy : .eager
+    return held == meta.load ? meta.hash : "\(meta.hash):\(held.rawValue)"
+  }
+
   func writeIdentity(to storage: any ClientStorage) async throws {
     var hashes: [String: String] = [:]
-    for model in schema.models where !pendingRefetch.contains(model.name) { hashes[model.name] = model.hash }
+    for model in schema.models where !pendingRefetch.contains(model.name) { hashes[model.name] = storedHash(model) }
     try await storage.writeIdentity(clientId: clientId, schemaHash: pendingRefetch.isEmpty ? schema.hash : "", modelHashes: hashes)
   }
 
@@ -806,6 +820,35 @@ public final class ClientDB {
     return (result, load)
   }
 
+  // MARK: Force sync
+
+  /// Asks the server to repair rows of `model` (and their eager-relation children) from its database, applies the
+  /// answer as a load of those rows, then syncs, so what the repair changed elsewhere is on the device too.
+  public func forceSync(_ model: String, ids: [String]) async throws -> ForceSyncOutcome {
+    guard let sync else { throw SyncError.notConnected }
+    let clearsBefore = clears
+    let accessChangesBefore = accessChanges
+    let ticket = replica.beginLoad()
+    let result: ForceSyncResult
+    do {
+      result = try await sync.forceSync(ForceSyncRequest(model: model, ids: ids))
+    } catch {
+      replica.finishLoad(ticket, nil)
+      flush()
+      throw error
+    }
+    if clearsBefore == clears && accessChangesBefore == accessChanges {
+      let covered = ids.map { LoadKey(model: model, field: "id", key: .string($0)) } + result.load.covered
+      let load = replica.finishLoad(ticket, LoadResult(actions: result.load.actions, covered: covered))
+      evict(keeping: load)
+    } else {
+      replica.finishLoad(ticket, nil)
+    }
+    flush()
+    do { try await sync.sync() } catch { report(error) }
+    return ForceSyncOutcome(repaired: result.repaired, missing: result.missing)
+  }
+
   // MARK: Eviction
 
   /// Marks the loads a read of `(model, field = key)` needs as just used.
@@ -902,11 +945,24 @@ public struct ModelCollection<T: Entity> {
     return db.entity(T.self, db.replica.tableIfExists(T.modelName)!.rows[id]!)
   }
 
+  /// `forceSync()` for up to 100 rows of this model by id, whether they are on the device or not.
+  @discardableResult
+  public func forceSync(_ ids: [String]) async throws -> ForceSyncOutcome { try await db.forceSync(T.modelName, ids: ids) }
+
   /// Number of visible rows (including archived ones).
   public var count: Int {
     _ = db.version(T.modelName).value
     return db.replica.tableIfExists(T.modelName)?.visibleCount ?? 0
   }
+}
+
+/// What `forceSync` found.
+public struct ForceSyncOutcome: Sendable, Hashable {
+  /// Rows the server found out of date and repaired: the requested ones and their eager-relation children, as this
+  /// viewer reads them.
+  public let repaired: [RowReference]
+  /// Requested ids that don't exist or this viewer can't read (the server answers both alike).
+  public let missing: [String]
 }
 
 /// Keep at most `maxRows` rows in memory: past it, the loads used longest ago (a customer and their eager

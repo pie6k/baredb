@@ -1,0 +1,133 @@
+---
+title: "Load modes: how much a client downloads, guarded by the server"
+navTitle: "Load modes"
+description: "A client loads lazily, as the schema says, or everything its user can read. Your session callback decides the most each session may download, so staff never pull whole tables."
+---
+
+The schema says, per model, whether rows arrive at startup (`eager`) or when read (`lazy`). A client can override that for every model at once with `load`, and your session callback says the most each session may download. The examples use Framecast from the [API overview](/docs/public-api-overview).
+
+## The client's `load`
+
+| `load` | At startup | Then |
+|---|---|---|
+| `"lazy"` | nothing | every model loads when read: by id, a unique field, a relation or a server query |
+| `"schema"` (default) | the schema's eager models | lazy models load when read |
+| `"all"` | every model the session can read | everything is on the device: reads never wait, and it works offline |
+
+A customer's own data is small and theirs, so the dashboard downloads all of it:
+
+```ts title="src/sync/dashboardDb.ts"
+"use client";
+import { createDatabaseClient, indexedDb } from "@clientdb/client";
+import { schema } from "./schema";
+
+export const dashboardDb = createDatabaseClient({
+  schema,
+  storage: indexedDb(),
+  load: "all",
+});
+```
+
+Staff could read every customer, so the admin panel loads only what it opens:
+
+```ts title="src/sync/adminDb.ts"
+"use client";
+import { createDatabaseClient } from "@clientdb/client";
+import { mobxReactivity } from "@clientdb/mobx";
+import { schema } from "./schema";
+
+export const adminDb = createDatabaseClient({
+  schema,
+  url: "/api/admin/sync",
+  load: "lazy",
+  readOnly: true,
+  eviction: { maxRows: 50_000 },
+  reactivity: mobxReactivity(),
+});
+```
+
+`load: "all"` with `eviction` is refused when the client is created: every model is held whole, so nothing could be evicted.
+
+## The session's `load`: what the server allows
+
+A client's option is a request. The server decides, per session, the most its client may download:
+
+```ts title="src/sync/session.ts"
+import type { SyncSession } from "@clientdb/server";
+import { auth } from "@/lib/auth";
+import { getStaffLogin } from "@/lib/staff";
+import { $staff } from "./claims";
+
+export async function getSyncSession(request: Request, options: { asStaff: boolean }): Promise<SyncSession | null> {
+  const session = await auth.api.getSession({ headers: request.headers });
+  if (!session) {
+    return null;
+  }
+  const staffLogin = options.asStaff ? await getStaffLogin(session.user.id) : null;
+  const isStaff = staffLogin !== null;
+  return {
+    viewer: session.user.id,
+    claims: [$staff(isStaff)],
+    load: isStaff ? "lazy" : "all",
+    forceSync: isStaff,
+  };
+}
+```
+
+| Session `load` | The client may | Refused |
+|---|---|---|
+| `"lazy"` | load rows by id, unique field and relation, and run server queries | any bootstrap rows, and reading a model whole (`adminDb.user.all`) |
+| `"schema"` (default) | also bootstrap the eager models, and read any model whole | `load: "all"` |
+| `"all"` | also bootstrap every model | nothing |
+
+The server checks on every bootstrap, pull and partial load, and on a live socket's `hello` and each session check. So the moment a user becomes staff, their next request is refused, whatever their client asks for. With `load: "lazy"`, groups granted later (a staff claim, say) bring no rows either: the client loads what it reads.
+
+Sync tokens carry the session's `load`, so a [live server on another host](/docs/transports/websocket) enforces it too.
+
+## When the server refuses
+
+The server answers 403 `{ code: "NotAllowed", permission: "load" }` (on a socket, that error and close code 4403). The client stops syncing, sets `$status` to `"offline"`, and `$ready()` rejects with a `NotAllowedError`:
+
+```ts title="src/app/dashboard/startDashboard.ts"
+import { NotAllowedError } from "@clientdb/client";
+import { dashboardDb } from "@/sync/dashboardDb";
+
+export async function startDashboard(): Promise<"ready" | "staff"> {
+  try {
+    await dashboardDb.$ready();
+    return "ready";
+  } catch (error) {
+    if (error instanceof NotAllowedError && error.permission === "load") {
+      return "staff"; // send staff to the admin panel instead
+    }
+    throw error;
+  }
+}
+```
+
+`NotAllowedError` extends `SyncRequestError` (status 403), so code that already handles refused sessions keeps working.
+
+## At scale
+
+- A bootstrap that sends more than `bootstrapRowWarning` rows (20,000 by default) logs once per user, naming the largest models:
+
+```text
+clientdb: a load: "all" bootstrap for viewer u_42 sent 48,210 rows (payment: 47,996). Return a smaller load from session() for viewers this large, or raise bootstrapRowWarning.
+```
+
+- Rows stream in batches, and with a [snapshot store](/docs/server/engine) per-group chunks are shared between users.
+- Since `load` is decided per session, a user with an unusually large account (a reseller, say) can get `"schema"` while everyone else gets `"all"`.
+- Changing a client's `load` between releases refetches the models it now holds differently: IndexedDB stores each model under its hash and how it's held.
+
+## Swift
+
+```swift
+let db = try await ClientDB.open(
+  schema: .generated,
+  storage: SQLiteStorage(applicationSupport: "clientdb.sqlite"),
+  sync: SyncOptions(url: URL(string: "https://app.example.com/api/sync")!, token: { await Session.current.token() }),
+  load: .all // or .lazy, or .schema (the default)
+)
+```
+
+A refused mode throws `SyncError.notAllowed(permission: .load, message:)` from `ready()`, and sync stops.

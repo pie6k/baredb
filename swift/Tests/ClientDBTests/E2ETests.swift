@@ -18,7 +18,7 @@ private enum Seed {
 @MainActor
 @Suite("E2E against the v2 server", .enabled(if: e2eURL != nil), .serialized)
 struct E2ETests {
-  func open(_ token: String, realtime: Bool = false, load: LoadMode = .eager, storage: any ClientStorage = MemoryStorage()) async throws -> ClientDB {
+  func open(_ token: String, realtime: Bool = false, load: LoadMode = .schema, storage: any ClientStorage = MemoryStorage()) async throws -> ClientDB {
     let db = try await ClientDB.open(
       schema: .generated, storage: storage, sync: SyncOptions(url: e2eURL!, realtime: realtime, pollInterval: nil, token: { token }), load: load)
     try await db.ready()
@@ -139,6 +139,31 @@ struct E2ETests {
     try await bob.issues.all.preload()
     #expect(bob.issues[Seed.issue1]?.title == "Seeded")
     #expect(bob.issues[Seed.hidden] == nil)
+    await bob.close()
+  }
+
+  @Test func loadAllDownloadsEveryModelTheSessionReads() async throws {
+    let alice = try await open(Seed.alice, load: .all)
+    #expect(alice.comments.all.status == .complete)
+    #expect(alice.comments["c1"]?.body == "first comment")
+    await alice.close()
+
+    let staff = try await ClientDB.open(
+      schema: .generated, sync: SyncOptions(url: e2eURL!, pollInterval: nil, token: { "staff:\(Seed.bob)" }), load: .all)
+    await #expect(throws: SyncError.self) { try await staff.ready() }
+    if case .offline = staff.syncStatus {} else { Testing.Issue.record("a refused load leaves sync stopped, not \(staff.syncStatus)") }
+    await staff.close()
+  }
+
+  @Test func forceSyncAnswersReadableRowsAndHidesTheRest() async throws {
+    let staff = try await open("staff:\(Seed.bob)", load: .lazy)
+    let outcome = try await staff.issues.forceSync([Seed.issue1, Seed.hidden])
+    #expect(outcome.missing == [Seed.hidden], "a hidden row is answered like a missing one")
+    #expect(staff.issues[Seed.issue1]?.title == "Seeded")
+    await staff.close()
+
+    let bob = try await open(Seed.bob)
+    await #expect(throws: SyncError.self) { try await bob.issues[Seed.issue1]!.forceSync() }
     await bob.close()
   }
 

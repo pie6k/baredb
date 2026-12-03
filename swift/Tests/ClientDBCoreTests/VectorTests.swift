@@ -70,7 +70,7 @@ struct LazyModelTests {
     #expect(replica.coverage(of: comment, field: "authorId", key: "m1") == LoadKey(model: "comment", field: "authorId", key: "m1"))
     #expect(replica.coverage(of: comment, field: "body", key: "hi") == .model("comment"))
     #expect(replica.coverage(of: schema["task"]!, field: "projectId", key: "p1") == nil)
-    #expect(Replica(schema: schema, clientId: "client", allLazy: true).coverage(of: schema["task"]!, field: "projectId", key: "p1") != nil)
+    #expect(Replica(schema: schema, clientId: "client", load: .lazy).coverage(of: schema["task"]!, field: "projectId", key: "p1") != nil)
     replica.markCovered("comment", nil, .null)
     #expect(replica.isCovered("comment", "taskId", "t1"))
   }

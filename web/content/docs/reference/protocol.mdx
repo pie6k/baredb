@@ -34,14 +34,17 @@ All under the base URL (`…/sync`, `/api/sync` by default).
 
 | Request | Response |
 |---|---|
-| `GET /bootstrap` | NDJSON: `meta`; per eager model, `rows`* and `done`; then the eager-relation cascade under those rows (`rows`* per model) and one `covered` with its load keys; then `end`. `?models=a,b` sends only those models (a client refetching models whose hash changed), without a cascade. `?load=lazy` sends only `meta` and `end` |
+| `GET /bootstrap` | NDJSON: `meta`; per eager model, `rows`* and `done`; then the eager-relation cascade under those rows (`rows`* per model) and one `covered` with its load keys; then `end`. `?models=a,b` sends only those models (a client refetching models whose hash changed), without a cascade. `?load=lazy` sends only `meta` and `end`; `?load=all` sends every model the session reads, each like an eager one |
 | `POST /pull`, `PullRequest` | NDJSON: `meta`; `actions`* (group changes, rows of newly granted groups with their cascade, the log since `since` compacted to the latest action per row; the first `actions` line carries the cascade's `covered`); `end` with `syncId`, `confirmed` and `rejected`. Or a single `reset` (see [Starting over](#starting-over)). Pushed `transactions` apply first |
 | `POST /push`, `{ clientId, transactions }` | `{ results: [{ clientTransactionId, ok, duplicate?, rejection? }] }` |
 | `GET /partial?model=&field=&key=` | `LoadResult`, `{ actions, covered }`: upserts for the visible rows of `(model, field = key)` (or the whole model without `field`) and their eager-relation cascade; `covered` lists the load keys the response delivered completely. `field` must be a load key of the model |
 | `POST /partial`, `{ loads: [{ model, field, key }] }` | the same for up to 1,000 loads at once (a client's reads in one tick), rows deduplicated |
 | `POST /query`, `QueryRequest` | `QueryResult`, `{ actions, covered, ids, cursor }`: one page of a [server query](#server-queries). Outside the model's query rules: 403 with `code: "Forbidden"`; malformed or over `maxLimit`: 400 with `code: "Validation"` |
+| `POST /force-sync`, `{ model, ids }` | `ForceSyncResult`, `{ actions, covered, repaired, missing }`: repairs up to 100 rows (and their eager children) a backend wrote without the server noticing; see [Force sync](/docs/guides/force-sync) |
 | `WS /live` | the client sends `hello`, then `transactions`, `token` (a renewed sync token) and `sync` barriers; the server sends `hello` (the verified session) first, then `packet`, `session`, `synced` and `error`; or `reset` after its `hello`, and closes the socket |
 | `GET /token` | `{ token, expiresAt }`: a short-lived sync token carrying the verified session (servers with `tokens`) |
+
+A request the session may not make is answered 403 `{ t: "error", code: "NotAllowed", permission, message }`: `permission: "load"` for a load mode beyond the session's (a bootstrap, a pull or a `hello` asking for more, or a whole-model load from a `"lazy"` session), `"forceSync"` for a force sync without the permission. On a WebSocket the server sends that `error` and closes with code 4403. The client stops instead of retrying.
 
 With inline sequencing (the default for HTTP servers), bootstraps, pulls, loads and queries first order pending changes, so a server without a background process still answers from current data.
 
@@ -65,9 +68,11 @@ A client sends each transaction until it is confirmed or rejected, so the server
 - `claims`: the names of the claims granted to the session, sorted;
 - `readOnly`: the server refuses the session's writes. Anonymous sessions are always read-only.
 
+Two more facts stay on the server: `load`, the most the session's client may download at once (`"lazy"` < `"schema"` < `"all"`), which the client's own `load` (sent as `?load=` on bootstraps and as `load` in pulls and the `hello`) may not exceed; and `forceSync`, whether it may force sync rows. See [Load modes](/docs/guides/load-modes).
+
 Clients never send their viewer. Stored local data belongs to the viewer it was stored for, and a client that sees another viewer deletes it. A client refuses writes locally while its session is read-only.
 
-A **claim** grants the session a global group, `claim:<name>|*`; a session's groups are the groups its rules give it plus those of its claims, computed again on every request. A **sync token** (`GET /token`) is an HS256 JWT with audience `clientdb-sync` carrying the whole session: `sub` (absent for anonymous sessions), `tenant`, `claims`, `readOnly`, `iat` and `exp`.
+A **claim** grants the session a global group, `claim:<name>|*`; a session's groups are the groups its rules give it plus those of its claims, computed again on every request. A **sync token** (`GET /token`) is an HS256 JWT with audience `clientdb-sync` carrying the whole session: `sub` (absent for anonymous sessions), `tenant`, `claims`, `readOnly`, `load`, `forceSync`, `iat` and `exp`.
 
 A live WebSocket checks its session again while open. Opened with a sync token, the client sends `{ t: "token", token }` with a new token before the current one expires, and the server takes its session; a token that expires without renewal closes the socket. Opened otherwise, the server asks the app for the session again with the upgrade request, once per token lifetime (default 5 minutes). When the claims or the read-only flag changed, the server sends `{ t: "session", viewer, claims, readOnly }`, then a `packet` with the group changes and the rows of granted groups. When the session ended, belongs to another viewer or its token expired, the server sends `{ t: "error", code: "Unauthorized" }` and closes the socket with code 4401.
 

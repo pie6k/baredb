@@ -119,7 +119,7 @@ final class SyncClient {
     syncWaiters = []
   }
 
-  private var lazy: Bool { db?.load == .lazy }
+  private var load: LoadMode { db?.load ?? .schema }
 
   private func run(refetch: [String]) async {
     var refetch = refetch
@@ -175,7 +175,7 @@ final class SyncClient {
         running = false
         stopSyncing(error)
         return false
-      case .unauthorized:
+      case .unauthorized, .notAllowed(permission: .load, _):
         setStatus(.offline(error.description))
         stopSyncing(error)
         return false
@@ -214,7 +214,7 @@ final class SyncClient {
     let own = db?.clientId ?? ""
     var others = OrderedSet<String>()
     for transaction in transactions where transaction.clientId != own { others.insert(transaction.clientId) }
-    return Hello(clientId: own, since: db?.replica.syncId, knownGroups: db?.replica.groups.elements ?? [], clientIds: others.elements)
+    return Hello(clientId: own, since: db?.replica.syncId, knownGroups: db?.replica.groups.elements ?? [], clientIds: others.elements, load: load)
   }
 
   private func checkMeta(protocol version: Int, schemaHash: String) throws {
@@ -230,7 +230,7 @@ final class SyncClient {
     guard let db else { return }
     setStatus(.bootstrapping)
     var syncId: String?
-    for try await message in try await transport.bootstrap(models: models, lazy: lazy && models == nil) {
+    for try await message in try await transport.bootstrap(models: models, load: load) {
       try checkRunning()
       switch message {
       case .meta(let version, let metaSyncId, let groups, let schemaHash, let session):
@@ -246,8 +246,8 @@ final class SyncClient {
         db.markLoaded(loads)
       case .end:
         if models == nil { db.receive(SyncPacket(syncId: syncId)) }
-      case .error(let code, let message):
-        throw SyncError.server(code: code, message: message)
+      case .error(let code, let message, let permission):
+        throw SyncError.server(code: code, message: message, permission: permission)
       case .done, .actions, .reset:
         break
       }
@@ -343,8 +343,8 @@ final class SyncClient {
           try await startOver()
           // The outbox stays: send it now, so its confirmations come from the new position.
           return try await pullOnce()
-        case .error(let code, let message):
-          throw SyncError.server(code: code, message: message)
+        case .error(let code, let message, let permission):
+          throw SyncError.server(code: code, message: message, permission: permission)
         case .rows(let model, let rows):
           db.ingest(model, rows)
         case .covered(let loads):
@@ -447,8 +447,8 @@ final class SyncClient {
         // The server closes the socket; the reconnect resumes from where the fresh load ends.
         try await startOver()
         return
-      case .error(let code, let message):
-        throw SyncError.server(code: code, message: message)
+      case .error(let code, let message, let permission):
+        throw SyncError.server(code: code, message: message, permission: permission)
       }
       guard running else { return }
     }
@@ -465,6 +465,12 @@ final class SyncClient {
 
   func query(_ request: QueryRequest) async throws -> QueryResult {
     let result = try await transport.query(request)
+    try checkRunning()
+    return result
+  }
+
+  func forceSync(_ request: ForceSyncRequest) async throws -> ForceSyncResult {
+    let result = try await transport.forceSync(request)
     try checkRunning()
     return result
   }

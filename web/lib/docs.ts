@@ -17,6 +17,8 @@ const NAV: readonly { title: string; slugs: readonly string[] }[] = [
       "server/permissions",
       "guides/permission-recipes",
       "guides/untracked-rows",
+      "guides/load-modes",
+      "guides/force-sync",
       "storage",
       "guides/deploy-vercel-neon",
       "guides/security",

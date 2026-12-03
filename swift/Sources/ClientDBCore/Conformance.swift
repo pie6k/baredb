@@ -25,7 +25,7 @@ public enum Conformance {
   public static func replica(for vector: JSONValue, schema: Schema) -> Replica {
     Replica(
       schema: schema, clientId: vector["clientId"]?.stringValue ?? "client", undoLimit: vector["undoLimit"]?.intValue ?? 100,
-      allLazy: vector["load"]?.stringValue == "lazy")
+      load: vector["load"]?.stringValue.flatMap(LoadMode.init(rawValue:)) ?? .schema)
   }
 
   /// Replays a vector; returns the first mismatch, or nil when the implementation conforms.

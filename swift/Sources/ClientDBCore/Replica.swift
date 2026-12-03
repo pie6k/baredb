@@ -280,8 +280,9 @@ public final class Replica {
   public let schema: Schema
   public let clientId: String
   public let tables: [Table]
-  /// Every model is treated as lazy (a client that bootstraps no rows).
-  public let allLazy: Bool
+  /// `.lazy`: every model is treated as lazy (a client that bootstraps no rows). `.all`: every model is treated as
+  /// eager (a client that bootstraps every model). `.schema`: each model's own `load`.
+  public let load: LoadMode
   private let tableByName: [String: Table]
   public private(set) var groups = OrderedSet<String>()
   public private(set) var syncId: String?
@@ -325,13 +326,13 @@ public final class Replica {
   private var persistDeleted: [PersistRow] = []
   private var persistMeta = false
 
-  /// `allLazy`: every model is treated as lazy (a client created with `load: .lazy`). `trackLoads`: record the load
-  /// keys and rows each load brought, so `evict` can drop loads as units.
-  public init(schema: Schema, clientId: String, undoLimit: Int = 100, allLazy: Bool = false, trackLoads: Bool = false) {
+  /// `load`: see `load`. `trackLoads`: record the load keys and rows each load brought, so `evict` can drop loads as
+  /// units.
+  public init(schema: Schema, clientId: String, undoLimit: Int = 100, load: LoadMode = .schema, trackLoads: Bool = false) {
     self.schema = schema
     self.clientId = clientId
     self.undoLimit = undoLimit
-    self.allLazy = allLazy
+    self.load = load
     self.trackLoads = trackLoads
     tables = schema.models.map(Table.init(meta:))
     var byName: [String: Table] = [:]
@@ -895,8 +896,15 @@ public final class Replica {
 
   // MARK: Coverage (lazy models)
 
-  /// Whether rows of the model arrive only through loads: a lazy model, or any model of a lazy replica.
-  public func isLazy(_ meta: ModelMeta) -> Bool { allLazy || meta.load == .lazy }
+  /// Whether rows of the model arrive only through loads: a lazy model, or any model of a lazy replica (never of an
+  /// `.all` one).
+  public func isLazy(_ meta: ModelMeta) -> Bool {
+    switch load {
+    case .schema: meta.load == .lazy
+    case .lazy: true
+    case .all: false
+    }
+  }
 
   /// What a read of `(model, field = key)` loads: itself when `field` is a load key of a lazy model, else the
   /// whole model (`field` nil). Nil for eager models: their rows are all on the device.

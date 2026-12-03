@@ -99,7 +99,7 @@ public struct FieldMeta: Sendable {
 }
 
 /// `eager`: every row the session may read arrives with the bootstrap. `lazy`: rows load when read.
-public enum LoadMode: String, Sendable, Hashable {
+public enum ModelLoad: String, Sendable, Hashable {
   case eager, lazy
 }
 
@@ -151,7 +151,7 @@ public struct ModelMeta: Sendable {
   /// Index key lists: every foreign key, every unique field, then the declared and indexed fields.
   public let indexes: [[String]]
   public let declaredIndexes: [[String]]
-  public let load: LoadMode
+  public let load: ModelLoad
   /// Fields a lazy load can name: `id`, every unique field, then the foreign key of every relation to a parent.
   public let loadKeys: [String]
   public let archivable: Bool

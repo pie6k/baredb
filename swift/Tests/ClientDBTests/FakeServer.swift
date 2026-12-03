@@ -20,7 +20,17 @@ actor FakeServer: SyncTransport {
   var groups = ["g1"]
   var reject: @Sendable (WireTransaction) -> String? = { _ in nil }
   var pulls: [PullRequest] = []
-  var bootstraps: [(models: [String]?, lazy: Bool)] = []
+  var bootstraps: [(models: [String]?, load: LoadMode)] = []
+  /// The most the fake session lets its client load (`session()`'s `load` on a real server).
+  var allowedLoad: LoadMode = .all
+  func setAllowedLoad(_ load: LoadMode) { allowedLoad = load }
+  func setAllowsForceSync(_ allows: Bool) { allowsForceSync = allows }
+  /// A backend changes a row without the server noticing: no log entry, so clients keep the old row.
+  func writeBehindTheServersBack(_ model: String, _ id: String, field: Int, _ value: JSONValue) { rows[model]?[id]?.row[field] = value }
+  func deleteBehindTheServersBack(_ model: String, _ id: String) { rows[model]?[id] = nil }
+  /// Whether the fake session may force sync, and the requests it answered.
+  var allowsForceSync = true
+  var forceSyncs: [ForceSyncRequest] = []
   /// One entry per partial request: the coverage keys it asked for.
   var partialRequests: [[String]] = []
   var queries: [QueryRequest] = []
@@ -138,14 +148,16 @@ actor FakeServer: SyncTransport {
     .meta(protocol: protocolVersion, syncId: String(syncId), groups: groups, schemaHash: schemaHash, session: session)
   }
 
-  nonisolated func bootstrap(models: [String]?, lazy: Bool) async throws -> AsyncThrowingStream<StreamMessage, Error> {
-    await bootstrapMessages(models, lazy: lazy)
+  nonisolated func bootstrap(models: [String]?, load: LoadMode) async throws -> AsyncThrowingStream<StreamMessage, Error> {
+    try await bootstrapMessages(models, load: load)
   }
 
-  private func bootstrapMessages(_ models: [String]?, lazy: Bool) -> AsyncThrowingStream<StreamMessage, Error> {
-    bootstraps.append((models, lazy))
+  private func bootstrapMessages(_ models: [String]?, load: LoadMode) throws -> AsyncThrowingStream<StreamMessage, Error> {
+    bootstraps.append((models, load))
+    guard allowedLoad.allows(load) else { throw SyncError.notAllowed(permission: .load, message: "this session may download at most load: \(allowedLoad.rawValue)") }
     var out: [StreamMessage] = [meta]
-    for model in schema.models where !lazy && model.load == .eager && (models?.contains(model.name) ?? true) {
+    let whole = schema.models.filter { load == .all || (load == .schema && $0.load == .eager) }
+    for model in whole where models?.contains(model.name) ?? true {
       let list = (rows[model.name] ?? OrderedDictionary()).values.map { $0.row + [.number(Double($0.revision)), .array(groups.map(JSONValue.string))] }
       if !list.isEmpty { out.append(.rows(model: model.name, rows: list)) }
       out.append(.done(model: model.name))
@@ -175,6 +187,8 @@ actor FakeServer: SyncTransport {
   nonisolated func pull(_ request: PullRequest) async throws -> AsyncThrowingStream<StreamMessage, Error> {
     await waitWhilePullsHeld()
     if let failure = await pullFailure { throw failure }
+    let allowed = await allowedLoad
+    guard allowed.allows(request.hello.load) else { throw SyncError.notAllowed(permission: .load, message: "this session may download at most load: \(allowed.rawValue)") }
     let messages = await pullMessages(request)
     if await losesAnswers { throw URLError(.networkConnectionLost) }
     return messages
@@ -247,6 +261,23 @@ actor FakeServer: SyncTransport {
       return upserts(load.model) { load.field == nil || $0[meta.fieldIndex[load.field!]!].jsString == load.key.jsString }
     }
     return LoadResult(actions: actions, covered: [])
+  }
+
+  nonisolated func forceSync(_ request: ForceSyncRequest) async throws -> ForceSyncResult {
+    try await forceSyncResult(request)
+  }
+
+  /// Records the requested rows again (a new revision, as the real server does for rows it repairs), then answers
+  /// with them as they are now.
+  private func forceSyncResult(_ request: ForceSyncRequest) throws -> ForceSyncResult {
+    forceSyncs.append(request)
+    guard allowsForceSync else { throw SyncError.notAllowed(permission: .forceSync, message: "this session may not force sync rows") }
+    for id in request.ids { if let row = rows[request.model]?[id]?.row { write(request.model, row) } }
+    broadcast()
+    let actions = upserts(request.model) { request.ids.contains($0[0].stringValue!) }
+    var held = Set<String>()
+    for case .upsert(_, let id, _, _, _, _) in actions { held.insert(id) }
+    return ForceSyncResult(load: LoadResult(actions: actions, covered: []), repaired: [], missing: request.ids.filter { !held.contains($0) })
   }
 
   nonisolated func query(_ request: QueryRequest) async throws -> QueryResult {

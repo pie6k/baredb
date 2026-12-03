@@ -1,7 +1,8 @@
 /**
  * The real clientdb server (protocol v2) for the Swift end-to-end tests: the issues fixture schema and
  * permissions on a fresh Postgres database, plus query rules for comments. The bearer token is the
- * viewer's user id; `reader:<id>` signs that user in read-only.
+ * viewer's user id, a session that may download everything (`load: "all"`); `reader:<id>` signs that user in
+ * read-only; `staff:<id>` signs them in as staff: read-only, loading lazily, and allowed to force sync.
  * Prints `READY <port>` once listening. Run from the repo root:
  *   CLIENTDB_TEST_PG=postgres://… node --import tsx swift/E2E/server.ts
  */
@@ -59,9 +60,11 @@ await engine.idle();
 const sync = createSyncServer(engine, {
   session: (request) => {
     const token = requestToken(request) ?? "";
-    const readOnly = token.startsWith("reader:");
-    const viewer = readOnly ? token.slice("reader:".length) : token;
-    return viewer === ids.alice || viewer === ids.bob ? { viewer, tenant, readOnly } : null;
+    const [role, id] = token.includes(":") ? token.split(":") : ["user", token];
+    const viewer = id ?? "";
+    if (viewer !== ids.alice && viewer !== ids.bob) return null;
+    const staff = role === "staff";
+    return { viewer, tenant, readOnly: role !== "user", load: staff ? "lazy" : "all", forceSync: staff };
   },
 });
 const server = createServer();

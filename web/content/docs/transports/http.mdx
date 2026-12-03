@@ -108,15 +108,16 @@ All under the route's base URL (`/api/sync` above). The message shapes are in [W
 
 | Request | Response |
 |---|---|
-| `GET /bootstrap` | NDJSON: `meta`, the rows of every eager model with their [eager relations](/docs/schema#eager-relations), `end`. `?models=a,b` sends only those models; `?load=lazy` only `meta` and `end`, for a client that loads every model when read |
+| `GET /bootstrap` | NDJSON: `meta`, the rows of every eager model with their [eager relations](/docs/schema#eager-relations), `end`. `?models=a,b` sends only those models; `?load=lazy` only `meta` and `end`, for a client that loads every model when read; `?load=all` every model, when the session allows it ([Load modes](/docs/guides/load-modes)) |
 | `POST /pull` | NDJSON: `meta`, `actions`, then `end` with `syncId`, `confirmed` and `rejected`; or `reset` when the device must bootstrap again. Sends the device's unsent transactions first |
 | `POST /push` | `{ results: [{ clientTransactionId, ok, duplicate?, rejection? }] }` |
 | `POST /partial` with `{ loads: [{ model, field, key }] }` | `{ actions, covered }`: the rows of every load (the client batches the reads of one tick) and the loads they cover completely |
 | `GET /partial?model=&field=&key=` | the same for one load |
 | `POST /query` | one page of a [server query](/docs/client/queries#server-queries-rows-that-arent-on-the-device): `{ actions, covered, ids, cursor }`. Outside the model's `query` rules, 403 |
+| `POST /force-sync` with `{ model, ids }` | repairs rows a backend wrote without clientdb noticing: `{ actions, covered, repaired, missing }` ([Force sync](/docs/guides/force-sync)) |
 | `GET /token` | `{ token, expiresAt }`, with `tokens` set |
 
-A request without a session gets 401 (unless `anonymous`). On the client, a 401 or 403 surfaces as a `SyncRequestError` whose `unauthorized` is true.
+A request without a session gets 401 (unless `anonymous`); one the session may not make, 403 `NotAllowed`. On the client, a 401 or 403 surfaces as a `SyncRequestError` whose `unauthorized` is true, and `NotAllowed` as its subclass `NotAllowedError`.
 
 ## The client
 

@@ -47,12 +47,17 @@ Browsers can't set headers on WebSockets, so the browser client sends its token 
 - Run the engine as a role that owns clientdb's tables and the tables it syncs, not as a superuser. Superusers bypass [row-level security](/docs/server/postgres#row-level-security).
 - When a database constraint refuses a write, clients get `Conflict` or `Validation` with a plain message; the details are logged on the server.
 
+## Downloads
+
+Return `load: "lazy"` from `session()` for sessions that may read far more than they should download, such as staff: the server then refuses bootstrap rows and whole-model reads for them, whatever their client asks for (see [Load modes](/docs/guides/load-modes)). Return `forceSync: true` only for sessions that should be able to [repair rows](/docs/guides/force-sync).
+
 ## Limits
 
 clientdb doesn't rate-limit. Put limits in your proxy or platform, per IP and per signed-in user, on:
 
 - `POST …/push` and the WebSocket's transactions (writes);
 - `POST …/query` (server queries; `maxLimit` in the query rules caps the page size);
+- `POST …/force-sync` (staff repairs, when sessions allow `forceSync`; each call takes at most 100 ids, and one viewer's calls run one at a time per process);
 - `GET …/token` and new WebSocket connections.
 
 Lower `bodyLimit` (16 MiB by default) to what your largest transaction needs.

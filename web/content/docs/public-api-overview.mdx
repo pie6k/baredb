@@ -242,6 +242,8 @@ clientdb: a bootstrap for viewer 01932c… sent 48,210 eager rows (user: 47,996)
 
 The default limit is 20,000 rows per bootstrap; `createEngine({ bootstrapRowWarning: 50_000 })` raises it, and `false` turns the warning off.
 
+A client can override the schema for every model at once: `load: "lazy"` loads everything when read, `load: "all"` downloads every model the session reads at startup. The session decides the most each client may download (see [The signed-in session](#the-signed-in-session) and [Load modes](/docs/guides/load-modes)).
+
 ### Eager relations
 
 `eager: true` on a `belongsTo` means: whenever a parent row arrives on a device, its children come with it, however the parent arrived. In the admin panel, a search that finds five customers brings each one's memberships, subscriptions, licenses, devices, payments and refunds in the same response. Opening one of them needs no further request.
@@ -526,15 +528,20 @@ export async function getSyncSession(request: Request, options: { asStaff: boole
     return null;
   }
   const staffLogin = options.asStaff ? await getStaffLogin(session.user.id) : null; // a separate two-day login
+  const isStaff = staffLogin !== null;
   return {
     viewer: session.user.id,
-    claims: [$staff(staffLogin !== null)], // granted only when the argument is true (the default)
+    claims: [$staff(isStaff)], // granted only when the argument is true (the default)
     readOnly: session.user.suspendedAt !== null, // may read, may not write
+    load: isStaff ? "lazy" : "all", // the most this session's client may download at once
+    forceSync: isStaff, // may repair rows a backend wrote wrong
   };
 }
 ```
 
 Only the admin route asks for `$staff` (see [Server setup](#nextjs)). A staff member opening the customer dashboard is an ordinary customer there, so its eager models don't load every customer they could read as staff.
+
+`load` guards downloads on the server, whatever a client asks for: a customer's dashboard may download everything its user reads (`"all"`), and a staff session only rows by id, unique field, relation or server query (`"lazy"`), never a whole model. The default, `"schema"`, allows the schema's eager models and whole-model reads. A client asking for more is refused with a `NotAllowedError` (see [Load modes](/docs/guides/load-modes)). `forceSync` is off unless the session allows it (see [Force sync](#force-sync-repairing-rows-a-backend-wrote-wrong)).
 
 clientdb calls the session callback on every HTTP request, and on a live WebSocket each time its sync token renews (every 5 minutes by default, `tokens.ttlSeconds`). So when the two-day staff login ends, the next check finds no `$staff`, and the server removes from that device every row it could read only as staff. Nothing else to set up: a claim lasts as long as your callback keeps granting it.
 
@@ -652,6 +659,7 @@ import { schema } from "./schema";
 export const dashboardDb = createDatabaseClient({
   schema,
   storage: indexedDb(), // opens instantly next time, works offline
+  load: "all", // everything the customer reads, at startup: their payments and refunds too
   live: { url: "wss://live.framecast.app/api/sync" },
 });
 ```
@@ -684,6 +692,7 @@ export type DB = EntitiesOf<Schema>;
 
 /** The admin panel's entities: fields and relations, no writes. */
 export type AdminPayment = ReadOnlyEntity<DB["Payment"]>;
+export type AdminUser = ReadOnlyEntity<DB["User"]>;
 ```
 
 A restricted field is typed `T | undefined` for everyone: `license.key` is `undefined` on a team admin's device.
@@ -839,6 +848,32 @@ export const CustomerPage = observer(function CustomerPage({ email }: { email: s
   );
 });
 ```
+
+## Force sync: repairing rows a backend wrote wrong
+
+When some endpoint changed rows without clientdb noticing (a table missing its triggers, raw SQL with triggers off), staff can force a sync from the customer page. The server re-reads the customer and every row under them through `eager: true` relations from Postgres, records what differs from what clientdb last synced, and every device that can see those rows receives the fix:
+
+```tsx title="src/app/admin/customers/[email]/ForceSyncButton.tsx"
+"use client";
+import { observer } from "mobx-react-lite";
+import { toast } from "@/components/toast";
+import type { AdminUser } from "@/sync/types";
+
+export const ForceSyncButton = observer(function ForceSyncButton({ customer }: { customer: AdminUser }) {
+  return (
+    <button
+      onClick={async () => {
+        const { repaired } = await customer.forceSync();
+        toast.success(repaired.length ? `Fixed ${repaired.length} out-of-date rows` : "Everything was up to date");
+      }}
+    >
+      Force sync
+    </button>
+  );
+});
+```
+
+`adminDb.payment.forceSync(ids)` does the same for up to 100 rows by id. `missing` lists the ids that don't exist or the viewer can't read, alike. See [Force sync](/docs/guides/force-sync).
 
 ## Writes and transactions
 

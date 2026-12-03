@@ -66,7 +66,9 @@ try await db.ready() // eager models usable, from SQLite or the network
 
 The server decides who the user is from the token (its `session()` callback); the client never sends a user id of its own. Stored data belongs to the signed-in user: when the server reports a different one, the device copy is deleted and loaded again. `await db.clear()` does the same on sign-out.
 
-`ClientDB.open` also takes `load: .lazy` (every model loads when read, for admin tools), `eviction: .maxRows(5_000)` (see [Lazy models](#lazy-models-load-when-read)) and `readOnly: true`.
+`ClientDB.open` also takes `load` (`.lazy`: every model loads when read, for admin tools; `.all`: every model the session can read, at startup; see [Load modes](/docs/guides/load-modes)), `eviction: .maxRows(5_000)` (see [Lazy models](#lazy-models-load-when-read)) and `readOnly: true`. A mode the server's session doesn't allow throws `SyncError.notAllowed(permission: .load, message:)` from `ready()`.
+
+Staff can repair rows a backend changed without clientdb noticing: `try await customer.forceSync()`, or `try await db.payments.forceSync(ids)` (see [Force sync](/docs/guides/force-sync)).
 
 ## Reads
 

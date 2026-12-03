@@ -13,7 +13,16 @@ public enum SyncError: Error, Sendable, Equatable, CustomStringConvertible {
   case server(code: String, message: String)
   /// The server runs another schema version; the app must update.
   case schemaOutdated(server: String, client: String)
+  /// The session may not do what the client asked (`NotAllowed`): download more than its load mode (sync stops), or
+  /// force sync rows.
+  case notAllowed(permission: SessionPermission, message: String)
   case badResponse(String)
+
+  /// The error for a protocol `error` the server answered with.
+  static func server(code: String, message: String, permission: SessionPermission?) -> SyncError {
+    if code == "NotAllowed", let permission { return .notAllowed(permission: permission, message: message) }
+    return .server(code: code, message: message)
+  }
 
   public var description: String {
     switch self {
@@ -22,6 +31,7 @@ public enum SyncError: Error, Sendable, Equatable, CustomStringConvertible {
     case .http(let status, let body): "HTTP \(status): \(body)"
     case .server(let code, let message): "\(code): \(message)"
     case .schemaOutdated(let server, let client): "Schema outdated (server \(server), client \(client))"
+    case .notAllowed(let permission, let message): "Not allowed (\(permission.rawValue)): \(message)"
     case .badResponse(let s): "Bad response: \(s)"
     }
   }
@@ -36,14 +46,16 @@ public protocol LiveConnection: Sendable {
 
 /// The sync endpoints (`spec/protocol.md`). `HTTPTransport` talks to a real server; tests inject fakes.
 public protocol SyncTransport: Sendable {
-  /// `models`: only these eager models; `lazy`: no rows at all (the session's meta only).
-  func bootstrap(models: [String]?, lazy: Bool) async throws -> AsyncThrowingStream<StreamMessage, Error>
+  /// `models`: only these of the models `load` holds whole (`.lazy`: no rows at all, the session's meta only).
+  func bootstrap(models: [String]?, load: LoadMode) async throws -> AsyncThrowingStream<StreamMessage, Error>
   func pull(_ request: PullRequest) async throws -> AsyncThrowingStream<StreamMessage, Error>
   func push(clientId: String, transactions: [WireTransaction]) async throws -> [PushResult]
   /// Rows of lazy models for every load key in `loads` (with their eager relations), in one request.
   func partial(_ loads: [LoadKey]) async throws -> LoadResult
   /// One page of a server query.
   func query(_ request: QueryRequest) async throws -> QueryResult
+  /// Repairs rows on the server (`POST …/force-sync`).
+  func forceSync(_ request: ForceSyncRequest) async throws -> ForceSyncResult
   func connect(_ hello: Hello) async throws -> any LiveConnection
 }
 
@@ -81,7 +93,9 @@ public struct HTTPTransport: SyncTransport {
       let data = try await body()
       // A 403 is the session's refusal, unless it names what was forbidden (a server query outside its rules).
       if let json = try? JSONValue.parse(data), json["t"]?.stringValue == "error" {
-        throw SyncError.server(code: json["code"]?.stringValue ?? "Error", message: json["message"]?.stringValue ?? "")
+        throw SyncError.server(
+          code: json["code"]?.stringValue ?? "Error", message: json["message"]?.stringValue ?? "",
+          permission: json["permission"]?.stringValue.flatMap(SessionPermission.init(rawValue:)))
       }
       if http.statusCode == 403 { throw SyncError.unauthorized }
       throw SyncError.http(status: http.statusCode, body: String(decoding: data, as: UTF8.self))
@@ -125,10 +139,10 @@ public struct HTTPTransport: SyncTransport {
     return try JSONValue.parse(data)
   }
 
-  public func bootstrap(models: [String]?, lazy: Bool) async throws -> AsyncThrowingStream<StreamMessage, Error> {
+  public func bootstrap(models: [String]?, load: LoadMode) async throws -> AsyncThrowingStream<StreamMessage, Error> {
     var query: [URLQueryItem] = []
     if let models { query.append(URLQueryItem(name: "models", value: models.joined(separator: ","))) }
-    if lazy { query.append(URLQueryItem(name: "load", value: "lazy")) }
+    if load != .schema { query.append(URLQueryItem(name: "load", value: load.rawValue)) }
     return try await ndjson(request("bootstrap", query: query))
   }
 
@@ -154,6 +168,10 @@ public struct HTTPTransport: SyncTransport {
 
   public func query(_ query: QueryRequest) async throws -> QueryResult {
     try QueryResult(json: await json(request("query", method: "POST", body: query.json)))
+  }
+
+  public func forceSync(_ request: ForceSyncRequest) async throws -> ForceSyncResult {
+    try ForceSyncResult(json: await json(self.request("force-sync", method: "POST", body: request.json)))
   }
 
   public func connect(_ hello: Hello) async throws -> any LiveConnection {

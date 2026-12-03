@@ -271,6 +271,23 @@ public struct SyncPacket: Sendable, Hashable {
   }
 }
 
+/// How much a client downloads up front, and the most a session lets its client download (the server's
+/// `session()` decides): `.lazy`, nothing (rows arrive by id, unique field, relation or server query); `.schema`,
+/// the schema's eager models (and any model whole when read); `.all`, every model the session can read.
+public enum LoadMode: String, Sendable, Hashable, CaseIterable {
+  case lazy, schema, all
+
+  /// Whether a session allowing `self` lets a client load as `requested`.
+  public func allows(_ requested: LoadMode) -> Bool {
+    Self.allCases.firstIndex(of: requested)! <= Self.allCases.firstIndex(of: self)!
+  }
+}
+
+/// What a session may not do (`NotAllowed`): download more than its load mode, or force sync rows.
+public enum SessionPermission: String, Sendable, Hashable {
+  case load, forceSync
+}
+
 /// Resume point sent by `POST …/pull` and the WebSocket `hello`.
 public struct Hello: Sendable, Hashable {
   public var clientId: String
@@ -279,12 +296,15 @@ public struct Hello: Sendable, Hashable {
   public var knownGroups: [String]
   /// Other client ids whose transactions this connection carries (transactions restored from another session).
   public var clientIds: [String]
+  /// The client's load mode: which rows newly granted groups bring, and what the session must allow.
+  public var load: LoadMode
 
-  public init(clientId: String, since: String?, knownGroups: [String], clientIds: [String] = []) {
+  public init(clientId: String, since: String?, knownGroups: [String], clientIds: [String] = [], load: LoadMode = .schema) {
     self.clientId = clientId
     self.since = since
     self.knownGroups = knownGroups
     self.clientIds = clientIds
+    self.load = load
   }
 
   public var json: JSONObject {
@@ -293,6 +313,7 @@ public struct Hello: Sendable, Hashable {
       "knownGroups": stringList(knownGroups),
     ]
     if !clientIds.isEmpty { object["clientIds"] = stringList(clientIds) }
+    if load != .schema { object["load"] = .string(load.rawValue) }
     return object
   }
 }
@@ -483,6 +504,56 @@ public struct QueryResult: Sendable, Hashable {
   }
 }
 
+// MARK: - Force sync
+
+/// At most this many ids per `POST …/force-sync`.
+public let forceSyncMaxIds = 100
+
+/// Body of `POST …/force-sync`: rows of one model for the server to check against its database.
+public struct ForceSyncRequest: Sendable, Hashable {
+  public var model: String
+  public var ids: [String]
+
+  public init(model: String, ids: [String]) {
+    self.model = model
+    self.ids = ids
+  }
+
+  public var json: JSONValue { ["model": .string(model), "ids": stringList(ids)] }
+}
+
+/// A row the server found out of date and repaired.
+public struct RowReference: Sendable, Hashable {
+  public let model: String
+  public let id: String
+
+  public init(model: String, id: String) {
+    self.model = model
+    self.id = id
+  }
+}
+
+/// Answer to `POST …/force-sync`: the requested rows (and their eager-relation cascade) as the viewer reads them
+/// after the repair, the rows among them that were out of date, and the requested ids it doesn't hold (missing and
+/// hidden alike).
+public struct ForceSyncResult: Sendable, Hashable {
+  public var load: LoadResult
+  public var repaired: [RowReference]
+  public var missing: [String]
+
+  public init(load: LoadResult, repaired: [RowReference], missing: [String]) {
+    self.load = load
+    self.repaired = repaired
+    self.missing = missing
+  }
+
+  public init(json: JSONValue) throws {
+    load = try LoadResult(json: json)
+    repaired = try (json["repaired"]?.arrayValue ?? []).map { RowReference(model: try string($0, "model"), id: try string($0, "id")) }
+    missing = strings(json["missing"])
+  }
+}
+
 // MARK: - Streams and WebSocket messages
 
 /// NDJSON lines of `GET …/bootstrap` and `POST …/pull`.
@@ -497,7 +568,8 @@ public enum StreamMessage: Sendable, Hashable {
   case end(syncId: String?, confirmed: [String], rejected: [TransactionRejection])
   /// The server can't catch the client up from its `since`: start over with a bootstrap.
   case reset(reason: String)
-  case error(code: String, message: String)
+  /// `permission` names what a `NotAllowed` error refused.
+  case error(code: String, message: String, permission: SessionPermission?)
 
   public init(json: JSONValue) throws {
     switch json["t"]?.stringValue {
@@ -514,7 +586,7 @@ public enum StreamMessage: Sendable, Hashable {
         syncId: json["syncId"]?.stringValue, confirmed: strings(json["confirmed"]),
         rejected: try (json["rejected"]?.arrayValue ?? []).map(TransactionRejection.init(json:)))
     case "reset": self = .reset(reason: json["reason"]?.stringValue ?? "")
-    case "error": self = .error(code: json["code"]?.stringValue ?? "Error", message: json["message"]?.stringValue ?? "")
+    case "error": self = .error(code: json["code"]?.stringValue ?? "Error", message: json["message"]?.stringValue ?? "", permission: errorPermission(json))
     default: throw ProtocolError("Unknown stream message \(json.serialized())")
     }
   }
@@ -531,7 +603,8 @@ public enum ServerMessage: Sendable, Hashable {
   case synced(id: String)
   /// Instead of the catch-up: the server can't resume from the hello's `since` and closes the socket.
   case reset(reason: String)
-  case error(code: String, message: String)
+  /// `permission` names what a `NotAllowed` error refused (the server then closes the socket with 4403).
+  case error(code: String, message: String, permission: SessionPermission?)
 
   public init(json: JSONValue) throws {
     switch json["t"]?.stringValue {
@@ -540,11 +613,13 @@ public enum ServerMessage: Sendable, Hashable {
     case "packet": self = .packet(try SyncPacket(json: json["packet"] ?? [:]))
     case "synced": self = .synced(id: try string(json, "id"))
     case "reset": self = .reset(reason: json["reason"]?.stringValue ?? "")
-    case "error": self = .error(code: json["code"]?.stringValue ?? "Error", message: json["message"]?.stringValue ?? "")
+    case "error": self = .error(code: json["code"]?.stringValue ?? "Error", message: json["message"]?.stringValue ?? "", permission: errorPermission(json))
     default: throw ProtocolError("Unknown server message \(json.serialized())")
     }
   }
 }
+
+private func errorPermission(_ json: JSONValue) -> SessionPermission? { json["permission"]?.stringValue.flatMap(SessionPermission.init(rawValue:)) }
 
 /// WebSocket messages to the server.
 public enum ClientMessage: Sendable, Hashable {

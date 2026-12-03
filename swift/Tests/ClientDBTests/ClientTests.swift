@@ -256,7 +256,7 @@ struct ClientTests {
 @Suite("Sync driver")
 struct SyncTests {
   func open(
-    _ server: FakeServer, storage: any ClientStorage = MemoryStorage(), readOnly: Bool = false, load: LoadMode = .eager,
+    _ server: FakeServer, storage: any ClientStorage = MemoryStorage(), readOnly: Bool = false, load: LoadMode = .schema,
     environment: ClientEnvironment = testEnvironment()
   ) async throws -> ClientDB {
     try await ClientDB.open(
@@ -391,7 +391,7 @@ struct SyncTests {
     await seedIssue(server, "i1")
     let db = try await open(server, load: .lazy)
     try await db.ready()
-    #expect(await server.bootstraps.first?.lazy == true)
+    #expect(await server.bootstraps.first?.load == .lazy)
     #expect(db.teams.count == 0)
     // A read by id loads that row; a read of the whole model loads every row. Reads of one turn share a request.
     #expect(db.teams["t1"] == nil)
@@ -403,6 +403,58 @@ struct SyncTests {
     #expect(await server.partialRequests == [["team.id=t1"], ["team.id=t2", "team:*"]])
     // Every model is lazy: issues aren't on the device until read.
     #expect(db.issues.all.status == .partial)
+    await db.close()
+  }
+
+  @Test func loadAllHoldsEveryModelWhole() async throws {
+    let server = FakeServer(schema: .generated)
+    await server.seed("team", ["id": "t1", "name": "Core"])
+    await seedIssue(server, "i1")
+    await server.seed("comment", ["id": "c1", "issueId": "i1", "body": "hi"])
+    let db = try await open(server, load: .all)
+    try await db.ready()
+    #expect(await server.bootstraps.first?.load == .all)
+    // Comments are lazy in the schema; with load: .all they arrive at startup and every read is complete.
+    #expect(db.comments["c1"]?.body == "hi")
+    #expect(db.comments.all.status == .complete)
+    try await db.sync()
+    #expect(await server.pulls.last?.hello.load == .all)
+    await db.close()
+  }
+
+  @Test func aLoadTheSessionDoesNotAllowStopsSync() async throws {
+    let server = FakeServer(schema: .generated)
+    await server.setAllowedLoad(.lazy)
+    let db = try await open(server, load: .all)
+    await #expect(throws: SyncError.notAllowed(permission: .load, message: "this session may download at most load: lazy")) { try await db.ready() }
+    let bootstraps = await server.bootstraps.count
+    try? await Task.sleep(for: .milliseconds(100))
+    #expect(await server.bootstraps.count == bootstraps, "a refused load isn't retried")
+    await db.close()
+    await #expect(throws: CoreError.self) { _ = try await ClientDB.open(schema: .generated, load: .all, eviction: .maxRows(10)) }
+  }
+
+  @Test func forceSyncAppliesTheServersRowsAndDropsMissingOnes() async throws {
+    let server = FakeServer(schema: .generated)
+    await server.seed("team", ["id": "t1", "name": "Core"])
+    await seedIssue(server, "i1", title: "Old")
+    await seedIssue(server, "i2")
+    let db = try await open(server)
+    try await db.ready()
+    #expect(db.issues["i1"]?.title == "Old")
+    await server.writeBehindTheServersBack("issue", "i1", field: 2, "Fixed")
+    await server.deleteBehindTheServersBack("issue", "i2")
+    let issue = try #require(db.issues["i1"])
+    let one = try await issue.forceSync()
+    #expect(one.missing.isEmpty)
+    #expect(issue.title == "Fixed")
+    let many = try await db.issues.forceSync(["i1", "i2"])
+    #expect(many.missing == ["i2"])
+    #expect(db.issues["i2"] == nil)
+    #expect(await server.forceSyncs.map(\.ids) == [["i1"], ["i1", "i2"]])
+
+    await server.setAllowsForceSync(false)
+    await #expect(throws: SyncError.notAllowed(permission: .forceSync, message: "this session may not force sync rows")) { try await issue.forceSync() }
     await db.close()
   }
 
