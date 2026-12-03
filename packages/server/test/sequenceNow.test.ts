@@ -1,0 +1,66 @@
+import { afterEach, expect, it } from "vitest";
+import { createSchema, model, t } from "@clientdb/schema";
+import { defineModelRules, definePermissions } from "@clientdb/server";
+import { describePg, freshEngine } from "./pg";
+
+const user = model({ name: t.string() }, { load: "eager" });
+const note = model({ title: t.string() }, { load: "eager" });
+const schema = createSchema({ user, note }, { viewer: "user" });
+const permissions = definePermissions(schema, [
+  defineModelRules(schema, "user", { read: (row, $) => row.id.is($.viewer.id) }),
+  defineModelRules(schema, "note", { read: (_row, $) => $.authenticated }),
+]);
+
+const cleanups: (() => Promise<void> | void)[] = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+});
+
+async function stoppedEngine() {
+  const env = await freshEngine(schema, permissions);
+  cleanups.push(env.close);
+  await env.engine.stop();
+  const logged = async () => (await env.pool.query(`SELECT actions FROM clientdb_log ORDER BY sync_id`)).rows.flatMap((row) => (row.actions as { id?: string }[]).map((action) => action.id));
+  return { ...env, logged };
+}
+
+describePg("sequenceNow", () => {
+  it("runs once more for every call made while a run is in progress", async () => {
+    const { engine, logged } = await stoppedEngine();
+    const target = engine as unknown as { sequenceAll: () => Promise<void> };
+    const original = target.sequenceAll.bind(engine);
+    let runs = 0;
+    target.sequenceAll = () => {
+      runs++;
+      return original();
+    };
+    await engine.systemWrite([{ type: "create", model: "note", id: "a", data: { id: "a", title: "A" } }]);
+    await Promise.all(Array.from({ length: 10 }, () => engine.sequenceNow()));
+    expect(runs).toBe(2);
+    expect(await logged()).toEqual(["a"]);
+  });
+
+  it("sequences what was committed before the call, even while an earlier run is in progress", async () => {
+    const { engine, logged } = await stoppedEngine();
+    await engine.systemWrite([{ type: "create", model: "note", id: "a", data: { id: "a", title: "A" } }]);
+    const first = engine.sequenceNow();
+    await engine.systemWrite([{ type: "create", model: "note", id: "b", data: { id: "b", title: "B" } }]);
+    await engine.sequenceNow();
+    expect((await logged()).sort()).toEqual(["a", "b"]);
+    await first;
+  });
+
+  it("lets a failed run reject only its own callers", async () => {
+    const { engine, logged } = await stoppedEngine();
+    const target = engine as unknown as { sequenceAll: () => Promise<void> };
+    const original = target.sequenceAll.bind(engine);
+    let failures = 1;
+    target.sequenceAll = () => (failures-- > 0 ? Promise.reject(new Error("Connection terminated unexpectedly")) : original());
+    await engine.systemWrite([{ type: "create", model: "note", id: "a", data: { id: "a", title: "A" } }]);
+    const first = engine.sequenceNow();
+    const second = engine.sequenceNow();
+    await expect(first).rejects.toThrow("Connection terminated");
+    await second;
+    expect(await logged()).toEqual(["a"]);
+  });
+});

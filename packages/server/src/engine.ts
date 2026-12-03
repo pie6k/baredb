@@ -929,6 +929,8 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   readonly tables: Tables;
   private readonly connections = new Set<Connection>();
   readonly fanout = new FanoutIndex();
+  private sequencing: Promise<void> | null = null;
+  private sequencingNext: Promise<void> | null = null;
   private leaseClient: PoolClient | null = null;
   private leader = false;
   private running = false;
@@ -1179,8 +1181,27 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     return this.sequencePass();
   }
 
-  /** Sequences until the outbox is empty (inline mode: after a push, before a pull). */
-  async sequenceNow(): Promise<void> {
+  /**
+   * Sequences until the outbox is empty (inline mode: after a push, before a pull). Calls while a run is in
+   * progress share the one run that starts after it: it sequences everything committed before they were made.
+   */
+  sequenceNow(): Promise<void> {
+    if (!this.sequencing) {
+      this.sequencing = this.sequenceAll().finally(() => {
+        this.sequencing = null;
+      });
+      return this.sequencing;
+    }
+    this.sequencingNext ??= this.sequencing
+      .catch(() => {})
+      .then(() => {
+        this.sequencingNext = null;
+        return this.sequenceNow();
+      });
+    return this.sequencingNext;
+  }
+
+  private async sequenceAll() {
     while (await this.sequenceStep());
     if (this.connections.size) await this.followAll();
   }
@@ -1243,6 +1264,10 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       throw error;
     } finally {
       client.release();
+    }
+    if (batches.length) {
+      // Batches sequenced by other processes come between: those follow the log in order.
+      if (batches[0]!.syncId === this.lastPublished + 1) this.publish(batches);
     }
     return batches.length;
   }
