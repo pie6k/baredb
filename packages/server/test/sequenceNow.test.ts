@@ -25,6 +25,26 @@ async function stoppedEngine() {
 }
 
 describePg("sequenceNow", () => {
+  it("drains from many instances at once (serverless) without failing a write, the log gap-free", async () => {
+    const env = await freshEngine(schema, permissions);
+    cleanups.push(env.close);
+    await env.engine.stop();
+    const instances = Array.from({ length: 8 }, () => env.another(permissions));
+    let next = 0;
+    await Promise.all(
+      instances.map(async (instance) => {
+        while (next < 400) {
+          const index = next++;
+          await instance.systemWrite([{ type: "create", model: "note", id: `n${index}`, data: { id: `n${index}`, title: "N" } }]);
+          await instance.sequenceNow();
+        }
+      }),
+    );
+    const log = await env.pool.query(`SELECT position, action->>'kind' AS kind, action->>'id' AS id FROM clientdb.log ORDER BY position`);
+    expect(log.rows.map((row) => Number(row.position))).toEqual(log.rows.map((_, index) => index + 1));
+    expect(new Set(log.rows.filter((row) => row.kind === "row").map((row) => row.id)).size).toBe(400);
+  });
+
   it("runs once more for every call made while a run is in progress", async () => {
     const { engine, logged } = await stoppedEngine();
     const target = engine as unknown as { sequenceAll: () => Promise<void> };

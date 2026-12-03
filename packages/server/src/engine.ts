@@ -303,6 +303,8 @@ const SEQUENCE_STEPS = 20;
 const PRUNE_INTERVAL = 3_600_000;
 /** How often a process that doesn't drain tries to take over draining (the drainer stopped, or serves old rules). */
 const LEASE_INTERVAL = 5_000;
+/** The advisory lock drain steps hold for their transaction. */
+const DRAIN_LOCK = "hashtext('clientdb_drain')";
 /**
  * The queue is checked again this long after the last drain that took changes (each such drain re-arms the checks, so
  * under load they never fire). A write sends its notification only when it finds the queue empty, so one that inserted
@@ -1211,26 +1213,39 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
 
   /**
    * One drain step (`drain`): a batch of captured changes turned into log entries in one REPEATABLE READ transaction.
-   * Safe from any number of processes: steps serialize on the head row and a step that lost the race retries.
+   * Safe from any number of processes: a step runs under a transaction-scoped advisory lock (it works through
+   * transaction poolers); one that finds it taken waits for the holder in a transaction of its own, then starts again
+   * with a snapshot that includes the holder's commit. The head row lock stays the guarantee; a step that still lost
+   * the race retries.
    */
   private async drainStep(batchSize: number): Promise<number> {
     for (let attempt = 0; ; attempt++) {
       const client = await this.pool.connect();
-      let result: { taken: number; entries: LogEntry[] };
+      let result: { taken: number; entries: LogEntry[] } | null = null;
       try {
         await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
-        await client.query(`SELECT set_config('clientdb.tenant', '*', true)`);
-        await this.assertServingPlan(client);
-        result = await drain(this.drainContext, client, batchSize);
-        await client.query("COMMIT");
+        const locked = (await client.query(`SELECT pg_try_advisory_xact_lock(${DRAIN_LOCK}) AS ok`)).rows[0].ok === true;
+        if (locked) {
+          await client.query(`SELECT set_config('clientdb.tenant', '*', true)`);
+          await this.assertServingPlan(client);
+          result = await drain(this.drainContext, client, batchSize);
+          await client.query("COMMIT");
+        } else {
+          await client.query("ROLLBACK");
+          await client.query(`BEGIN; SELECT pg_advisory_xact_lock(${DRAIN_LOCK}); COMMIT`);
+        }
       } catch (error) {
         await client.query("ROLLBACK").catch(() => {});
         const code = (error as { code?: string }).code;
-        if (code && RETRYABLE.has(code) && attempt < 20) continue;
+        if (code && RETRYABLE.has(code) && attempt < 50) {
+          await new Promise((resolve) => setTimeout(resolve, Math.random() * Math.min(50, 2 ** attempt)));
+          continue;
+        }
         throw error;
       } finally {
         client.release();
       }
+      if (!result) continue;
       // Entries drained by other processes come between: those follow the log in order.
       if (result.entries.length && result.entries[0]!.position <= this.lastPublished) this.rewind(result.entries[0]!.position - 1);
       if (result.entries.length && result.entries[0]!.position === this.lastPublished + 1) this.publish(result.entries);

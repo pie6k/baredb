@@ -369,6 +369,9 @@ public final class Replica {
   private var absent: [String: Int] = [:]
   /// Rows kept only through a parent that isn't on the device: read again by id.
   private var staged = OrderedSet<String>()
+  /// Something evaluation reads changed since it last ran (a row appeared or left, a held row's routing changed, the
+  /// tokens or the plan changed, a parent became known gone); otherwise it is skipped.
+  private var accessStale = true
   /// The stream position at which the tokens last changed: answers read before it are stale.
   private var tokensChangedAt = 0
   /// The tokens changed in a pull's actions, whose position comes with the pull's end: every answer is stale until then.
@@ -1261,6 +1264,7 @@ public final class Replica {
       self.tokens = OrderedSet()
       for token in tokens { self.tokens.insert(token) }
       tokensChanged = true
+      accessStale = true
     }
     persistMeta = true
   }
@@ -1343,9 +1347,12 @@ public final class Replica {
     }
     guard let previous else {
       if isLazy(meta) { interestAdded.insert(key) }
+      accessStale = true
       return true
     }
-    return routingChanged(model, previous, data)
+    let routing = routingChanged(model, previous, data)
+    if routing { accessStale = true }
+    return routing
   }
 
   /// The server removed the row (deleted, or out of the viewer's reach) at `stamp`.
@@ -1355,11 +1362,13 @@ public final class Replica {
     if let row, row.base != nil, row.stamp > stamp { return }
     setTombstone(model, id, stamp)
     staged.remove(rowKey(model, id))
+    accessStale = true
     if let row, row.base != nil { dropBase(row) } else { persistDeleted.append(PersistRow(model: model, id: id, row: nil, stamp: stamp)) }
   }
 
   /// The server copy is gone; a pending transaction on it that the server may already have applied settles as `AccessLost`.
   private func dropBase(_ row: RowState, accessLost: Bool = false) {
+    accessStale = true
     row.base = nil
     row.access = nil
     row.hidden = nil
@@ -1377,7 +1386,10 @@ public final class Replica {
     let key = rowKey(model, id)
     staged.remove(key)
     guard let row = tableByName[model]?.rows[id], row.base != nil else {
-      if markAbsent { absent[key] = stamp }
+      if markAbsent {
+        absent[key] = stamp
+        accessStale = true
+      }
       return
     }
     if row.stamp > stamp { return }
@@ -1417,6 +1429,7 @@ public final class Replica {
         if hasDependents(model, id) { removeUnreadable() }
       case .tokens(let add, let remove):
         tokensMoved = true
+        accessStale = true
         for token in add {
           if !tokens.contains(token) { events.gained.append(token) }
           tokens.insert(token)
@@ -1452,11 +1465,13 @@ public final class Replica {
   }
 
   private func adoptPlan(_ hash: String) {
+    if planHash != hash { accessStale = true }
     if let current = planHash, current != hash { previousPlans.insert(current) }
     planHash = hash
     if let known = knownPlans[hash], plan?.hash != known.hash || plan == nil {
       plan = known
       persistMeta = true
+      accessStale = true
     }
   }
 
@@ -1493,7 +1508,8 @@ public final class Replica {
 
   /// Evaluates the plan over the held rows; nil without the current plan.
   private func evaluate() -> AccessEvaluation? {
-    guard let plan, plan.hash == planHash else { return nil }
+    guard let plan, plan.hash == planHash, accessStale else { return nil }
+    accessStale = false
     let source = AccessRowSource(
       rows: { [unowned self] model in tableByName[model]?.rows.values.compactMap { $0.base == nil ? nil : self.accessRow($0) } ?? [] },
       get: { [unowned self] model, id in
@@ -1587,19 +1603,30 @@ public final class Replica {
       let lazy = lazyModels()
       if !lazy.isEmpty { requestRevalidation(lazy) }
     }
+    // Rows that appeared: the eager models below them, their held subtrees and the collections under them, read in
+    // one request each per batch (a load or catch-up can bring thousands).
     var seen = Set<String>()
+    var appeared: [(model: String, id: String)] = []
     for key in events.appeared where seen.insert(key).inserted {
       let (model, id) = splitRowKey(key)
-      guard tableByName[model]?.rows[id]?.base != nil else { continue }
-      let whole = modelsBelow(model).filter { !isLazy(tableByName[$0]!.meta) && !tableByName[$0]!.meta.serverOnly }
-      if !whole.isEmpty { request([.subtree(model: model, id: id, models: whole)], full: false) }
-      let below = heldSubtree(model, id)
-      let keys = covered.filter { entry in
-        guard let field = entry.value.field else { return false }
-        return entry.value.key.jsString == id && relationTarget(tableByName[entry.value.model]!.meta, field) == model
-      }.map(\.key)
-      if !keys.isEmpty || !below.isEmpty { sendRevalidation(Scope(keys: keys, ids: below), full: false) }
+      if tableByName[model]?.rows[id]?.base != nil { appeared.append((model, id)) }
     }
+    if appeared.isEmpty { return }
+    var subtrees: [RevalidateItem] = []
+    var ids = OrderedDictionary<String, [String]>()
+    for (model, id) in appeared {
+      let whole = modelsBelow(model).filter { !isLazy(tableByName[$0]!.meta) && !tableByName[$0]!.meta.serverOnly }
+      if !whole.isEmpty { subtrees.append(.subtree(model: model, id: id, models: whole)) }
+      for (below, list) in heldSubtree(model, id) { ids[below] = (ids[below] ?? []) + list }
+    }
+    let wanted = Set(appeared.map { rowKey($0.model, $0.id) })
+    var keys: [String] = []
+    for (coverageId, load) in covered {
+      guard let field = load.field, let target = relationTarget(tableByName[load.model]!.meta, field) else { continue }
+      if wanted.contains(rowKey(target, load.key.jsString)) { keys.append(coverageId) }
+    }
+    if !subtrees.isEmpty { request(subtrees, full: false) }
+    if !keys.isEmpty || !ids.isEmpty { sendRevalidation(Scope(keys: keys, ids: ids), full: false) }
   }
 
   /// Models a deny atom on one of these tokens' kinds keeps rows out of, and the models below them.
@@ -1824,6 +1851,10 @@ public final class Replica {
     for item in record.items {
       if case .ids(let model, let ids) = item { requested[model, default: []].formUnion(ids) }
     }
+    // The cascades' complete keys first: their rows in this answer belong on the device.
+    for load in result.covered {
+      if let table = tableByName[load.model], isLazy(table.meta) { cover(load, holder: nil) }
+    }
     for (index, item) in record.items.enumerated() {
       if case .key(let load) = item { keys.append(load.coverageKey) }
       guard index < result.items.count else { continue }
@@ -1833,9 +1864,6 @@ public final class Replica {
       case .rows(let actions):
         takeAnswer(actions, stamp: stamp, requested: requested, returned: &returned, appeared: &appeared, rows: &rows)
       }
-    }
-    for load in result.covered {
-      if let table = tableByName[load.model], isLazy(table.meta) { cover(load, holder: nil) }
     }
     replaySince(stamp, result.tokens, keys, rows)
     refreshIfTokensGrew(result.tokens, keys)
@@ -1859,7 +1887,8 @@ public final class Replica {
       default: break
       }
     }
-    var events = AccessEvents(appeared: appeared)
+    // A full revalidation read everything held: rows it brought need no reads of their own.
+    var events = AccessEvents(appeared: record.full ? [] : appeared)
     if stamp >= cursor {
       let next = Set(result.tokens)
       let current = Set(tokens.elements)
@@ -1870,6 +1899,7 @@ public final class Replica {
         for token in result.tokens { tokens.insert(token) }
         tokensChanged = true
         persistMeta = true
+        accessStale = true
       }
     }
     if record.full { baseline = max(baseline, stamp) }
@@ -2031,6 +2061,7 @@ public final class Replica {
     table.replacing = table.generation
     tombstones[model] = nil
     for key in absent.keys where key.hasPrefix("\(model):") { absent[key] = nil }
+    accessStale = true
     return table.generation
   }
 
@@ -2053,6 +2084,7 @@ public final class Replica {
       if let rows = state.rows[table.name], !rows.isEmpty { ingest(table.name, rows, persist: false) }
     }
     for token in state.tokens { tokens.insert(token) }
+    accessStale = true
     if let plan = state.plan {
       knownPlans[plan.hash] = plan
       adoptPlan(plan.hash)
@@ -2096,6 +2128,7 @@ public final class Replica {
     staged = OrderedSet()
     tokensChangedAt = 0
     tokensChangePending = false
+    accessStale = true
     evaluatedAt = 0
     baseline = 0
     awaitingFull = false

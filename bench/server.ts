@@ -221,11 +221,12 @@ async function main() {
       return response.text();
     };
     const headNow = async (): Promise<string> => {
-      const row = (await pool.query(`SELECT h.head, l.nonce FROM clientdb_head h LEFT JOIN clientdb_log l ON l.sync_id = h.head WHERE h.id = 1`)).rows[0];
+      const row = (await pool.query(`SELECT h.head, l.nonce FROM clientdb.head h LEFT JOIN clientdb.log l ON l.position = h.head WHERE h.id = 1`)).rows[0];
       return Number(row.head) === 0 ? "0" : `${row.head}-${row.nonce}`;
     };
-    // Like a real client, send the groups we already hold (otherwise every pull re-sends a full snapshot).
-    const groups = JSON.parse((await call("pull", { clientId: "bench-http", since: await headNow(), knownGroups: [] })).split("\n")[0]!).groups as string[];
+    // Like a real client, send the tokens and plan we already hold.
+    const meta = JSON.parse((await call("pull", { clientId: "bench-http", since: await headNow(), knownTokens: [], planHash: null })).split("\n")[0]!) as { tokens: string[]; planHash: string };
+    const known = { knownTokens: meta.tokens, planHash: meta.planHash };
     const pushTimes: number[] = [];
     const emptyPull: number[] = [];
     const roundTrip: number[] = [];
@@ -235,10 +236,10 @@ async function main() {
       pushTimes.push(performance.now() - t0);
       const since = await headNow();
       const t1 = performance.now();
-      await call("pull", { clientId: "bench-http", since, knownGroups: groups });
+      await call("pull", { clientId: "bench-http", since, ...known });
       emptyPull.push(performance.now() - t1);
       const t2 = performance.now();
-      await call("pull", { clientId: "bench-http", since, knownGroups: groups, transactions: [{ clientId: "bench-http", clientTransactionId: generateId(), operations: [{ type: "update", model: "issue", id: issueIds[i]!, data: { title: `rt ${i}` } }] }] });
+      await call("pull", { clientId: "bench-http", since, ...known, transactions: [{ clientId: "bench-http", clientTransactionId: generateId(), operations: [{ type: "update", model: "issue", id: issueIds[i]!, data: { title: `rt ${i}` } }] }] });
       roundTrip.push(performance.now() - t2);
     }
     const before = await headNow();
@@ -246,7 +247,7 @@ async function main() {
       await lambda.systemWrite(Array.from({ length: 50 }, (_, j) => ({ type: "update" as const, model: "issue", id: issueIds[i + j]!, data: { title: `bulk ${i + j}` } })), { tenant });
     }
     const pullStart = performance.now();
-    const pulled = await call("pull", { clientId: "bench-http", since: before, knownGroups: groups });
+    const pulled = await call("pull", { clientId: "bench-http", since: before, ...known });
     const pull1000Ms = performance.now() - pullStart;
     const lambdas = Array.from({ length: 8 }, () => createEngine({ schema: issuesSchema, permissions, database: pool }));
     const M = 1000;

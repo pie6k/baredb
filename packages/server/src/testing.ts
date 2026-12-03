@@ -92,9 +92,13 @@ export async function connectClient<S extends AnySchema>(engine: SyncEngine<any>
     reach: () => {
       const open = connection;
       if (!online || !open) return;
-      void open.barrier().then((syncId) => {
-        if (online && connection === open) db.$view.advance(syncId);
-      });
+      // A barrier still running when the engine closes (the test ended) has nobody to answer.
+      open.barrier().then(
+        (syncId) => {
+          if (online && connection === open) db.$view.advance(syncId);
+        },
+        () => {},
+      );
     },
   } as Parameters<typeof createDatabaseClient<S>>[0]) as unknown as ClientDb<S>;
   // What the server would report in `meta` for this session.

@@ -329,6 +329,11 @@ export class Replica {
   private readonly absent = new Map<string, number>();
   /** Rows applied since the last evaluation. */
   private readonly received = new Set<string>();
+  /**
+   * Something evaluation reads changed since it last ran: a row appeared or left, a held row's routing changed, the
+   * tokens or the plan changed, or a parent became known gone. Otherwise its outcome is the same and it is skipped.
+   */
+  private accessStale = true;
   /** Rows kept only through a parent that isn't on the device: read again by id. */
   private readonly staged = new Set<string>();
   /** The stream position at which the tokens last changed: answers read before it are stale. */
@@ -1300,6 +1305,7 @@ export class Replica {
     if (next.size !== this.tokens.size || [...next].some((token) => !this.tokens.has(token))) {
       this.tokens = next;
       this.tokensChanged = true;
+      this.accessStale = true;
     }
     this.persistMeta = true;
   }
@@ -1390,9 +1396,12 @@ export class Replica {
     }
     if (previous === null) {
       if (this.isLazy(meta)) this.interestAdded.add(key);
+      this.accessStale = true;
       return true;
     }
-    return this.routingChanged(model, previous, data);
+    const routing = this.routingChanged(model, previous, data);
+    if (routing) this.accessStale = true;
+    return routing;
   }
 
   /** The server removed the row (deleted, or out of the viewer's reach) at `stamp`. */
@@ -1403,12 +1412,14 @@ export class Replica {
     if (row?.base && row.stamp > stamp) return;
     this.setTombstone(model, id, stamp);
     this.staged.delete(rowKey(model, id));
+    this.accessStale = true;
     if (row?.base) this.dropBase(row);
     else this.persistDeleted.push({ model, id, row: null, stamp });
   }
 
   /** The server copy is gone; a pending transaction on it that the server may already have applied settles as `AccessLost`. */
   private dropBase(row: RowState, accessLost = false) {
+    this.accessStale = true;
     row.base = null;
     row.access = null;
     row.hidden = null;
@@ -1427,7 +1438,10 @@ export class Replica {
     const key = rowKey(model, id);
     this.staged.delete(key);
     if (!row?.base) {
-      if (absent) this.absent.set(key, stamp);
+      if (absent) {
+        this.absent.set(key, stamp);
+        this.accessStale = true;
+      }
       return;
     }
     if (row.stamp > stamp) return;
@@ -1473,6 +1487,7 @@ export class Replica {
           break;
         case "tokens":
           tokens = true;
+          this.accessStale = true;
           for (const token of action.add) {
             if (!this.tokens.has(token)) gained.push(token);
             this.tokens.add(token);
@@ -1508,12 +1523,14 @@ export class Replica {
   }
 
   private adoptPlan(hash: string) {
+    if (this.planHash !== hash) this.accessStale = true;
     if (this.planHash !== null && this.planHash !== hash) this.previousPlans.add(this.planHash);
     this.planHash = hash;
     const plan = this.knownPlans.get(hash);
     if (plan && this.plan !== plan) {
       this.plan = plan;
       this.persistMeta = true;
+      this.accessStale = true;
     }
   }
 
@@ -1560,7 +1577,8 @@ export class Replica {
   /** Evaluates the plan over the held rows; null without the current plan. */
   private evaluate(): AccessEvaluation | null {
     const plan = this.plan;
-    if (!plan || plan.hash !== this.planHash) return null;
+    if (!plan || plan.hash !== this.planHash || !this.accessStale) return null;
+    this.accessStale = false;
     // An edge to a parent known gone fails; a token the row names through the same foreign key still holds.
     const evaluation = evaluateRows(plan, this.accessSource(), { id: this.viewerId, tokens: this.tokens }, { absentParentPasses: true, knownAbsent: (model, id) => this.blocked(model, id) });
     this.received.clear();
@@ -1660,15 +1678,30 @@ export class Replica {
       const lazy = this.lazyModels();
       if (lazy.length) this.requestRevalidation(lazy);
     }
-    for (const key of new Set(events.appeared)) {
+    // Rows that appeared: the eager models below them, their held subtrees and the collections under them, read in
+    // one request each per batch (a load or catch-up can bring thousands).
+    const appeared = [...new Set(events.appeared)].filter((key) => {
       const [model, id] = splitRowKey(key);
-      if (!this.tables[model]?.rows.get(id)?.base) continue;
+      return !!this.tables[model]?.rows.get(id)?.base;
+    });
+    if (!appeared.length) return;
+    const subtrees: RevalidateItem[] = [];
+    const ids = new Map<string, string[]>();
+    const wanted = new Set(appeared);
+    for (const key of appeared) {
+      const [model, id] = splitRowKey(key);
       const whole = this.modelsBelow(model).filter((below) => !this.isLazy(this.tables[below]!.meta) && !this.tables[below]!.meta.serverOnly);
-      if (whole.length) this.request([{ subtree: { model, id }, models: whole }], false);
-      const below = this.heldSubtree(model, id);
-      const keys = [...this.covered.entries()].filter(([, load]) => load.field !== null && String(load.key) === id && relationTo(this.tables[load.model]!.meta, load.field, model)).map(([coverageId]) => coverageId);
-      if (keys.length || below.size) this.sendRevalidation({ models: [], keys, ids: below }, false);
+      if (whole.length) subtrees.push({ subtree: { model, id }, models: whole });
+      for (const [below, list] of this.heldSubtree(model, id)) ids.set(below, [...(ids.get(below) ?? []), ...list]);
     }
+    const keys: string[] = [];
+    for (const [coverageId, load] of this.covered) {
+      if (load.field === null) continue;
+      const target = relationTarget(this.tables[load.model]!.meta, load.field);
+      if (target && wanted.has(rowKey(target, String(load.key)))) keys.push(coverageId);
+    }
+    if (subtrees.length) this.request(subtrees, false);
+    if (keys.length || ids.size) this.sendRevalidation({ models: [], keys, ids }, false);
   }
 
   /** Models a deny atom on one of these tokens' kinds keeps rows out of, and the models below them. */
@@ -1886,6 +1919,8 @@ export class Replica {
     const keys: string[] = [];
     const requested = new Map<string, Set<string>>();
     for (const item of record.items) if ("ids" in item) requested.set(item.ids.model, new Set([...(requested.get(item.ids.model) ?? []), ...item.ids.ids]));
+    // The cascades' complete keys first: their rows in this answer belong on the device.
+    for (const load of result.covered ?? []) if (this.tables[load.model] && this.isLazy(this.tables[load.model]!.meta)) this.cover(load.model, load.field, load.key, null);
     record.items.forEach((item, index) => {
       if ("key" in item) keys.push(coverageKey(item.key.model, item.key.field, item.key.key));
       const answer = result.items[index];
@@ -1896,7 +1931,6 @@ export class Replica {
       }
       this.takeAnswer(answer.actions, stamp, requested, returned, appeared, rows);
     });
-    for (const load of result.covered ?? []) if (this.tables[load.model] && this.isLazy(this.tables[load.model]!.meta)) this.cover(load.model, load.field, load.key, null);
     this.replaySince(stamp, result.tokens, keys, rows);
     this.refreshIfTokensGrew(result.tokens, keys);
     for (const item of record.items) {
@@ -1923,6 +1957,7 @@ export class Replica {
         this.tokens = next;
         this.tokensChanged = true;
         this.persistMeta = true;
+        this.accessStale = true;
       }
     }
     if (record.full) this.baseline = Math.max(this.baseline, stamp);
@@ -1930,7 +1965,8 @@ export class Replica {
       this.adoptPlan(result.planHash);
       if (stamp >= this.cursor && result.syncId !== this.syncId) this.moveTo(result.syncId);
     }
-    this.settleAccess({ appeared, gained, lost, invalidated: new Set(), plan: false });
+    // A full revalidation read everything held: rows it brought need no reads of their own.
+    this.settleAccess({ appeared: record.full ? [] : appeared, gained, lost, invalidated: new Set(), plan: false });
     if (record.full && this.awaitingFull) this.finishFull(stamp);
   }
 
@@ -2091,6 +2127,7 @@ export class Replica {
     table.replacing = table.generation;
     this.tombstones.delete(model);
     for (const key of [...this.absent.keys()]) if (key.startsWith(`${model}:`)) this.absent.delete(key);
+    this.accessStale = true;
     return table.generation;
   }
 
@@ -2122,6 +2159,7 @@ export class Replica {
     }
     this.received.clear();
     for (const token of state.tokens) this.tokens.add(token);
+    this.accessStale = true;
     if (state.plan) {
       this.knownPlans.set(state.plan.hash, state.plan);
       this.adoptPlan(state.plan.hash);
@@ -2172,6 +2210,7 @@ export class Replica {
     this.staged.clear();
     this.tokensChangedAt = 0;
     this.tokensChangePending = false;
+    this.accessStale = true;
     this.evaluatedAt = 0;
     this.baseline = 0;
     this.awaitingFull = false;

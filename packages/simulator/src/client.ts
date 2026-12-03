@@ -630,6 +630,7 @@ export class Client {
       for (const deferred of this.deferredScopes.splice(0)) this.sendRevalidation(deferred, false);
       this.cursor = Math.max(this.cursor, stamp);
     }
-    this.settle({ appeared, gained, invalidated: [], plan: false });
+    // A full revalidation read everything held: rows it brought need no reads of their own.
+    this.settle({ appeared: pending.full ? [] : appeared, gained, invalidated: [], plan: false });
   }
 }
