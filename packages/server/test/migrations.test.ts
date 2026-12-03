@@ -99,6 +99,32 @@ describePg("migrations", () => {
     expect((await env.pool.query(`SELECT to_regclass('m_user') IS NOT NULL AS exists, (SELECT count(*)::int FROM information_schema.columns WHERE table_name = 'm_user' AND column_name = 'avatar') AS avatar`)).rows[0]).toEqual({ exists: true, avatar: 0 });
   });
 
+  it("migrationPlan() on a database clientdb never ran on: without its tables, and with its tables created empty by the app's own migrations", async () => {
+    const { createEngine } = await import("@clientdb/server");
+    const env = await freshEngine(issuesSchema, issuesPermissions);
+    cleanups.push(env.close);
+    const empty = await env.pool.query(`SELECT current_database() AS name`);
+    const database = `${empty.rows[0].name}_untouched`;
+    await env.pool.query(`CREATE DATABASE ${database}`);
+    const url = new URL(process.env.CLIENTDB_TEST_PG!);
+    url.pathname = `/${database}`;
+    const pg = (await import("pg")).default;
+    const pool = new pg.Pool({ connectionString: url.toString(), max: 2 });
+    cleanups.push(async () => {
+      await pool.end();
+      await env.pool.query(`DROP DATABASE IF EXISTS ${database} WITH (FORCE)`);
+    });
+    const untouched = createEngine({ permissions: issuesPermissions, database: pool, retention: { log: "1h", archived: "30d" } });
+    expect(await untouched.migrationPlan()).toMatchObject({ firstRun: true, refusal: null, prune: { logEntries: 0, transactions: 0, archived: {} } });
+
+    // The engine's tables exist (an app's migration created them), but clientdb never wrote a row.
+    await untouched.install();
+    await pool.query(`DELETE FROM clientdb_head`);
+    expect(await untouched.migrationPlan()).toMatchObject({ firstRun: true, refusal: null, prune: { logEntries: 0, transactions: 0 } });
+    await untouched.migrate();
+    expect(await untouched.migrationPlan()).toMatchObject({ firstRun: false, refusal: null });
+  });
+
   it("bulk changes reach clients as per-row actions below the threshold and as an invalidation above it", async () => {
     const env = await freshEngine(issuesSchema, issuesPermissions, { resyncInvalidateThreshold: 5 });
     cleanups.push(env.close);

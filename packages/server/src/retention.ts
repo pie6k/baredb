@@ -74,7 +74,8 @@ export async function pruneLog(engine: SyncEngine, ageMs: number, publishedThrou
 }
 
 async function logKeepFrom(engine: SyncEngine, ageMs: number, publishedThrough: number | null): Promise<number> {
-  const head = Number((await engine.pool.query(`SELECT head FROM clientdb_head WHERE id = 1`)).rows[0].head);
+  // No head row: the engine's tables exist (an app's migration created them) but clientdb never sequenced anything.
+  const head = Number((await engine.pool.query(`SELECT head FROM clientdb_head WHERE id = 1`)).rows[0]?.head ?? 0);
   const newer = await engine.pool.query(`SELECT sync_id FROM clientdb_log WHERE created_at >= now() - make_interval(secs => $1) ORDER BY sync_id LIMIT 1`, [ageMs / 1000]);
   const keepFrom = Math.min(newer.rows[0] ? Number(newer.rows[0].sync_id) : head, head);
   return (publishedThrough === null ? keepFrom : Math.min(keepFrom, publishedThrough + 1)) - 1;
