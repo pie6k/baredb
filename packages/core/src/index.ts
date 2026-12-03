@@ -28,6 +28,7 @@ export {
   isRangeOperator,
   isTextKind,
   isTextOperator,
+  isWritableValue,
   operatorsFor,
   parseWhere,
   rowMatcher,

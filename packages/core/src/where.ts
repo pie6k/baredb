@@ -1,4 +1,4 @@
-import type { FieldKind, ModelMeta } from "@clientdb/schema";
+import type { FieldConfig, FieldKind, ModelMeta } from "@clientdb/schema";
 import type { QueryCondition, WhereOperator } from "./protocol";
 import { CoreError } from "./rows";
 
@@ -43,6 +43,14 @@ function isScalarOf(kind: FieldKind, value: unknown): boolean {
   if (kind === "boolean") return typeof value === "boolean";
   if (kind === "decimal") return typeof value === "string" && Number.isFinite(Number(value));
   return typeof value === "string";
+}
+
+/** Whether a write may store `value` in a field: a value of its kind (one of an enum's values), or null when it is nullable. */
+export function isWritableValue(config: FieldConfig, value: unknown): boolean {
+  if (value === null) return config.nullable;
+  if (config.kind === "json") return true;
+  if (config.kind === "enum") return config.values!.includes(value as string);
+  return isScalarOf(config.kind, value);
 }
 
 /** Throws `Validation` unless `value` is a value of the field, or null (`nullable`), for comparisons and cursors. */
