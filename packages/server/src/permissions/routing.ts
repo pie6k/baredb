@@ -124,10 +124,6 @@ export class Router {
     for (const route of routes) {
       if (route.guard && !(await this.interpreter.check(route.guard, model, row, NO_VIEWER))) continue;
       const kind = this.plan.kinds.get(route.kind)!;
-      if (kind.anchor.t === "public" || kind.anchor.t === "authenticated" || kind.anchor.t === "viewer" || kind.anchor.t === "claim") {
-        out.add(groupKey(route.kind, "*"));
-        continue;
-      }
       let frontier: { model: string; row: RowObject }[] = [{ model, row }];
       for (const step of route.steps) {
         const next: { model: string; row: RowObject }[] = [];
@@ -147,6 +143,11 @@ export class Router {
           }
         }
         frontier = next;
+      }
+      // Anchors that name no row: the route holds when its path reaches a row at all.
+      if (kind.anchor.t === "public" || kind.anchor.t === "authenticated" || kind.anchor.t === "viewer" || kind.anchor.t === "claim") {
+        if (frontier.length) out.add(groupKey(route.kind, "*"));
+        continue;
       }
       const global = kind.anchor.t === "explicit" && route.userField === null;
       for (const item of frontier) {

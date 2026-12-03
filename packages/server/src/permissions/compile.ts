@@ -130,6 +130,24 @@ export function describe(expr: Expr | null): string {
   }
 }
 
+/** Whether a condition says "any signed-in viewer" itself, here or inside a membership. */
+function mentionsAuthenticated(expr: Expr): boolean {
+  switch (expr.t) {
+    case "authenticated":
+      return true;
+    case "and":
+    case "or":
+      return expr.items.some(mentionsAuthenticated);
+    case "named":
+    case "label":
+      return mentionsAuthenticated(expr.item);
+    case "some":
+      return mentionsAuthenticated(expr.where);
+    default:
+      return false;
+  }
+}
+
 function hasViewer(expr: Expr): boolean {
   switch (expr.t) {
     case "cmp":
@@ -297,6 +315,9 @@ class Compiler {
     const viewerFilter: Expr[] = [];
     const denies: Atom[] = [];
     let anchor: { steps: AnchorStep[]; terminal: Terminal; names: readonly string[] } | null = null;
+    // `public` holds for every session, so it only anchors a conjunct that names nobody narrower.
+    let publicNames: readonly string[] | null = null;
+    let signedIn = false;
     const setAnchor = (value: { steps: AnchorStep[]; terminal: Terminal; names: readonly string[] }) => {
       if (anchor) throw new AccessCompileError(`${where}: a branch combines two viewer access paths (${describe(atomsToExpr(atoms))}); split it or use an explicit group`);
       anchor = value;
@@ -305,11 +326,14 @@ class Compiler {
     for (const atom of atoms) {
       const expr = atom.expr;
       if (expr.t === "public") {
-        setAnchor({ steps: [], terminal: { t: "public" }, names: atom.names });
+        publicNames = atom.names;
         continue;
       }
       // Any signed-in viewer: the anchor-less "authenticated" terminal below, made explicit.
-      if (expr.t === "authenticated") continue;
+      if (expr.t === "authenticated") {
+        signedIn = true;
+        continue;
+      }
       if (!hasViewer(expr)) {
         guard.push(expr);
         continue;
@@ -368,6 +392,7 @@ class Compiler {
         }
         // The membership is further away: extend the anchor path through the child rows.
         const inner = this.classify(inverse.source, childAtoms, where);
+        if (inner.denies.length) throw new AccessCompileError(`${where}: a negated membership must apply to the whole rule, not sit inside another membership (${describe(expr)})`);
         viewerFilter.push(...inner.viewerFilter);
         setAnchor({
           steps: [...fwd, { t: "inv", inverse: expr.inverse, guard: inner.guard.length ? and(inner.guard) : null }, ...inner.steps],
@@ -381,6 +406,7 @@ class Compiler {
 
     const resolved = anchor as { steps: AnchorStep[]; terminal: Terminal; names: readonly string[] } | null;
     if (!resolved) {
+      if (publicNames && !signedIn && !viewerFilter.length) return { steps: [], terminal: { t: "public" }, guard, viewerFilter, names: publicNames, denies };
       return { steps: [], terminal: viewerFilter.length ? { t: "viewer" } : { t: "authenticated" }, guard, viewerFilter, names: atoms.flatMap((a) => a.names), denies };
     }
     return { ...resolved, guard, viewerFilter, denies };
@@ -403,7 +429,7 @@ class Compiler {
     let denySignature: string | null = null;
     for (const atoms of conjuncts) {
       const classified = this.classify(model, atoms, label);
-      if (classified.terminal.t === "authenticated" && !classified.denies.length && !atoms.some((a) => a.expr.t === "authenticated")) {
+      if (classified.terminal.t === "authenticated" && !classified.denies.length && !atoms.some((a) => mentionsAuthenticated(a.expr))) {
         const branch = atoms.length ? describe(atomsToExpr(atoms)) : "true";
         throw new AccessCompileError(
           `${label} has no viewer condition (${branch}), so every signed-in user could read it. Wrap it in and(authenticated, …) if that's intended, or use public to include anonymous sessions`,
