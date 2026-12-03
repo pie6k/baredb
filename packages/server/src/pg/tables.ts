@@ -192,11 +192,17 @@ export class NativeTables implements Tables {
 
   async setMetaMany(q: Queryable, tenantId: string, model: string, items: readonly MetaItem[]) {
     if (items.length === 0) return;
+    if (items.length === 1) {
+      const [item] = items as [MetaItem];
+      return this.setMeta(q, tenantId, model, item.id, item.row, item.revision, item);
+    }
+    // `id = ANY` gives the planner the row count: joined to the recordset alone, a table without statistics yet is
+    // scanned whole for every write.
     await q.query(
       `UPDATE ${tableName(model)} AS t SET _groups = v.groups, _field_readers = v.field_readers, _revision = v.revision
        FROM jsonb_to_recordset($2::jsonb) AS v(id text, revision bigint, groups text[], field_readers jsonb)
-       WHERE t.tenant_id = $1 AND t.id = v.id`,
-      [tenantId, JSON.stringify(items.map((item) => ({ id: item.id, revision: item.revision, groups: item.groups, field_readers: item.fieldReaders })))],
+       WHERE t.tenant_id = $1 AND t.id = ANY($3::text[]) AND t.id = v.id`,
+      [tenantId, JSON.stringify(items.map((item) => ({ id: item.id, revision: item.revision, groups: item.groups, field_readers: item.fieldReaders }))), items.map((item) => item.id)],
     );
   }
 
