@@ -11,6 +11,8 @@ export interface ForwardRelationMeta {
   readonly onDelete: OnDelete;
   /** Rows of this model come along whenever their target row arrives on a device. */
   readonly eager: boolean;
+  /** The target may be unreadable where the row is readable (`.mayBeUnreadable()`): clients read it as null then. */
+  readonly mayBeUnreadable?: boolean;
 }
 
 export interface InverseRelationMeta {
@@ -103,7 +105,7 @@ export type NamedModels<M extends Record<string, AnyModelInput>> = {
 };
 
 type EdgesOfModel<Name extends string, D> = {
-  [R in keyof D & string]: D[R] extends BelongsTo<infer Target, infer Inverse, infer Key, infer Nullable, any>
+  [R in keyof D & string]: D[R] extends BelongsTo<infer Target, infer Inverse, infer Key, infer Nullable, any, any>
     ? Edge<Name, KeyColumn<R, Key>, Target, R, Inverse, Nullable>
     : never;
 }[keyof D & string];
@@ -118,7 +120,7 @@ type IsUnion<T, U = T> = T extends unknown ? ([U] extends [T] ? false : true) : 
 type SchemaCheck<M extends Record<string, AnyModelInput>, E = EdgesOf<M>> = {
   [K in keyof M]: {
     declared: {
-      [R in keyof M[K]["declared"]]: M[K]["declared"][R] extends BelongsTo<infer Target, infer Inverse, any, any, any>
+      [R in keyof M[K]["declared"]]: M[K]["declared"][R] extends BelongsTo<infer Target, infer Inverse, any, any, any, any>
         ? Target extends keyof M
           ? Inverse extends PropertiesOf<M[Target]>
             ? `inverse "${Inverse}" collides with the property ${Target}.${Inverse}`
@@ -157,6 +159,7 @@ export function createSchema<const M extends Record<string, AnyModelInput>, cons
         nullable,
         onDelete: config.onDelete ?? (nullable ? "setNull" : "restrict"),
         eager: config.eager,
+        ...(config.mayBeUnreadable ? { mayBeUnreadable: true } : {}),
       });
     }
   }
@@ -202,6 +205,7 @@ function buildMeta(models: Record<string, AnyModel>, edges: readonly AnyEdge[]):
       nullable: edge.nullable,
       onDelete: edge.onDelete,
       eager: edge.eager,
+      ...(edge.mayBeUnreadable ? { mayBeUnreadable: true } : {}),
     };
     (inverse[edge.parent] ??= {})[edge.inverse] = { name: edge.inverse, source: edge.child, fk: edge.fk, onDelete: edge.onDelete };
   }
@@ -317,9 +321,10 @@ export type ForwardRelations<S extends AnySchema, N extends string> = {
     any,
     infer Key,
     infer Nullable,
-    any
+    any,
+    infer Unreadable
   >
-    ? { target: Target; nullable: Nullable; fk: KeyColumn<K & string, Key> }
+    ? { target: Target; nullable: Nullable extends true ? true : Unreadable; fk: KeyColumn<K & string, Key> }
     : never;
 };
 

@@ -1,6 +1,6 @@
 import { createSchema, model, t, withStorage, type AnyField, type BelongsTo, type Edge, type Field, type LoadMode, type Model, type ModelDef, type OnDelete, type Schema } from "@clientdb/schema";
 import type { PrismaDatamodel, PrismaField, PrismaModel } from "./dmmf";
-import { idFromOf, isEngineModel, modelKey } from "./keys";
+import { idFromOf, modelKey } from "./keys";
 import { prismaMapping } from "./mapping";
 
 /* ------------------------------------------------------------------------------------------------
@@ -40,6 +40,8 @@ type ForeignKeyNullable<M extends PrismaModel, Key> = Extract<M["fields"][number
 export interface PrismaRelationOptions {
   /** Whenever a parent row arrives on a device, the rows that point at it through this relation come with it. */
   readonly eager?: true;
+  /** The rules may hide the target from a viewer who reads the row: the relation is typed `Target | null` on clients. */
+  readonly mayBeUnreadable?: true;
 }
 
 /** What `fromPrisma` adds to one Prisma model: what schema.prisma can't say. */
@@ -96,6 +98,7 @@ type Kept<D extends PrismaDatamodel, O> = Exclude<PrismaModelName<D>, ExcludedOf
 type ListedOf<O, Key extends string, N> = O extends { readonly [K in Key]: infer Listed } ? (N extends keyof Listed ? (Listed[N] extends readonly (infer F)[] | undefined ? F : never) : never) : never;
 type ModelOptionsOf<O, N> = O extends { readonly models: infer Models } ? (N extends keyof Models ? Models[N] : {}) : {};
 type RestrictedOf<O, N> = ModelOptionsOf<O, N> extends { readonly restricted: readonly (infer F)[] } ? F : never;
+type UnreadableOf<O, N> = ModelOptionsOf<O, N> extends { readonly relations: infer Relations } ? { [R in keyof Relations]: Relations[R] extends { readonly mayBeUnreadable: true } ? R : never }[keyof Relations] : never;
 /** Fields with a `/// @clientdb.omit` comment in schema.prisma. */
 type CommentOmitted<M extends PrismaModel> = Extract<M["fields"][number], { readonly documentation: `${string}@clientdb.omit${string}` }>["name"];
 type OmittedOf<O, N, M extends PrismaModel = PrismaModel> = ListedOf<O, "omit", N> | CommentOmitted<M>;
@@ -241,7 +244,8 @@ type DeclaredRelationsFor<D extends PrismaDatamodel, O, N extends string> = {
     BackRelation<D, R>,
     ForeignKeyOf<R>,
     ForeignKeyNullable<ModelNamed<D, N>, ForeignKeyOf<R>>,
-    undefined
+    undefined,
+    R["name"] extends UnreadableOf<O, N> ? true : false
   >;
 };
 
@@ -397,7 +401,7 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
   for (const key of Object.keys(options ?? {})) {
     if (!TOP_LEVEL_OPTIONS.has(key)) throw new Error(`fromPrisma: unknown option "${key}" (fromPrisma takes exclude, include, serverOnly, omit, notSecret, viewer and models)`);
   }
-  const known = (name: string) => datamodel.models.some((candidate) => candidate.name === name && !isEngineModel(candidate));
+  const known = (name: string) => datamodel.models.some((candidate) => candidate.name === name);
   const included = new Set<string>(options?.include ?? []);
   for (const name of included) if (!known(name)) throw new Error(`include: unknown model "${name}"`);
   const excluded = new Set<string>([...(options?.exclude ?? []), ...AUTH_MODELS.filter((name) => !included.has(name) && known(name))]);
@@ -421,7 +425,7 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
       if (!MODEL_OPTIONS.has(key)) throw new Error(`models.${name}: unknown option "${key}" (models take load, id, restricted, archivable and relations)`);
     }
   }
-  const kept = datamodel.models.filter((candidate) => !isEngineModel(candidate) && !excluded.has(candidate.name));
+  const kept = datamodel.models.filter((candidate) => !excluded.has(candidate.name));
   checkImplicitManyToMany(kept, omit);
 
   const models: Record<string, Model> = {};
@@ -439,7 +443,7 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
     const archivable = settings.archivable === true;
     if (archivable) checkArchiveColumns(prismaModel, omitted, restricted);
     const relationsByKey = relationsOf(prismaModel, kept, settings.relations ?? {});
-    const declared: Record<string, AnyField | BelongsTo<string, string, string, boolean, OnDelete | undefined>> = {};
+    const declared: Record<string, AnyField | BelongsTo<string, string, string, boolean, OnDelete | undefined, boolean>> = {};
     if (settings.id) declared.id = prefixedId(prismaModel, idFrom, settings.id.prefix);
     for (const field of prismaModel.fields) {
       if ((field.kind !== "scalar" && field.kind !== "enum") || field.name === "id" || omitted.has(field.name)) continue;
@@ -458,7 +462,8 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
         onDelete: relation.onDelete,
         ...(relation.eager ? { eager: true } : {}),
       });
-      declared[relation.name] = relation.nullable ? belongsTo.nullable() : belongsTo;
+      const unreadable = relation.mayBeUnreadable ? belongsTo.mayBeUnreadable() : belongsTo;
+      declared[relation.name] = relation.nullable ? unreadable.nullable() : unreadable;
     }
     if (settings.load !== undefined && serverOnly.has(prismaModel.name)) throw new Error(`models.${prismaModel.name}.load: ${prismaModel.name} is serverOnly, so it never loads on clients`);
     models[modelKey(prismaModel.name)] = model(declared as never, {
@@ -541,6 +546,7 @@ interface PrismaRelation {
   readonly inverse: string;
   readonly nullable: boolean;
   readonly eager: boolean;
+  readonly mayBeUnreadable: boolean;
   readonly onDelete: OnDelete;
 }
 
@@ -587,6 +593,7 @@ function relationsOf(prismaModel: PrismaModel, kept: readonly PrismaModel[], set
       inverse: back.name,
       nullable,
       eager: settings[field.name]?.eager === true,
+      mayBeUnreadable: settings[field.name]?.mayBeUnreadable === true,
       onDelete: prismaOnDelete(field.relationOnDelete, nullable),
     });
   }

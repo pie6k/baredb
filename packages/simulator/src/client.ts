@@ -1,6 +1,6 @@
 import { COLUMNS, MODELS, emptyData, evaluate, type Data, type ModelName, type Plan, type Row } from "./model";
 import type { Variant } from "./variants";
-import { splitKey, type LoadRequest, type LoadResult, type Message, type Session, type World } from "./world";
+import { splitKey, type LoadRequest, type LoadResult, type Session, type World } from "./world";
 
 /**
  * A client replica as docs/sync-architecture.md specifies it (§5.5–§5.8): rows with stamps and tombstones, the

@@ -22,7 +22,6 @@ const sync = createSyncServer(engine, {
     const viewer = requestToken(request);
     return viewer ? { viewer } : null;
   },
-  warnUntracked: false,
 });
 
 const loop = monitorEventLoopDelay({ resolution: 5 });

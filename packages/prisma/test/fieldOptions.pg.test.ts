@@ -4,6 +4,7 @@ import { compareFieldValues, rowMatcher, type QueryCondition, type QueryCursor, 
 import { generateId, storageOf } from "@clientdb/schema";
 import { ExternalTables, type ExternalMapping } from "@clientdb/server";
 import { fromPrisma } from "@clientdb/prisma";
+import { compileQuery } from "../../server/src/pg/query";
 import { invoices, invoicesSql } from "./invoices";
 
 const PG_URL = process.env.CLIENTDB_TEST_PG;
@@ -37,27 +38,33 @@ describePg("field options on Prisma-managed tables", () => {
     const schema = fromPrisma(invoices);
     const tables = new ExternalTables(schema, storageOf(schema) as ExternalMapping);
     const id = generateId();
-    const stored = await tables.insert(client, "default", "invoice", { id, number: null, reference: null, total: "49", code: "A-1" }, 1, { groups: ["g"], fieldReaders: {} });
+    const stored = await tables.insert(client, "default", "invoice", { id, number: null, reference: null, total: "49", code: "A-1" });
     expect(stored).toEqual({ id, number: 1, reference: "R-1", total: "49.00", code: "A-1" });
-    const second = await tables.insert(client, "default", "invoice", { id: generateId(), number: null, reference: null, total: "0.1", code: "A-2" }, 2, { groups: ["g"], fieldReaders: {} });
+    const second = await tables.insert(client, "default", "invoice", { id: generateId(), number: null, reference: null, total: "0.1", code: "A-2" });
     expect(second).toMatchObject({ number: 2, reference: "R-2", total: "0.10" });
-    expect((await tables.snapshots(client, "default", "invoice", [id, "missing"])).get(id)?.row).toEqual(stored);
     const many = await tables.getMany(client, "default", "invoice", [String(second.id), id, "missing"], "update");
     expect([...many.keys()].sort()).toEqual([id, String(second.id)].sort());
-    expect(many.get(id)).toMatchObject({ row: stored, revision: 1, groups: ["g"] });
-    expect((await tables.selectByGroups(client, "default", "invoice", ["g"], { field: "code", values: ["A-2"] })).map((record) => record.row.number)).toEqual([2]);
+    expect(many.get(id)).toEqual(stored);
+    expect((await tables.find(client, "default", "invoice", "code", "A-2")).map((row) => row.number)).toEqual([2]);
   });
 
   it("answers server queries like the client's evaluator: text operators (% and _ literal, insensitive), decimals, order and cursors", async () => {
     const schema = fromPrisma(invoices);
     const meta = schema.meta.invoice!;
     const tables = new ExternalTables(schema, storageOf(schema) as ExternalMapping);
-    let revision = 10;
+    await client.query(`DELETE FROM "Invoice"`);
     for (const [code, total] of [["50%_off", "9.5"], ["50 percent", "10"], ["a_b", "100"], ["AxB", "2.25"], ["Ann", "10.00"], ["ann-2", "75"], ["ANNE", "0.5"]] as const) {
-      await tables.insert(client, "default", "invoice", { id: generateId(), number: null, reference: null, total, code }, revision++, { groups: ["g"], fieldReaders: {} });
+      await tables.insert(client, "default", "invoice", { id: generateId(), number: null, reference: null, total, code });
     }
-    await tables.insert(client, "default", "invoice", { id: generateId(), number: null, reference: null, total: "1", code: "elsewhere-ann" }, revision++, { groups: ["other"], fieldReaders: {} });
-    const visible = (await tables.selectByGroups(client, "default", "invoice", ["g"])).map((record) => record.row);
+    const sql = tables.sql("invoice");
+    const visible = (await client.query(`SELECT ${sql.selectList("t")} FROM ${sql.table} t`)).rows.map((record) => sql.toRow(record));
+    /** One page of a server query, compiled as the read path compiles it. */
+    const queryPage = async (query: Parameters<typeof compileQuery>[1]) => {
+      const params: unknown[] = [];
+      const { where, orderBy } = compileQuery(sql.queryColumns("t"), query, params);
+      const text = `SELECT ${sql.selectList("t")} FROM ${sql.table} t${where.length ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY ${orderBy} LIMIT $${params.push(query.limit)}`;
+      return (await client.query(text, params)).rows.map((record) => sql.toRow(record));
+    };
     const conditions: QueryCondition[][] = [
       [{ field: "code", op: "contains", value: "%" }],
       [{ field: "code", op: "contains", value: "_" }],
@@ -85,10 +92,10 @@ describePg("field options on Prisma-managed tables", () => {
         const answered: unknown[] = [];
         let after: QueryCursor | null = null;
         for (let page = 0; page < 20; page++) {
-          const records = await tables.query(client, "default", "invoice", ["g"], { where, orderBy, after, limit: 3 });
-          answered.push(...records.slice(0, 2).map((record) => record.row.id));
-          if (records.length <= 2) break;
-          const last = records[1]!.row;
+          const rows = await queryPage({ where, orderBy, after, limit: 3 });
+          answered.push(...rows.slice(0, 2).map((row) => row.id));
+          if (rows.length <= 2) break;
+          const last = rows[1]!;
           after = { value: orderBy ? last[orderBy[0]]! : String(last.id), id: String(last.id) };
         }
         expect(answered, JSON.stringify({ where, orderBy })).toEqual(expected);

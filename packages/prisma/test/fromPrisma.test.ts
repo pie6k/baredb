@@ -1,8 +1,7 @@
-import { readFile } from "node:fs/promises";
 import { expectTypeOf } from "expect-type";
 import { describe, expect, it } from "vitest";
 import { storageOf, type ClientRow, type Insert, type Row } from "@clientdb/schema";
-import { clientdbPrismaModels, fromPrisma, prismaMapping, prismaTriggersSql, schemaTriggersSql, type FromPrismaOptions } from "@clientdb/prisma";
+import { fromPrisma, prismaMapping, type FromPrismaOptions } from "@clientdb/prisma";
 import { prismaModels as datamodel } from "./sharekit/generated/clientdb";
 import { invoices, ledger } from "./invoices";
 import { sharekitSchema, type SharekitSchema } from "./sharekit/sharekit";
@@ -83,7 +82,6 @@ describe("fromPrisma (ShareKit schema)", () => {
   it("maps models onto Prisma's tables and native column types, carried by the schema for createEngine", () => {
     const mapping = prismaMapping(datamodel, sharekitSchema);
     expect(storageOf(sharekitSchema)).toEqual(mapping);
-    expect(JSON.stringify(sharekitSchema)).not.toContain("clientdb_revision_id_seq");
     expect(mapping.models.team).toMatchObject({ table: "Team", key: ["id"], updatedAt: ["updatedAt"] });
     expect(mapping.models.team!.columns.id).toEqual({ column: "id", sqlType: "uuid", conversion: "plain" });
     expect(mapping.models.team!.columns.plan).toEqual({ column: "plan", sqlType: '"TeamPlan"', conversion: "plain" });
@@ -92,7 +90,6 @@ describe("fromPrisma (ShareKit schema)", () => {
     expect(mapping.models.uploadLink!.columns.allowedMimeTypes).toEqual({ column: "allowedMimeTypes", sqlType: "text[]", conversion: "plain" });
     expect(mapping.models.uploadLinkSubscriber).toMatchObject({ key: ["linkId", "memberId"] });
     expect(mapping.models.uploadLinkSubscriber!.columns.id).toBeUndefined();
-    expect(mapping.revSequence).toBe("clientdb_revision_id_seq");
     // Omitted columns that are required without a default make a model impossible to insert through clientdb.
     expect(mapping.models.teamInvite!.requiredOmitted).toEqual(["tokenHash"]);
     expect(mapping.models.upload!.requiredOmitted).toEqual(["uploadTokenHash"]);
@@ -203,32 +200,6 @@ describe("fromPrisma (ShareKit schema)", () => {
     expectTypeOf<Invoice["number"]>().toEqualTypeOf<number | null>();
     expectTypeOf<Invoice["total"]>().toEqualTypeOf<string>();
     expectTypeOf<Insert<typeof schema, "invoice">>().toEqualTypeOf<{ total: string; code: string; id?: string }>();
-  });
-
-  it("ships the engine tables as Prisma models (the fixture embeds the current snippet)", async () => {
-    const fixture = await readFile(new URL("./sharekit/schema.prisma", import.meta.url), "utf8");
-    expect(fixture.endsWith(clientdbPrismaModels())).toBe(true);
-    expect(datamodel.models.filter((m) => m.dbName?.startsWith("clientdb_")).length).toBe(11);
-  });
-
-  it("generates capture triggers for every app table (composite keys joined with |), skipping engine tables", () => {
-    const sql = prismaTriggersSql(datamodel);
-    expect(sql).toContain(`CREATE TRIGGER clientdb_capture_update AFTER UPDATE ON "UploadLink" REFERENCING OLD TABLE AS clientdb_old NEW TABLE AS clientdb_new`);
-    expect(sql).toContain(`SELECT 'uploadLinkSubscriber', "linkId"::text || '|' || "memberId"::text FROM clientdb_new`);
-    expect(sql).toContain(`IF current_setting('clientdb.writer', true) = 'engine' THEN RETURN NULL; END IF;`);
-    expect(sql).not.toContain("clientdb_outbox");
-  });
-
-  it("generates capture triggers for the models of a schema (serverOnly ones too), dropping them from other tables", () => {
-    const schema = fromPrisma(datamodel, { omit: SECRETS, notSecret: NOT_SECRET, serverOnly: ["TeamInvite"], exclude: ["Notification"] });
-    const sql = schemaTriggersSql(schema);
-    expect(sql).toContain(`CREATE TRIGGER clientdb_capture_update AFTER UPDATE ON "UploadLink" REFERENCING OLD TABLE AS clientdb_old NEW TABLE AS clientdb_new`);
-    expect(sql).toContain(`SELECT 'uploadLinkSubscriber', "linkId"::text || '|' || "memberId"::text FROM clientdb_new`);
-    expect(sql).toContain(`CREATE TRIGGER clientdb_capture_update AFTER UPDATE ON "TeamInvite"`);
-    expect(sql).not.toContain(`ON "Notification"`);
-    expect(sql).not.toContain(`ON "Session"`);
-    expect(sql).toMatch(/AND c\.relname NOT IN \('User', 'Team', .*'TeamInvite'.*'UploadLink'.*\)/);
-    expect(() => schemaTriggersSql({ meta: {} } as never)).toThrow("clientdb-prisma triggers: the schema isn't built by fromPrisma (it has no Prisma tables)");
   });
 });
 
@@ -359,21 +330,5 @@ describe("fromPrisma models", () => {
     expect(() => fromPrisma(datamodel, { ...base, models: { UploadLinkSubscriber: { id: { prefix: "sub" } } } })).toThrow("UploadLinkSubscriber's id can't take a prefix");
     // @ts-expect-error the primary key is userId, not an id column
     expect(() => fromPrisma(datamodel, { ...base, models: { NotificationSettings: { id: { prefix: "ns" } } } })).toThrow("NotificationSettings's id can't take a prefix");
-  });
-});
-
-describe("clientdb-prisma triggers", () => {
-  it("finds triggers.sql from the generator block's output, or its default output without one", async () => {
-    const { mkdtempSync, mkdirSync, writeFileSync } = await import("node:fs");
-    const { join } = await import("node:path");
-    const { tmpdir } = await import("node:os");
-    const { findTriggersSql } = await import("../src/triggersCli");
-    const project = mkdtempSync(join(tmpdir(), "clientdb-triggers-"));
-    mkdirSync(join(project, "prisma"));
-    writeFileSync(join(project, "prisma/schema.prisma"), 'generator clientdb {\n  provider = "clientdb-prisma"\n}\n');
-    expect(findTriggersSql([], project)).toBe(join(project, "prisma/generated/clientdb/triggers.sql"));
-    writeFileSync(join(project, "prisma/schema.prisma"), 'generator clientdb {\n  provider = "clientdb-prisma"\n  output   = "../src/generated/clientdb"\n}\n');
-    expect(findTriggersSql([], project)).toBe(join(project, "src/generated/clientdb/triggers.sql"));
-    expect(findTriggersSql(["--generated", "out"], project)).toBe(join(project, "out/triggers.sql"));
   });
 });

@@ -37,15 +37,15 @@ export type ModelShape = Record<string, AnyField | { readonly __relation: unknow
 
 /** The stored columns of a model as written: its fields, with each relation replaced by its key column, in place. */
 export type Columns<D> = {
-  [K in keyof D & string as ColumnName<K, D[K]>]: D[K] extends BelongsTo<any, any, any, infer Nullable, any> ? Field<string, Nullable, false> : D[K];
+  [K in keyof D & string as ColumnName<K, D[K]>]: D[K] extends BelongsTo<any, any, any, infer Nullable, any, any> ? Field<string, Nullable, false> : D[K];
 };
 
 /** A separate alias: written inline in `as`, the conditional makes `keyof Columns<{}>` a string index. */
-type ColumnName<K extends string, V> = V extends BelongsTo<any, any, infer Key, any, any> ? KeyColumn<K, Key> : K;
+type ColumnName<K extends string, V> = V extends BelongsTo<any, any, infer Key, any, any, any> ? KeyColumn<K, Key> : K;
 
 /** Mistakes visible in one model, reported on the offending property. */
 type ModelCheck<D> = {
-  [K in keyof D & string]: D[K] extends BelongsTo<any, any, infer Key, infer Nullable, infer Delete>
+  [K in keyof D & string]: D[K] extends BelongsTo<any, any, infer Key, infer Nullable, infer Delete, any>
     ? KeyColumn<K, Key> extends keyof D
       ? `"${KeyColumn<K, Key>}" is the key column of "${K}": remove it, or pass another foreignKey`
       : [Delete, Nullable] extends ["setNull", false]

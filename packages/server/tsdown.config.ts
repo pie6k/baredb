@@ -5,7 +5,7 @@ export default defineConfig({
   format: "esm",
   fixedExtension: false,
   platform: "node",
-  // `clientdb migrate` (and `clientdb-prisma triggers`) load TypeScript modules through the app's own tsx when installed; never bundle it.
+  // `clientdb migrate` and `clientdb setup` load TypeScript modules through the app's own tsx when installed; never bundle it.
   external: ["tsx", /^tsx\//],
   tsconfig: "tsconfig.build.json",
   dts: { generator: "tsgo" },

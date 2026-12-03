@@ -3,7 +3,6 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { declareClaim, generateId, storageOf } from "@clientdb/schema";
 import { ExternalTables, createEngine, createSession, defineModelRules, definePermissions, type ExternalMapping, type SyncEngine } from "@clientdb/server";
 import { fromPrisma } from "@clientdb/prisma";
-import { engineTablesSql } from "./engineTables";
 import { invoices, invoicesSql } from "./invoices";
 
 const PG_URL = process.env.CLIENTDB_TEST_PG;
@@ -43,14 +42,13 @@ describePg("rows written through the engine to Prisma-managed tables", () => {
     url.pathname = `/${name}`;
     pool = new pg.Pool({ connectionString: url.toString(), max: 4 });
     for (const statement of invoicesSql.slice(0, 2)) await pool.query(statement);
-    await pool.query(await engineTablesSql());
     await pool.query(`CREATE TABLE "User" (id text PRIMARY KEY)`);
     await pool.query(`
       CREATE FUNCTION upper_code() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.code := upper(NEW.code); RETURN NEW; END $$;
       CREATE TRIGGER upper_code BEFORE INSERT OR UPDATE ON "Invoice" FOR EACH ROW EXECUTE FUNCTION upper_code();
     `);
     engine = createEngine({ permissions, database: pool });
-    await engine.migrate();
+    await engine.setup();
   }, 60_000);
 
   afterAll(async () => {
@@ -63,33 +61,26 @@ describePg("rows written through the engine to Prisma-managed tables", () => {
   });
 
   const loggedRow = async (id: string) => {
-    const log = await pool.query(`SELECT actions FROM clientdb_log ORDER BY sync_id DESC`);
-    for (const { actions } of log.rows) {
-      const action = (actions as { kind: string; id?: string; data?: Record<string, unknown> }[]).find((entry) => entry.kind === "row" && entry.id === id);
-      if (action) return action.data;
-    }
-    return undefined;
+    const log = await pool.query(`SELECT action FROM clientdb.log WHERE action->>'kind' = 'row' AND action->>'id' = $1 ORDER BY position DESC LIMIT 1`, [id]);
+    return (log.rows[0]?.action as { content?: Record<string, unknown> } | undefined)?.content;
   };
-  const snapshot = async (id: string) => (await pool.query(`SELECT data FROM clientdb_row WHERE model = 'invoice' AND id = $1`, [id])).rows[0]?.data;
   const stored = async (id: string) => (await pool.query(`SELECT total::text, code FROM "Invoice" WHERE id = $1`, [id])).rows[0];
 
-  it("logs and snapshots an update as the table stored it", async () => {
+  it("logs an update as the table stored it", async () => {
     const id = generateId();
     await engine.systemWrite([{ type: "create", model: "invoice", id, data: { id, number: null, reference: null, total: "49", code: "a-1" } }]);
     await engine.systemWrite([{ type: "update", model: "invoice", id, data: { total: "12.345", code: "b-2" } }]);
     await engine.sequenceNow();
     expect(await stored(id)).toEqual({ total: "12.35", code: "B-2" });
     expect(await loggedRow(id)).toMatchObject({ total: "12.35", code: "B-2" });
-    expect(await snapshot(id)).toMatchObject({ total: "12.35", code: "B-2" });
   });
 
-  it("ExternalTables.update returns the stored row and snapshots it", async () => {
+  it("ExternalTables.update returns the row as the table stored it", async () => {
     const tables = new ExternalTables(schema, storageOf(schema) as ExternalMapping);
     const id = generateId();
-    await tables.insert(pool, "default", "invoice", { id, number: null, reference: null, total: "49", code: "d-4" }, 1, { groups: [], fieldReaders: {} });
-    const updated = await tables.update(pool, "default", "invoice", id, { total: "12.345" }, 2);
+    await tables.insert(pool, "default", "invoice", { id, number: null, reference: null, total: "49", code: "d-4" });
+    const updated = await tables.update(pool, "default", "invoice", id, { total: "12.345" });
     expect(updated).toMatchObject({ id, total: "12.35", code: "D-4" });
-    expect(await snapshot(id)).toEqual(updated);
   });
 
   it("refuses to serve a tenant other than the default one: the mapped tables hold a single tenant's rows", async () => {
@@ -101,16 +92,14 @@ describePg("rows written through the engine to Prisma-managed tables", () => {
     await expect(engine.systemWrite([{ type: "update", model: "invoice", id, data: { total: "6" } }], { tenant: "acme" })).rejects.toThrow(refusal);
     await expect(engine.partialMany(acme, [{ model: "invoice", field: "id", key: id }])).rejects.toThrow(refusal);
     await expect(engine.connect({ session: acme, clientId: "c", send: () => {} })).rejects.toThrow(refusal);
-    await expect(engine.changed({ invoice: [id] }, { tenant: "acme" })).rejects.toThrow(refusal);
     expect(await stored(id)).toMatchObject({ total: "5.00" });
   });
 
-  it("logs and snapshots a create as the table stored it", async () => {
+  it("logs a create as the table stored it", async () => {
     const id = generateId();
     await engine.systemWrite([{ type: "create", model: "invoice", id, data: { id, number: null, reference: null, total: "1.005", code: "c-3" } }]);
     await engine.sequenceNow();
     expect(await stored(id)).toEqual({ total: "1.01", code: "C-3" });
     expect(await loggedRow(id)).toMatchObject({ total: "1.01", code: "C-3" });
-    expect(await snapshot(id)).toMatchObject({ total: "1.01", code: "C-3" });
   });
 });

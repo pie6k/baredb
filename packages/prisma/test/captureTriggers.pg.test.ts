@@ -1,9 +1,8 @@
 import pg from "pg";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { declareClaim } from "@clientdb/schema";
 import { createEngine, defineModelRules, definePermissions, type SyncEngine } from "@clientdb/server";
-import { fromPrisma, schemaTriggersSql } from "@clientdb/prisma";
-import { engineTablesSql } from "./engineTables";
+import { fromPrisma } from "@clientdb/prisma";
 import { scalar } from "./invoices";
 
 const PG_URL = process.env.CLIENTDB_TEST_PG;
@@ -57,15 +56,13 @@ describePg("capture triggers", () => {
     const url = new URL(PG_URL!);
     url.pathname = `/${name}`;
     pool = new pg.Pool({ connectionString: url.toString(), max: 4 });
-    await pool.query(await engineTablesSql());
     await pool.query(`
       CREATE TABLE "User" (id text PRIMARY KEY);
       CREATE TABLE "Order" (id text PRIMARY KEY, code text NOT NULL);
       CREATE TABLE "Line" (id text PRIMARY KEY, "orderId" text NOT NULL REFERENCES "Order" (id) ON DELETE CASCADE, item text NOT NULL);
     `);
     engine = createEngine({ permissions, database: pool });
-    await engine.migrate();
-    await pool.query(schemaTriggersSql(schema));
+    await engine.setup();
   }, 60_000);
 
   afterAll(async () => {
@@ -85,22 +82,23 @@ describePg("capture triggers", () => {
     await engine.sequenceNow();
   });
 
-  /** The log's latest action per row of `model`, by id. */
+  /** The log's latest action per row of `model`, by id: "upsert", "delete", or "invalidate" for a bulk marker. */
   const logged = async (model: string) => {
     const latest = new Map<string, string>();
-    for (const { actions } of (await pool.query(`SELECT actions FROM clientdb_log ORDER BY sync_id`)).rows) {
-      for (const action of actions as { kind: string; model: string; id: string; type: string }[]) if (action.kind === "row" && action.model === model) latest.set(action.id, action.type);
+    for (const { action } of (await pool.query(`SELECT action FROM clientdb.log ORDER BY position`)).rows) {
+      const entry = action as { kind: string; model?: string; models?: string[]; id?: string; next?: unknown };
+      if (entry.kind === "row" && entry.model === model) latest.set(entry.id!, entry.next ? "upsert" : "delete");
+      if (entry.kind === "invalidate" && entry.models?.includes(model)) latest.set("*", "invalidate");
     }
     return latest;
   };
-  const tracked = async (model: string) => (await pool.query(`SELECT id FROM clientdb_row WHERE model = $1 ORDER BY id`, [model])).rows.map((row) => row.id);
+  const queued = async () => Number((await pool.query(`SELECT count(*)::int AS n FROM clientdb.changes`)).rows[0].n);
 
   it("logs rows the database deletes by cascading an engine write", async () => {
     await engine.systemWrite([{ type: "delete", model: "order", id: order }]);
     await engine.sequenceNow();
     const lines = await logged("line");
     expect([lines.get(`${order}-1`), lines.get(`${order}-2`)]).toEqual(["delete", "delete"]);
-    expect((await tracked("line")).filter((id) => id.startsWith(order))).toEqual([]);
   });
 
   it("logs a changed primary key as the old row's delete and the new row", async () => {
@@ -108,36 +106,37 @@ describePg("capture triggers", () => {
     await engine.sequenceNow();
     const lines = await logged("line");
     expect([lines.get(`${order}-1`), lines.get(`${order}-renamed`)]).toEqual(["delete", "upsert"]);
-    expect((await tracked("line")).filter((id) => id.startsWith(order))).toEqual([`${order}-2`, `${order}-renamed`]);
   });
 
-  it("logs every tracked row of a truncated table as deleted", async () => {
+  it("logs a truncated table as one model-wide invalidation", async () => {
     await pool.query(`TRUNCATE "Line"`);
     await engine.sequenceNow();
-    const lines = await logged("line");
-    expect([lines.get(`${order}-1`), lines.get(`${order}-2`)]).toEqual(["delete", "delete"]);
-    expect(await tracked("line")).toEqual([]);
+    expect((await logged("line")).get("*")).toBe("invalidate");
   });
 
-  it("reports tables whose capture triggers predate TRUNCATE capture as uncaptured", async () => {
-    expect(await engine.uncaptured()).toEqual([]);
+  it("setup repairs a dropped capture trigger, and verify reports it", async () => {
+    expect(await engine.setup({ printSql: true })).not.toContainEqual(expect.stringMatching(/^CREATE TRIGGER/));
     await pool.query(`DROP TRIGGER clientdb_capture_truncate ON "Order"`);
-    expect(await engine.uncaptured()).toEqual(["order"]);
-    await pool.query(schemaTriggersSql(schema));
+    const verifying = createEngine({ permissions, database: pool, setup: "verify" });
+    expect(await verifying.servingProblem()).toMatch(/capture triggers of "Order"/);
+    expect(await engine.setup({ printSql: true })).toContainEqual(expect.stringMatching(/^CREATE TRIGGER clientdb_capture_truncate .*"Order"/));
+    await engine.setup();
+    expect(await verifying.servingProblem()).toBeNull();
   });
 
-  it("logs more captured writes than one drain takes, and the rows a database cascade deletes", async () => {
+  it("logs a statement over bulkRows as one model-wide invalidation, and so the database cascade deleting those rows", async () => {
+    const head = Number((await pool.query(`SELECT head FROM clientdb.head`)).rows[0].head);
     await pool.query(`INSERT INTO "Line" (id, "orderId", item) SELECT $1 || '-bulk-' || n, $1, 'bulk' FROM generate_series(1, 1200) n`, [order]);
+    expect(await queued()).toBe(1);
     await engine.sequenceNow();
     const lines = await logged("line");
-    expect([...lines].filter(([id, type]) => id.startsWith(`${order}-bulk-`) && type === "upsert")).toHaveLength(1200);
+    expect(lines.get("*")).toBe("invalidate");
+    expect([...lines.keys()].some((id) => id.startsWith(`${order}-bulk-`))).toBe(false);
 
     await pool.query(`DELETE FROM "Order" WHERE id = $1`, [order]);
     await engine.sequenceNow();
-    const after = await logged("line");
-    expect([...after].filter(([id]) => id.startsWith(order)).every(([, type]) => type === "delete")).toBe(true);
     expect(await logged("order")).toContainEqual([order, "delete"]);
-    expect((await tracked("line")).filter((id) => id.startsWith(order))).toEqual([]);
+    expect((await pool.query(`SELECT count(*)::int AS n FROM clientdb.log WHERE position > $1 AND action->>'kind' = 'invalidate' AND action->'models' ? 'line'`, [head])).rows[0].n).toBe(2);
   });
 
   it("drains concurrently from several engines without deadlocking", async () => {
@@ -149,26 +148,27 @@ describePg("capture triggers", () => {
       await pool.query(`UPDATE "Line" SET item = item || 'a' WHERE "orderId" = $1`, [order]);
       await pool.query(`UPDATE "Line" SET item = item || 'b' WHERE "orderId" = $1`, [order]);
       await pool.query(`UPDATE "Order" SET code = code || 'b' WHERE id = $1`, [order]);
-      await Promise.all([engine, ...others].map((each) => each.drainChanges(2)));
+      await Promise.all([engine, ...others].map((each) => each.sequenceNow()));
     }
     await engine.sequenceNow();
-    expect((await pool.query(`SELECT count(*)::int AS n FROM clientdb_changes`)).rows[0].n).toBe(0);
-    const latest = (await pool.query(`SELECT data FROM clientdb_row WHERE model = 'order' AND id = $1`, [order])).rows[0].data as { code: string };
-    expect(latest.code).toHaveLength(1 + 2 * rounds);
+    expect(await queued()).toBe(0);
+    const actions = (await pool.query(`SELECT action FROM clientdb.log WHERE action->>'model' = 'order' AND action->>'id' = $1 ORDER BY position`, [order])).rows;
+    expect((actions.at(-1)!.action as { content: { code: string } }).content.code).toHaveLength(1 + 2 * rounds);
   });
 
-  it("sequences captured writes in the same step as outbox rows, after those committed before them", async () => {
-    const head = Number((await pool.query(`SELECT head FROM clientdb_head`)).rows[0].head);
+  it("sequences engine writes and captured writes in the order they committed", async () => {
+    const head = Number((await pool.query(`SELECT head FROM clientdb.head`)).rows[0].head);
     await engine.systemWrite([{ type: "create", model: "user", id: `user-step-${order}`, data: { id: `user-step-${order}` } }]);
     await pool.query(`UPDATE "Line" SET item = 'chalk' WHERE id = $1 || '-1'`, [order]);
-    await engine.drainChanges();
-    const entries = (await pool.query(`SELECT actions FROM clientdb_log WHERE sync_id > $1 ORDER BY sync_id`, [head])).rows.map((row) => {
-      return (row.actions as { kind: string; model: string; id: string }[]).filter((action) => action.kind === "row").map((action) => `${action.model}:${action.id}`);
-    });
-    expect(entries).toEqual([[`user:user-step-${order}`], [`line:${order}-1`]]);
+    await engine.sequenceNow();
+    const entries = (await pool.query(`SELECT action FROM clientdb.log WHERE position > $1 ORDER BY position`, [head])).rows
+      .map((row) => row.action as { kind: string; model: string; id: string })
+      .filter((action) => action.kind === "row")
+      .map((action) => `${action.model}:${action.id}`);
+    expect(entries).toEqual([`user:user-step-${order}`, `line:${order}-1`]);
   });
 
-  it("wakes the running engine when captured writes and other processes' outbox rows commit", async () => {
+  it("wakes the running engine when captured writes and other processes' log entries commit", async () => {
     await engine.start();
     // Only notifications can wake it now.
     clearInterval((engine as unknown as { timer: ReturnType<typeof setInterval> }).timer);
@@ -180,23 +180,14 @@ describePg("capture triggers", () => {
       }
     };
     await pool.query(`UPDATE "Line" SET item = 'quill' WHERE id = $1 || '-1'`, [order]);
-    await until(async () => (await pool.query(`SELECT count(*)::int AS n FROM clientdb_outbox`)).rows[0].n === 0 && (await pool.query(`SELECT count(*)::int AS n FROM clientdb_changes`)).rows[0].n === 0);
+    await until(async () => (await queued()) === 0);
     expect((await logged("line")).get(`${order}-1`)).toBe("upsert");
 
     const other = createEngine({ permissions, database: pool });
-    const head = Number((await pool.query(`SELECT head FROM clientdb_head`)).rows[0].head);
+    const head = Number((await pool.query(`SELECT head FROM clientdb.head`)).rows[0].head);
     await other.systemWrite([{ type: "create", model: "user", id: `user-${order}`, data: { id: `user-${order}` } }]);
-    await until(async () => Number((await pool.query(`SELECT head FROM clientdb_head`)).rows[0].head) > head);
+    await until(async () => Number((await pool.query(`SELECT head FROM clientdb.head`)).rows[0].head) > head);
 
-    // Its own notifications don't wake it: it sequences what it commits right away.
-    const wake = vi.spyOn(engine, "wake");
-    const instance = (engine as unknown as { instance: string }).instance;
-    await pool.query(`SELECT pg_notify('clientdb_sequence', $1), pg_notify('clientdb_log', $1)`, [instance]);
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    expect(wake).not.toHaveBeenCalled();
-    await pool.query(`SELECT pg_notify('clientdb_log', 'another')`);
-    await until(async () => wake.mock.calls.length > 0);
-    wake.mockRestore();
     await engine.stop();
   });
 });

@@ -1,5 +1,4 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
@@ -76,18 +75,29 @@ export interface PreparedDatabase {
   readonly name: string;
   readonly url: string;
   /** How the template was built, when this run built it. */
-  readonly seeded: { seedMs: number; adoptMs: number; rows: number } | null;
+  readonly seeded: { seedMs: number; setupMs: number; rows: number } | null;
   readonly sizeBytes: number;
   drop(): Promise<void>;
 }
 
 /**
- * A fresh copy of the dataset's database: schema from `prisma migrate diff`, rows inserted in SQL before the
- * capture triggers exist, then adopted by `engine.migrate()` (routing metadata for every row). The seeded
- * database is kept as a template, so later runs only copy it (and install the current capture triggers).
+ * A fresh copy of the dataset's database: schema from `prisma migrate diff`, rows inserted in SQL, then
+ * `engine.setup()` (schema clientdb and the capture triggers; there is nothing to adopt). The seeded database is
+ * kept as a template, so later runs only copy it and run the current release's setup.
  */
 /** Templates seeded again in this process: `RESEED=1` seeds each once per run, not once per suite. */
 const reseeded = new Set<string>();
+
+async function setUp(url: string) {
+  const pool = new pg.Pool({ connectionString: url, max: 4 });
+  const engine = createEngine({ permissions: scalePermissions, database: pool });
+  try {
+    await engine.setup();
+  } finally {
+    await engine.close();
+    await pool.end();
+  }
+}
 
 export async function prepareDatabase(base: string, dataset: Dataset, log: (message: string) => void): Promise<PreparedDatabase> {
   const template = templateName(dataset);
@@ -100,14 +110,8 @@ export async function prepareDatabase(base: string, dataset: Dataset, log: (mess
   const name = `clientdb_scale_run_${Date.now()}`;
   await withAdmin(base, (admin) => admin.query(`CREATE DATABASE ${name} TEMPLATE ${template}`));
   const url = databaseUrl(base, name);
-  // The template keeps the triggers of the release that seeded it; runs measure the current ones.
-  const client = new pg.Client({ connectionString: url });
-  await client.connect();
-  try {
-    await client.query(readFileSync(new URL("./generated/clientdb/triggers.sql", import.meta.url), "utf8"));
-  } finally {
-    await client.end();
-  }
+  // The template keeps the setup of the release that seeded it; runs measure the current one.
+  await setUp(url);
   const sizeBytes = await withAdmin(base, async (admin) => Number((await admin.query(`SELECT pg_database_size($1) AS size`, [name])).rows[0].size));
   return {
     name,
@@ -167,21 +171,16 @@ async function seedTemplate(base: string, dataset: Dataset, template: string, lo
         );
       }
     }
-    await client.query(readFileSync(new URL("./generated/clientdb/triggers.sql", import.meta.url), "utf8"));
   } finally {
     await client.end();
   }
   const seedMs = performance.now() - started;
-  log(`seeded in ${(seedMs / 1000).toFixed(1)} s; adopting (engine.migrate())`);
-  const pool = new pg.Pool({ connectionString: url, max: 4 });
-  const engine = createEngine({ permissions: scalePermissions, database: pool });
-  const adoptStarted = performance.now();
-  await engine.migrate();
-  const adoptMs = performance.now() - adoptStarted;
-  await engine.close();
-  await pool.end();
-  log(`adopted in ${(adoptMs / 1000).toFixed(1)} s (${Math.round(rows.total / (adoptMs / 1000)).toLocaleString()} rows/s)`);
+  log(`seeded in ${(seedMs / 1000).toFixed(1)} s; engine.setup()`);
+  const setupStarted = performance.now();
+  await setUp(url);
+  const setupMs = performance.now() - setupStarted;
+  log(`set up in ${(setupMs / 1000).toFixed(2)} s (${rows.total.toLocaleString()} rows, nothing to adopt)`);
   await withAdmin(url, (admin) => admin.query(`VACUUM ANALYZE`));
   await withAdmin(base, (admin) => admin.query(`ALTER DATABASE ${building} RENAME TO ${template}`));
-  return { seedMs, adoptMs, rows: rows.total };
+  return { seedMs, setupMs, rows: rows.total };
 }

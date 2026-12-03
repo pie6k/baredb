@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import pg from "pg";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { fromPrisma, schemaTriggersSql } from "@clientdb/prisma";
+import { fromPrisma } from "@clientdb/prisma";
 import { connectClient, createEngine, defineModelRules, definePermissions, type ConnectedClient, type SyncEngine } from "@clientdb/server";
 import { PrismaClient } from "./sharekit/generated/prisma/client";
 import { prismaModels } from "./sharekit/generated/clientdb";
@@ -80,12 +80,11 @@ describePg("a serverOnly membership model written through Prisma", () => {
     for (const [key, id] of Object.entries(ids)) await prisma.user.create({ data: { id, name: key, email: `${key}@example.com` } });
     acme = (await prisma.team.create({ data: { slug: "acme", name: "Acme" } })).id;
     globex = (await prisma.team.create({ data: { slug: "globex", name: "Globex" } })).id;
-    // Written before clientdb was added: migrate() adopts it, so its later delete still re-routes.
+    // Written before clientdb was added: nothing adopts it, its later delete still routes.
     aliceInAcme = (await prisma.teamMember.create({ data: { teamId: acme, userId: ids.alice } })).id;
 
     engine = createEngine({ permissions, database: pool });
-    await engine.migrate();
-    await pool.query(schemaTriggersSql(schema));
+    await engine.setup();
     await engine.start();
   }, 60_000);
 
@@ -101,15 +100,14 @@ describePg("a serverOnly membership model written through Prisma", () => {
   });
 
   it("captures the membership table and keeps its rows out of the sync log", async () => {
-    expect(await engine.captureDrift()).toEqual({ missing: [], unmapped: [] });
-    expect(await engine.untracked()).toEqual([]);
+    expect(await engine.servingProblem()).toBeNull();
     const alice = await connect(ids.alice);
     const bob = await connect(ids.bob);
     expect(teamNames(alice)).toEqual(["Acme"]);
     expect(teamNames(bob)).toEqual([]);
     expect("teamMember" in alice.db).toBe(false);
 
-    const logged = await pool.query(`SELECT count(*)::int AS n FROM clientdb_log, jsonb_array_elements(actions) action WHERE action->>'model' = 'teamMember'`);
+    const logged = await pool.query(`SELECT count(*)::int AS n FROM clientdb.log WHERE action->>'model' = 'teamMember'`);
     expect(logged.rows[0].n).toBe(0);
   });
 
@@ -135,7 +133,7 @@ describePg("a serverOnly membership model written through Prisma", () => {
     await engine.idle();
     await waitFor(() => teamNames(bob).length === 0);
 
-    const logged = await pool.query(`SELECT count(*)::int AS n FROM clientdb_log, jsonb_array_elements(actions) action WHERE action->>'model' = 'teamMember'`);
+    const logged = await pool.query(`SELECT count(*)::int AS n FROM clientdb.log WHERE action->>'model' = 'teamMember'`);
     expect(logged.rows[0].n).toBe(0);
   });
 

@@ -1,9 +1,9 @@
 import pg from "pg";
+import type { ForceSyncResult } from "@clientdb/core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { declareClaim } from "@clientdb/schema";
 import { connectClient, createEngine, createSession, defineModelRules, definePermissions, type ConnectedClient, type SyncEngine } from "@clientdb/server";
 import { fromPrisma } from "@clientdb/prisma";
-import { engineTablesSql } from "./engineTables";
 import { scalar } from "./invoices";
 
 const PG_URL = process.env.CLIENTDB_TEST_PG;
@@ -67,7 +67,7 @@ const permissions = definePermissions(schema, [
   }),
 ]);
 
-describePg("forceSync on Prisma-managed tables written without capture triggers", () => {
+describePg("forceSync and revalidation on Prisma-managed tables written without capture", () => {
   const name = `clientdb_fs_${Math.random().toString(36).slice(2, 10)}`;
   let pool: pg.Pool;
   let engine: SyncEngine<typeof schema>;
@@ -83,14 +83,12 @@ describePg("forceSync on Prisma-managed tables written without capture triggers"
     const url = new URL(PG_URL!);
     url.pathname = `/${name}`;
     pool = new pg.Pool({ connectionString: url.toString(), max: 6 });
-    await pool.query(await engineTablesSql());
     await pool.query(`
       CREATE TABLE "User" (id text PRIMARY KEY, name text NOT NULL);
       CREATE TABLE "Subscription" (id text PRIMARY KEY, "customerId" text NOT NULL REFERENCES "User" (id), plan text NOT NULL);
       CREATE TABLE "Payment" (id text PRIMARY KEY, "subscriptionId" text NOT NULL REFERENCES "Subscription" (id), status text NOT NULL);
     `);
     engine = createEngine({ permissions, database: pool });
-    await engine.migrate();
     await engine.start();
     await engine.systemWrite([
       { type: "create", model: "user", id: "olga", data: { id: "olga", name: "Olga" } },
@@ -116,39 +114,50 @@ describePg("forceSync on Prisma-managed tables written without capture triggers"
     await admin.end();
   });
 
-  const head = async () => Number((await pool.query(`SELECT head FROM clientdb_head`)).rows[0].head);
-  const repairedIds = (result: { repaired: readonly { model: string; id: string }[] }) => result.repaired.map((row) => `${row.model}:${row.id}`).sort();
+  const head = async () => Number((await pool.query(`SELECT head FROM clientdb.head`)).rows[0].head);
+  /** Writes made behind clientdb's back: the capture triggers don't fire for this statement. */
+  const uncaptured = async (sql: string) => {
+    const client = await pool.connect();
+    try {
+      await client.query(`SET session_replication_role = replica`);
+      await client.query(sql);
+    } finally {
+      await client.query(`RESET session_replication_role`);
+      client.release();
+    }
+  };
+  const answered = (result: ForceSyncResult, model: string) =>
+    result.actions.flatMap((action) => (action.type === "upsert" && action.model === model ? [action.id] : [])).sort();
 
-  it("changes nothing when the rows match what clientdb synced", async () => {
+  it("answers the rows and their eager children as they are, writing nothing", async () => {
     const before = await head();
     const result = await engine.forceSync(staff, { model: "subscription", ids: ["pro"] });
-    expect(result.repaired).toEqual([]);
+    expect(answered(result, "subscription")).toEqual(["pro"]);
+    expect(answered(result, "payment")).toEqual(["february", "january"]);
     expect(result.missing).toEqual([]);
     await engine.idle();
     expect(await head()).toBe(before);
   });
 
-  it("finds updated, inserted and deleted children of the rows, and every client receives the fix", async () => {
-    await pool.query(`UPDATE "Payment" SET status = 'refunded' WHERE id = 'january'`);
-    await pool.query(`INSERT INTO "Payment" (id, "subscriptionId", status) VALUES ('march', 'pro', 'paid')`);
-    await pool.query(`DELETE FROM "Payment" WHERE id = 'february'`);
+  it("answers writes made without capture, and a revalidating client repairs itself", async () => {
+    await uncaptured(`UPDATE "Payment" SET status = 'refunded' WHERE id = 'january'`);
+    await uncaptured(`INSERT INTO "Payment" (id, "subscriptionId", status) VALUES ('march', 'pro', 'paid')`);
+    await uncaptured(`DELETE FROM "Payment" WHERE id = 'february'`);
     await engine.idle();
     expect(olga.db.payment.get("january")?.status).toBe("paid");
     expect(olga.db.payment.get("march")).toBeUndefined();
 
     const result = await engine.forceSync(staff, { model: "subscription", ids: ["pro"] });
-    expect(repairedIds(result)).toEqual(["payment:january", "payment:march"]);
-    expect(result.missing).toEqual([]);
+    expect(answered(result, "payment")).toEqual(["january", "march"]);
+    await olga.db.$view.revalidateAll();
     await engine.idle();
     expect(olga.db.payment.where({ subscriptionId: "pro" }).all.map((payment) => `${payment.id} ${payment.status}`).sort()).toEqual(["january refunded", "march paid"]);
-    const tracked = (await pool.query(`SELECT id FROM clientdb_row WHERE model = 'payment' ORDER BY id`)).rows.map((row) => row.id);
-    expect(tracked).toEqual(["january", "march"]);
   });
 
-  it("recomputes access: a subscription moved to another customer by SQL moves with its payments", async () => {
-    await pool.query(`UPDATE "Subscription" SET "customerId" = 'ada' WHERE id = 'pro'`);
-    const result = await engine.forceSync(staff, { model: "subscription", ids: ["pro"] });
-    expect(repairedIds(result)).toEqual(["payment:january", "payment:march", "subscription:pro"]);
+  it("revalidation moves access changed without capture: a subscription moved to another customer, with its payments", async () => {
+    await uncaptured(`UPDATE "Subscription" SET "customerId" = 'ada' WHERE id = 'pro'`);
+    await olga.db.$view.revalidateAll();
+    await ada.db.$view.revalidateAll();
     await engine.idle();
     expect(olga.db.subscription.get("pro")).toBeUndefined();
     expect(olga.db.payment.get("january")).toBeUndefined();
@@ -157,14 +166,12 @@ describePg("forceSync on Prisma-managed tables written without capture triggers"
   });
 
   it("answers a customer allowed to force sync with the rows they read, and a hidden row like a missing one", async () => {
-    await pool.query(`UPDATE "Payment" SET status = 'disputed' WHERE id = 'march'`);
     const olgaSession = createSession("olga", { forceSync: true });
     const hidden = await engine.forceSync(olgaSession, { model: "payment", ids: ["march"] });
-    expect(hidden).toEqual({ actions: [], covered: [{ model: "payment", field: "id", key: "march" }], repaired: [], missing: ["march"] });
+    expect(hidden.actions).toEqual([]);
+    expect(hidden.missing).toEqual(["march"]);
     const own = await engine.forceSync(createSession("ada", { forceSync: true }), { model: "payment", ids: ["march"] });
     expect(own.missing).toEqual([]);
-    expect(own.actions).toHaveLength(1);
-    await engine.idle();
-    expect(ada.db.payment.get("march")?.status).toBe("disputed");
+    expect(answered(own, "payment")).toEqual(["march"]);
   });
 });

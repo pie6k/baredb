@@ -20,16 +20,7 @@ generator clientdb {
 }
 ```
 
-Then add clientdb's bookkeeping tables and the triggers that pick up writes your server makes with Prisma, as ordinary Prisma migrations:
-
-```bash
-npx clientdb-prisma models >> prisma/schema.prisma
-npx prisma migrate dev --name clientdb
-npx clientdb-prisma triggers src/sync/schema.ts > prisma/migrations/20261202_clientdb_triggers/migration.sql
-npx prisma migrate dev
-```
-
-`triggers <module>` covers every model of your schema (`serverOnly` ones too, since rules read them) and removes the triggers of tables no model maps to; run it again when models are added or removed (`npx clientdb migrate <engine module> --dry-run` reports drift). Without a module it prints the generator's `triggers.sql`, for every app table.
+clientdb needs no Prisma models or migrations of its own. The engine keeps its tables in a Postgres schema `clientdb` (which Prisma never sees) and installs the triggers that pick up writes your server makes with Prisma, raw SQL or other services. It does so on start, or when you run `npx clientdb setup <engine module>` (`--print-sql` prints the SQL for a migration of your own instead).
 
 Build the schema from the generated models:
 

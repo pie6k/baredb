@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import pg from "pg";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { fromPrisma, schemaTriggersSql } from "@clientdb/prisma";
+import { fromPrisma } from "@clientdb/prisma";
 import { connectClient, createEngine, defineModelRules, definePermissions, defineRule, type ConnectedClient, type SyncEngine } from "@clientdb/server";
 import { PrismaClient } from "./sharekit/generated/prisma/client";
 import { prismaModels } from "./sharekit/generated/clientdb";
@@ -102,8 +102,7 @@ describePg("archivable models on Prisma-managed tables", () => {
     for (const [key, id] of Object.entries(ids)) await prisma.user.create({ data: { id, name: key, email: `${key}@example.com` } });
 
     engine = createEngine({ permissions, database: pool, retention: { archived: "1h" } });
-    await engine.migrate();
-    await pool.query(schemaTriggersSql(schema));
+    await engine.setup();
     await engine.start();
   }, 60_000);
 

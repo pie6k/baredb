@@ -3,7 +3,7 @@ import type { RowObject } from "../permissions/interpret";
 import { quote, schemaDDL, tableName } from "./ddl";
 import type { QueryColumns } from "./query";
 
-/** Anything that runs SQL: a `pg` client, or a Prisma transaction through `prismaExecutor`. */
+/** Anything that runs SQL: a `pg` pool or client. */
 export interface Queryable {
   query(sql: string, params?: readonly unknown[]): Promise<{ rows: any[]; rowCount: number | null }>;
 }

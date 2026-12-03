@@ -39,12 +39,13 @@ import {
   type WireRow,
   type WireTransaction,
 } from "@clientdb/core";
-import { Reader, upsertOf, wireRow, wireValues, type EagerChild, type ReadRow } from "./loader";
+import { Reader, wireRow, wireValues, type EagerChild, type ReadRow } from "./loader";
 import { DEFAULT_TENANT, type Session } from "./auth";
 import type { TableQuery } from "./pg/query";
 import type { Pool, PoolClient } from "pg";
 import { RuleInterpreter, type RowObject } from "./permissions/interpret";
 import { branchLabels, type ModelUpdateGroup, type Permissions } from "./permissions/ir";
+import { unprovenRelations } from "./permissions/readability";
 import { compilePlan, viewerTokens, type CompiledAccess } from "./permissions/plan";
 import { isTokenAtom, PredicateCompiler } from "./permissions/sql";
 import type { SnapshotChunk, SnapshotStore } from "./snapshots";
@@ -57,7 +58,6 @@ import { RecentLog } from "./recentLog";
 import { deliver, type Delivered, type StreamState } from "./delivery";
 import { drain, formatPosition, parsePosition, type DrainContext, type LogAction, type LogEntry } from "./drain";
 import pg from "pg";
-import { randomBytes } from "node:crypto";
 import { parseRetention, pruneLog, pruneTransactions, purgeArchived, type PruneResult, type Retention, type RetentionOptions } from "./retention";
 
 export { formatPosition, parsePosition, type LogAction, type LogEntry } from "./drain";
@@ -845,6 +845,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     this.permissions = options.permissions;
     this.compiled = compilePlan(this.schema, options.permissions);
     this.plan = this.compiled.plan;
+    warnUnprovenRelations(this.schema, this.plan);
     const storage = storageOf(this.schema);
     this.tables = options.tables ?? (storage ? new ExternalTables(this.schema, storage) : new NativeTables(this.schema));
     this.predicates = new PredicateCompiler(this.plan, this.tables);
@@ -2258,6 +2259,21 @@ function engineSchema<S extends AnySchema>(options: EngineOptions<S>): S {
  * rule (read, write, field, `enforce`, `validate`, groups), the migrations or engine settings change,
  * the old engine is closed and replaced.
  */
+const warnedPlans = new Set<string>();
+
+/** Required relations the rules don't prove readable wherever their row is (see `unprovenRelations`), once per plan. */
+function warnUnprovenRelations(schema: AnySchema, plan: AccessPlan) {
+  if (warnedPlans.has(plan.hash)) return;
+  warnedPlans.add(plan.hash);
+  const unproven = unprovenRelations(schema, plan, (model, relation) => schema.meta[model]!.forward[relation]!.mayBeUnreadable === true);
+  if (!unproven.length) return;
+  console.warn(
+    `clientdb: the read rules don't prove these required relations readable wherever their row is, so a client may read them as null: ${unproven.join(", ")}. ` +
+      "Add $.canRead(row.<relation>) to the row's rule, give the target a rule that covers the row's readers, or mark the relation .mayBeUnreadable() " +
+      "(fromPrisma: models.<Model>.relations.<relation>.mayBeUnreadable) to type it nullable.",
+  );
+}
+
 export function createEngine<S extends AnySchema>(options: EngineOptions<S>): SyncEngine<S> {
   const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {};
   // Only under a dev server (`next dev` sets NODE_ENV=development): never in production or tests.

@@ -7,6 +7,8 @@ export interface RelationConfig {
   readonly onDelete?: OnDelete;
   readonly eager: boolean;
   readonly nullable: boolean;
+  /** The target may be unreadable for a viewer who reads the row: the relation reads null on clients then. */
+  readonly mayBeUnreadable?: boolean;
 }
 
 export interface BelongsToOptions<Inverse extends string, Key extends string, Delete extends OnDelete | undefined> {
@@ -34,18 +36,28 @@ export class BelongsTo<
   Key extends string,
   Nullable extends boolean,
   Delete extends OnDelete | undefined,
+  Unreadable extends boolean = false,
 > {
-  declare readonly __relation: { target: Target; inverse: Inverse; key: Key; nullable: Nullable; onDelete: Delete };
+  declare readonly __relation: { target: Target; inverse: Inverse; key: Key; nullable: Nullable; onDelete: Delete; unreadable: Unreadable };
 
   constructor(readonly config: RelationConfig) {}
 
   /** The relation is optional: its key column is nullable. */
-  nullable(): BelongsTo<Target, Inverse, Key, true, Delete> {
+  nullable(): BelongsTo<Target, Inverse, Key, true, Delete, Unreadable> {
     return new BelongsTo({ ...this.config, nullable: true });
+  }
+
+  /**
+   * The rules may let a viewer read the row but not its target (a team's owner hidden from members): the relation is
+   * typed `Target | null` on clients, though the key column stays required. Without it, the engine warns about a
+   * required relation whose target the rules don't prove readable wherever the row is.
+   */
+  mayBeUnreadable(): BelongsTo<Target, Inverse, Key, Nullable, Delete, true> {
+    return new BelongsTo({ ...this.config, mayBeUnreadable: true });
   }
 }
 
-export type AnyBelongsTo = BelongsTo<string, string, string, boolean, OnDelete | undefined>;
+export type AnyBelongsTo = BelongsTo<string, string, string, boolean, OnDelete | undefined, boolean>;
 
 export function belongsTo<
   const Target extends string,
@@ -87,6 +99,7 @@ export interface Edge<
   readonly nullable: Nullable;
   readonly onDelete: OnDelete;
   readonly eager: boolean;
+  readonly mayBeUnreadable?: boolean;
 }
 
 export type AnyEdge = Edge<string, string, string, string, string, boolean>;

@@ -4,7 +4,6 @@ import { evaluateRows, type AccessRowSource } from "@clientdb/core";
 import { agencySchema, issuesSchema } from "@clientdb/fixtures";
 import { createSchema, declareClaim, model, t, type ClientModelNames } from "@clientdb/schema";
 import {
-  AccessCompileError,
   compilePlan,
   defineModelRules,
   definePermissions,

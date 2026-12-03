@@ -8,8 +8,6 @@ export const STORAGE: unique symbol = Symbol.for("clientdb.storage") as never;
 export interface ExternalStorage {
   readonly kind: "external";
   readonly models: Readonly<Record<string, ExternalModelStorage>>;
-  /** Sequence issuing row revisions. */
-  readonly revSequence: string;
 }
 
 export interface ExternalModelStorage {

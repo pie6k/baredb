@@ -34,13 +34,13 @@ import {
   parseWhere,
   isOrderable,
 } from "@clientdb/core";
-import { generateId, type AnySchema, type ModelMeta, type ModelNames } from "@clientdb/schema";
+import { generateId, type AnySchema, type ModelMeta } from "@clientdb/schema";
 import { EntityBase, instantiate, Model, type EntityHost } from "./entity";
 import { narrowSpec, Query, specKey, type QueryHost, type QuerySpec } from "./query";
 import { signals, type ReactiveAtom, type Reactivity } from "./reactivity";
 import { ServerQueryState, type QueryRequestBase, type ServerQueryHost } from "./serverQuery";
 import type { Transport } from "./protocol";
-import type { Collection, CollectionStatus, DeleteResult, ForceSyncOutcome, ModelAccessors, ModelsOption, QueryOptions, TransactionHandle, UndoResult } from "./types";
+import type { Collection, CollectionStatus, DeleteResult, ForceSyncOutcome, ModelsOption, QueryOptions, TransactionHandle, UndoResult } from "./types";
 
 export interface ClientOptions<S extends AnySchema, M extends ModelsOption<S>> {
   readonly schema: S;

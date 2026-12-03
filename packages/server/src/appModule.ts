@@ -1,4 +1,4 @@
-// Loads the app module a CLI is pointed at (`clientdb migrate <module>`, `clientdb-prisma triggers <module>`).
+// Loads the app module a CLI is pointed at (`clientdb migrate <module>`, `clientdb setup <module>`).
 import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";

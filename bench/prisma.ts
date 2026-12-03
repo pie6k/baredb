@@ -6,7 +6,6 @@ import { performance } from "node:perf_hooks";
 import pg from "pg";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { generateId } from "@clientdb/schema";
-import { prismaExecutor } from "@clientdb/prisma";
 import { connectClient, createEngine, NativeTables, type SyncEngine } from "@clientdb/server";
 import { PrismaClient } from "../packages/prisma/test/sharekit/generated/prisma/client";
 import { sharekitPermissions, sharekitSchema } from "../packages/prisma/test/sharekit/sharekit";
@@ -144,25 +143,20 @@ async function main() {
     const engine = createEngine({ schema: sharekitSchema, permissions: sharekitPermissions, database: pool });
     const a0 = performance.now();
     await engine.migrate();
-    results["prisma.adoptMs"] = +(performance.now() - a0).toFixed(0);
+    results["prisma.setupMs"] = +(performance.now() - a0).toFixed(0);
     await engine.start();
     await measure("prisma", { engine, alice, team, link }, results);
 
-    // App writes through Prisma: plain transaction vs the same transaction + engine.changed.
-    const plain: number[] = [];
-    const tracked: number[] = [];
+    // App writes through Prisma Client: the capture triggers' share of a transaction.
+    const captured: number[] = [];
     for (let i = 0; i < ROUNDS; i++) {
-      for (const track of [false, true]) {
-        const t0 = performance.now();
-        await prisma.$transaction(async (tx) => {
-          const u = await tx.upload.create({ data: { teamId: team, uploadTokenHash: `b${i}${track}`, files: { create: [{ teamId: team, objectKey: `b/${i}/${track}`, filename: "f", mimeType: "x", sizeBytes: 1n }] } }, include: { files: true } });
-          if (track) await engine.changed({ upload: [u.id], uploadFile: [u.files[0]!.id] }, { transaction: prismaExecutor(tx) });
-        });
-        (track ? tracked : plain).push(performance.now() - t0);
-      }
+      const t0 = performance.now();
+      await prisma.$transaction(async (tx) => {
+        await tx.upload.create({ data: { teamId: team, uploadTokenHash: `b${i}`, files: { create: [{ teamId: team, objectKey: `b/${i}`, filename: "f", mimeType: "x", sizeBytes: 1n }] } } });
+      });
+      captured.push(performance.now() - t0);
     }
-    results["prisma.appTxP50Ms"] = percentile(plain, 50);
-    results["prisma.appTxTrackedP50Ms"] = percentile(tracked, 50);
+    results["prisma.appTxP50Ms"] = percentile(captured, 50);
     await engine.idle();
     await engine.stop();
     await prisma.$disconnect();

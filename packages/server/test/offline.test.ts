@@ -5,7 +5,7 @@ import { afterEach, expect, it } from "vitest";
 import { createDatabaseClient, createMemoryLocks, indexedDb, type StorageFactory, type TabLocks } from "@clientdb/client";
 import { issuesModels, issuesSchema } from "@clientdb/fixtures";
 import { createSchema, generateId, model, t } from "@clientdb/schema";
-import { createSyncServer, requestToken, type SyncEngine } from "@clientdb/server";
+import { createSyncServer, requestToken } from "@clientdb/server";
 import { issuesPermissions } from "./issuesPermissions";
 import { describePg, freshEngine } from "./pg";
 
