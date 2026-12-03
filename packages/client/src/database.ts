@@ -1,11 +1,15 @@
 import {
   PROTOCOL_VERSION,
+  type ForceSyncRequest,
+  type ForceSyncResult,
   type LoadKey,
+  type LoadMode,
   type LoadResult,
   type QueryRequest,
   type QueryResult,
   type TransactionRejection,
   type ServerMessage,
+  type SessionPermission,
   type SessionState,
   type SessionViewer,
   type StreamMessage,
@@ -32,15 +36,19 @@ export interface MultiTabOptions {
   readonly BroadcastChannel?: typeof globalThis.BroadcastChannel;
 }
 
-export interface DatabaseClientOptions<S extends AnySchema, M extends ModelsOption<S>> extends Omit<ClientOptions<S, M>, "transport" | "loader" | "query"> {
+export interface DatabaseClientOptions<S extends AnySchema, M extends ModelsOption<S>> extends Omit<ClientOptions<S, M>, "transport" | "loader" | "query" | "forceSync" | "sync"> {
   /**
    * `false`: a local database with no server (tests, previews). Default: sync with the server at `url`.
    */
   readonly network?: false;
-  /** A custom transport instead of HTTP (tests, in-process servers); `loader` serves partial loads, `query` server queries. */
+  /**
+   * A custom transport instead of HTTP (tests, in-process servers); `loader` serves partial loads, `query` server
+   * queries, `forceSync` repairs.
+   */
   readonly transport?: ClientOptions<S, M>["transport"];
   readonly loader?: ClientOptions<S, M>["loader"];
   readonly query?: ClientOptions<S, M>["query"];
+  readonly forceSync?: ClientOptions<S, M>["forceSync"];
   /**
    * HTTP base of the sync endpoints: absolute (`https://api.example.com/sync`) or relative to the page
    * (`/api/sync`, resolved against `location.href`). Default `"/api/sync"`.
@@ -160,7 +168,8 @@ export interface DatabaseApi<S extends AnySchema, M = {}> {
    * Resolves when the eager models are usable, from local storage or the network. Starts the client if it
    * hasn't started yet; safe to call any number of times. While the server can't be reached it stays pending
    * (the client retries); it rejects when the client is outdated (`SchemaOutdatedError`), the server refuses
-   * the session (`SyncRequestError` with status 401 or 403), or the `url` can't be resolved.
+   * the session (`SyncRequestError` with status 401 or 403) or its `load` (`NotAllowedError`), or the `url`
+   * can't be resolved.
    */
   $ready(): Promise<void>;
   /**
@@ -237,6 +246,27 @@ export class SyncRequestError extends Error {
   get unauthorized(): boolean {
     return this.status === 401 || this.status === 403;
   }
+}
+
+/**
+ * The server's session may not do what the client asked (HTTP 403 `NotAllowed`): `"load"`, download more than
+ * the session's `load` allows (the client stops syncing and `$ready()` rejects); `"forceSync"`, repair rows.
+ */
+export class NotAllowedError extends SyncRequestError {
+  override name = "NotAllowedError";
+  constructor(
+    readonly permission: SessionPermission,
+    message: string,
+  ) {
+    super(403, message);
+  }
+}
+
+/** The error for a failed sync request: `NotAllowedError` when the server says so, else `SyncRequestError`. */
+async function requestFailure(res: Response, what: string): Promise<SyncRequestError> {
+  const body = (await res.json().catch(() => null)) as { code?: string; message?: string; permission?: SessionPermission } | null;
+  if (res.status === 403 && body?.code === "NotAllowed" && body.permission) return new NotAllowedError(body.permission, body.message ?? `${what}: not allowed`);
+  return new SyncRequestError(res.status, `${what} failed: ${res.status}${body?.message ? ` ${body.code ? `${body.code}: ` : ""}${body.message}` : ""}`);
 }
 
 /** Splits a streamed response body into JSON lines. */
@@ -401,7 +431,8 @@ class HttpTransport {
     const { url, headers } = await this.request(path, params);
     const res = await this.doFetch(url, { ...init, headers: { ...headers, ...(init.headers as Record<string, string> | undefined) } });
     if (res.status === 409) throw new SchemaOutdatedError("protocol", String(PROTOCOL_VERSION));
-    if (!res.ok || !res.body) throw new SyncRequestError(res.status, `${path} failed: ${res.status}${res.status === 503 ? ` (${await res.text().catch(() => "")})` : ""}`);
+    if (!res.ok) throw await requestFailure(res, path);
+    if (!res.body) throw new SyncRequestError(res.status, `${path} failed: empty response`);
     return this.checked(ndjson(res.body));
   }
 
@@ -413,11 +444,11 @@ class HttpTransport {
     }
   }
 
-  /** `models`: only these eager models; `lazy`: no rows at all (meta only). */
-  bootstrap(options: { models?: readonly string[]; lazy?: boolean } = {}) {
+  /** `models`: only these of the models `load` holds whole (`"lazy"`: no rows at all, meta only). */
+  bootstrap(options: { models?: readonly string[]; load: LoadMode }) {
     const params: Record<string, string> = {};
     if (options.models) params.models = options.models.join(",");
-    if (options.lazy) params.load = "lazy";
+    if (options.load !== "schema") params.load = options.load;
     return this.stream("/bootstrap", {}, params);
   }
 
@@ -430,7 +461,7 @@ class HttpTransport {
     const { url, headers } = await this.request("/partial");
     const body = { loads: loads.map((load) => ({ model: load.model, field: load.field, key: load.field === null ? null : String(load.key) })) };
     const res = await this.doFetch(url, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body) });
-    if (!res.ok) throw new SyncRequestError(res.status, `partial load failed: ${res.status}`);
+    if (!res.ok) throw await requestFailure(res, "partial load");
     return (await res.json()) as LoadResult;
   }
 
@@ -438,11 +469,16 @@ class HttpTransport {
   async query(request: QueryRequest): Promise<QueryResult> {
     const { url, headers } = await this.request("/query");
     const res = await this.doFetch(url, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(request) });
-    if (!res.ok) {
-      const body = (await res.json().catch(() => null)) as { code?: string; message?: string } | null;
-      throw new SyncRequestError(res.status, `query failed: ${res.status}${body?.message ? ` ${body.code}: ${body.message}` : ""}`);
-    }
+    if (!res.ok) throw await requestFailure(res, "query");
     return (await res.json()) as QueryResult;
+  }
+
+  /** Repairs rows on the server (`POST /force-sync`). */
+  async forceSync(request: ForceSyncRequest): Promise<ForceSyncResult> {
+    const { url, headers } = await this.request("/force-sync");
+    const res = await this.doFetch(url, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(request) });
+    if (!res.ok) throw await requestFailure(res, "forceSync");
+    return (await res.json()) as ForceSyncResult;
   }
 }
 
@@ -489,7 +525,8 @@ interface DriverHost {
 function createDriver(host: DriverHost): Driver {
   const { view, http, storage, options } = host;
   const realtime = !!options.live;
-  const lazy = options.load === "lazy";
+  const load = options.load ?? "schema";
+  const lazy = load === "lazy";
   const multiTab = tabsOf(options, storage);
   const tabName = multiTab?.name ?? "";
   const tabId = randomId();
@@ -646,7 +683,7 @@ function createDriver(host: DriverHost): Driver {
   async function bootstrap(models?: readonly string[]) {
     setStatus("bootstrapping");
     let syncId: string | null = null;
-    for await (const message of await http.bootstrap({ models, lazy: lazy && !models })) {
+    for await (const message of await http.bootstrap({ models, load })) {
       if (message.t === "meta") {
         await verifiedSession(sessionOf(message), false);
         if (models) continue;
@@ -739,6 +776,7 @@ function createDriver(host: DriverHost): Driver {
     const own = view.clientId;
     try {
       for await (const message of await http.pull({
+        ...(load === "schema" ? {} : { load }),
         clientId: own,
         since: view.replica.syncId,
         knownGroups: [...view.replica.groups],
@@ -954,7 +992,8 @@ function createDriver(host: DriverHost): Driver {
         if (socket !== ws) return unsend(firstSent);
         firstSentOnSocket = firstSent;
         const own = view.clientId;
-        ws.send(JSON.stringify({ t: "hello", protocol: PROTOCOL_VERSION, clientId: own, since: view.replica.syncId, knownGroups: [...view.replica.groups], clientIds: [...new Set(transactions.map((tx) => tx.clientId).filter((id) => id !== own))] }));
+        const clientIds = [...new Set(transactions.map((tx) => tx.clientId).filter((id) => id !== own))];
+        ws.send(JSON.stringify({ t: "hello", protocol: PROTOCOL_VERSION, clientId: own, since: view.replica.syncId, knownGroups: [...view.replica.groups], clientIds, ...(load === "schema" ? {} : { load }) }));
         if (transactions.length) {
           for (const tx of transactions) sentOnSocket.add(tx.clientTransactionId);
           ws.send(JSON.stringify({ t: "transactions", transactions }));
@@ -988,6 +1027,11 @@ function createDriver(host: DriverHost): Driver {
         const error = new SchemaOutdatedError("protocol", String(PROTOCOL_VERSION));
         failed(error);
         report(error);
+      } else if (message.code === "NotAllowed" && message.permission) {
+        // The server closes the socket; the client stops until something starts it again.
+        const error = new NotAllowedError(message.permission, message.message);
+        failed(error);
+        report(error);
       } else {
         // The server ended the session and closes the socket; the reconnect asks for a new token.
         if (message.code === "Unauthorized") http.forgetLiveToken();
@@ -1001,7 +1045,7 @@ function createDriver(host: DriverHost): Driver {
         liveSocket = null;
         endBarriers();
       }
-      if (closed || status === "outdated") return;
+      if (closed || stopped || status === "outdated") return;
       setStatus("offline");
       if (offline) return;
       reconnectTimer = setTimeout(() => void connect().catch(report), backoff(attempt++));
@@ -1237,6 +1281,12 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
         : undefined,
     loader: options.loader ?? (http ? (loads: readonly LoadKey[]) => http.partial(loads) : undefined),
     query: options.query ?? (http ? (request: QueryRequest) => http.query(request) : undefined),
+    forceSync: options.forceSync ?? (http ? (request: ForceSyncRequest) => http.forceSync(request) : undefined),
+    sync: async () => {
+      await current()
+        ?.sync()
+        .catch((error: unknown) => host?.report(error));
+    },
   } as ClientOptions<AnySchema, ModelsOption<AnySchema>>);
 
   const host: DriverHost | null = http
@@ -1244,7 +1294,7 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
         view,
         http,
         get storage() {
-          storage ??= options.storage ? options.storage(options.schema) : null;
+          storage ??= options.storage ? options.storage(options.schema, { load: options.load ?? "schema" }) : null;
           return storage;
         },
         options: options as unknown as DatabaseClientOptions<AnySchema, {}>,
@@ -1354,7 +1404,7 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
     $clear: async () => {
       const previous = driver;
       driver = null;
-      const store = storage ?? (options.storage ? options.storage(options.schema) : null);
+      const store = storage ?? (options.storage ? options.storage(options.schema, { load: options.load ?? "schema" }) : null);
       storage = null;
       const tabs = host ? tabsOf(host.options, store) : null;
       await previous?.close({ discard: true });
@@ -1400,6 +1450,7 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
       get: (id: string) => (use(), view.getEntity(name, id)),
       create: (data: Record<string, unknown>) => view.create(name, data),
       query: (queryOptions: QueryOptions<object>) => (use(), view.serverQuery(name, queryOptions)),
+      forceSync: (ids: readonly string[]) => view.forceSync(name, ids),
     } as Record<string, unknown>;
     // Collection members resolve to the (interned) live query of the whole model.
     for (const key of ["all", "first", "last", "count", "isEmpty", "status", "isLoading"]) {

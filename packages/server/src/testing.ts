@@ -1,4 +1,5 @@
 import { createDatabaseClient, type ClientDb, type ModelsOption, type Reactivity, type SyncPacket } from "@clientdb/client";
+import type { LoadMode } from "@clientdb/core";
 import type { AnySchema, ClaimGrant } from "@clientdb/schema";
 import { createSession } from "./auth";
 import type { Connection, SyncEngine } from "./engine";
@@ -10,26 +11,34 @@ export interface ConnectedClient<S extends AnySchema> {
   disconnect(): void;
   /** Reconnects with the client's last sync id and groups (catch-up), optionally to another engine (a deploy). */
   reconnect(to?: SyncEngine<any>): Promise<void>;
-  /** Changes the session's claims or read-only flag, as a live server does when it checks the session again. */
-  setSession(changes: { readonly claims?: readonly ClaimGrant[]; readonly readOnly?: boolean }): Promise<void>;
+  /** Changes the session, as a live server does when it checks the session again. */
+  setSession(changes: SessionChanges): Promise<void>;
 }
 
-/**
- * Connects a real `@clientdb/client` database client to an in-process engine: the transport calls
- * `engine.mutate`, the loader calls `engine.partialMany`, server queries call `engine.query`, and packets from the fanout go to `db.$receive`.
- */
-interface ConnectOptions<S extends AnySchema> {
-  readonly viewer: string | null;
-  /** Default `"default"`. */
-  readonly tenant?: string;
+interface SessionChanges {
   /** Claims the session grants: `[$staff()]`. */
   readonly claims?: readonly ClaimGrant[];
   /** A read-only session: the server refuses its writes. */
   readonly readOnly?: boolean;
+  /** The most the session lets its client download (`SyncSession.load`; default `"all"`, so any client `load` connects). */
+  readonly sessionLoad?: LoadMode;
+  /** The session may `forceSync` (`SyncSession.forceSync`). */
+  readonly forceSync?: boolean;
+}
+
+/**
+ * Connects a real `@clientdb/client` database client to an in-process engine: the transport calls
+ * `engine.mutate`, the loader calls `engine.partialMany`, server queries call `engine.query`, `forceSync` calls
+ * `engine.forceSync`, and packets from the fanout go to `db.$receive`.
+ */
+interface ConnectOptions<S extends AnySchema> extends SessionChanges {
+  readonly viewer: string | null;
+  /** Default `"default"`. */
+  readonly tenant?: string;
   readonly reactivity?: Reactivity;
   readonly models?: ModelsOption<S>;
-  /** `"lazy"`: a client that loads every model when it is read (`createDatabaseClient({ load })`). */
-  readonly load?: "lazy";
+  /** The client's load mode (`createDatabaseClient({ load })`). */
+  readonly load?: LoadMode;
   /** `createDatabaseClient({ eviction })`. */
   readonly eviction?: { readonly maxRows: number };
 }
@@ -39,7 +48,16 @@ export function connectClient<S extends AnySchema>(engine: SyncEngine<S>, option
 export function connectClient<S extends AnySchema>(engine: SyncEngine<any>, options: ConnectOptions<S> & { readonly schema: S }): Promise<ConnectedClient<S>>;
 export async function connectClient<S extends AnySchema>(engine: SyncEngine<any>, options: ConnectOptions<S> & { readonly schema?: S }): Promise<ConnectedClient<S>> {
   const schema = (options.schema ?? engine.schema) as S;
-  let session = createSession(options.viewer, { tenant: options.tenant, claims: options.claims, readOnly: options.readOnly });
+  const sessionOf = (changes: SessionChanges) => {
+    return createSession(options.viewer, {
+      tenant: options.tenant,
+      claims: changes.claims ?? options.claims,
+      readOnly: changes.readOnly ?? options.readOnly,
+      load: changes.sessionLoad ?? options.sessionLoad ?? "all",
+      forceSync: changes.forceSync ?? options.forceSync,
+    });
+  };
+  let session = sessionOf({});
   let connection: Connection | null = null;
   let online = true;
   const queued: Parameters<Connection["mutate"]>[0][] = [];
@@ -57,6 +75,7 @@ export async function connectClient<S extends AnySchema>(engine: SyncEngine<any>
     },
     loader: (loads) => current.partialMany(session, loads),
     query: (request) => current.query(session, request),
+    forceSync: (request) => current.forceSync(session, request),
   } as Parameters<typeof createDatabaseClient<S>>[0]) as unknown as ClientDb<S>;
   // What the server would report in `meta` for this session.
   db.$view.setSession(engine.sessionState(session));
@@ -92,7 +111,7 @@ export async function connectClient<S extends AnySchema>(engine: SyncEngine<any>
       for (const transactions of queued.splice(0)) await connection!.mutate(transactions);
     },
     async setSession(changes) {
-      session = createSession(options.viewer, { tenant: options.tenant, claims: changes.claims ?? options.claims, readOnly: changes.readOnly ?? options.readOnly });
+      session = sessionOf(changes);
       db.$view.setSession(current.sessionState(session));
       if (connection) await current.updateSession(connection, session);
     },

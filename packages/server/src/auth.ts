@@ -1,3 +1,4 @@
+import type { LoadMode } from "@clientdb/core";
 import { isClaim, isClaimGrant, type ClaimGrant } from "@clientdb/schema";
 
 /**
@@ -16,6 +17,15 @@ export interface SyncSession {
   readonly readOnly?: boolean;
   /** The tenant of engine-owned tables (default `"default"`; Prisma tables have only that one). */
   readonly tenant?: string;
+  /**
+   * The most this session's client may download at once (default `"schema"`). `"lazy"`: rows by id, unique field
+   * or relation, and server queries; no bootstrap rows, no whole-model reads. `"schema"`: also the schema's eager
+   * models at startup and whole-model reads. `"all"`: also every model at startup (`createDatabaseClient({ load: "all" })`).
+   * A client asking for more is refused with `NotAllowed`.
+   */
+  readonly load?: LoadMode;
+  /** The session may repair rows with `forceSync` (default false). */
+  readonly forceSync?: boolean;
 }
 
 /**
@@ -38,16 +48,22 @@ export interface Session {
   /** Names of the granted claims, sorted. */
   readonly claims: readonly string[];
   readonly readOnly: boolean;
+  /** The most the session's client may download at once (see `SyncSession.load`). */
+  readonly load: LoadMode;
+  readonly forceSync: boolean;
 }
 
 /** Engine tenant used when the session names none (always the case on Prisma tables). */
 export const DEFAULT_TENANT = "default";
 
 /** The session of signed-out requests on routes that serve them (`anonymous: true`). */
-export const ANONYMOUS_SESSION: Session = Object.freeze({ viewer: null, tenant: DEFAULT_TENANT, claims: Object.freeze([]) as readonly string[], readOnly: true });
+export const ANONYMOUS_SESSION: Session = Object.freeze({ viewer: null, tenant: DEFAULT_TENANT, claims: Object.freeze([]) as readonly string[], readOnly: true, load: "schema", forceSync: false });
 
 /** A session for calling the engine directly (`engine.bootstrap(session)` in tests and jobs); `null`: anonymous. */
-export function createSession(viewer: string | null, options: { readonly claims?: readonly ClaimGrant[]; readonly readOnly?: boolean; readonly tenant?: string } = {}): Session {
+export function createSession(
+  viewer: string | null,
+  options: { readonly claims?: readonly ClaimGrant[]; readonly readOnly?: boolean; readonly tenant?: string; readonly load?: LoadMode; readonly forceSync?: boolean } = {},
+): Session {
   if (viewer === null) return { ...ANONYMOUS_SESSION, tenant: options.tenant ?? DEFAULT_TENANT };
   return checkedSession({ viewer, ...options }, false);
 }
@@ -64,15 +80,27 @@ export function resolveSession(result: SessionResult, options: { readonly anonym
 
 function checkedSession(result: SyncSession, readOnly: boolean): Session {
   if (typeof result !== "object" || typeof result.viewer !== "string" || result.viewer === "") {
-    throw new Error("clientdb: session() must return { viewer, claims?, readOnly?, tenant? } with the viewer's id, or null when nobody is signed in");
+    throw new Error("clientdb: session() must return { viewer, claims?, readOnly?, tenant?, load?, forceSync? } with the viewer's id, or null when nobody is signed in");
   }
+  if (result.load !== undefined && !isLoadMode(result.load)) throw new Error(`clientdb: session() returned load: ${JSON.stringify(result.load)}; use "lazy", "schema" or "all"`);
   const claims = new Set<string>();
   for (const grant of result.claims ?? []) {
     if (isClaim(grant)) throw new Error(`clientdb: session() returned the claim "${grant.claim}" itself; grant it by calling it: claims: [$${grant.claim}()]`);
     if (!isClaimGrant(grant)) throw new Error("clientdb: session() claims must be grants of declared claims, like claims: [$staff(isStaff)]");
     if (grant.granted) claims.add(grant.claim);
   }
-  return { viewer: result.viewer, tenant: result.tenant ?? DEFAULT_TENANT, claims: [...claims].sort(), readOnly: readOnly || result.readOnly === true };
+  return {
+    viewer: result.viewer,
+    tenant: result.tenant ?? DEFAULT_TENANT,
+    claims: [...claims].sort(),
+    readOnly: readOnly || result.readOnly === true,
+    load: result.load ?? "schema",
+    forceSync: result.forceSync === true,
+  };
+}
+
+export function isLoadMode(value: unknown): value is LoadMode {
+  return value === "lazy" || value === "schema" || value === "all";
 }
 
 interface HeadersLike {
@@ -203,7 +231,16 @@ export async function verifySyncToken(token: string, secret: string): Promise<Sy
   const tenant = typeof claims.tenant === "string" ? claims.tenant : DEFAULT_TENANT;
   const granted = Array.isArray(claims.claims) ? claims.claims.filter((claim): claim is string => typeof claim === "string") : [];
   const session: Session =
-    typeof claims.sub === "string" ? { viewer: claims.sub, tenant, claims: [...new Set(granted)].sort(), readOnly: claims.readOnly === true } : { ...ANONYMOUS_SESSION, tenant };
+    typeof claims.sub === "string"
+      ? {
+          viewer: claims.sub,
+          tenant,
+          claims: [...new Set(granted)].sort(),
+          readOnly: claims.readOnly === true,
+          load: isLoadMode(claims.load) ? claims.load : "schema",
+          forceSync: claims.forceSync === true,
+        }
+      : { ...ANONYMOUS_SESSION, tenant };
   return { session, expiresAt: (claims.exp as number) * 1000 };
 }
 
@@ -305,13 +342,23 @@ export interface SyncTokenOptions {
 
 export const DEFAULT_TOKEN_TTL_SECONDS = 300;
 
-/** Mints a short-lived sync token carrying a verified session: viewer, tenant, claims and read-only. */
+/** Mints a short-lived sync token carrying a verified session: viewer, tenant, claims, read-only, load and forceSync. */
 export async function mintSyncToken(session: Session, options: SyncTokenOptions): Promise<{ token: string; expiresAt: number }> {
   assertSecret(options.secret, "mintSyncToken");
   const now = Math.floor(Date.now() / 1000);
   const exp = now + (options.ttlSeconds ?? DEFAULT_TOKEN_TTL_SECONDS);
   const token = await signJwt(
-    { sub: session.viewer ?? undefined, tenant: session.tenant, claims: [...session.claims], readOnly: session.readOnly, aud: SYNC_TOKEN_AUDIENCE, iat: now, exp },
+    {
+      sub: session.viewer ?? undefined,
+      tenant: session.tenant,
+      claims: [...session.claims],
+      readOnly: session.readOnly,
+      load: session.load,
+      forceSync: session.forceSync,
+      aud: SYNC_TOKEN_AUDIENCE,
+      iat: now,
+      exp,
+    },
     options.secret,
   );
   return { token, expiresAt: exp * 1000 };

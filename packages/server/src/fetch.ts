@@ -1,6 +1,6 @@
-import { PROTOCOL_VERSION, type QueryRequest, type WireTransaction } from "@clientdb/core";
-import { assertSecret, mintSyncToken, requestToken, resolveSession, verifySyncToken, type Session, type SessionFn, type SyncTokenOptions } from "./auth";
-import { QueryError, Unavailable, type SyncEngine } from "./engine";
+import { PROTOCOL_VERSION, type ForceSyncRequest, type LoadMode, type QueryRequest, type WireTransaction } from "@clientdb/core";
+import { assertSecret, isLoadMode, mintSyncToken, requestToken, resolveSession, verifySyncToken, type Session, type SessionFn, type SyncTokenOptions } from "./auth";
+import { assertLoadAllowed, NotAllowedError, RequestError, Unavailable, type SyncEngine } from "./engine";
 
 /**
  * Who is making requests. `session(request)` says who is signed in (from your auth library's cookie or a verified
@@ -10,7 +10,7 @@ import { QueryError, Unavailable, type SyncEngine } from "./engine";
 export type SessionOptions<R> =
   | {
       /**
-       * The signed-in session: `{ viewer, claims?, readOnly?, tenant? }` with the id of the viewer's row, or
+       * The signed-in session: `{ viewer, claims?, readOnly?, tenant?, load?, forceSync? }` with the id of the viewer's row, or
        * null when nobody is signed in. Called on every request (and periodically on live WebSockets).
        */
       readonly session: SessionFn<R>;
@@ -142,6 +142,8 @@ export interface PullRequestBody {
   readonly protocol: number;
   readonly clientId: string;
   readonly since: string;
+  /** The client's load mode (default `"schema"`). */
+  readonly load?: LoadMode;
   readonly knownGroups?: readonly string[];
   readonly clientIds?: readonly string[];
   readonly pending?: readonly string[];
@@ -156,6 +158,12 @@ export interface PartialRequestBody {
 export interface PushRequestBody {
   readonly clientId: string;
   readonly transactions: readonly WireTransaction[];
+}
+
+/** A load mode from a query parameter or body: absent means `"schema"`; null when it names none. */
+function loadParameter(value: unknown): LoadMode | null {
+  if (value === null || value === undefined) return "schema";
+  return isLoadMode(value) ? value : null;
 }
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
@@ -182,13 +190,18 @@ function ndjson(iterator: AsyncIterator<unknown>): Response {
 /**
  * Fetch-standard (`Request` → `Response`) sync endpoints, usable from any runtime that speaks the Fetch
  * API (Next.js route handlers, Node, Bun, Deno with a Postgres driver). Routes by the last path segment:
- * - `GET  …/bootstrap`: NDJSON bootstrap (`?load=lazy`: only `meta` and `end`).
+ * - `GET  …/bootstrap`: NDJSON bootstrap (`?load=lazy`: only `meta` and `end`; `?load=all`: every model).
  * - `POST …/pull`: NDJSON catch-up from `since` (optionally pushing `transactions` first).
  * - `POST …/push`: apply transactions (idempotent), JSON results.
  * - `GET  …/partial?model=&field=&key=`: JSON `{ actions, covered }` for a lazy load (`field` one of the model's load keys).
  * - `POST …/partial` with `{ loads: [{ model, field, key }] }`: the same for many loads at once.
  * - `POST …/query` with `{ model, where, orderBy, limit, after }`: one page of a server query, JSON
  *   `{ actions, covered, ids, cursor }`; 403/400 `{ t: "error", code, message }` outside the model's `query` rules.
+ * - `POST …/force-sync` with `{ model, ids }`: repairs those rows (see `SyncEngine.forceSync`), JSON
+ *   `{ actions, covered, repaired, missing }`.
+ *
+ * A session that may not do what a request asks (`SyncSession.load`, `SyncSession.forceSync`) is answered 403
+ * `{ t: "error", code: "NotAllowed", permission, message }`.
  * - `GET  …/token` (with `tokens`): a short-lived sync token carrying the signed-in session.
  */
 export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOptions): (request: Request) => Promise<Response> {
@@ -235,9 +248,12 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
     if (route === "token" && request.method === "GET" && options.tokens) return json(await mintSyncToken(session, options.tokens));
     if (route === "bootstrap" && request.method === "GET") {
       const models = url.searchParams.get("models");
+      const load = loadParameter(url.searchParams.get("load"));
+      if (!load) return json({ t: "error", code: "Validation", message: 'load must be "lazy", "schema" or "all"' }, 400);
+      assertLoadAllowed(session, load);
       const bootstrap = engine.bootstrap(session, {
         models: models ? models.split(",") : undefined,
-        load: url.searchParams.get("load") === "lazy" ? "lazy" : undefined,
+        load,
         sequenceInline: inline,
       });
       return ndjson(bootstrap[Symbol.asyncIterator]());
@@ -246,10 +262,14 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
       const body = (await readJson(request, bodyLimit)) as PullRequestBody;
       if (!body?.clientId || body.since === undefined) return json({ error: "clientId and since are required" }, 400);
       if (body.protocol !== PROTOCOL_VERSION) return json({ t: "error", code: "ProtocolMismatch", message: `server speaks protocol ${PROTOCOL_VERSION}` }, 409);
+      const load = loadParameter(body.load ?? null);
+      if (!load) return json({ t: "error", code: "Validation", message: 'load must be "lazy", "schema" or "all"' }, 400);
+      assertLoadAllowed(session, load);
       return ndjson(
         engine
           .pull({
             session,
+            load,
             clientId: body.clientId,
             since: String(body.since),
             knownGroups: body.knownGroups ?? [],
@@ -282,6 +302,10 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
       const body = (await readJson(request, bodyLimit)) as QueryRequest;
       return json(await engine.query(session, body, { sequenceInline: inline }));
     }
+    if (route === "force-sync" && request.method === "POST") {
+      const body = (await readJson(request, bodyLimit)) as ForceSyncRequest;
+      return json(await engine.forceSync(session, body, { sequenceInline: inline }));
+    }
     return json({ error: "not found" }, 404);
   };
 
@@ -302,7 +326,8 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
       response = await handle(request);
     } catch (error) {
       if (error instanceof BodyError) response = json({ error: error.message }, error.status);
-      else if (error instanceof QueryError) response = json({ t: "error", code: error.code, message: error.message }, error.code === "Forbidden" ? 403 : 400);
+      else if (error instanceof RequestError) response = json({ t: "error", code: error.code, message: error.message }, error.code === "Forbidden" ? 403 : 400);
+      else if (error instanceof NotAllowedError) response = json({ t: "error", code: "NotAllowed", permission: error.permission, message: error.message }, 403);
       else if (error instanceof Unavailable) {
         console.error("clientdb: request failed on a transient database error", error.cause);
         response = json({ t: "error", code: "Unavailable", message: error.message }, 503);

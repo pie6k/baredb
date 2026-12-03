@@ -1,7 +1,7 @@
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { declareClaim, generateId, storageOf } from "@clientdb/schema";
-import { ExternalTables, createEngine, defineModelRules, definePermissions, type ExternalMapping, type SyncEngine } from "@clientdb/server";
+import { ExternalTables, createEngine, createSession, defineModelRules, definePermissions, type ExternalMapping, type SyncEngine } from "@clientdb/server";
 import { fromPrisma } from "@clientdb/prisma";
 import { engineTablesSql } from "./engineTables";
 import { invoices, invoicesSql } from "./invoices";
@@ -95,7 +95,7 @@ describePg("rows written through the engine to Prisma-managed tables", () => {
   it("refuses to serve a tenant other than the default one: the mapped tables hold a single tenant's rows", async () => {
     const id = generateId();
     await engine.systemWrite([{ type: "create", model: "invoice", id, data: { id, number: null, reference: null, total: "5", code: "t-1" } }]);
-    const acme = { viewer: "user-1", tenant: "acme", claims: ["accounting"], readOnly: false };
+    const acme = { ...createSession("user-1", { tenant: "acme" }), claims: ["accounting"] };
     const refusal = /tenant "acme".*external tables hold the rows of the default tenant only/;
     await expect(engine.mutate({ session: acme, clientId: "c" }, { clientId: "c", clientTransactionId: "t", operations: [{ type: "update", model: "invoice", id, data: { total: "6" } }] })).rejects.toThrow(refusal);
     await expect(engine.systemWrite([{ type: "update", model: "invoice", id, data: { total: "6" } }], { tenant: "acme" })).rejects.toThrow(refusal);

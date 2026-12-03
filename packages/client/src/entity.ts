@@ -1,6 +1,6 @@
 import type { RowState } from "@clientdb/core";
 import type { AnySchema, ClientModelNames, ModelNames, Row, Update } from "@clientdb/schema";
-import type { BaseEntity, Collection, DeleteResult, TransactionHandle } from "./types";
+import type { BaseEntity, Collection, DeleteResult, ForceSyncOutcome, TransactionHandle } from "./types";
 
 /** The client operations entity accessors and methods call into. */
 export interface EntityHost {
@@ -17,6 +17,7 @@ export interface EntityHost {
   unarchive(row: RowState): TransactionHandle;
   delete(row: RowState): DeleteResult;
   loadSubtree(row: RowState): Promise<void>;
+  forceSync(model: string, ids: readonly string[]): Promise<ForceSyncOutcome>;
   isDirty(row: RowState): boolean;
   dirtyFields(row: RowState): string[];
   isArchived(row: RowState): boolean;
@@ -101,6 +102,9 @@ export abstract class EntityBase {
   }
   loadSubtree(): Promise<void> {
     return this.$host.loadSubtree(this.$row);
+  }
+  forceSync(): Promise<ForceSyncOutcome> {
+    return this.$host.forceSync(this.$row.model, [this.$row.id]);
   }
   toJSON(): Record<string, unknown> {
     return this.$host.toJSON(this.$row);

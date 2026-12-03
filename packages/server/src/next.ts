@@ -18,7 +18,7 @@ export type ClientdbHandlerOptions = FetchHandlerOptions;
  * No route segment config: route handlers default to the Node.js runtime and reading the request makes
  * them dynamic. (`runtime`/`dynamic` exports are build errors under Next 16 `cacheComponents`.)
  *
- * Serves `…/bootstrap`, `…/pull`, `…/push`, `…/partial`, `…/query` (and `…/token` with `tokens`). Pair it with
+ * Serves `…/bootstrap`, `…/pull`, `…/push`, `…/partial`, `…/query`, `…/force-sync` (and `…/token` with `tokens`). Pair it with
  * `createDatabaseClient({ schema })`, whose default url is `/api/sync`.
  */
 export function clientdbHandler(engine: SyncEngine, options: ClientdbHandlerOptions) {

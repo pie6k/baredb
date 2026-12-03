@@ -11,7 +11,7 @@
     "schema": { "type": "string", "description": "File under spec/schemas/." },
     "clientId": { "type": "string" },
     "undoLimit": { "type": "integer" },
-    "load": { "const": "lazy", "description": "Create the replica with load: \"lazy\" (every model lazy)." },
+    "load": { "enum": ["lazy", "all"], "description": "Create the replica with load: \"lazy\" (every model lazy) or \"all\" (every model eager)." },
     "steps": { "type": "array", "items": { "$ref": "#/$defs/Step" } }
   },
   "$defs": {

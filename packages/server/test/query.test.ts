@@ -4,7 +4,7 @@ import { afterEach, expect, it } from "vitest";
 import { compareFieldValues, rowMatcher, type LoadKey, type QueryCondition, type QueryOrder, type QueryRequest, type QueryResult } from "@clientdb/core";
 import { createDatabaseClient } from "@clientdb/client";
 import { createSchema, generateId, model, t } from "@clientdb/schema";
-import { connectClient, createFetchHandler, createSession, defineModelRules, definePermissions, QueryError, type SyncEngine } from "@clientdb/server";
+import { connectClient, createFetchHandler, createSession, defineModelRules, definePermissions, RequestError, type SyncEngine } from "@clientdb/server";
 import { describePg, freshEngine } from "./pg";
 
 const user = model({ name: t.string() });
@@ -187,7 +187,7 @@ describePg("server queries", () => {
     expect(await post(request([], null, 6))).toMatchObject({ status: 400, body: { code: "Validation", message: "limit 6 is over customer's query.maxLimit (5)" } });
     expect(await post(request([{ field: "revenue", op: "gte", value: "a lot" }], null, 5))).toMatchObject({ status: 400, body: { code: "Validation" } });
     expect(await post(request([], ["name", "sideways" as "asc"], 5))).toMatchObject({ status: 400, body: { code: "Validation" } });
-    await expect(engine.query(createSession(viewer), request([{ field: "name", op: "contains", value: "a", mode: "insensitive" }], null, 0))).rejects.toThrow(QueryError);
+    await expect(engine.query(createSession(viewer), request([{ field: "name", op: "contains", value: "a", mode: "insensitive" }], null, 0))).rejects.toThrow(RequestError);
   });
 
   it("over HTTP: the database client asks POST …/query and shows the answer; a refused query reads partial with the server's reason", async () => {

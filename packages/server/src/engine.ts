@@ -1,16 +1,22 @@
 import { hashString, resolveDefault, stableStringify, storageOf, type AnySchema, type ModelMeta, type ModelNames } from "@clientdb/schema";
 import {
+  FORCE_SYNC_MAX_IDS,
   PROTOCOL_VERSION,
   assertFieldValue,
+  loadAllowed,
   isOrderable,
   isWritableValue,
   validateCondition,
+  type ForceSyncRequest,
+  type ForceSyncResult,
   type LoadKey,
+  type LoadMode,
   type LoadResult,
   type Operation,
   type QueryRequest,
   type QueryResult,
   type RejectionCode,
+  type SessionPermission,
   type SessionState,
   type SyncAction,
   type SyncPacket,
@@ -87,15 +93,45 @@ export function isTransient(error: unknown): boolean {
   return /Connection terminated|not queryable|timeout exceeded when trying to connect/.test(error.message);
 }
 
-/** A server query outside the model's `query` rules (`Forbidden`, HTTP 403) or malformed (`Validation`, HTTP 400). */
-export class QueryError extends Error {
+/**
+ * A request outside the rules (`Forbidden`, HTTP 403: a server query outside the model's `query` rules) or
+ * malformed (`Validation`, HTTP 400: a bad query or `forceSync` request).
+ */
+export class RequestError extends Error {
   constructor(
     readonly code: "Forbidden" | "Validation",
     message: string,
   ) {
     super(message);
-    this.name = "QueryError";
+    this.name = "RequestError";
   }
+}
+
+/**
+ * The session may not do what the client asked (HTTP 403 `NotAllowed`): download more than its `load` allows, or
+ * `forceSync` without `forceSync: true`. The session callback decides both, on every request.
+ */
+export class NotAllowedError extends Error {
+  constructor(
+    readonly permission: SessionPermission,
+    message: string,
+  ) {
+    super(message);
+    this.name = "NotAllowedError";
+  }
+}
+
+/** Why a session allowing less refuses a client loading as `requested` (`SyncSession.load`), or null. */
+export function loadRefusal(session: Session, requested: LoadMode): NotAllowedError | null {
+  if (loadAllowed(requested, session.load)) return null;
+  const hint = session.load === "lazy" ? 'create the client with load: "lazy"' : 'create the client without load: "all"';
+  return new NotAllowedError("load", `this session may download at most load: "${session.load}", not "${requested}": ${hint}, or allow more in session()`);
+}
+
+/** Throws `loadRefusal`. */
+export function assertLoadAllowed(session: Session, requested: LoadMode): void {
+  const refusal = loadRefusal(session, requested);
+  if (refusal) throw refusal;
 }
 
 export type PullMessage =
@@ -121,10 +157,13 @@ export type BootstrapMessage =
   | { readonly t: "end" };
 
 export interface BootstrapOptions {
-  /** Only these eager models (a client refetching models whose hash changed). */
+  /** Only these of the models the load mode sends (a client refetching models whose hash changed). */
   readonly models?: readonly string[];
-  /** `"lazy"`: no rows, only `meta` and `end` (a client that loads every model lazily). */
-  readonly load?: "lazy";
+  /**
+   * `"lazy"`: no rows, only `meta` and `end` (a client that loads every model lazily). `"all"`: every model the
+   * session can read. Default `"schema"`: the eager models. Refused (`NotAllowedError`) beyond the session's `load`.
+   */
+  readonly load?: LoadMode;
   readonly batchSize?: number;
   /** Sequence pending changes first (captured external writes included), so the snapshot is current. Default true. */
   readonly sequenceInline?: boolean;
@@ -281,6 +320,10 @@ interface Written {
 
 class TxWriter {
   private readonly written = new Map<string, Written>();
+  /** `recheck`: rows routed again without a data change; `resend` ones are sent again whatever their routing. */
+  private readonly rechecked = new Map<string, { readonly model: string; readonly id: string; readonly row: RowObject; readonly resend: boolean }>();
+  /** `model:id` of rows whose data or routing was out of date (what `forceSync` reports as repaired). */
+  readonly repaired = new Set<string>();
   private readonly interpreter: RuleInterpreter;
   private readonly router: Router;
   private readonly viewer: { readonly id: string | null; readonly claims: ReadonlySet<string> };
@@ -589,6 +632,7 @@ class TxWriter {
         // Already recorded (e.g. by changed() in the writing transaction, then again from the trigger queue).
         if (before && current && stableStringify(before.row) === stableStringify(current.row)) continue;
         this.record(model, id, before?.row ?? null, before?.groups ?? [], current?.row ?? null);
+        if (this.db.tables.kind === "external") this.repaired.add(`${model}:${id}`);
         if (current || !before) continue;
         const ids = deleted.get(model);
         if (ids) ids.push(id);
@@ -608,6 +652,26 @@ class TxWriter {
     if (referencing.length) await this.recordExternal(referencing, seen);
   }
 
+  /**
+   * `forceSync`: records the rows whose table row differs from their synced copy, as the capture triggers would, and
+   * routes every other one again, recomputing the memberships it defines. Engine-owned tables keep no synced copy:
+   * their rows are all sent again.
+   */
+  async recheck(rows: readonly { readonly model: string; readonly id: string }[]) {
+    const resend = this.db.tables.kind !== "external";
+    if (!resend) await this.recordExternal(rows);
+    const byModel = new Map<string, string[]>();
+    for (const { model, id } of rows) {
+      if (this.written.has(`${model}:${id}`)) continue;
+      const ids = byModel.get(model);
+      if (ids) ids.push(id);
+      else byModel.set(model, [id]);
+    }
+    for (const [model, ids] of byModel) {
+      for (const [id, record] of await this.db.getStoredMany(model, ids, true)) this.rechecked.set(`${model}:${id}`, { model, id, row: record.row, resend });
+    }
+  }
+
   /** Set-based re-tagging of pure-inherit children (and their children) of rows whose groups changed. */
   private async cascadeInherit(
     model: string,
@@ -624,6 +688,7 @@ class TxWriter {
       for (const record of changed) {
         const id = String(record.row.id);
         emitted.add(`${childModel}:${id}`);
+        this.repaired.add(`${childModel}:${id}`);
         actions.push(upsertAction(childModel, id, record.revision, record.row, record, record.oldGroups));
       }
       await this.cascadeInherit(childModel, changed.map((r) => String(r.row.id)), groups, inherit, actions, emitted);
@@ -655,7 +720,10 @@ class TxWriter {
       for (const [id, record] of stored) {
         const parentId = parent ? record.row[parent.fk] : null;
         const routing: Routing = parent ? { groups: parentId == null ? [] : (parents!.get(String(parentId))?.groups ?? []), fieldReaders: {} } : await this.router.route(model, record.row);
-        if (!this.written.has(`${model}:${id}`) && sameRouting(routing, record)) continue;
+        const key = `${model}:${id}`;
+        const same = sameRouting(routing, record);
+        if (same && !this.written.has(key) && !this.rechecked.get(key)?.resend) continue;
+        if (!same) this.repaired.add(key);
         changed.push({ model, id, stored: record, routing });
       }
     }
@@ -713,6 +781,11 @@ class TxWriter {
         else for (const id of await this.db.tables.ids(this.db.client, this.db.tenantId, this.engine.permissions.viewerModel)) viewers.add(id);
       }
     }
+    for (const entry of this.rechecked.values()) {
+      addTarget(entry.model, entry.id);
+      // A membership row recomputes its viewers; one that names every viewer (`"*"`) is left to its next write.
+      for (const viewer of this.router.affectedViewers(entry.model, entry.row, entry.row, null)) if (viewer !== "*") viewers.add(viewer);
+    }
 
     const actions: LogAction[] = [];
     for (const entry of this.written.values()) {
@@ -760,8 +833,12 @@ export interface ConnectOptions {
   /** Resume from this sync id with these groups (reconnect); omit for a full bootstrap. */
   readonly since?: string | null;
   readonly knownGroups?: readonly string[];
-  /** `"lazy"`: without `since`, start from the current head with no rows (a client that loads every model lazily). */
-  readonly load?: "lazy";
+  /**
+   * The client's load mode (default `"schema"`), refused (`NotAllowedError`) beyond the session's `load`. `"lazy"`:
+   * without `since`, start from the current head with no rows, and newly granted groups bring none. `"all"`: they
+   * bring the rows of every model.
+   */
+  readonly load?: LoadMode;
   /** Further client ids whose transactions this connection relays (multi-tab leader). */
   readonly clientIds?: readonly string[];
   /**
@@ -787,6 +864,7 @@ export class Connection {
   closed = false;
   /** The verified session; its claims and read-only flag change through `engine.updateSession`. */
   session: Session;
+  readonly load: LoadMode;
 
   constructor(
     private readonly engine: SyncEngine,
@@ -794,6 +872,7 @@ export class Connection {
   ) {
     this.clientIds = new Set([options.clientId, ...(options.clientIds ?? [])]);
     this.session = options.session;
+    this.load = options.load ?? "schema";
   }
 
   get tenantId() {
@@ -1361,7 +1440,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       out.push({ type: "groups", add: action.add, remove: action.remove });
     }
     out.push(...projection.actions(connection.groups));
-    const granted = added.length ? await this.grantedRows(connection.tenantId, added, connection.groups) : null;
+    const granted = added.length ? await this.grantedRows(connection.tenantId, added, connection.groups, connection.load) : null;
     if (granted) out.push(...granted.actions);
     if (removed.length) this.accessRemoved(connection.session, removed, "rules");
     if (out.length || own) {
@@ -1376,6 +1455,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
    */
   updateSession(connection: Connection, session: Session): Promise<void> {
     if (session.viewer !== connection.viewerId || session.tenant !== connection.tenantId) throw new Error("updateSession: a connection's viewer and tenant never change");
+    assertLoadAllowed(session, connection.load);
     const after = claimGroups(this.plan, session.claims);
     connection.expectGroups(after);
     return connection.enqueue(async () => {
@@ -1387,7 +1467,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       connection.unexpect(after);
       if (!add.length && !remove.length) return;
       const actions: SyncAction[] = [{ type: "groups", add, remove }];
-      const granted = add.length ? await this.grantedRows(connection.tenantId, add, connection.groups) : null;
+      const granted = add.length ? await this.grantedRows(connection.tenantId, add, connection.groups, connection.load) : null;
       if (granted) actions.push(...granted.actions);
       if (remove.length) this.accessRemoved(session, remove, "claim");
       connection.send({ syncId: null, actions, ...(granted?.covered.length ? { covered: granted.covered } : {}) });
@@ -1413,6 +1493,15 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   eagerModels(): string[] {
     return Object.values(this.schema.meta)
       .filter((m) => this.syncs(m.name) && m.load === "eager")
+      .map((m) => m.name);
+  }
+
+  /** The models a client loading as `load` holds whole: what its bootstrap and newly granted groups send. */
+  wholeModels(load: LoadMode): string[] {
+    if (load === "lazy") return [];
+    if (load === "schema") return this.eagerModels();
+    return Object.values(this.schema.meta)
+      .filter((m) => this.syncs(m.name))
       .map((m) => m.name);
   }
 
@@ -1464,10 +1553,12 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
    */
   async *bootstrap(session: Session, options: BootstrapOptions = {}): AsyncGenerator<BootstrapMessage> {
     const tenantId = session.tenant;
+    const load = options.load ?? "schema";
+    assertLoadAllowed(session, load);
     if (options.sequenceInline !== false) await this.sequenceNow();
     const batchSize = options.batchSize ?? 2000;
-    const eagerModels = this.eagerModels();
-    const models = options.load === "lazy" ? [] : eagerModels.filter((model) => !options.models || options.models.includes(model));
+    const wholeModels = this.wholeModels(load);
+    const models = wholeModels.filter((model) => !options.models || options.models.includes(model));
     const client = await this.pool.connect();
     let committed = false;
     try {
@@ -1522,7 +1613,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         yield { t: "done", model };
       }
       if (roots.length && !options.models) {
-        const loader = this.rowLoader(client, tenantId, groups, new Set(eagerModels));
+        const loader = this.rowLoader(client, tenantId, groups, new Set(wholeModels));
         await loader.cascade(roots);
         const byModel = new Map<string, unknown[][]>();
         for (const row of loader.rows) {
@@ -1538,7 +1629,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       }
       await client.query("COMMIT");
       committed = true;
-      this.warnLargeBootstrap(session, counts);
+      this.warnLargeBootstrap(session, counts, load);
       yield { t: "end" };
     } finally {
       // Also when the consumer stops reading: a closed response ends the generator at a `yield`, mid-transaction.
@@ -1548,7 +1639,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }
 
   /** Logs once per viewer when a bootstrap sent more rows than `bootstrapRowWarning`. */
-  private warnLargeBootstrap(session: Session, counts: ReadonlyMap<string, number>) {
+  private warnLargeBootstrap(session: Session, counts: ReadonlyMap<string, number>, load: LoadMode) {
     const limit = this.options.bootstrapRowWarning ?? 20_000;
     if (limit === false) return;
     let total = 0;
@@ -1561,23 +1652,28 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     // The models that make up the bulk of it: each with at least a tenth of the rows, and at least the largest.
     const largest = [...counts].filter(([, count]) => count > 0).sort((a, b) => b[1] - a[1]);
     const named = largest.filter(([, count], index) => index === 0 || count * 10 >= total);
+    const models = named.map(([model, count]) => `${model}: ${format(count)}`).join(", ");
     console.warn(
-      `clientdb: a bootstrap for viewer ${session.viewer ?? "(anonymous)"} sent ${format(total)} eager rows (${named.map(([model, count]) => `${model}: ${format(count)}`).join(", ")}). ` +
-        `Make large models lazy, or raise bootstrapRowWarning.`,
+      load === "all"
+        ? `clientdb: a load: "all" bootstrap for viewer ${session.viewer ?? "(anonymous)"} sent ${format(total)} rows (${models}). ` +
+            `Return a smaller load from session() for viewers this large, or raise bootstrapRowWarning.`
+        : `clientdb: a bootstrap for viewer ${session.viewer ?? "(anonymous)"} sent ${format(total)} eager rows (${models}). ` + `Make large models lazy, or raise bootstrapRowWarning.`,
     );
   }
 
   /**
-   * The rows newly granted groups make visible: the eager models' rows in `added` (the client holds eager
-   * models whole) or whose restricted fields `added` reveals, and the eager-relation cascade under them, as for any load. `covered` lists the load keys
-   * the cascade delivered completely.
+   * The rows newly granted groups make visible to a client loading as `load`: the rows in `added` of the models it
+   * holds whole (`wholeModels`: none for `"lazy"`, which loads them again when read) or whose restricted fields `added`
+   * reveals, and the eager-relation cascade under them, as for any load. `covered` lists the load keys the cascade
+   * delivered completely.
    */
-  private async grantedRows(tenantId: string, added: readonly string[], groups: ReadonlySet<string>, client?: PoolClient): Promise<LoadResult> {
-    if (!client) return this.withTenant(tenantId, (own) => this.grantedRows(tenantId, added, groups, own), "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
-    const eagerModels = this.eagerModels();
-    const loader = this.rowLoader(client, tenantId, [...groups], new Set(eagerModels));
+  private async grantedRows(tenantId: string, added: readonly string[], groups: ReadonlySet<string>, load: LoadMode, client?: PoolClient): Promise<LoadResult> {
+    const wholeModels = this.wholeModels(load);
+    if (wholeModels.length === 0) return { actions: [], covered: [] };
+    if (!client) return this.withTenant(tenantId, (own) => this.grantedRows(tenantId, added, groups, load, own), "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    const loader = this.rowLoader(client, tenantId, [...groups], new Set(wholeModels));
     const roots: CascadeRoots[] = [];
-    for (const model of eagerModels) {
+    for (const model of wholeModels) {
       const ids = new Set(loader.addRoots(model, await this.tables.selectByGroups(client, tenantId, model, added)));
       // Rows already delivered whose restricted fields the new groups reveal come again, with those fields.
       if (this.schema.meta[model]!.restrictedFields.length) for (const id of loader.addRoots(model, await this.tables.selectRevealed(client, tenantId, model, added))) ids.add(id);
@@ -1598,9 +1694,10 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
 
   /**
    * Connects a live client. Resuming (`since`) from a position the server can't catch up from throws
-   * `ResetRequired`: the client loads afresh and connects again.
+   * `ResetRequired`: the client loads afresh and connects again. A load mode beyond the session's throws `NotAllowedError`.
    */
   async connect(options: ConnectOptions): Promise<Connection> {
+    assertLoadAllowed(options.session, options.load ?? "schema");
     const connection = new Connection(this, options);
     this.connections.add(connection);
     this.fanout.add(connection);
@@ -1622,18 +1719,16 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         }
         const groups = await this.sessionGroups(session, client);
         connection.setGroups(groups);
-        const lazyStart = options.since == null && options.load === "lazy";
-        const caught = lazyStart
-          ? { actions: [{ type: "groups", add: groups, remove: [] } satisfies SyncAction], confirmed: [], covered: [] }
-          : await this.catchUp(client, {
-              session,
-              since: since?.syncId ?? null,
-              head,
-              groups,
-              knownGroups: options.since == null ? [] : (options.knownGroups ?? []),
-              clientIds: connection.clientIds,
-              pending: [],
-            });
+        const caught = await this.catchUp(client, {
+          session,
+          load: connection.load,
+          since: since?.syncId ?? null,
+          head,
+          groups,
+          knownGroups: options.since == null ? [] : (options.knownGroups ?? []),
+          clientIds: connection.clientIds,
+          pending: [],
+        });
         connection.cursor = head;
         await client.query("COMMIT");
         connection.send({ syncId: position, actions: caught.actions, confirmed: caught.confirmed, ...(caught.covered.length ? { covered: caught.covered } : {}) });
@@ -1678,15 +1773,16 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }
 
   /**
-   * Actions that bring a client from `since` (null: nothing, a first connection) to `head` (inside the caller's
-   * REPEATABLE READ snapshot): group delta, rows of newly granted groups with their eager-relation cascade (and
-   * the load keys it completes), the log range compacted to the latest action per row, and confirmations for
+   * Actions that bring a client loading as `load` from `since` (null: nothing, a first connection) to `head` (inside
+   * the caller's REPEATABLE READ snapshot): group delta, rows of newly granted groups with their eager-relation cascade
+   * (and the load keys it completes; see `grantedRows`), the log range compacted to the latest action per row, and confirmations for
    * the client's transactions (by client id in the range, or `pending` ids that are committed and already sequenced).
    */
   async catchUp(
     client: PoolClient,
     input: {
       session: Session;
+      load: LoadMode;
       since: number | null;
       head: number;
       groups: readonly string[];
@@ -1701,7 +1797,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     const add = input.groups.filter((g) => !known.has(g));
     const remove = [...known].filter((g) => !current.has(g));
     const actions: SyncAction[] = [{ type: "groups", add, remove }];
-    const granted = add.length ? await this.grantedRows(tenantId, add, current, client) : null;
+    const granted = add.length ? await this.grantedRows(tenantId, add, current, input.load, client) : null;
     if (granted) actions.push(...granted.actions);
     const claimsLost = remove.filter((group) => isClaimGroup(this.plan, group));
     const rulesLost = remove.filter((group) => !isClaimGroup(this.plan, group));
@@ -1746,10 +1842,13 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
    * HTTP pull (socket-free mode): optional pushes first, inline sequencing, then a streamed catch-up from
    * `since`. Messages: `meta`, `actions` chunks, `end` (with sync id, confirmations, rejections), or `reset`
    * when the server can't catch the client up (see `ResetRequired`) and it must bootstrap again; its pushes are
-   * then refused unapplied, to be sent again from the new position.
+   * then refused unapplied, to be sent again from the new position. A load mode beyond the session's throws
+   * `NotAllowedError` before anything is applied.
    */
   async *pull(input: {
     session: Session;
+    /** The client's load mode (default `"schema"`): see `ConnectOptions.load`. */
+    load?: LoadMode;
     clientId: string;
     since: string;
     knownGroups: readonly string[];
@@ -1759,6 +1858,8 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     sequenceInline?: boolean;
     chunkSize?: number;
   }): AsyncGenerator<PullMessage> {
+    const load = input.load ?? "schema";
+    assertLoadAllowed(input.session, load);
     const rejected: TransactionRejection[] = [];
     const clientIds = new Set([input.clientId, ...(input.clientIds ?? [])]);
     const since = parsePosition(input.since);
@@ -1795,7 +1896,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       const groups = await this.sessionGroups(input.session, client);
       yield { t: "meta", protocol: PROTOCOL_VERSION, syncId: position, groups, schemaHash: this.schema.hash, ...this.sessionState(input.session) };
       const pending = [...(input.pending ?? []), ...(input.transactions ?? []).map((tx) => tx.clientTransactionId)];
-      const { actions, confirmed, covered } = await this.catchUp(client, { session: input.session, since: since.syncId, head, groups, knownGroups: input.knownGroups, clientIds, pending });
+      const { actions, confirmed, covered } = await this.catchUp(client, { session: input.session, load, since: since.syncId, head, groups, knownGroups: input.knownGroups, clientIds, pending });
       await client.query("COMMIT");
       committed = true;
       const size = input.chunkSize ?? 1000;
@@ -1827,7 +1928,8 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   /**
    * Rows of a model visible to the viewer: `field = key` for one of the model's load keys (`id`, unique fields,
    * foreign keys), or all rows when `field` is null (whole-model reads, reloads after `invalidate`), with the
-   * rows of their `eager: true` relations. Loads by other fields are ignored.
+   * rows of their `eager: true` relations. Loads by other fields are ignored. A session with `load: "lazy"` may not
+   * load a whole model (`NotAllowedError`).
    */
   async partial(session: Session, model: string, field: string | null, key: unknown): Promise<LoadResult> {
     return this.partialMany(session, [{ model, field, key }]);
@@ -1838,6 +1940,10 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
    * cascade row limit. `covered` lists every load key the answer completes, the requested ones included.
    */
   async partialMany(session: Session, loads: readonly LoadKey[], options: { sequenceInline?: boolean } = {}): Promise<LoadResult> {
+    if (session.load === "lazy" && loads.some((load) => load.field === null)) {
+      const whole = loads.find((load) => load.field === null)!;
+      throw new NotAllowedError("load", `this session loads lazily (load: "lazy" in session()), so it can't load every ${whole.model} at once: read rows by id, a unique field or a relation, or query`);
+    }
     if (options.sequenceInline !== false) await this.sequenceNow();
     return this.withLoader(session, async (loader) => {
       await loader.load(loads);
@@ -1849,7 +1955,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
    * One page of a server query (`POST …/query`): rows of `request.model` the viewer may read that match
    * `where`, in order, at most `limit`, after `after`; with the rows of their `eager: true` relations. The
    * model's `query` rules say which fields and operators `where` may use and the largest `limit`; a request
-   * outside them throws a `QueryError`.
+   * outside them throws a `RequestError`.
    */
   async query(session: Session, request: QueryRequest, options: { sequenceInline?: boolean } = {}): Promise<QueryResult> {
     const query = this.checkQuery(request);
@@ -1860,39 +1966,129 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     });
   }
 
+  /**
+   * Repairs rows a backend wrote without clientdb noticing (`POST …/force-sync`): reads the requested rows and their
+   * eager-relation children from the database, records every one that differs from its synced copy as a change (every
+   * client that can see it receives it), and routes every checked row and the memberships it defines again. Answers
+   * with the requested rows and their cascade as the viewer reads them after the repair: `repaired` lists the rows
+   * among them that were out of date, `missing` the requested ids it doesn't hold (missing and hidden alike). Needs
+   * `forceSync: true` on the session (`NotAllowedError`); at most `FORCE_SYNC_MAX_IDS` ids, and one call per viewer
+   * at a time in this process.
+   */
+  async forceSync(session: Session, request: ForceSyncRequest, options: { sequenceInline?: boolean } = {}): Promise<ForceSyncResult> {
+    if (!session.forceSync) throw new NotAllowedError("forceSync", "this session may not force sync rows: return forceSync: true from session() for the sessions that may");
+    const { model, ids } = this.checkForceSync(request);
+    const key = `${session.tenant}\u0000${session.viewer ?? ""}`;
+    const run = (this.forceSyncs.get(key) ?? Promise.resolve())
+      .catch(() => {})
+      .then(() => this.repair(session, model, ids, options));
+    this.forceSyncs.set(key, run);
+    try {
+      return await run;
+    } finally {
+      if (this.forceSyncs.get(key) === run) this.forceSyncs.delete(key);
+    }
+  }
+
+  /** The last `forceSync` of each viewer (`tenant\0viewer`): the next one waits for it. */
+  private readonly forceSyncs = new Map<string, Promise<unknown>>();
+
+  private checkForceSync(request: ForceSyncRequest): { model: string; ids: string[] } {
+    if (typeof request !== "object" || request === null) throw new RequestError("Validation", "the body must be { model, ids }");
+    const { model, ids } = request;
+    if (typeof model !== "string" || !this.syncs(model)) throw new RequestError("Validation", `Unknown model ${JSON.stringify(model)}`);
+    if (!Array.isArray(ids) || ids.length === 0 || ids.some((id) => typeof id !== "string" || id === "")) throw new RequestError("Validation", "ids must be a non-empty list of row ids");
+    if (ids.length > FORCE_SYNC_MAX_IDS) throw new RequestError("Validation", `forceSync takes at most ${FORCE_SYNC_MAX_IDS} ids, not ${ids.length}`);
+    return { model, ids: [...new Set(ids as string[])] };
+  }
+
+  private async repair(session: Session, model: string, ids: readonly string[], options: { sequenceInline?: boolean }): Promise<ForceSyncResult> {
+    const tenantId = session.tenant;
+    let repaired: ReadonlySet<string>;
+    try {
+      repaired = await this.withTenant(tenantId, async (client) => {
+        const writer = new TxWriter(this as unknown as SyncEngine, new PgAccess(client, this.schema, tenantId, true, this.tables), systemSession(tenantId), true);
+        await writer.recheck(await this.forceSyncRows(client, tenantId, model, ids));
+        const actions = await writer.finish();
+        if (actions.length) await client.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, NULL, NULL, $2::jsonb) ${this.wakeSequencer}`, [tenantId, JSON.stringify(actions)]);
+        return writer.repaired;
+      });
+    } catch (error) {
+      if (isTransient(error) && !(error instanceof Unavailable)) throw new Unavailable(`the database failed repairing ${model} rows; retry`, { cause: error });
+      throw error;
+    }
+    this.wake();
+    if (options.sequenceInline !== false) await this.sequenceNow();
+    return this.withLoader(session, async (loader) => {
+      await loader.load(ids.map((id) => ({ model, field: "id", key: id })));
+      const delivered = loader.rows.map((row) => ({ model: row.model, id: String(row.record.row.id) }));
+      const held = new Set(delivered.filter((row) => row.model === model).map((row) => row.id));
+      return {
+        ...loader.result(),
+        repaired: delivered.filter((row) => repaired.has(`${row.model}:${row.id}`)),
+        missing: ids.filter((id) => !held.has(id)),
+      };
+    });
+  }
+
+  /**
+   * The rows `forceSync` checks: the requested ones and, down `eager: true` relations (the rows a load of them
+   * cascades to), their children in the table or among the synced copies, at most `cascadeRowLimit` of them.
+   */
+  private async forceSyncRows(client: Queryable, tenantId: string, model: string, ids: readonly string[]): Promise<{ model: string; id: string }[]> {
+    const rows = ids.map((id) => ({ model, id }));
+    const seen = new Set(rows.map((row) => `${row.model}:${row.id}`));
+    let remaining = this.options.cascadeRowLimit ?? 5_000;
+    const descend = async (parent: string, parentIds: readonly string[], path: readonly string[]): Promise<void> => {
+      for (const child of this.eagerChildren.get(parent) ?? []) {
+        if (path.includes(child.model) || remaining <= 0) continue;
+        const found = await this.tables.referencingIds(client, tenantId, child.model, child.relation.fk, parentIds);
+        const childIds = found.filter((id) => !seen.has(`${child.model}:${id}`)).slice(0, remaining);
+        remaining -= childIds.length;
+        for (const id of childIds) {
+          seen.add(`${child.model}:${id}`);
+          rows.push({ model: child.model, id });
+        }
+        if (childIds.length) await descend(child.model, childIds, [...path, child.model]);
+      }
+    };
+    await descend(model, ids, [model]);
+    return rows;
+  }
+
   private checkQuery(request: QueryRequest): TableQuery {
-    if (typeof request !== "object" || request === null) throw new QueryError("Validation", "the body must be a query: { model, where, orderBy, limit, after }");
+    if (typeof request !== "object" || request === null) throw new RequestError("Validation", "the body must be a query: { model, where, orderBy, limit, after }");
     const { model, where, orderBy, limit, after } = request;
     const meta = typeof model === "string" && this.syncs(model) ? this.schema.meta[model] : undefined;
-    if (!meta) throw new QueryError("Validation", `Unknown model ${JSON.stringify(model)}`);
+    if (!meta) throw new RequestError("Validation", `Unknown model ${JSON.stringify(model)}`);
     const rules = this.permissions.query(model);
-    if (!rules) throw new QueryError("Forbidden", `${model} can't be queried: add \`query: { fields, maxLimit }\` to defineModelRules(schema, "${model}", …)`);
-    if (!Number.isInteger(limit) || limit < 1) throw new QueryError("Validation", `limit must be a positive integer`);
-    if (limit > rules.maxLimit) throw new QueryError("Validation", `limit ${limit} is over ${model}'s query.maxLimit (${rules.maxLimit})`);
-    if (!Array.isArray(where)) throw new QueryError("Validation", "where must be a list of conditions");
+    if (!rules) throw new RequestError("Forbidden", `${model} can't be queried: add \`query: { fields, maxLimit }\` to defineModelRules(schema, "${model}", …)`);
+    if (!Number.isInteger(limit) || limit < 1) throw new RequestError("Validation", `limit must be a positive integer`);
+    if (limit > rules.maxLimit) throw new RequestError("Validation", `limit ${limit} is over ${model}'s query.maxLimit (${rules.maxLimit})`);
+    if (!Array.isArray(where)) throw new RequestError("Validation", "where must be a list of conditions");
     for (const condition of where) {
       try {
         validateCondition(meta, condition);
       } catch (error) {
-        throw new QueryError("Validation", error instanceof Error ? error.message : String(error));
+        throw new RequestError("Validation", error instanceof Error ? error.message : String(error));
       }
       const allowed = rules.fields[condition.field];
-      if (!allowed) throw new QueryError("Forbidden", `${model}.${condition.field} isn't queryable: list it in ${model}'s query.fields`);
-      if (!allowed.includes(condition.op)) throw new QueryError("Forbidden", `"${condition.op}" on ${model}.${condition.field} isn't allowed: its query.fields allow ${allowed.map((op) => `"${op}"`).join(", ")}`);
+      if (!allowed) throw new RequestError("Forbidden", `${model}.${condition.field} isn't queryable: list it in ${model}'s query.fields`);
+      if (!allowed.includes(condition.op)) throw new RequestError("Forbidden", `"${condition.op}" on ${model}.${condition.field} isn't allowed: its query.fields allow ${allowed.map((op) => `"${op}"`).join(", ")}`);
     }
     if (orderBy !== null && orderBy !== undefined) {
       const [field, direction] = Array.isArray(orderBy) ? orderBy : [];
       const kind = typeof field === "string" ? meta.fields[field]?.kind : undefined;
-      if (!kind || !isOrderable(kind)) throw new QueryError("Validation", `can't order ${model} by ${JSON.stringify(field)}`);
-      if (meta.restrictedFields.includes(field as string)) throw new QueryError("Forbidden", `${model}.${field} is restricted, so queries can't order by it`);
-      if (direction !== "asc" && direction !== "desc") throw new QueryError("Validation", `orderBy direction must be "asc" or "desc"`);
+      if (!kind || !isOrderable(kind)) throw new RequestError("Validation", `can't order ${model} by ${JSON.stringify(field)}`);
+      if (meta.restrictedFields.includes(field as string)) throw new RequestError("Forbidden", `${model}.${field} is restricted, so queries can't order by it`);
+      if (direction !== "asc" && direction !== "desc") throw new RequestError("Validation", `orderBy direction must be "asc" or "desc"`);
     }
     if (after !== null && after !== undefined) {
-      if (typeof after !== "object" || typeof after.id !== "string") throw new QueryError("Validation", "after must be a cursor from a previous page: { value, id }");
+      if (typeof after !== "object" || typeof after.id !== "string") throw new RequestError("Validation", "after must be a cursor from a previous page: { value, id }");
       try {
         assertFieldValue(meta, orderBy ? orderBy[0] : "id", orderBy ? after.value : after.id, orderBy !== null && orderBy !== undefined);
       } catch (error) {
-        throw new QueryError("Validation", error instanceof Error ? error.message : String(error));
+        throw new RequestError("Validation", error instanceof Error ? error.message : String(error));
       }
     }
     return { where, orderBy: orderBy ?? null, after: after ?? null, limit };
@@ -2303,7 +2499,7 @@ export function projectFor(schema: AnySchema, action: LogAction, groups: Readonl
 
 /** The session system writes run as: no viewer, nothing checked. */
 function systemSession(tenant: string): Session {
-  return { viewer: null, tenant, claims: [], readOnly: false };
+  return { viewer: null, tenant, claims: [], readOnly: false, load: "schema", forceSync: false };
 }
 
 const DEV_ENGINES = Symbol.for("clientdb.devEngines");

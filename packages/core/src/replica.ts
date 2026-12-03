@@ -1,5 +1,5 @@
 import type { AnySchema, ModelMeta } from "@clientdb/schema";
-import type { FieldGroups, LoadKey, LoadResult, Operation, RowData, SyncAction, SyncPacket, TransactionRejection, WireRow, WireTransaction } from "./protocol";
+import type { FieldGroups, LoadKey, LoadMode, LoadResult, Operation, RowData, SyncAction, SyncPacket, TransactionRejection, WireRow, WireTransaction } from "./protocol";
 import { CoreError, assertNotGenerated, toRowArray, toRowObject, withoutGenerated } from "./rows";
 
 /* ------------------------------------------------------------------------------------------------
@@ -188,8 +188,11 @@ interface Prev {
 export interface ReplicaOptions {
   readonly clientId: string;
   readonly undoLimit?: number;
-  /** `"lazy"`: every model is treated as lazy (a client without an eager bootstrap). */
-  readonly load?: "lazy";
+  /**
+   * `"lazy"`: every model is treated as lazy (a client without an eager bootstrap). `"all"`: every model is treated
+   * as eager (a client that bootstraps every model). Default `"schema"`: each model's own `load`.
+   */
+  readonly load?: LoadMode;
   /** Record the load keys and rows each load brought, so `evict` can drop loads as units. */
   readonly trackLoads?: boolean;
 }
@@ -248,7 +251,7 @@ export class Replica {
   private usage = 0;
   /** Upserts ignored while loads were in flight: a load's answer may cover them (§7). */
   private ignoredUpserts: Extract<SyncAction, { type: "upsert" }>[] = [];
-  private readonly allLazy: boolean;
+  private readonly loadMode: LoadMode;
   private readonly undoStack: UndoEntry[] = [];
   private readonly redoStack: UndoEntry[] = [];
   private undoGroupEntry: UndoEntry | null = null;
@@ -271,7 +274,7 @@ export class Replica {
   ) {
     this.clientId = options.clientId;
     this.undoLimit = options.undoLimit ?? 100;
-    this.allLazy = options.load === "lazy";
+    this.loadMode = options.load ?? "schema";
     this.trackLoads = options.trackLoads === true;
     for (const meta of Object.values(schema.meta)) this.tables[meta.name] = new Table(meta);
   }
@@ -918,9 +921,9 @@ export class Replica {
    * Coverage (lazy models)
    * ------------------------------------------------------------------------------------------ */
 
-  /** Whether rows of the model arrive only through loads: a lazy model, or any model of a lazy replica. */
+  /** Whether rows of the model arrive only through loads: a lazy model, or any model of a lazy replica (never of an `"all"` one). */
   isLazy(meta: ModelMeta): boolean {
-    return this.allLazy || meta.load === "lazy";
+    return this.loadMode === "schema" ? meta.load === "lazy" : this.loadMode === "lazy";
   }
 
   /**

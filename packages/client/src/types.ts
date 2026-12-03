@@ -103,6 +103,12 @@ export interface EntityMethods<S extends AnySchema, N extends ModelNames<S>> {
   delete(options?: { readonly ensureUndoable?: false }): DeleteResult;
   /** Loads all cascading descendants of lazy models (makes a following `delete()` undoable). */
   loadSubtree(): Promise<void>;
+  /**
+   * Asks the server to repair this row and its eager-relation children from the database, for when a backend
+   * changed them without clientdb noticing: every device that can see them receives the fix. Resolves once the
+   * repaired rows are on this device. Needs `forceSync: true` on the server's session (`NotAllowedError` otherwise).
+   */
+  forceSync(): Promise<ForceSyncOutcome>;
   toJSON(): ClientRow<S, N>;
 }
 
@@ -212,6 +218,14 @@ export interface TransactionHandle {
   readonly rejection: TransactionRejection | null;
 }
 
+/** What `forceSync` found. */
+export interface ForceSyncOutcome {
+  /** Rows the server found out of date and repaired: the requested ones and their eager-relation children, as this viewer reads them. */
+  readonly repaired: readonly { readonly model: string; readonly id: string }[];
+  /** Requested ids that don't exist or this viewer can't read (the server answers both alike). */
+  readonly missing: readonly string[];
+}
+
 export interface UndoResult {
   readonly handle: TransactionHandle;
   /** Fields that changed since (by someone else) and were therefore left alone. */
@@ -226,6 +240,8 @@ export interface ModelAccessor<E, I, _N extends string = string> extends Collect
   readonly archived: Collection<E>;
   /** Asks the server for the rows matching `where` (the model's `query` rules say which fields and operators). */
   query(options: QueryOptions<E>): ServerQuery<E>;
+  /** `forceSync()` for up to 100 rows of this model by id, whether they are on the device or not. */
+  forceSync(ids: readonly string[]): Promise<ForceSyncOutcome>;
 }
 
 /** Entity members that write. */
@@ -244,6 +260,8 @@ export interface ReadOnlyModelAccessor<E> extends Collection<E> {
   readonly archived: Collection<E>;
   /** Asks the server for the rows matching `where` (the model's `query` rules say which fields and operators). */
   query(options: QueryOptions<E>): ServerQuery<E>;
+  /** `forceSync()` for up to 100 rows of this model by id, whether they are on the device or not. */
+  forceSync(ids: readonly string[]): Promise<ForceSyncOutcome>;
 }
 
 export type AnyModelClass = abstract new () => object;

@@ -1,6 +1,6 @@
-import type { FieldGroups, PersistDelta, PersistRow, SessionState, WireRow, WireTransaction } from "@clientdb/core";
+import type { FieldGroups, LoadMode, PersistDelta, PersistRow, SessionState, WireRow, WireTransaction } from "@clientdb/core";
 import type { AnySchema } from "@clientdb/schema";
-import type { ClientStorage, StoredState } from "./storage";
+import type { ClientStorage, StorageOptions, StoredState } from "./storage";
 
 export interface IndexedDbOptions {
   /**
@@ -67,16 +67,19 @@ let sequence = 0;
  * with one record per transaction, shared by all tabs. Rows are written with relaxed durability, the
  * outbox with strict durability. Models whose shape changed are dropped and reported as stale.
  */
-export function indexedDb(options: IndexedDbOptions = {}): (schema: AnySchema) => IndexedDbStorage {
-  return (schema: AnySchema) => indexedDbStorage(schema, options);
+export function indexedDb(options: IndexedDbOptions = {}): (schema: AnySchema, storage?: StorageOptions) => IndexedDbStorage {
+  return (schema: AnySchema, storage?: StorageOptions) => indexedDbStorage(schema, options, storage?.load ?? "schema");
 }
 
-function indexedDbStorage(schema: AnySchema, options: IndexedDbOptions): IndexedDbStorage {
+function indexedDbStorage(schema: AnySchema, options: IndexedDbOptions, load: LoadMode): IndexedDbStorage {
   const name = options.name ?? "clientdb";
   const factory = options.indexedDB ?? globalThis.indexedDB;
   const models = Object.values(schema.meta).filter((m) => !m.serverOnly);
   let session: SessionState | undefined;
-  const modelHashes = Object.fromEntries(models.map((m) => [m.name, m.hash]));
+  // A model held otherwise than its schema says (all of a lazy model, or loads of an eager one) stores under another
+  // hash, so its rows are refetched when the client's load mode changes.
+  const held = (m: AnySchema["meta"][string]) => (load === "schema" ? m.load : load === "all" ? "eager" : "lazy");
+  const modelHashes = Object.fromEntries(models.map((m) => [m.name, held(m) === m.load ? m.hash : `${m.hash}:${held(m)}`]));
   let db: Promise<IDBDatabase> | null = null;
   let writes = Promise.resolve();
 
@@ -133,7 +136,7 @@ function indexedDbStorage(schema: AnySchema, options: IndexedDbOptions): Indexed
         const outbox = ((await request(database.transaction(OUTBOX).objectStore(OUTBOX).getAll())) as OutboxEntry[]).sort((a, b) => a.at - b.at).map((e) => e.tx);
         return outbox.length ? { rows: {}, groups: [], syncId: null, outbox, staleModels: [], session: stored?.session } : null;
       }
-      const stale = models.filter((m) => stored.modelHashes[m.name] !== m.hash).map((m) => m.name);
+      const stale = models.filter((m) => stored.modelHashes[m.name] !== modelHashes[m.name]).map((m) => m.name);
       staleModels = new Set(stale);
       const gone = Object.keys(stored.modelHashes).filter((name) => !(name in modelHashes));
       if (stale.length || gone.length) {

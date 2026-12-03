@@ -85,6 +85,20 @@ export interface SyncPacket {
   readonly rejected?: readonly TransactionRejection[];
 }
 
+/**
+ * How much a client downloads up front, and the most a session lets its client download (`SyncSession.load`):
+ * - `"lazy"`: nothing at startup; rows arrive by id, unique field, relation or server query.
+ * - `"schema"`: the schema's eager models at startup, and any model whole when read.
+ * - `"all"`: every model the session can read, at startup.
+ */
+export type LoadMode = "lazy" | "schema" | "all";
+
+/** Whether a client loading as `requested` stays within what a session allowing `allowed` may download. */
+export function loadAllowed(requested: LoadMode, allowed: LoadMode): boolean {
+  const order: readonly LoadMode[] = ["lazy", "schema", "all"];
+  return order.indexOf(requested) <= order.indexOf(allowed);
+}
+
 /** Resume point sent by `POST …/pull` and the WebSocket `hello`. */
 export interface Hello {
   readonly protocol: number;
@@ -94,6 +108,8 @@ export interface Hello {
   readonly knownGroups: readonly string[];
   /** Other client ids whose transactions this connection carries (multi-tab). */
   readonly clientIds?: readonly string[];
+  /** The client's load mode (absent: `"schema"`): which rows newly granted groups bring, and what the session must allow. */
+  readonly load?: LoadMode;
 }
 
 export interface PullRequest extends Hello {
@@ -168,6 +184,27 @@ export interface QueryResult extends LoadResult {
   readonly cursor: QueryCursor | null;
 }
 
+/** Body of `POST …/force-sync`: rows of one model to check against the database (at most `FORCE_SYNC_MAX_IDS`). */
+export interface ForceSyncRequest {
+  readonly model: string;
+  readonly ids: readonly string[];
+}
+
+export const FORCE_SYNC_MAX_IDS = 100;
+
+/**
+ * Answer to `POST …/force-sync`: the requested rows and their eager-relation cascade as the viewer reads them after
+ * the repair (a `LoadResult`), the rows among them the server found out of date, and the requested ids it doesn't
+ * hold: missing and hidden rows alike.
+ */
+export interface ForceSyncResult extends LoadResult {
+  readonly repaired: readonly { readonly model: string; readonly id: string }[];
+  readonly missing: readonly string[];
+}
+
+/** What a session may not do (`NotAllowed`): download more than its `load`, or `forceSync`. */
+export type SessionPermission = "load" | "forceSync";
+
 /** NDJSON lines of `GET …/bootstrap` and `POST …/pull`. */
 export type StreamMessage =
   | ({ readonly t: "meta"; readonly protocol: number; readonly syncId: string; readonly groups: readonly string[]; readonly schemaHash: string } & SessionState)
@@ -179,7 +216,8 @@ export type StreamMessage =
   | { readonly t: "actions"; readonly actions: readonly SyncAction[]; readonly covered?: readonly LoadKey[] }
   | { readonly t: "end"; readonly syncId?: string; readonly confirmed?: readonly string[]; readonly rejected?: readonly TransactionRejection[] }
   | { readonly t: "reset"; readonly reason: string }
-  | { readonly t: "error"; readonly code: string; readonly message: string };
+  /** `permission` names what a `NotAllowed` error refused. */
+  | { readonly t: "error"; readonly code: string; readonly message: string; readonly permission?: SessionPermission };
 
 /** WebSocket messages. */
 export type ClientMessage =
@@ -202,4 +240,5 @@ export type ServerMessage =
    * closes the socket: the client loads afresh, keeping its outbox, and reconnects.
    */
   | { readonly t: "reset"; readonly reason: string }
-  | { readonly t: "error"; readonly code: string; readonly message: string };
+  /** `permission` names what a `NotAllowed` error refused. */
+  | { readonly t: "error"; readonly code: string; readonly message: string; readonly permission?: SessionPermission };

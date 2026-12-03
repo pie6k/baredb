@@ -1,7 +1,7 @@
 import type { Pool } from "pg";
 import type { AnySchema, ClaimGrant, Insert, ModelNames, Row, Update } from "@clientdb/schema";
 import { generateId } from "@clientdb/schema";
-import type { Operation } from "@clientdb/core";
+import type { LoadMode, Operation } from "@clientdb/core";
 import { createEngine, type EngineOptions, type SyncEngine } from "./engine";
 import { connectClient, type ConnectedClient } from "./testing";
 
@@ -21,7 +21,18 @@ export interface TestEngine<S extends AnySchema> {
   /** The tenant this test's rows live in (unique per test on engine-owned tables). */
   readonly tenant: string;
   /** Connects a client as `viewer` (null: anonymous) and waits for its initial data. */
-  connect(viewer: string | null, session?: { readonly claims?: readonly ClaimGrant[]; readonly readOnly?: boolean }): Promise<ConnectedClient<S>>;
+  connect(
+    viewer: string | null,
+    session?: {
+      readonly claims?: readonly ClaimGrant[];
+      readonly readOnly?: boolean;
+      readonly forceSync?: boolean;
+      /** The session's `load` (default `"all"`). */
+      readonly sessionLoad?: LoadMode;
+      /** The client's `load`. */
+      readonly load?: LoadMode;
+    },
+  ): Promise<ConnectedClient<S>>;
   readonly system: SystemWriter<S>;
   /** Waits until every write has reached every connected client. */
   settled(): Promise<void>;
@@ -69,7 +80,7 @@ export async function testEngine<S extends AnySchema>(options: EngineOptions<S> 
     tenant,
     system,
     async connect(viewer, session) {
-      const client = await connectClient(engine, { viewer, tenant, claims: session?.claims, readOnly: session?.readOnly });
+      const client = await connectClient(engine, { viewer, tenant, ...session });
       clients.push(client);
       await engine.idle();
       return client;

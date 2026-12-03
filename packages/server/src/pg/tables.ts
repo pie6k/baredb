@@ -86,6 +86,11 @@ export interface Tables {
   ids(q: Queryable, tenantId: string, model: string): Promise<string[]>;
   /** Sets `groups` on children of `parentIds` (pure-inherit re-routing), returning changed rows with old groups. */
   cascadeGroups(q: Queryable, tenantId: string, model: string, fk: string, parentIds: readonly string[], groups: readonly string[]): Promise<(StoredRecord & { oldGroups: string[] })[]>;
+  /**
+   * Ids of the rows whose `fk` holds one of `parentIds`: in the table and, for external tables, among the synced
+   * copies too, so rows inserted or deleted behind clientdb's back are both found (`forceSync`).
+   */
+  referencingIds(q: Queryable, tenantId: string, model: string, fk: string, parentIds: readonly string[]): Promise<string[]>;
 }
 
 /* ------------------------------------------------------------------------------------------------
@@ -295,6 +300,12 @@ export class NativeTables implements Tables {
       [tenantId, parentIds, groups],
     );
     return result.rows.map((r) => ({ ...this.record(model, r), oldGroups: r.old_groups as string[] }));
+  }
+
+  async referencingIds(q: Queryable, tenantId: string, model: string, fk: string, parentIds: readonly string[]) {
+    if (parentIds.length === 0) return [];
+    const result = await q.query(`SELECT id FROM ${tableName(model)} WHERE tenant_id = $1 AND ${quote(fk)} = ANY($2::text[]) ORDER BY id`, [tenantId, parentIds]);
+    return result.rows.map((r) => r.id as string);
   }
 }
 
@@ -741,5 +752,16 @@ export class ExternalTables implements Tables {
       if (current) out.push({ row: current.row, revision: Number(r.revision), groups: [...groups], fieldReaders: current.fieldReaders, oldGroups: r.old_groups as string[] });
     }
     return out;
+  }
+
+  async referencingIds(q: Queryable, tenantId: string, model: string, fk: string, parentIds: readonly string[]) {
+    if (parentIds.length === 0) return [];
+    const result = await q.query(
+      `SELECT ${this.idExpr(model)} AS id FROM ${quote(this.model(model).table)} t WHERE ${this.col(model, fk)} = ANY($1${this.cast(model, fk)}[])
+       UNION SELECT r.id FROM ${META} r WHERE r.tenant_id = $2 AND r.model = $3 AND r.data->>$4 = ANY($5::text[])
+       ORDER BY id`,
+      [parentIds.map((id) => this.param(model, fk, id)), tenantId, model, fk, parentIds],
+    );
+    return result.rows.map((r) => String(r.id));
   }
 }

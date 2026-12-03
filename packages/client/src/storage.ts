@@ -1,4 +1,4 @@
-import type { PersistDelta, PersistRow, SessionState, WireRow, WireTransaction } from "@clientdb/core";
+import type { LoadMode, PersistDelta, PersistRow, SessionState, WireRow, WireTransaction } from "@clientdb/core";
 import type { AnySchema } from "@clientdb/schema";
 
 /** What a client restores at startup. */
@@ -39,5 +39,14 @@ export interface ClientStorage {
   close(): Promise<void>;
 }
 
+/** What the client tells its storage. */
+export interface StorageOptions {
+  /**
+   * The client's load mode: a model loaded whole in one mode holds only some rows in another, so stored rows of a
+   * model whose treatment changed (lazy or whole) are dropped and reported stale.
+   */
+  readonly load: LoadMode;
+}
+
 /** Storage for a schema: what `storage: indexedDb()` passes to `createDatabaseClient`. */
-export type StorageFactory = (schema: AnySchema) => ClientStorage;
+export type StorageFactory = (schema: AnySchema, options: StorageOptions) => ClientStorage;

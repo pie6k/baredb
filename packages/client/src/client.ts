@@ -6,7 +6,10 @@ import {
   toRowObject,
   type ChangeSet,
   type ClientEnvironment,
+  type ForceSyncRequest,
+  type ForceSyncResult,
   type LoadKey,
+  type LoadMode,
   type LoadResult,
   type Operation,
   type PersistDelta,
@@ -31,7 +34,7 @@ import { narrowSpec, Query, specKey, type QueryHost, type QuerySpec } from "./qu
 import { signals, type ReactiveAtom, type Reactivity } from "./reactivity";
 import { ServerQueryState, type QueryRequestBase, type ServerQueryHost } from "./serverQuery";
 import type { Transport } from "./protocol";
-import type { Collection, CollectionStatus, DeleteResult, ModelAccessors, ModelsOption, QueryOptions, TransactionHandle, UndoResult } from "./types";
+import type { Collection, CollectionStatus, DeleteResult, ForceSyncOutcome, ModelAccessors, ModelsOption, QueryOptions, TransactionHandle, UndoResult } from "./types";
 
 export interface ClientOptions<S extends AnySchema, M extends ModelsOption<S>> {
   readonly schema: S;
@@ -45,10 +48,12 @@ export interface ClientOptions<S extends AnySchema, M extends ModelsOption<S>> {
   /** A client that only reads: every write throws before anything changes. */
   readonly readOnly?: boolean;
   /**
-   * `"lazy"`: no eager bootstrap; every model loads when it is read, like a lazy one, and the client keeps
-   * only rows it loaded (an admin panel over every customer, say).
+   * How much the client downloads up front (default `"schema"`: the schema's eager models). `"lazy"`: nothing;
+   * every model loads when it is read, like a lazy one, and the client keeps only rows it loaded (an admin panel over
+   * every customer, say). `"all"`: every model the session can read, like an eager one (a customer's own data, for
+   * offline use). The server refuses a mode its session doesn't allow (`NotAllowedError`).
    */
-  readonly load?: "lazy";
+  readonly load?: LoadMode;
   /**
    * Fetches the rows of lazy models: one call per batch of load keys read in the same tick. Wired to
    * `POST …/partial` by the database client. The requested load keys count as complete once it resolves,
@@ -57,6 +62,10 @@ export interface ClientOptions<S extends AnySchema, M extends ModelsOption<S>> {
   readonly loader?: (loads: readonly LoadKey[]) => Promise<LoadResult>;
   /** Answers server queries (`db.user.query(…)`), one page per call. Wired to `POST …/query` by the database client. */
   readonly query?: (request: QueryRequest) => Promise<QueryResult>;
+  /** Repairs rows on the server (`forceSync()`). Wired to `POST …/force-sync` by the database client. */
+  readonly forceSync?: (request: ForceSyncRequest) => Promise<ForceSyncResult>;
+  /** Brings the device up to date after a `forceSync` (`db.$sync()`); resolves even when that sync fails. */
+  readonly sync?: () => Promise<void>;
   /**
    * Keep at most `maxRows` rows in memory: past it, the loads used longest ago (a customer and their eager children,
    * a search's pages) are dropped whole, and collections that held them read as not complete until read again.
@@ -197,6 +206,7 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
       ...(options.eviction ? { trackLoads: true } : {}),
     });
     if (options.eviction && !(options.eviction.maxRows > 0)) throw new Error("eviction.maxRows must be a positive number");
+    if (options.eviction && options.load === "all") throw new Error('load: "all" keeps every model whole, so nothing could be evicted: drop eviction, or load lazily');
     for (const meta of Object.values(schema.meta)) {
       if (meta.name.startsWith("$")) throw new Error(`Model name "${meta.name}": names starting with $ are reserved for client members`);
       if (meta.serverOnly) continue;
@@ -701,6 +711,36 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
 
   deactivateServerQuery(query: ServerQueryState<object>) {
     this.activeServerQueries.delete(query);
+  }
+
+  /* --------------------------------------------------------------------------------------------
+   * Force sync
+   * ------------------------------------------------------------------------------------------ */
+
+  /**
+   * Asks the server to repair rows of `model` (and their eager-relation children) from the database, applies its
+   * answer as a load of those rows, then syncs, so what the repair changed elsewhere is on the device too.
+   */
+  async forceSync(model: string, ids: readonly string[]): Promise<ForceSyncOutcome> {
+    if (!this.options.forceSync) throw new Error("forceSync needs a server: this client has no network");
+    const clears = this.clears;
+    const accessChanges = this.accessChanges;
+    const ticket = this.replica.beginLoad();
+    let result: ForceSyncResult;
+    try {
+      result = await this.options.forceSync({ model, ids });
+    } catch (error) {
+      this.discardLoad(ticket);
+      throw error;
+    }
+    if (clears !== this.clears || accessChanges !== this.accessChanges) this.discardLoad(ticket);
+    else {
+      const load = this.replica.finishLoad(ticket, { actions: result.actions, covered: [...ids.map((id) => ({ model, field: "id", key: id })), ...result.covered] });
+      this.evict(load);
+      this.flushChanges();
+    }
+    await this.options.sync?.();
+    return { repaired: result.repaired, missing: result.missing };
   }
 
   /* --------------------------------------------------------------------------------------------

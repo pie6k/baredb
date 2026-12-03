@@ -84,7 +84,7 @@ const license = (data: Record<string, unknown>, revision: number, groups: string
   fieldGroups,
 });
 
-const scenarios: { name: string; description: string; schema?: string; load?: "lazy"; steps: StepInput[] }[] = [
+const scenarios: { name: string; description: string; schema?: string; load?: "lazy" | "all"; steps: StepInput[] }[] = [
   { name: "ingest", description: "Bulk ingest creates visible rows with revisions and groups.", steps: seed },
   {
     name: "create-confirm",
@@ -435,6 +435,17 @@ const scenarios: { name: string; description: string; schema?: string; load?: "l
       { do: "beginLoad" },
       { do: "finishLoad", result: { actions: [full("team", team("t1", "A"), 1, ["g"])], covered: [{ model: "team", field: null, key: null }, { model: "user", field: "id", key: "u2" }] } },
       { do: "receive", packet: { syncId: "2", actions: [full("team", team("t2", "B"), 2, ["g"]), full("user", user("u1", "Alice"), 2, ["g"]), full("user", user("u2", "Bob"), 3, ["g"])] } },
+    ],
+  },
+  {
+    name: "all-replica",
+    description: "With load: all every model is eager: upserts of rows of lazy models are kept without any coverage, and a whole-model invalidation reloads the model whole.",
+    load: "all",
+    steps: [
+      ...seed,
+      { do: "receive", packet: { syncId: "1", actions: [full("comment", comment("c9", "i3"), 2)] } },
+      { do: "receive", packet: { syncId: "2", actions: [full("comment", comment("c9", "i3", "edited"), 3), { type: "delete", model: "issue", id: "i2", revision: 4 }] } },
+      { do: "receive", packet: { syncId: "3", actions: [{ type: "invalidate", model: "comment" }] } },
     ],
   },
   {

@@ -14,8 +14,8 @@ export interface Vector {
   readonly schema: string;
   readonly clientId: string;
   readonly undoLimit?: number;
-  /** `"lazy"`: the replica treats every model as lazy (`ReplicaOptions.load`). */
-  readonly load?: "lazy";
+  /** `"lazy"`: the replica treats every model as lazy; `"all"`: as eager (`ReplicaOptions.load`). */
+  readonly load?: "lazy" | "all";
   readonly steps: readonly Step[];
 }
 

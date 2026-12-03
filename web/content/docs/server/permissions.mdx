@@ -239,7 +239,7 @@ When someone becomes an admin, the invite codes arrive on their devices; when th
 
 `db.todo.query({ where, orderBy, limit })` asks the server for rows that aren't on the device (see [Reading data](/docs/client/queries#server-queries-rows-that-arent-on-the-device)). A model can only be queried when its rules say how:
 
-- `fields` lists the fields `where` may filter on, each with its operators: `is`, `in`, ranges (`gt`, `gte`, `lt`, `lte`), and on text `contains`, `startsWith` and `endsWith`. A query on another field or operator is refused with a `QueryError` that names it.
+- `fields` lists the fields `where` may filter on, each with its operators: `is`, `in`, ranges (`gt`, `gte`, `lt`, `lte`), and on text `contains`, `startsWith` and `endsWith`. A query on another field or operator is refused with a `RequestError` that names it.
 - `maxLimit` is the largest page a query may ask for.
 - Results are still limited to rows the viewer may read, so `query` never widens access; it only says which searches are allowed.
 

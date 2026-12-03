@@ -3,8 +3,8 @@ import type { Http2ServerRequest, Http2ServerResponse } from "node:http2";
 import { Readable, type Duplex } from "node:stream";
 import { WebSocketServer, type WebSocket } from "ws";
 import { PROTOCOL_VERSION, type ClientMessage, type ServerMessage, type SyncPacket } from "@clientdb/core";
-import { ResetRequired, type Connection, type SyncEngine } from "./engine";
-import { assertSecret, DEFAULT_TOKEN_TTL_SECONDS, requestToken, resolveSession, verifySyncToken, type Session } from "./auth";
+import { loadRefusal, NotAllowedError, ResetRequired, type Connection, type SyncEngine } from "./engine";
+import { assertSecret, DEFAULT_TOKEN_TTL_SECONDS, isLoadMode, requestToken, resolveSession, verifySyncToken, type Session } from "./auth";
 import { createFetchHandler, DEFAULT_BODY_LIMIT, originAllowed, type CorsOptions, type SessionOptions } from "./fetch";
 
 export interface AuthRequest {
@@ -363,10 +363,18 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
       ws.close(4401, "session ended");
     };
 
+    /** The session may not load as the client asked: the client stops instead of reconnecting. */
+    const refuse = (error: NotAllowedError) => {
+      send({ t: "error", code: "NotAllowed", permission: error.permission, message: error.message });
+      ws.close(4403, "not allowed");
+    };
+
     const apply = async (next: Session | null) => {
       if (ws.readyState !== ws.OPEN) return;
       if (!next) return end("the session ended");
       if (next.viewer !== current.viewer || next.tenant !== current.tenant) return end("the session now belongs to another viewer");
+      const refusal = connection ? loadRefusal(next, connection.load) : null;
+      if (refusal) return refuse(refusal);
       const changed = next.readOnly !== current.readOnly || next.claims.join("\n") !== current.claims.join("\n");
       current = next;
       if (!changed) return;
@@ -405,6 +413,7 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
         try {
           connection = await engine.connect({
             session: current,
+            load: isLoadMode(message.load) ? message.load : "schema",
             clientId: message.clientId,
             since: message.since,
             knownGroups: message.knownGroups,
@@ -420,6 +429,7 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
             ws.close();
             return;
           }
+          if (error instanceof NotAllowedError) return refuse(error);
           console.error("clientdb: connecting a socket failed", error);
           ws.close(1011, "server error, reconnect");
           return;
