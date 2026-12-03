@@ -1745,7 +1745,8 @@ export class Replica {
     this.sendRevalidation({ models: this.wholeModels(), keys: [...this.covered.keys()].filter((key) => this.isLazy(this.tables[this.covered.get(key)!.model]!.meta)), ids }, true);
   }
 
-  private requestRevalidation(models: readonly string[]) {
+  /** Revalidates what is held of these models: eager ones whole, lazy ones by coverage key and held id. */
+  requestRevalidation(models: readonly string[]) {
     const ids = new Map<string, string[]>();
     const whole: string[] = [];
     for (const model of models) {
@@ -1781,10 +1782,8 @@ export class Replica {
       }
     }
     for (const [model, list] of ids) if (list.size) items.push({ ids: { model, ids: [...list] } });
-    if (!items.length) {
-      if (full) this.finishFull(null);
-      return;
-    }
+    // A full revalidation is sent even when nothing is held: its answer is where the stream resumes.
+    if (!items.length && !full) return;
     this.request(items, full);
   }
 
@@ -1914,9 +1913,9 @@ export class Replica {
   }
 
   /** The full revalidation landed: deferred answers are asked again and the packets that waited apply. */
-  private finishFull(stamp: number | null) {
+  private finishFull(stamp: number) {
     this.awaitingFull = false;
-    if (stamp !== null) this.baseline = Math.max(this.baseline, stamp);
+    this.baseline = Math.max(this.baseline, stamp);
     for (const record of this.deferred.splice(0)) this.request(record.items, false);
     for (const packet of this.queued.splice(0)) this.receive(packet);
   }

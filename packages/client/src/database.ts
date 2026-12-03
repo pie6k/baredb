@@ -1,12 +1,20 @@
 import {
   PROTOCOL_VERSION,
+  persistedWireRow,
+  type AccessPlan,
   type ForceSyncRequest,
   type ForceSyncResult,
+  type InterestDelta,
+  type ClientMessage,
   type LoadKey,
   type LoadMode,
   type LoadResult,
   type QueryRequest,
   type QueryResult,
+  type Replay,
+  type ReplayResult,
+  type RevalidateRequest,
+  type RevalidateResult,
   type TransactionRejection,
   type ServerMessage,
   type SessionPermission,
@@ -36,19 +44,22 @@ export interface MultiTabOptions {
   readonly BroadcastChannel?: typeof globalThis.BroadcastChannel;
 }
 
-export interface DatabaseClientOptions<S extends AnySchema, M extends ModelsOption<S>> extends Omit<ClientOptions<S, M>, "transport" | "loader" | "query" | "forceSync" | "sync"> {
+export interface DatabaseClientOptions<S extends AnySchema, M extends ModelsOption<S>> extends Omit<ClientOptions<S, M>, "transport" | "loader" | "query" | "forceSync" | "revalidate" | "interest" | "reach" | "sync"> {
   /**
    * `false`: a local database with no server (tests, previews). Default: sync with the server at `url`.
    */
   readonly network?: false;
   /**
    * A custom transport instead of HTTP (tests, in-process servers); `loader` serves partial loads, `query` server
-   * queries, `forceSync` repairs.
+   * queries, `forceSync` row reads, `revalidate` revalidations; `interest` and `reach` steer the custom stream.
    */
   readonly transport?: ClientOptions<S, M>["transport"];
   readonly loader?: ClientOptions<S, M>["loader"];
   readonly query?: ClientOptions<S, M>["query"];
   readonly forceSync?: ClientOptions<S, M>["forceSync"];
+  readonly revalidate?: ClientOptions<S, M>["revalidate"];
+  readonly interest?: ClientOptions<S, M>["interest"];
+  readonly reach?: ClientOptions<S, M>["reach"];
   /**
    * HTTP base of the sync endpoints: absolute (`https://api.example.com/sync`) or relative to the page
    * (`/api/sync`, resolved against `location.href`). Default `"/api/sync"`.
@@ -123,7 +134,7 @@ export interface DatabaseApi<S extends AnySchema, M = {}> {
   readonly $canUndo: boolean;
   readonly $canRedo: boolean;
   readonly $pendingCount: number;
-  readonly $groups: ReadonlySet<string>;
+  readonly $tokens: ReadonlySet<string>;
   readonly $lastSyncId: string | null;
   /** Sync state; reactive. */
   readonly $status: SyncStatus;
@@ -306,12 +317,18 @@ type TabMessage =
   | { readonly t: "resync"; readonly tab: string }
   /** The leader's server state, for one tab or (`tab: null`) every follower: they replace theirs with it. */
   | { readonly t: "snapshot"; readonly tab: string | null; readonly state: TabSnapshot }
+  /** A follower's new interest, for the leader's stream (replay ids are prefixed with the asking tab's id). */
+  | { readonly t: "interest"; readonly add: readonly string[]; readonly replays: readonly Replay[] }
+  /** The answer to a replay a tab asked for (by its prefixed id). */
+  | { readonly t: "replay"; readonly result: ReplayResult }
   /** A tab signs out: every tab stops and drops its data before that tab clears storage. */
   | { readonly t: "clear" };
 
 interface TabSnapshot {
   readonly rows: Readonly<Record<string, readonly WireRow[]>>;
-  readonly groups: readonly string[];
+  readonly tokens: readonly string[];
+  readonly planHash: string | null;
+  readonly plan: AccessPlan | null;
   readonly syncId: string | null;
   readonly session: SessionState | undefined;
 }
@@ -352,6 +369,9 @@ function resolveSyncUrl(url: string = DEFAULT_SYNC_URL, base: string | undefined
 }
 
 const randomId = () => Math.random().toString(36).slice(2);
+
+/** The most loads `POST …/partial` takes at once. */
+const PARTIAL_LOADS_PER_REQUEST = 1000;
 
 /** The server reported another viewer than the stored data's: start over. */
 class ViewerChanged extends Error {}
@@ -444,11 +464,15 @@ class HttpTransport {
     }
   }
 
-  /** `models`: only these of the models `load` holds whole (`"lazy"`: no rows at all, meta only). */
-  bootstrap(options: { models?: readonly string[]; load: LoadMode }) {
+  /**
+   * `models`: only these of the models `load` holds whole (`"lazy"`: no rows at all, meta only). `planHash`: the plan
+   * the client has (the server sends the plan when it differs).
+   */
+  bootstrap(options: { models?: readonly string[]; load: LoadMode; planHash: string | null }) {
     const params: Record<string, string> = {};
     if (options.models) params.models = options.models.join(",");
     if (options.load !== "schema") params.load = options.load;
+    if (options.planHash !== null) params.planHash = options.planHash;
     return this.stream("/bootstrap", {}, params);
   }
 
@@ -456,13 +480,34 @@ class HttpTransport {
     return this.stream("/pull", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ protocol: PROTOCOL_VERSION, ...body }) });
   }
 
-  /** Rows of lazy models for every load key in `loads` (with their eager relations), in one request. */
+  /**
+   * Rows of lazy models for every load key in `loads` (with their eager relations): one request per 1,000 loads (the
+   * server's limit), merged into one answer read at the earliest of their stamps.
+   */
   async partial(loads: readonly LoadKey[]): Promise<LoadResult> {
+    const chunks: LoadKey[][] = [];
+    for (let start = 0; start < loads.length; start += PARTIAL_LOADS_PER_REQUEST) chunks.push(loads.slice(start, start + PARTIAL_LOADS_PER_REQUEST));
+    const results = await Promise.all(chunks.map((chunk) => this.partialChunk(chunk)));
+    if (results.length === 1) return results[0]!;
+    // The earliest stamp keeps the merged answer as conservative as its oldest part: each part's rows carry their own stamps.
+    const earliest = results.reduce((first, result) => (result.stamp < first.stamp ? result : first));
+    return { ...earliest, actions: results.flatMap((result) => result.actions), covered: results.flatMap((result) => result.covered) };
+  }
+
+  private async partialChunk(loads: readonly LoadKey[]): Promise<LoadResult> {
     const { url, headers } = await this.request("/partial");
     const body = { loads: loads.map((load) => ({ model: load.model, field: load.field, key: load.field === null ? null : String(load.key) })) };
     const res = await this.doFetch(url, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body) });
     if (!res.ok) throw await requestFailure(res, "partial load");
     return (await res.json()) as LoadResult;
+  }
+
+  /** Reads held rows again (`POST /revalidate`). */
+  async revalidate(request: RevalidateRequest): Promise<RevalidateResult> {
+    const { url, headers } = await this.request("/revalidate");
+    const res = await this.doFetch(url, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(request) });
+    if (!res.ok) throw await requestFailure(res, "revalidate");
+    return (await res.json()) as RevalidateResult;
   }
 
   /** One page of a server query (`POST /query`). */
@@ -473,7 +518,7 @@ class HttpTransport {
     return (await res.json()) as QueryResult;
   }
 
-  /** Repairs rows on the server (`POST /force-sync`). */
+  /** Reads rows again (`POST /force-sync`). */
   async forceSync(request: ForceSyncRequest): Promise<ForceSyncResult> {
     const { url, headers } = await this.request("/force-sync");
     const res = await this.doFetch(url, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(request) });
@@ -507,6 +552,8 @@ interface Driver {
   close(options?: { readonly discard?: boolean }): Promise<void>;
   /** Called by the view when new local transactions exist. */
   onLocalTxs(): void;
+  /** Called by the view when the replica wants more of the stream (see `ClientOptions.interest`). */
+  interest(delta: InterestDelta): void;
 }
 
 interface DriverHost {
@@ -528,6 +575,11 @@ function createDriver(host: DriverHost): Driver {
   const load = options.load ?? "schema";
   const lazy = load === "lazy";
   const multiTab = tabsOf(options, storage);
+  /**
+   * Interest-scoped delivery: tabs share the leader's stream, and the leader doesn't know which rows the other tabs
+   * keep, so multi-tab clients ask for every change.
+   */
+  const scoped = !multiTab;
   const tabName = multiTab?.name ?? "";
   const tabId = randomId();
   const ready = new Deferred();
@@ -561,6 +613,10 @@ function createDriver(host: DriverHost): Driver {
   let connecting: Promise<void> | null = null;
   /** A fresh load after the server answered `reset` (see `startOver`). */
   let starting: Promise<void> | null = null;
+  /** A revalidation of everything held after the server answered `revalidate`: the socket reconnects after it. */
+  let revalidating: Promise<void> | null = null;
+  /** Replays not answered yet (this tab's and followers'), by id prefixed with the asking tab's id: resent on every pull or socket. */
+  const replays = new Map<string, Replay>();
   let pushScheduled = false;
   /** The session the stored data belongs to (undefined: nothing stored or never verified). */
   let storedSession: SessionState | undefined;
@@ -589,6 +645,7 @@ function createDriver(host: DriverHost): Driver {
     if (previous !== undefined && !sameViewer(previous, session.viewer)) {
       view.clear();
       journaled.clear();
+      replays.clear();
       await storage?.clear();
       channel?.postMessage({ t: "reset" } satisfies TabMessage);
       storedSession = undefined;
@@ -679,17 +736,61 @@ function createDriver(host: DriverHost): Driver {
     void journal().catch(report);
   }
 
-  /** A full bootstrap, or a refetch of `models`. A lazy client gets only the session's meta (groups, sync id, viewer). */
+  /** The replica wants changes of more addresses, or replays of what they received behind the stream. */
+  function onInterest(delta: InterestDelta) {
+    const asked = delta.replays.map((replay) => ({ ...replay, id: `${tabId}:${replay.id}` }));
+    if (role === "follower" && channel) {
+      if (asked.length) channel.postMessage({ t: "interest", add: [], replays: asked } satisfies TabMessage);
+      return;
+    }
+    addInterest(scoped ? delta.add : [], asked);
+  }
+
+  /** Leader: tells the stream about new interest (the next pull or the open socket; a new socket sends it all again). */
+  function addInterest(add: readonly string[], asked: readonly Replay[]) {
+    for (const replay of asked) replays.set(replay.id, replay);
+    if (!realtime) {
+      if (asked.length) void sync().catch(report);
+      return;
+    }
+    const ws = liveSocket;
+    if (!ws) return;
+    if (add.length) ws.send(JSON.stringify({ t: "interest", add } satisfies ClientMessage));
+    for (const replay of asked) ws.send(JSON.stringify({ t: "interest", add: [], replay } satisfies ClientMessage));
+  }
+
+  /** A replay's answer: this tab's applies here, another tab's goes to it. */
+  function onReplay(result: ReplayResult) {
+    if (!replays.delete(result.id) && role === "leader") return;
+    const prefix = `${tabId}:`;
+    if (result.id.startsWith(prefix)) view.applyReplay({ ...result, id: result.id.slice(prefix.length) });
+    else if (role === "leader") channel?.postMessage({ t: "replay", result } satisfies TabMessage);
+  }
+
+  /**
+   * The server can't catch this client up from its position (pruned past it): reads everything held again, then
+   * followers take this tab's state.
+   */
+  function revalidateAll(): Promise<void> {
+    revalidating ??= view
+      .revalidateAll()
+      .then(() => announce(null))
+      .finally(() => {
+        revalidating = null;
+      });
+    return revalidating;
+  }
+
+  /** A full bootstrap, or a refetch of `models`. A lazy client gets only the session's meta (tokens, plan, sync id, viewer). */
   async function bootstrap(models?: readonly string[]) {
     setStatus("bootstrapping");
     let syncId: string | null = null;
-    for await (const message of await http.bootstrap({ models, load })) {
+    for await (const message of await http.bootstrap({ models, load, planHash: view.replica.planHash })) {
       if (message.t === "meta") {
         await verifiedSession(sessionOf(message), false);
         if (models) continue;
         syncId = message.syncId;
-        const granted = new Set(message.groups);
-        view.receive({ syncId: null, actions: [{ type: "groups", add: message.groups, remove: [...view.replica.groups].filter((group) => !granted.has(group)) }] });
+        view.setAccess({ tokens: message.tokens, planHash: message.planHash, plan: message.plan });
       } else if (message.t === "rows") view.ingest(message.model, message.rows);
       else if (message.t === "covered") view.markLoaded(message.covered);
       else if (message.t === "end" && !models) view.receive({ syncId, actions: [] });
@@ -738,9 +839,10 @@ function createDriver(host: DriverHost): Driver {
     for (const r of view.snapshot()) {
       const meta = view.schema.meta[r.model];
       if (!meta || view.replica.isLazy(meta) || r.row === null) continue;
-      (rows[r.model] ??= []).push(r.fieldGroups ? [...r.row, r.revision, r.groups, r.fieldGroups] : [...r.row, r.revision, r.groups]);
+      (rows[r.model] ??= []).push(persistedWireRow(r));
     }
-    const state: TabSnapshot = { rows, groups: [...view.replica.groups], syncId: view.replica.syncId, session: view.session };
+    const { replica } = view;
+    const state: TabSnapshot = { rows, tokens: [...replica.tokens], planHash: replica.planHash, plan: replica.plan, syncId: replica.syncId, session: view.session };
     channel.postMessage({ t: "snapshot", tab, state } satisfies TabMessage);
   }
 
@@ -750,8 +852,7 @@ function createDriver(host: DriverHost): Driver {
     void view
       .replaceServerState(
         async () => {
-          const granted = new Set(state.groups);
-          view.receive({ syncId: null, actions: [{ type: "groups", add: [...state.groups], remove: [...view.replica.groups].filter((group) => !granted.has(group)) }] });
+          if (state.planHash !== null) view.setAccess({ tokens: state.tokens, planHash: state.planHash, plan: state.plan ?? undefined });
           for (const [model, rows] of Object.entries(state.rows)) view.ingest(model, rows);
           view.receive({ syncId: state.syncId, actions: [] });
         },
@@ -779,15 +880,23 @@ function createDriver(host: DriverHost): Driver {
         ...(load === "schema" ? {} : { load }),
         clientId: own,
         since: view.replica.syncId,
-        knownGroups: [...view.replica.groups],
+        knownTokens: [...view.replica.tokens],
+        planHash: view.replica.planHash,
+        ...(scoped ? { interest: view.replica.interest() } : {}),
+        ...(replays.size ? { replays: [...replays.values()] } : {}),
         clientIds: [...new Set(transactions.map((tx) => tx.clientId).filter((id) => id !== own))],
         pending: transactions.map((tx) => tx.clientTransactionId),
         transactions,
       })) {
         if (message.t === "meta") await verifiedSession(sessionOf(message), true);
-        else if (message.t === "actions") onServerPacket({ syncId: null, actions: message.actions, ...(message.covered ? { covered: message.covered } : {}) });
+        else if (message.t === "actions") onServerPacket({ syncId: null, actions: message.actions });
+        else if (message.t === "replay") onReplay(message);
         else if (message.t === "end") onServerPacket({ syncId: message.syncId ?? null, actions: [], confirmed: message.confirmed ?? [], rejected: message.rejected ?? [] });
-        else if (message.t === "reset") {
+        else if (message.t === "revalidate") {
+          await unsend(firstSent);
+          await revalidateAll();
+          return pullOnce();
+        } else if (message.t === "reset") {
           await unsend(firstSent);
           await startOver();
           // The outbox stays: send it now, so its confirmations come from the new position.
@@ -920,6 +1029,7 @@ function createDriver(host: DriverHost): Driver {
     connecting = (async () => {
       try {
         if (starting) await starting;
+        if (revalidating) await revalidating;
         if (view.replica.syncId === null) await freshLoad();
         else if (staleModels.length) await refetchStale();
         await open();
@@ -993,11 +1103,26 @@ function createDriver(host: DriverHost): Driver {
         firstSentOnSocket = firstSent;
         const own = view.clientId;
         const clientIds = [...new Set(transactions.map((tx) => tx.clientId).filter((id) => id !== own))];
-        ws.send(JSON.stringify({ t: "hello", protocol: PROTOCOL_VERSION, clientId: own, since: view.replica.syncId, knownGroups: [...view.replica.groups], clientIds, ...(load === "schema" ? {} : { load }) }));
+        const { replica } = view;
+        const interest = scoped ? replica.interest() : undefined;
+        ws.send(
+          JSON.stringify({
+            t: "hello",
+            protocol: PROTOCOL_VERSION,
+            clientId: own,
+            since: replica.syncId,
+            knownTokens: [...replica.tokens],
+            planHash: replica.planHash,
+            clientIds,
+            ...(load === "schema" ? {} : { load }),
+            ...(interest ? { interest } : {}),
+          } satisfies ClientMessage),
+        );
         if (transactions.length) {
           for (const tx of transactions) sentOnSocket.add(tx.clientTransactionId);
           ws.send(JSON.stringify({ t: "transactions", transactions }));
         }
+        for (const replay of replays.values()) ws.send(JSON.stringify({ t: "interest", add: [], replay } satisfies ClientMessage));
         liveSocket = ws;
         stopped = false;
         setStatus("online");
@@ -1009,12 +1134,19 @@ function createDriver(host: DriverHost): Driver {
     ws.onmessage = (event) => {
       const message = JSON.parse(String(event.data)) as ServerMessage;
       if (message.t === "packet") onServerPacket(message.packet);
-      else if (message.t === "reset") {
+      else if (message.t === "replay") onReplay(message);
+      else if (message.t === "revalidate") {
+        // The server closes the socket; the reconnect waits for the revalidation and resumes from its answer.
+        void unsend(firstSentOnSocket)
+          .then(() => revalidateAll())
+          .catch(report);
+      } else if (message.t === "reset") {
         // The server closes the socket, applying nothing it sent; the reconnect resumes from where the fresh load ends.
         void unsend(firstSentOnSocket)
           .then(() => startOver())
           .catch(report);
       } else if (message.t === "synced") {
+        if (message.syncId !== null) onServerPacket({ syncId: message.syncId, actions: [] });
         barriers.get(message.id)?.(true);
         barriers.delete(message.id);
       } else if (message.t === "hello" || message.t === "session") {
@@ -1063,7 +1195,7 @@ function createDriver(host: DriverHost): Driver {
       loadedFromStorage = true;
       storedSession = state.session;
       if (state.session !== undefined) view.setSession(state.session);
-      view.restore({ rows: state.rows, groups: state.groups, syncId: state.syncId, outbox: state.outbox });
+      view.restore({ rows: state.rows, tokens: state.tokens, plan: state.plan, syncId: state.syncId, outbox: state.outbox });
       for (const tx of state.outbox) journaled.set(tx.clientTransactionId, tx.base);
       if (lazy) await storage!.refetched(state.staleModels);
       else staleModels = state.staleModels;
@@ -1071,7 +1203,7 @@ function createDriver(host: DriverHost): Driver {
       return;
     }
     if (state) {
-      view.restore({ rows: {}, groups: [], syncId: null, outbox: state.outbox });
+      view.restore({ rows: {}, tokens: [], plan: null, syncId: null, outbox: state.outbox });
       for (const tx of state.outbox) journaled.set(tx.clientTransactionId, tx.base);
     }
     if (multiTab) {
@@ -1094,7 +1226,7 @@ function createDriver(host: DriverHost): Driver {
   async function becomeLeader() {
     role = "leader";
     if (storage) {
-      if (!loadedFromStorage || multiTab) await storage.writeAll(view.snapshot(), { syncId: view.replica.syncId, groups: [...view.replica.groups] });
+      if (!loadedFromStorage || multiTab) await storage.writeAll(view.snapshot(), { syncId: view.replica.syncId, tokens: [...view.replica.tokens], plan: view.replica.plan });
       const session = view.session;
       if (session !== undefined && !(storedSession && sameSession(storedSession, session))) {
         storedSession = session;
@@ -1131,6 +1263,8 @@ function createDriver(host: DriverHost): Driver {
       } else if (message.t === "resync" && role === "leader") announce(message.tab);
       else if (message.t === "clear") host.clearedElsewhere();
       else if (message.t === "outbox" && role === "leader") void deliver().catch(report);
+      else if (message.t === "interest" && role === "leader") addInterest([], message.replays);
+      else if (message.t === "replay" && role === "follower") onReplay(message.result);
       else if (message.t === "sync" && role === "leader") {
         void sync()
           .catch(report)
@@ -1193,6 +1327,7 @@ function createDriver(host: DriverHost): Driver {
       return new Promise<void>((resolve) => syncWaiters.add({ after: pullsStarted, resolve }));
     },
     onLocalTxs,
+    interest: onInterest,
     reconnectNow() {
       start();
       offline = false;
@@ -1282,6 +1417,9 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
     loader: options.loader ?? (http ? (loads: readonly LoadKey[]) => http.partial(loads) : undefined),
     query: options.query ?? (http ? (request: QueryRequest) => http.query(request) : undefined),
     forceSync: options.forceSync ?? (http ? (request: ForceSyncRequest) => http.forceSync(request) : undefined),
+    revalidate: options.revalidate ?? (http ? (request: RevalidateRequest) => http.revalidate(request) : undefined),
+    interest: options.interest ?? (http ? (delta: InterestDelta) => current()?.interest(delta) : undefined),
+    reach: options.reach ?? (http ? () => void current()?.sync().catch((error: unknown) => host?.report(error)) : undefined),
     sync: async () => {
       await current()
         ?.sync()
@@ -1426,7 +1564,7 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
   };
   const getters: Record<string, () => unknown> = {
     $clientId: () => view.clientId,
-    $groups: () => view.replica.groups,
+    $tokens: () => view.replica.tokens,
     $canUndo: () => view.canUndo,
     $canRedo: () => view.canRedo,
     $pendingCount: () => view.replica.pendingCount,

@@ -6,8 +6,10 @@ import {
   toRowObject,
   type ChangeSet,
   type ClientEnvironment,
+  type AccessPlan,
   type ForceSyncRequest,
   type ForceSyncResult,
+  type InterestDelta,
   type LoadKey,
   type LoadMode,
   type LoadResult,
@@ -16,6 +18,10 @@ import {
   type PersistRow,
   type QueryRequest,
   type QueryResult,
+  type ReplayResult,
+  type ReplicaRequest,
+  type RevalidateRequest,
+  type RevalidateResult,
   type RowData,
   type RowState,
   type SessionState,
@@ -62,8 +68,17 @@ export interface ClientOptions<S extends AnySchema, M extends ModelsOption<S>> {
   readonly loader?: (loads: readonly LoadKey[]) => Promise<LoadResult>;
   /** Answers server queries (`db.user.query(…)`), one page per call. Wired to `POST …/query` by the database client. */
   readonly query?: (request: QueryRequest) => Promise<QueryResult>;
-  /** Repairs rows on the server (`forceSync()`). Wired to `POST …/force-sync` by the database client. */
+  /** Reads rows again (`forceSync()`). Wired to `POST …/force-sync` by the database client. */
   readonly forceSync?: (request: ForceSyncRequest) => Promise<ForceSyncResult>;
+  /** Answers the revalidations the replica asks for. Wired to `POST …/revalidate` by the database client. */
+  readonly revalidate?: (request: RevalidateRequest) => Promise<RevalidateResult>;
+  /** Addresses the stream should now send changes of, and replays of what they received behind it (lazy models). */
+  readonly interest?: (delta: InterestDelta) => void;
+  /**
+   * Brings the stream to `stamp` (a barrier on the socket, or a pull), so an answer read there can apply: an answer
+   * applied ahead of the stream would hide transitions the stream has yet to deliver.
+   */
+  readonly reach?: (stamp: number) => void;
   /** Brings the device up to date after a `forceSync` (`db.$sync()`); resolves even when that sync fails. */
   readonly sync?: () => Promise<void>;
   /**
@@ -174,10 +189,14 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
   private readonly observedCoverage = new Map<string, number>();
   /** `clear()` calls so far: answers to requests made before the last one are discarded. */
   private clears = 0;
-  /** Changes of the viewer's groups so far: loads and query pages requested before the last one are asked again. */
-  private accessChanges = 0;
-  /** Reported by every observed read of a lazy collection or a missing row: changed when the viewer's groups change, so those reads run again and fetch what the new groups allow. */
+  /** Reported by every observed read of a lazy collection or a missing row: changed when the viewer's tokens change, so those reads run again and fetch what the new tokens allow. */
   private accessAtom: ReactiveAtom | undefined;
+  /** Answers waiting for the stream to reach their stamp. */
+  private readonly positionWaiters = new Set<{ readonly stamp: number; readonly resolve: () => void }>();
+  /** Waiting for a full revalidation to land. */
+  private revalidatedWaiters: (() => void)[] = [];
+  /** Revalidations that failed in a row: the next retry waits longer. */
+  private revalidationFailures = 0;
   /** Rows with an observed atom (a field, `archived`, `dirty`, or `get(id)`): they keep the loads holding them from eviction. */
   private readonly observedRows = new Set<RowState>();
   private readonly handles = new Map<string, Handle>();
@@ -252,6 +271,8 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
     }
     this.sent.clear();
     this.flushChanges();
+    for (const waiter of this.positionWaiters) waiter.resolve();
+    this.positionWaiters.clear();
     this.verifiedSession = undefined;
     this.sessionAtom?.changed();
     this.undoAtom?.changed();
@@ -270,12 +291,20 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
       changes.settled.length === 0 &&
       changes.drafts.length === 0 &&
       changes.coverage.length === 0 &&
-      changes.reload.length === 0 &&
-      !changes.groups &&
+      !changes.tokens &&
+      changes.requests.length === 0 &&
+      !changes.interest &&
       !changes.persist
     )
       return;
     this.reactivity.batch(() => this.apply(changes));
+    const cursor = this.replica.cursor;
+    for (const waiter of this.positionWaiters) {
+      if (waiter.stamp > cursor) continue;
+      this.positionWaiters.delete(waiter);
+      waiter.resolve();
+    }
+    if (!this.replica.awaitingFull && this.revalidatedWaiters.length) for (const resolve of this.revalidatedWaiters.splice(0)) resolve();
   }
 
   private apply(changes: ChangeSet) {
@@ -326,8 +355,7 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
       atoms?.[row.table.meta.fieldNames.length + 1]?.changed();
     }
     for (const key of changes.coverage) this.coverageAtoms.get(key)?.changed();
-    if (changes.groups) {
-      this.accessChanges++;
+    if (changes.tokens) {
       this.failedCoverage.clear();
       this.accessAtom?.changed();
       for (const query of this.serverQueries.values()) query.invalidate();
@@ -340,7 +368,8 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
       if (rejection) this.reportRejection(rejection, handle);
     }
     if (changes.settled.length) this.undoAtom?.changed();
-    for (const model of changes.reload) void this.reloadModel(model);
+    for (const request of changes.requests) void this.revalidate(request);
+    if (changes.interest) this.options.interest?.(changes.interest);
     if (changes.persist) for (const listener of this.persistListeners) listener(changes.persist);
     if (changes.settled.length) this.emitOutbox();
   }
@@ -609,28 +638,91 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
   }
 
   /**
-   * Runs the loader; its rows and load keys (the requested ones and the cascade's) are applied when it answers. An
-   * answer to a request made before the viewer's groups changed may hold rows the viewer lost, or miss rows it gained:
-   * it is discarded and the loads are asked again.
+   * Runs the loader; its rows and load keys (the requested ones and the cascade's) are applied once the stream reached
+   * the answer's stamp. An answer the replica can't apply (read before the viewer's tokens changed, or under another
+   * plan) is asked again.
    */
   private async fetchLoads(loads: readonly LoadKey[]): Promise<void> {
     const clears = this.clears;
-    const accessChanges = this.accessChanges;
-    const ticket = this.replica.beginLoad();
-    let result: LoadResult;
-    try {
-      result = await this.options.loader!(loads);
-    } catch (error) {
-      this.discardLoad(ticket);
-      throw error;
-    }
-    if (clears !== this.clears) return this.discardLoad(ticket);
-    if (accessChanges !== this.accessChanges) {
-      this.discardLoad(ticket);
+    const result = await this.options.loader!(loads);
+    if (!(await this.reached(result.stamp, clears))) return;
+    const outcome = this.replica.finishLoad({ ...result, covered: [...loads, ...result.covered] });
+    if (outcome.retry) {
+      this.flushChanges();
+      await this.revalidated();
       return this.fetchLoads(loads);
     }
-    const load = this.replica.finishLoad(ticket, { actions: result.actions, covered: [...loads, ...result.covered] });
-    this.evict(load);
+    this.evict(outcome.load);
+    this.flushChanges();
+  }
+
+  /**
+   * Waits for the stream to reach `stamp`; false when the replica was cleared meanwhile (the answer may hold another
+   * viewer's rows).
+   */
+  private async reached(stamp: number, clears: number): Promise<boolean> {
+    if (clears !== this.clears) return false;
+    if (stamp > this.replica.cursor && this.options.reach && !this.replica.awaitingFull) {
+      await new Promise<void>((resolve) => {
+        this.positionWaiters.add({ stamp, resolve });
+        this.options.reach!(stamp);
+      });
+    }
+    return clears === this.clears;
+  }
+
+  /** Resolves once no full revalidation is pending. */
+  private revalidated(): Promise<void> {
+    if (!this.replica.awaitingFull) return Promise.resolve();
+    return new Promise((resolve) => this.revalidatedWaiters.push(resolve));
+  }
+
+  /** Sends a revalidation the replica asked for and applies its answer; a failed one is asked again after a delay. */
+  private async revalidate({ id, request }: ReplicaRequest): Promise<void> {
+    if (!this.options.revalidate) return;
+    const clears = this.clears;
+    let result: RevalidateResult;
+    try {
+      result = await this.options.revalidate(request);
+    } catch {
+      if (clears !== this.clears) return;
+      const delay = Math.min(30_000, 250 * 2 ** this.revalidationFailures++);
+      setTimeout(() => {
+        if (clears !== this.clears) return;
+        this.replica.retry(id);
+        this.flushChanges();
+      }, delay);
+      return;
+    }
+    this.revalidationFailures = 0;
+    if (!(await this.reached(result.stamp, clears))) return;
+    this.replica.answer(id, result);
+    this.flushChanges();
+  }
+
+  /** The server can't catch the stream up (its log was pruned past it): reads everything held again, then resumes. */
+  revalidateAll(): Promise<void> {
+    this.replica.requestFullRevalidation(true);
+    this.flushChanges();
+    return this.revalidated();
+  }
+
+  /** The session's tokens and access plan (a bootstrap's `meta`). */
+  setAccess(access: { readonly tokens: readonly string[]; readonly planHash: string; readonly plan?: AccessPlan | undefined }) {
+    this.replica.setAccess(access);
+    this.flushChanges();
+  }
+
+  /** The stream reached `syncId` (a barrier's answer). */
+  advance(syncId: string | null) {
+    if (syncId === null) return;
+    this.replica.advance(syncId);
+    this.flushChanges();
+  }
+
+  /** The answer to a replay the replica asked for. */
+  applyReplay(result: ReplayResult) {
+    this.replica.applyReplay(result);
     this.flushChanges();
   }
 
@@ -669,36 +761,20 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
     return query;
   }
 
-  /** One page; asked again when the viewer's groups changed meanwhile (see `fetchLoads`). */
+  /** One page; asked again when the replica can't apply it (see `fetchLoads`). */
   async runQuery(request: QueryRequest, into: number | null): Promise<{ result: QueryResult; load: number | null }> {
     const clears = this.clears;
-    const accessChanges = this.accessChanges;
-    const ticket = this.replica.beginLoad();
-    let result: QueryResult;
-    try {
-      result = await this.options.query!(request);
-    } catch (error) {
-      this.discardLoad(ticket);
-      throw error;
-    }
-    if (clears !== this.clears) {
-      this.discardLoad(ticket);
-      return { result, load: null };
-    }
-    if (accessChanges !== this.accessChanges) {
-      this.discardLoad(ticket);
+    const result = await this.options.query!(request);
+    if (!(await this.reached(result.stamp, clears))) return { result, load: null };
+    const outcome = this.replica.finishLoad(result, into === null ? {} : { into });
+    if (outcome.retry) {
+      this.flushChanges();
+      await this.revalidated();
       return this.runQuery(request, into);
     }
-    const load = this.replica.finishLoad(ticket, result, into === null ? {} : { into });
-    this.evict(load);
+    this.evict(outcome.load);
     this.flushChanges();
-    return { result, load };
-  }
-
-  /** A failed request, or an answer to one made before `clear()` (it may hold another viewer's rows). */
-  private discardLoad(ticket: number) {
-    this.replica.finishLoad(ticket, null);
-    this.flushChanges();
+    return { result, load: outcome.load };
   }
 
   touchLoad(load: number) {
@@ -718,29 +794,24 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
    * ------------------------------------------------------------------------------------------ */
 
   /**
-   * Asks the server to repair rows of `model` (and their eager-relation children) from the database, applies its
-   * answer as a load of those rows, then syncs, so what the repair changed elsewhere is on the device too.
+   * Reads rows of `model` (and their eager-relation children) again from the server and applies the answer as a
+   * revalidation of those rows: requested ids it doesn't return are dropped.
    */
   async forceSync(model: string, ids: readonly string[]): Promise<ForceSyncOutcome> {
     if (!this.options.forceSync) throw new Error("forceSync needs a server: this client has no network");
     const clears = this.clears;
-    const accessChanges = this.accessChanges;
-    const ticket = this.replica.beginLoad();
-    let result: ForceSyncResult;
-    try {
-      result = await this.options.forceSync({ model, ids });
-    } catch (error) {
-      this.discardLoad(ticket);
-      throw error;
-    }
-    if (clears !== this.clears || accessChanges !== this.accessChanges) this.discardLoad(ticket);
-    else {
-      const load = this.replica.finishLoad(ticket, { actions: result.actions, covered: [...ids.map((id) => ({ model, field: "id", key: id })), ...result.covered] });
-      this.evict(load);
+    const result = await this.options.forceSync({ model, ids });
+    if (await this.reached(result.stamp, clears)) {
+      const outcome = this.replica.finishLoad(result, { ids: { model, ids } });
+      if (outcome.retry) {
+        this.flushChanges();
+        await this.revalidated();
+        return this.forceSync(model, ids);
+      }
+      this.evict(outcome.load);
       this.flushChanges();
     }
-    await this.options.sync?.();
-    return { repaired: result.repaired, missing: result.missing };
+    return { missing: result.missing };
   }
 
   /* --------------------------------------------------------------------------------------------
@@ -1077,46 +1148,28 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
     this.flushChanges();
   }
 
-  /** Wire rows (`[...fields, revision, groups]`) from a bootstrap or storage; persisted only while someone persists (storage). */
+  /** Wire rows (`[...fields, stamp]`) from a bootstrap or storage; persisted only while someone persists (storage). */
   ingest(model: string, rows: readonly WireRow[], persist = this.persistListeners.size > 0) {
     this.replica.ingest(model, rows, { persist });
     this.flushChanges();
   }
 
   /**
-   * After an `invalidate`: fetches the model again and drops rows the server no longer returns. An eager
-   * model reloads whole; a lazy one reloads the loads that were complete, and by id the rows it holds outside them.
-   * `replace`: see `Replica.startReload`.
-   */
-  async reloadModel(model: string, options: { replace?: boolean } = {}): Promise<void> {
-    const meta = this.schema.meta[model];
-    if (!this.options.loader || !meta) return;
-    const loads = this.replica.isLazy(meta) ? this.replica.reloadLoads(model) : [{ model, field: null, key: null }];
-    if (loads.length === 0 && !options.replace) return;
-    const generation = this.replica.startReload(model, options);
-    if (loads.length) await this.fetchLoads(loads);
-    this.replica.finishReload(model, generation);
-    this.flushChanges();
-  }
-
-  /**
-   * Replaces what the server sent before with what `bootstrap` delivers (the server can't catch this client up:
-   * it pruned its log past the client's position, or was restored from a backup, so its revisions may be lower
-   * than the held ones). Rows of the models it delivers that it doesn't deliver again are dropped, the other
-   * models reload, loads in flight are asked again, and pending transactions stay.
+   * Replaces what the server sent before with what `bootstrap` delivers (the server can't catch this client up: it
+   * was restored from a backup, so its stamps may be lower than the held ones). Rows of the models it delivers that
+   * it doesn't deliver again are dropped, what is held of the other models is revalidated, and pending transactions
+   * stay.
    */
   async replaceServerState(bootstrap: () => Promise<void>, delivers: (meta: ModelMeta) => boolean): Promise<void> {
     const metas = Object.values(this.schema.meta).filter((meta) => !meta.serverOnly);
-    const delivered = metas.filter(delivers);
-    this.accessChanges++;
-    const generations = new Map(delivered.map((meta) => [meta.name, this.replica.startReload(meta.name, { replace: true })]));
+    const generations = new Map(metas.filter(delivers).map((meta) => [meta.name, this.replica.startReload(meta.name)]));
     await bootstrap();
     for (const [model, generation] of generations) this.replica.finishReload(model, generation);
+    this.replica.requestRevalidation(metas.filter((meta) => !generations.has(meta.name)).map((meta) => meta.name));
     this.flushChanges();
-    await Promise.all(metas.filter((meta) => !generations.has(meta.name)).map((meta) => this.reloadModel(meta.name, { replace: true })));
   }
 
-  /** Restores persisted state (rows, groups, sync id, outbox) and resends the outbox. */
+  /** Restores persisted state (rows, tokens, plan, sync id, outbox) and resends the outbox. */
   restore(state: Parameters<Replica["load"]>[0]) {
     this.replica.load(state);
     this.flushChanges();

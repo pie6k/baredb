@@ -15,11 +15,10 @@ export interface LoopbackOptions {
 
 /**
  * An in-memory authoritative server without permissions: applies transactions in arrival order,
- * assigns revisions, cascades deletes along `onDelete` and broadcasts full-row actions to every connection.
+ * stamps each transaction's rows with its position, cascades deletes along `onDelete` and broadcasts full-row actions to every connection.
  */
 export class LoopbackServer {
   readonly rows: Record<string, Map<string, RowData>> = {};
-  private revision = 0;
   private syncId = 0;
   private readonly connections = new Set<Connection>();
   private scheduled = false;
@@ -53,7 +52,7 @@ export class LoopbackServer {
   seed(model: string, rows: RowData[]): unknown[][] {
     const meta = this.schema.meta[model]!;
     return rows.map((row) => {
-      const full = { ...row, _revision: ++this.revision };
+      const full = { ...row, _stamp: this.syncId };
       this.rows[model]!.set(row.id as string, full);
       return meta.fieldNames.map((f) => row[f] ?? null);
     });
@@ -81,7 +80,7 @@ export class LoopbackServer {
   }
 
   private broadcast(actions: SyncAction[], origin: Connection | null, confirmed: string[], rejected: TransactionRejection[]) {
-    const syncId = String(++this.syncId);
+    const syncId = String(this.syncId);
     for (const connection of this.connections) {
       const own = connection === origin;
       if (!actions.length && !own) continue;
@@ -92,11 +91,12 @@ export class LoopbackServer {
 
   private upsertAction(model: string, row: RowData): SyncAction {
     const meta = this.schema.meta[model]!;
-    return { type: "upsert", model, id: row.id as string, revision: row._revision as number, row: meta.fieldNames.map((f) => row[f] ?? null) };
+    return { type: "upsert", model, id: row.id as string, stamp: row._stamp as number, row: meta.fieldNames.map((f) => row[f] ?? null) };
   }
 
   private handle(tx: WireTransaction, origin: Connection) {
     this.received.push(tx);
+    this.syncId++;
     const rejection = this.options.validate?.(tx, this);
     if (rejection) {
       this.broadcast([], origin, [], [{ ...rejection, clientTransactionId: tx.clientTransactionId }]);
@@ -114,6 +114,7 @@ export class LoopbackServer {
 
   /** Applies a write directly (as another user would) and broadcasts it. */
   serverWrite(op: Operation) {
+    this.syncId++;
     const actions: SyncAction[] = [];
     this.apply(op, actions);
     this.broadcast(actions, null, [], []);
@@ -124,7 +125,7 @@ export class LoopbackServer {
       case "create": {
         const table = this.rows[op.model]!;
         if (table.has(op.id)) throw new Error(`${op.model} ${op.id} exists`);
-        const row = { ...op.data, _revision: ++this.revision };
+        const row = { ...op.data, _stamp: this.syncId };
         table.set(op.id, row);
         actions.push(this.upsertAction(op.model, row));
         return;
@@ -137,7 +138,7 @@ export class LoopbackServer {
         if (!existing) throw new Error(`${op.model} ${op.id} not found`);
         const patch =
           op.type === "update" ? op.data : op.type === "archive" ? { archivedAt: op.archivedAt, archivedBy: op.archivedBy } : { archivedAt: null, archivedBy: null };
-        const row = { ...existing, ...patch, _revision: ++this.revision };
+        const row = { ...existing, ...patch, _stamp: this.syncId };
         table.set(op.id, row);
         actions.push(this.upsertAction(op.model, row));
         return;
@@ -148,7 +149,7 @@ export class LoopbackServer {
         return;
       case "restore":
         for (const entry of op.rows) {
-          const row = { ...entry.data, _revision: ++this.revision };
+          const row = { ...entry.data, _stamp: this.syncId };
           this.rows[entry.model]!.set(entry.data.id as string, row);
           actions.push(this.upsertAction(entry.model, row));
         }
@@ -158,7 +159,7 @@ export class LoopbackServer {
 
   private deleteCascade(model: string, id: string, actions: SyncAction[]) {
     if (!this.rows[model]!.delete(id)) return;
-    actions.push({ type: "delete", model, id, revision: ++this.revision });
+    actions.push({ type: "delete", model, id, stamp: this.syncId });
     for (const meta of Object.values(this.schema.meta)) {
       for (const relation of Object.values(meta.forward)) {
         if (relation.target !== model) continue;
@@ -166,7 +167,7 @@ export class LoopbackServer {
           if (child[relation.fk] !== id) continue;
           if (relation.onDelete === "cascade") this.deleteCascade(meta.name, childId, actions);
           else if (relation.onDelete === "setNull") {
-            const row = { ...child, [relation.fk]: null, _revision: ++this.revision };
+            const row = { ...child, [relation.fk]: null, _stamp: this.syncId };
             this.rows[meta.name]!.set(childId, row);
             actions.push(this.upsertAction(meta.name, row));
           }

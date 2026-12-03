@@ -1,4 +1,4 @@
-import type { FieldGroups, LoadMode, PersistDelta, PersistRow, SessionState, WireRow, WireTransaction } from "@clientdb/core";
+import { persistedWireRow, type AccessPlan, type LoadMode, type PersistDelta, type PersistRow, type SessionState, type WireRow, type WireTransaction } from "@clientdb/core";
 import type { AnySchema } from "@clientdb/schema";
 import type { ClientStorage, StorageOptions, StoredState } from "./storage";
 
@@ -18,14 +18,14 @@ interface StoredRow {
   readonly model: string;
   readonly id: string;
   readonly row: unknown[];
-  readonly revision: number;
-  readonly groups: string[] | null;
-  readonly fieldGroups?: FieldGroups;
+  readonly stamp: number;
+  readonly hidden?: string[];
 }
 
 interface Meta {
   readonly syncId: string | null;
-  readonly groups: readonly string[];
+  readonly tokens: readonly string[];
+  readonly plan: AccessPlan | null;
   readonly schemaHash: string;
   readonly modelHashes: Record<string, string>;
   readonly session?: SessionState;
@@ -42,7 +42,7 @@ const ROWS = "rows";
 const META = "meta";
 const OUTBOX = "outbox";
 /** The layout is fixed (it doesn't depend on the schema), so the version only changes with this file. */
-const VERSION = 2;
+const VERSION = 3;
 
 function request<T>(req: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -62,8 +62,8 @@ function done(tx: IDBTransaction): Promise<void> {
 let sequence = 0;
 
 /**
- * IndexedDB persistence: one `rows` store keyed by `[model, id]` (server-confirmed rows with revision
- * and groups), a `meta` record (sync id, groups, schema and per-model hashes), and an `outbox` journal
+ * IndexedDB persistence: one `rows` store keyed by `[model, id]` (server-confirmed rows with their stamps
+ * and hidden fields), a `meta` record (sync id, tokens, access plan, schema and per-model hashes), and an `outbox` journal
  * with one record per transaction, shared by all tabs. Rows are written with relaxed durability, the
  * outbox with strict durability. Models whose shape changed are dropped and reported as stale.
  */
@@ -108,7 +108,7 @@ function indexedDbStorage(schema: AnySchema, options: IndexedDbOptions, load: Lo
     for (const r of rows) {
       if (!(r.model in modelHashes)) continue;
       if (r.row === null) os.delete([r.model, r.id]);
-      else os.put({ model: r.model, id: r.id, row: [...r.row], revision: r.revision, groups: r.groups ? [...r.groups] : null, ...(r.fieldGroups ? { fieldGroups: r.fieldGroups } : {}) } satisfies StoredRow);
+      else os.put({ model: r.model, id: r.id, row: [...r.row], stamp: r.stamp, ...(r.hidden ? { hidden: [...r.hidden] } : {}) } satisfies StoredRow);
     }
   };
 
@@ -116,9 +116,10 @@ function indexedDbStorage(schema: AnySchema, options: IndexedDbOptions, load: Lo
   let staleModels = new Set<string>();
   const storedHashes = () => ({ ...modelHashes, ...Object.fromEntries([...staleModels].map((n) => [n, "stale"])) });
 
-  const meta = (m: { syncId: string | null; groups: readonly string[] }): Meta => ({
+  const meta = (m: { syncId: string | null; tokens: readonly string[]; plan: AccessPlan | null }): Meta => ({
     syncId: m.syncId,
-    groups: [...m.groups],
+    tokens: [...m.tokens],
+    plan: m.plan,
     schemaHash: schema.hash,
     modelHashes: storedHashes(),
     ...(session !== undefined ? { session } : {}),
@@ -134,7 +135,7 @@ function indexedDbStorage(schema: AnySchema, options: IndexedDbOptions, load: Lo
       session = stored?.session;
       if (!stored || stored.syncId === null) {
         const outbox = ((await request(database.transaction(OUTBOX).objectStore(OUTBOX).getAll())) as OutboxEntry[]).sort((a, b) => a.at - b.at).map((e) => e.tx);
-        return outbox.length ? { rows: {}, groups: [], syncId: null, outbox, staleModels: [], session: stored?.session } : null;
+        return outbox.length ? { rows: {}, tokens: [], plan: null, syncId: null, outbox, staleModels: [], session: stored?.session } : null;
       }
       const stale = models.filter((m) => stored.modelHashes[m.name] !== modelHashes[m.name]).map((m) => m.name);
       staleModels = new Set(stale);
@@ -155,10 +156,10 @@ function indexedDbStorage(schema: AnySchema, options: IndexedDbOptions, load: Lo
       for (const m of models) {
         if (stale.includes(m.name)) continue;
         const stored = (await request(index.getAll(m.name))) as StoredRow[];
-        if (stored.length) rows[m.name] = stored.map((r) => (r.fieldGroups ? [...r.row, r.revision, r.groups, r.fieldGroups] : [...r.row, r.revision, r.groups]));
+        if (stored.length) rows[m.name] = stored.map((r) => persistedWireRow({ model: r.model, id: r.id, row: r.row, stamp: r.stamp, ...(r.hidden ? { hidden: r.hidden } : {}) }));
       }
       const outbox = ((await request(read.objectStore(OUTBOX).getAll())) as OutboxEntry[]).sort((a, b) => a.at - b.at).map((e) => e.tx);
-      return { rows, groups: stored.groups, syncId: stored.syncId, outbox, staleModels: stale, session: stored.session };
+      return { rows, tokens: stored.tokens, plan: stored.plan, syncId: stored.syncId, outbox, staleModels: stale, session: stored.session };
     },
 
     write(delta: PersistDelta) {
@@ -220,7 +221,7 @@ function indexedDbStorage(schema: AnySchema, options: IndexedDbOptions, load: Lo
         const tx = database.transaction(META, "readwrite");
         const store = tx.objectStore(META);
         const current = (await request(store.get("meta"))) as Meta | undefined;
-        store.put({ ...(current ?? meta({ syncId: null, groups: [] })), session }, "meta");
+        store.put({ ...(current ?? meta({ syncId: null, tokens: [], plan: null })), session }, "meta");
         await done(tx);
       });
     },

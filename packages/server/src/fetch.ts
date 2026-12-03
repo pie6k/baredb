@@ -168,14 +168,15 @@ function ndjson(iterator: AsyncIterator<unknown>): Response {
  *   the plan the client has, `meta` carries the plan when it differs).
  * - `POST …/pull`: NDJSON catch-up from `since` (optionally pushing `transactions` first).
  * - `POST …/push`: apply transactions (idempotent), JSON results.
- * - `GET  …/partial?model=&field=&key=`: JSON `{ actions, covered }` for a lazy load (`field` one of the model's load keys).
+ * - `GET  …/partial?model=&field=&key=`: JSON `{ actions, covered, stamp, tokens, planHash }` for a lazy load (`field`
+ *   one of the model's load keys).
  * - `POST …/partial` with `{ loads: [{ model, field, key }] }`: the same for many loads at once.
  * - `POST …/query` with `{ model, where, orderBy, limit, after }`: one page of a server query, JSON
- *   `{ actions, covered, ids, cursor }`; 403/400 `{ t: "error", code, message }` outside the model's `query` rules.
- * - `POST …/revalidate` with `{ items, digests? }`: the items' rows as of now (see `SyncEngine.revalidate`), JSON
- *   `{ stamp, tokens, planHash, plan?, answers, through }`.
+ *   `{ actions, covered, stamp, tokens, planHash, ids, cursor }`; 403/400 `{ t: "error", code, message }` outside the model's `query` rules.
+ * - `POST …/revalidate` with `{ items, digests?, planHash? }`: the items' rows as of now (see `SyncEngine.revalidate`),
+ *   JSON `{ stamp, syncId, tokens, planHash, plan?, items }`.
  * - `POST …/force-sync` with `{ model, ids }`: revalidates those rows (see `SyncEngine.forceSync`), JSON
- *   `{ actions, covered, repaired, missing }`.
+ *   `{ actions, covered, stamp, tokens, planHash, missing }`.
  *
  * A session that may not do what a request asks (`SyncSession.load`, `SyncSession.forceSync`) is answered 403
  * `{ t: "error", code: "NotAllowed", permission, message }`.

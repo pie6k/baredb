@@ -104,9 +104,9 @@ export interface EntityMethods<S extends AnySchema, N extends ModelNames<S>> {
   /** Loads all cascading descendants of lazy models (makes a following `delete()` undoable). */
   loadSubtree(): Promise<void>;
   /**
-   * Asks the server to repair this row and its eager-relation children from the database, for when a backend
-   * changed them without clientdb noticing: every device that can see them receives the fix. Resolves once the
-   * repaired rows are on this device. Needs `forceSync: true` on the server's session (`NotAllowedError` otherwise).
+   * Reads this row and its eager-relation children again from the database, as the viewer reads them now (a
+   * revalidation of this row). Resolves once they are on this device. Needs `forceSync: true` on the server's
+   * session (`NotAllowedError` otherwise).
    */
   forceSync(): Promise<ForceSyncOutcome>;
   toJSON(): ClientRow<S, N>;
@@ -226,8 +226,6 @@ export interface TransactionHandle {
 
 /** What `forceSync` found. */
 export interface ForceSyncOutcome {
-  /** Rows the server found out of date and repaired: the requested ones and their eager-relation children, as this viewer reads them. */
-  readonly repaired: readonly { readonly model: string; readonly id: string }[];
   /** Requested ids that don't exist or this viewer can't read (the server answers both alike). */
   readonly missing: readonly string[];
 }
