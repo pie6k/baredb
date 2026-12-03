@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -32,8 +33,9 @@ export class MemorySnapshotStore implements SnapshotStore {
 /** Stores chunks as JSON files; a stand-in for object storage (S3/R2) in single-node deployments. */
 export class FsSnapshotStore implements SnapshotStore {
   constructor(private readonly directory: string) {}
+  /** Keys hold group anchors, which are client-chosen ids of any length: hashed, every key fits a file name. */
   private path(key: string) {
-    return join(this.directory, `${encodeURIComponent(key)}.json`);
+    return join(this.directory, `${createHash("sha256").update(key).digest("base64url")}.json`);
   }
   async get(key: string) {
     try {
