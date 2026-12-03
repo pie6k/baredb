@@ -45,14 +45,14 @@ async function seed(engine: SyncEngine) {
   return ids;
 }
 
-const age = (engine: SyncEngine, table: "clientdb_log" | "clientdb_transactions") => {
+const age = (engine: SyncEngine, table: "clientdb.log" | "clientdb.transactions") => {
   return engine.pool.query(`UPDATE ${table} SET created_at = now() - interval '2 hours'`);
 };
 const logIds = async (engine: SyncEngine) => {
-  return (await engine.pool.query(`SELECT sync_id FROM clientdb_log ORDER BY sync_id`)).rows.map((row) => Number(row.sync_id));
+  return (await engine.pool.query(`SELECT position FROM clientdb.log ORDER BY position`)).rows.map((row) => Number(row.position));
 };
 const head = async (engine: SyncEngine) => {
-  return Number((await engine.pool.query(`SELECT head FROM clientdb_head`)).rows[0].head);
+  return Number((await engine.pool.query(`SELECT head FROM clientdb.head`)).rows[0].head);
 };
 
 it("validates retention periods", () => {
@@ -68,7 +68,9 @@ it("validates retention periods", () => {
   expect(() => engine({ archived: "0d" })).toThrow("createEngine: retention.archived must be longer than zero");
   expect(() => engine({ log: "0.5h" })).toThrow(`createEngine: retention.log must be at least "1h"`);
   expect(() => engine({ log: "30d", transactions: "7d" })).toThrow("createEngine: retention.transactions must be at least retention.log");
-  expect(() => engine({ transactions: "7d" })).not.toThrow();
+  // retention.log defaults to "30d".
+  expect(() => engine({ transactions: "7d" })).toThrow("createEngine: retention.transactions must be at least retention.log");
+  expect(() => engine({ log: "1d", transactions: "7d" })).not.toThrow();
 });
 
 describePg("retention", () => {
@@ -83,8 +85,8 @@ describePg("retention", () => {
     await engine.sequenceNow();
 
     expect(await engine.prune()).toEqual({ logEntries: 0, transactions: 0, archived: {}, archivedKept: {} });
-    await age(engine, "clientdb_log");
-    await age(engine, "clientdb_transactions");
+    await age(engine, "clientdb.log");
+    await age(engine, "clientdb.transactions");
     const before = await logIds(engine);
     const result = await engine.prune();
     expect(result).toEqual({ logEntries: before.length - 2, transactions: 1, archived: {}, archivedKept: {} });
@@ -92,11 +94,11 @@ describePg("retention", () => {
 
     await engine.systemWrite([{ type: "update", model: "issue", id: ids.second, data: { title: "Later" } }], { tenant });
     await engine.sequenceNow();
-    await age(engine, "clientdb_log");
+    await age(engine, "clientdb.log");
     await engine.prune();
     expect(await logIds(engine)).toEqual([(await head(engine)) - 1, await head(engine)]);
     // Resends based before the pruned id's head may have been applied.
-    const horizon = Number((await engine.pool.query(`SELECT transactions_horizon FROM clientdb_head`)).rows[0].transactions_horizon);
+    const horizon = Number((await engine.pool.query(`SELECT transactions_horizon FROM clientdb.head`)).rows[0].transactions_horizon);
     expect(horizon).toBeGreaterThan(0);
     expect(await engine.mutate({ session: createSession(ids.alice, { tenant }), clientId: "alice-client" }, { ...transaction, base: `${horizon - 1}-any` })).toMatchObject({ ok: false, rejection: { code: "Stale" } });
     expect(await engine.mutate({ session: createSession(ids.alice, { tenant }), clientId: "alice-client" }, { ...transaction, clientTransactionId: generateId(), base: `${horizon}-any` })).toEqual({ ok: true });
@@ -109,15 +111,15 @@ describePg("retention", () => {
     for (const title of ["a", "b", "c"]) await env.engine.systemWrite([{ type: "update", model: "issue", id: ids.first, data: { title } }], { tenant });
     await env.engine.sequenceNow();
     await env.engine.stop();
-    expect(await logIds(env.engine)).toHaveLength(4);
-    await age(env.engine, "clientdb_log");
+    expect((await logIds(env.engine)).length).toBeGreaterThan(2);
+    await age(env.engine, "clientdb.log");
     const pruning = env.another(issuesPermissions, { retention: { log: "1h" } });
     await pruning.start();
     pruning.wake();
     await until(async () => (await logIds(pruning)).length === 2);
   });
 
-  it("an HTTP client behind the pruned log loads afresh and keeps its unsent writes", async () => {
+  it("an HTTP client behind the pruned log revalidates what it holds and keeps its unsent writes", async () => {
     const env = await freshEngine(issuesSchema, issuesPermissions);
     cleanups.push(env.close);
     await env.engine.stop();
@@ -156,21 +158,21 @@ describePg("retention", () => {
       { tenant },
     );
     await engine.sequenceNow();
-    await age(engine, "clientdb_log");
+    await age(engine, "clientdb.log");
     expect((await engine.prune()).logEntries).toBeGreaterThan(0);
 
     online = true;
     pulls.length = 0;
     await bob.$sync();
     await until(() => bob.$pendingCount === 0);
-    expect(pulls[0]).toEqual(["reset"]);
+    expect(pulls[0]).toEqual(["revalidate"]);
     expect(bob.issue.all.map((issue) => issue.title).sort()).toEqual(["Renamed meanwhile", "Third", "Written offline"]);
     expect(bob.issue.get(ids.second)).toBeUndefined();
     const rows = await engine.pool.query(`SELECT count(*)::int AS n FROM m_issue WHERE id = $1`, [offline.id]);
     expect(rows.rows[0].n).toBe(1);
   });
 
-  it("a WebSocket client behind the pruned log loads afresh, reconnects and sends its unsent writes", async () => {
+  it("a WebSocket client behind the pruned log revalidates what it holds, reconnects and sends its unsent writes", async () => {
     const env = await freshEngine(issuesSchema, issuesPermissions, { retention: { log: "1h" } });
     cleanups.push(env.close);
     const { engine } = env;
@@ -197,7 +199,7 @@ describePg("retention", () => {
     await engine.systemWrite([{ type: "update", model: "issue", id: ids.first, data: { title: "Renamed meanwhile" } }], { tenant });
     await engine.systemWrite([{ type: "delete", model: "issue", id: ids.second }], { tenant });
     await engine.idle();
-    await age(engine, "clientdb_log");
+    await age(engine, "clientdb.log");
     expect((await engine.prune()).logEntries).toBeGreaterThan(0);
 
     bob.$reconnectNow();

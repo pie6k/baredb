@@ -19,7 +19,7 @@ async function framecast() {
 }
 
 /** Olga's live connection, recording what it receives and whether the engine dropped it. */
-async function olgaConnects(engine: SyncEngine, olga: string, resume?: { since: string; knownGroups: readonly string[] }) {
+async function olgaConnects(engine: SyncEngine, olga: string, resume?: { since: string; knownTokens: readonly string[]; planHash: string | null }) {
   const packets: SyncPacket[] = [];
   const dropped: unknown[] = [];
   const connection = await engine.connect({
@@ -34,21 +34,24 @@ async function olgaConnects(engine: SyncEngine, olga: string, resume?: { since: 
 }
 
 const lastSyncId = (packets: readonly SyncPacket[]) => packets.filter((packet) => packet.syncId !== null).at(-1)!.syncId!;
-const groupsOf = (packets: readonly SyncPacket[]) => {
-  const groups = new Set<string>();
+/** Where the packets leave a client: its tokens and plan. */
+const stateOf = (packets: readonly SyncPacket[]) => {
+  const tokens = new Set<string>();
+  let planHash: string | null = null;
   for (const action of packets.flatMap((packet) => packet.actions)) {
-    if (action.type !== "groups") continue;
-    for (const group of action.remove) groups.delete(group);
-    for (const group of action.add) groups.add(group);
+    if (action.type === "plan") planHash = action.hash;
+    if (action.type !== "tokens") continue;
+    for (const token of action.remove) tokens.delete(token);
+    for (const token of action.add) tokens.add(token);
   }
-  return [...groups];
+  return { knownTokens: [...tokens], planHash };
 };
 const upsertsOf = (packets: readonly SyncPacket[], model: string, id: string) => {
   return packets.flatMap((packet) => packet.actions).filter((action): action is Extract<SyncAction, { type: "upsert" }> => action.type === "upsert" && action.model === model && action.id === id);
 };
 
 /** Makes the next call of one of the engine's database steps fail, as a dropped connection or a statement timeout would. */
-function failOnce(engine: SyncEngine, method: "grantedRows" | "catchUp") {
+function failOnce(engine: SyncEngine, method: "deliverTo" | "catchUp") {
   const target = engine as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
   const original = target[method]!.bind(engine);
   let failed = false;
@@ -66,9 +69,9 @@ describePg("a connection whose delivery fails", () => {
     const { engine, ids } = await framecast();
     const olga = await olgaConnects(engine, ids.olga);
     const before = olga.packets.length;
-    failOnce(engine, "grantedRows");
+    failOnce(engine, "deliverTo");
 
-    // One transaction renames Olga and adds her to a new team: delivering it reads the new team's rows, which fails.
+    // One transaction renames Olga and adds her to a new team; delivering it fails.
     const team = "team-b";
     await engine.systemWrite([
       { type: "update", model: "user", id: ids.olga, data: { name: "Olga Renamed" } },
@@ -86,9 +89,9 @@ describePg("a connection whose delivery fails", () => {
     // Nothing after the failed batch was delivered: the client's position stays before it.
     expect(olga.packets.slice(before)).toEqual([]);
 
-    const resumed = await olgaConnects(engine, ids.olga, { since: lastSyncId(olga.packets), knownGroups: groupsOf(olga.packets) });
+    const resumed = await olgaConnects(engine, ids.olga, { since: lastSyncId(olga.packets), ...stateOf(olga.packets) });
     expect(upsertsOf(resumed.packets, "user", ids.olga).at(-1)?.row[2]).toBe("Olga Renamed");
-    expect(upsertsOf(resumed.packets, "team", team)).not.toHaveLength(0);
+    expect(resumed.packets.flatMap((packet) => packet.actions)).toContainEqual(expect.objectContaining({ type: "tokens", add: expect.arrayContaining([`team.members|${team}`]) }));
     expect(upsertsOf(resumed.packets, "team", ids.studio).map((upsert) => upsert.row[1])).toEqual(["Studio 2"]);
   });
 
@@ -96,7 +99,7 @@ describePg("a connection whose delivery fails", () => {
     const { engine, ids } = await framecast();
     const first = await olgaConnects(engine, ids.olga);
     failOnce(engine, "catchUp");
-    await expect(olgaConnects(engine, ids.olga, { since: lastSyncId(first.packets), knownGroups: groupsOf(first.packets) })).rejects.toThrow(/Connection terminated/);
+    await expect(olgaConnects(engine, ids.olga, { since: lastSyncId(first.packets), ...stateOf(first.packets) })).rejects.toThrow(/Connection terminated/);
     expect((engine as unknown as { connections: Set<Connection> }).connections.size).toBe(1);
   });
 });
@@ -106,13 +109,13 @@ describePg("a process that falls behind the log's pruning", () => {
     const { engine: lagging, ids, pool, another } = await framecast();
     const olga = await olgaConnects(lagging, ids.olga);
     const since = lastSyncId(olga.packets);
-    const knownGroups = groupsOf(olga.packets);
+    const known = stateOf(olga.packets);
 
     // Another process sequences a batch, and prunes the log through it before the lagging one published it.
     const current = another(framecastPermissions);
     await current.systemWrite([{ type: "update", model: "user", id: ids.olga, data: { name: "Olga Renamed" } }]);
     await current.sequenceNow();
-    await pool.query(`DELETE FROM clientdb_log`);
+    await pool.query(`DELETE FROM clientdb.log`);
     await current.systemWrite([{ type: "update", model: "team", id: ids.studio, data: { name: "Studio 2" } }]);
     await current.sequenceNow();
 
@@ -120,6 +123,6 @@ describePg("a process that falls behind the log's pruning", () => {
     await olga.connection.settled();
     expect(olga.dropped).toHaveLength(1);
     expect(olga.packets.filter((packet) => packet.syncId !== null).map((packet) => packet.syncId)).toEqual([since]);
-    await expect(olgaConnects(lagging, ids.olga, { since, knownGroups })).rejects.toThrow(/pruned|older/);
+    await expect(olgaConnects(lagging, ids.olga, { since, ...known })).rejects.toThrow(/pruned|older/);
   });
 });

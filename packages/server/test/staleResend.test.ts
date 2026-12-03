@@ -22,8 +22,8 @@ async function until(condition: () => boolean, timeoutMs = 5000) {
 
 /** Everything the server keeps for a while (log entries, transaction ids) is three hours old. */
 async function threeHoursPass(engine: SyncEngine) {
-  await engine.pool.query(`UPDATE clientdb_log SET created_at = now() - interval '3 hours'`);
-  await engine.pool.query(`UPDATE clientdb_transactions SET created_at = now() - interval '3 hours'`);
+  await engine.pool.query(`UPDATE clientdb.log SET created_at = now() - interval '3 hours'`);
+  await engine.pool.query(`UPDATE clientdb.transactions SET created_at = now() - interval '3 hours'`);
 }
 
 const roleOf = async (engine: SyncEngine, membership: string) => {
@@ -92,8 +92,8 @@ describePg("resending after the server pruned what it kept", () => {
 
     await laptop.$sync();
     await until(() => laptop.$pendingCount === 0);
-    // The server refuses to catch up a client behind its log before it applies anything; the client loads afresh.
-    expect(network.pulls[0]).toEqual(["reset"]);
+    // The server refuses to catch up a client behind its log before it applies anything; the client revalidates what it holds.
+    expect(network.pulls[0]).toEqual(["revalidate"]);
     expect(await roleOf(engine, ids.maxInStudio)).toBe("member");
     expect(laptop.teamMember.get(ids.maxInStudio)!.role).toBe("member");
     // The rename was tried from the same old position: the server can't tell it from the promotion, so it refuses both.
@@ -106,14 +106,14 @@ describePg("resending after the server pruned what it kept", () => {
     expect(laptop.device.get(ids.olgaLaptop)!.name).toBe("Olga's laptop");
   });
 
-  it("while the server keeps the ids, a client behind the pruned log loads afresh and each of its writes applies once", async () => {
+  it("while the server keeps the ids, a client behind the pruned log revalidates and each of its writes applies once", async () => {
     const { engine, ids, laptop, network, rejections, promotion, rename, pruned } = await aLongTrainRide({ log: "1h" });
     expect(pruned.logEntries).toBeGreaterThan(0);
     expect(pruned.transactions).toBe(0);
 
     await laptop.$sync();
     await until(() => laptop.$pendingCount === 0);
-    expect(network.pulls[0]).toEqual(["reset"]);
+    expect(network.pulls[0]).toEqual(["revalidate"]);
     await promotion.confirmed;
     await rename.confirmed;
     expect(rejections).toEqual([]);

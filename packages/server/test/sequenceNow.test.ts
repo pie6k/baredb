@@ -20,7 +20,7 @@ async function stoppedEngine() {
   const env = await freshEngine(schema, permissions);
   cleanups.push(env.close);
   await env.engine.stop();
-  const logged = async () => (await env.pool.query(`SELECT actions FROM clientdb_log ORDER BY sync_id`)).rows.flatMap((row) => (row.actions as { id?: string }[]).map((action) => action.id));
+  const logged = async () => (await env.pool.query(`SELECT action FROM clientdb.log ORDER BY position`)).rows.map((row) => row.action as { kind: string; id?: string }).filter((action) => action.kind === "row").map((action) => action.id);
   return { ...env, logged };
 }
 
@@ -54,17 +54,17 @@ describePg("sequenceNow", () => {
     const env = await freshEngine(schema, permissions);
     cleanups.push(env.close);
     const engine = env.engine;
-    const target = engine as unknown as { sequenceStep: () => Promise<boolean> };
-    const original = target.sequenceStep.bind(engine);
+    const target = engine as unknown as { drainStep: (batchSize: number) => Promise<number> };
+    const original = target.drainStep.bind(engine);
     let failures = 1;
-    target.sequenceStep = () => (failures-- > 0 ? Promise.reject(new Error("deadlock detected")) : original());
+    target.drainStep = (batchSize) => (failures-- > 0 ? Promise.reject(new Error("deadlock detected")) : original(batchSize));
     const warn = console.warn;
     const warnings: unknown[][] = [];
     console.warn = (...args: unknown[]) => warnings.push(args);
     try {
       await engine.systemWrite([{ type: "create", model: "note", id: "a", data: { id: "a", title: "A" } }]);
       const deadline = Date.now() + 5000;
-      while ((await env.pool.query(`SELECT count(*)::int AS n FROM clientdb_log`)).rows[0].n === 0) {
+      while ((await env.pool.query(`SELECT count(*)::int AS n FROM clientdb.log`)).rows[0].n === 0) {
         if (Date.now() > deadline) throw new Error("the write was never sequenced");
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
