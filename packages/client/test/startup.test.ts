@@ -1,5 +1,5 @@
 import { afterEach, expect, it } from "vitest";
-import { createDatabaseClient, SyncRequestError } from "@clientdb/client";
+import { createDatabaseClient, NotAllowedError, SyncRequestError } from "@clientdb/client";
 import { PROTOCOL_VERSION, type LoadResult, type StreamMessage, type SyncAction } from "@clientdb/core";
 import { issuesSchema } from "@clientdb/fixtures";
 
@@ -30,7 +30,7 @@ function fakeServer() {
   return { state, urls, fetch };
 }
 
-function start(server: ReturnType<typeof fakeServer>, extra: { load?: "lazy"; onError?: (error: Error) => void } = {}) {
+function start(server: ReturnType<typeof fakeServer>, extra: { load?: "lazy" | "all"; onError?: (error: Error) => void } = {}) {
   const focusTarget = new EventTarget();
   const db = createDatabaseClient({ schema: issuesSchema, url, fetch: server.fetch, focusTarget, reconnect: { minDelayMs: 5, maxDelayMs: 20 }, onError: () => {}, ...extra });
   cleanups.push(() => db.$close());
@@ -116,4 +116,29 @@ it('load: "lazy" bootstraps no rows and keeps only what it loads: held rows upda
   server.state.pullActions = [{ type: "delete", model: "issue", id: "i1", revision: 5 }];
   await db.$sync();
   expect(db.$view.replica.tables.issue!.rows.get("i1")?.visible ?? false).toBe(false);
+});
+
+it('load: "all" asks for every model, and a session that refuses it stops the client with NotAllowedError', async () => {
+  const server = fakeServer();
+  const refusing: typeof globalThis.fetch = async (input, init) => {
+    if (String(input).includes("/bootstrap") && String(input).includes("load=all")) {
+      return Response.json({ t: "error", code: "NotAllowed", permission: "load", message: 'this session may download at most load: "lazy"' }, { status: 403 });
+    }
+    return server.fetch(input, init);
+  };
+  const { db } = start({ ...server, fetch: refusing }, { load: "all" });
+  const error = await db.$ready().then(
+    () => null,
+    (rejection: unknown) => rejection,
+  );
+  expect(error).toBeInstanceOf(NotAllowedError);
+  expect(error).toBeInstanceOf(SyncRequestError);
+  expect(error).toMatchObject({ permission: "load", status: 403, message: 'this session may download at most load: "lazy"' });
+  const requests = server.urls.length;
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(server.urls.length).toBe(requests);
+});
+
+it('load: "all" with eviction is refused when the client is created', () => {
+  expect(() => createDatabaseClient({ schema: issuesSchema, url, load: "all", eviction: { maxRows: 100 } })).toThrow(/load: "all" keeps every model whole/);
 });

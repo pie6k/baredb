@@ -23,3 +23,33 @@ it("keeps restricted fields hidden across a reload from IndexedDB", async () => 
   replica.receive({ syncId: null, actions: [{ type: "groups", add: [], remove: ["customer|u"] }] });
   expect(replica.get("license", "shown")!.data).toEqual(["shown", "Seat", undefined]);
 });
+
+it("refetches models whose rows the client holds otherwise after its load mode changed", async () => {
+  const customer = model({ name: t.string() }, { load: "eager" });
+  const payment = model({ customer: t.belongsTo("customer", { inverse: "payments" }), amount: t.decimal() });
+  const schema = createSchema({ customer, payment });
+  const factory = new IDBFactory();
+  const write = async (load: "schema" | "all") => {
+    const storage = indexedDb({ name: "modes", indexedDB: factory })(schema, { load });
+    await storage.writeAll(
+      [
+        { model: "customer", id: "c1", row: ["c1", "Olga"], revision: 1, groups: null },
+        { model: "payment", id: "p1", row: ["p1", "c1", "12.00"], revision: 1, groups: null },
+      ],
+      { syncId: "1", groups: [] },
+    );
+    await storage.close();
+  };
+  const staleAfter = async (load: "schema" | "all" | "lazy") => {
+    const storage = indexedDb({ name: "modes", indexedDB: factory })(schema, { load });
+    const state = await storage.load();
+    await storage.close();
+    return state!.staleModels;
+  };
+  await write("schema");
+  // Some payments (a lazy model) were stored; a client that holds every payment must fetch them all.
+  expect(await staleAfter("all")).toEqual(["payment"]);
+  await write("all");
+  expect(await staleAfter("all")).toEqual([]);
+  expect(await staleAfter("lazy")).toEqual(["customer", "payment"]);
+});
