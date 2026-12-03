@@ -604,6 +604,8 @@ export interface ConnectOptions {
   readonly clientIds?: readonly string[];
   /** The addresses the client wants changes of (see `Hello.interest`); absent: every change it may read. */
   readonly interest?: readonly string[];
+  /** In-process clients (`connectClient`): resolves once what the client started on received packets (loads, revalidations) is applied; `idle()` waits for it. */
+  readonly applied?: () => Promise<void>;
   /**
    * The engine dropped the connection: a delivery or a write failed on a database error, so what it should have
    * sent is lost. Close the transport; the client reconnects, resumes from the last sync id it received and resends
@@ -709,7 +711,7 @@ export class Connection {
   }
 
   settled() {
-    return Promise.all([this.queue, this.mutations]).then(() => {});
+    return Promise.all([this.queue, this.mutations, this.options.applied?.()]).then(() => {});
   }
 
   send(packet: SyncPacket) {

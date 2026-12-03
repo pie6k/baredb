@@ -118,11 +118,13 @@ export async function connectClient<S extends AnySchema>(engine: SyncEngine<any>
       knownTokens: resume ? [...db.$tokens] : undefined,
       planHash: db.$view.replica.planHash,
       interest: db.$view.replica.interest(),
+      applied: () => db.$view.settled(),
       load: options.load,
     });
     for (const replay of replays.values()) void connection.addInterest([], replay);
   };
   await open(false);
+  await current.idle();
   return {
     db,
     get connection() {
@@ -137,6 +139,7 @@ export async function connectClient<S extends AnySchema>(engine: SyncEngine<any>
       online = true;
       await open(true);
       for (const transactions of queued.splice(0)) await connection!.mutate(transactions);
+      await current.idle();
     },
     async setSession(changes) {
       session = sessionOf(changes);

@@ -197,6 +197,9 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
   private revalidatedWaiters: (() => void)[] = [];
   /** Revalidations that failed in a row: the next retry waits longer. */
   private revalidationFailures = 0;
+  /** Loads and revalidations in flight, and who waits for none to be. */
+  private busy = 0;
+  private settledWaiters: (() => void)[] = [];
   /** Rows with an observed atom (a field, `archived`, `dirty`, or `get(id)`): they keep the loads holding them from eviction. */
   private readonly observedRows = new Set<RowState>();
   private readonly handles = new Map<string, Handle>();
@@ -368,7 +371,7 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
       if (rejection) this.reportRejection(rejection, handle);
     }
     if (changes.settled.length) this.undoAtom?.changed();
-    for (const request of changes.requests) void this.revalidate(request);
+    for (const request of changes.requests) void this.track(this.revalidate(request));
     if (changes.interest) this.options.interest?.(changes.interest);
     if (changes.persist) for (const listener of this.persistListeners) listener(changes.persist);
     if (changes.settled.length) this.emitOutbox();
@@ -616,7 +619,7 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
     const batch = [...this.pendingCoverage.entries()];
     this.pendingCoverage.clear();
     if (batch.length === 0) return;
-    const request = this.fetchLoads(batch.map(([, entry]) => entry.load));
+    const request = this.track(this.fetchLoads(batch.map(([, entry]) => entry.load)));
     for (const [coverageId, entry] of batch) {
       const done = request
         .then(() => entry.done.resolve())
@@ -669,6 +672,21 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
       });
     }
     return clears === this.clears;
+  }
+
+  private async track<T>(work: Promise<T>): Promise<T> {
+    this.busy++;
+    try {
+      return await work;
+    } finally {
+      if (--this.busy === 0 && this.settledWaiters.length) for (const resolve of this.settledWaiters.splice(0)) resolve();
+    }
+  }
+
+  /** Resolves once no load or revalidation is in flight (tests: the server's answers to what the stream started are applied). */
+  settled(): Promise<void> {
+    if (this.busy === 0) return Promise.resolve();
+    return new Promise((resolve) => this.settledWaiters.push(resolve));
   }
 
   /** Resolves once no full revalidation is pending. */

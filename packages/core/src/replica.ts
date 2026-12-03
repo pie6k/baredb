@@ -660,6 +660,11 @@ export class Replica {
     return result;
   }
 
+  /** A row created here is held from now on: the stream must send a lazy model's row its changes (the confirming upsert first). */
+  private wantCreated(row: RowState) {
+    if (!row.base && this.isLazy(row.table.meta)) this.interestAdded.add(rowKey(row.table.name, row.id));
+  }
+
   /**
    * `expand` (`spec/replica.md` §4): turns one op into row effects plus its undo steps. The server
    * implements the same rules in SQL and is checked against the same vectors.
@@ -673,6 +678,7 @@ export class Replica {
         if (existing?.visible) throw new CoreError("Conflict", `${op.model} ${op.id} already exists`);
         const row = existing ?? this.newRow(table, op.id, data, null, 0);
         this.addEffect(tx, row, { kind: "create", data });
+        this.wantCreated(row);
         touched.add(row);
         tx.undo.push({ kind: "delete", model: op.model, id: op.id });
         return { unloaded: 0 };
@@ -684,6 +690,7 @@ export class Replica {
           const id = data[0] as string;
           const row = table.rows.get(id) ?? this.newRow(table, id, data, null, 0);
           this.addEffect(tx, row, { kind: "create", data });
+          this.wantCreated(row);
           touched.add(row);
           tx.undo.push({ kind: "delete", model: entry.model, id });
         }
@@ -1344,7 +1351,8 @@ export class Replica {
       if (tomb !== undefined && (tomb > stamp || (tomb === stamp && !authoritative))) return false;
       if (row?.base && (row.stamp > stamp || (row.stamp === stamp && !authoritative))) return false;
     }
-    if (fromStream && this.isLazy(meta) && !row?.base && !this.wanted(table, data)) return false;
+    // A row with pending local writes (a create) is held too: the stream brings its confirmed copy.
+    if (fromStream && this.isLazy(meta) && !row?.base && !row?.transactions && !this.wanted(table, data)) return false;
     if (hidden?.length) for (const field of hidden) data[meta.fieldIndex[field]!] = undefined;
     const key = rowKey(model, id);
     this.absent.delete(key);
@@ -2038,13 +2046,14 @@ export class Replica {
 
   /**
    * The addresses the stream should send changes of (`Hello.interest`), or undefined when it should send everything
-   * (no model is lazy): whole models as `model:*`, held rows of lazy models, coverage keys and their parents.
+   * (no model is lazy): whole models as `model:*`, held and locally created rows of lazy models, coverage keys and
+   * their parents.
    */
   interest(): string[] | undefined {
     const lazy = Object.values(this.tables).filter((table) => !table.meta.serverOnly && this.isLazy(table.meta));
     if (!lazy.length) return undefined;
     const out = new Set<string>(this.wholeModels().map((model) => coverageKey(model, null, null)));
-    for (const table of lazy) for (const row of table.rows.values()) if (row.base) out.add(rowKey(table.name, row.id));
+    for (const table of lazy) for (const row of table.rows.keys()) out.add(rowKey(table.name, row));
     for (const key of this.covered.keys()) for (const address of this.keyAddresses(key)) out.add(address);
     return [...out];
   }
