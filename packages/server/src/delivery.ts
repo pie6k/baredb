@@ -90,11 +90,16 @@ export function deliver(schema: AnySchema, plan: AccessPlan, entries: Iterable<L
       if (action.tokens === null || action.tokens.some((token) => state.walk.has(token))) out.actions.push({ type: "invalidate", models: action.models, ...(action.lazyOnly ? { lazyOnly: true } : {}) });
       continue;
     }
-    if (!action.tokens.some((token) => state.walk.has(token)) && !action.edgeKeys.some((token) => state.walk.has(token))) continue;
-    if (state.interest && !action.addresses.some((address) => state.interest!.has(address))) continue;
+    if (!holdsAny(state.walk, action.tokens) && !holdsAny(state.walk, action.edgeKeys)) continue;
+    if (state.interest && !holdsAny(state.interest, action.addresses)) continue;
     const decided = decide(schema, plan, action, entry.position, state.walk, state.viewerId);
     if (!decided) continue;
     out.actions.push(decided);
     if (decided.type === "upsert" && state.interest) state.interest.add(`${decided.model}:${decided.id}`);
   }
+}
+
+function holdsAny(set: ReadonlySet<string>, values: readonly string[]): boolean {
+  for (let index = 0; index < values.length; index++) if (set.has(values[index]!)) return true;
+  return false;
 }

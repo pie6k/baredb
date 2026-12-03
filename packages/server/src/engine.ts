@@ -1293,15 +1293,23 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     if (!fresh.length) return;
     // The head went back: the database was restored from a backup, and the entries kept in memory are gone.
     if (fresh[0]!.position <= (this.recentLog.last?.position ?? 0)) this.recentLog.clear();
+    // Each connection gets only the entries the index routes to it (a superset; delivery decides), in order.
+    const byConnection = new Map<Connection, LogEntry[]>();
     const recipients = new Set<Connection>();
     for (const entry of fresh) {
       this.lastPublished = entry.position;
       this.lastPublishedNonce = entry.nonce;
       this.recentLog.append(entry);
       if (entry.action.kind === "tokens") for (const connection of this.fanout.viewerConnections(entry.tenantId, entry.action.viewer)) connection.expectTokens(entry.action.add);
+      recipients.clear();
       this.fanout.recipients(entry, recipients);
+      for (const connection of recipients) {
+        const entries = byConnection.get(connection);
+        if (entries) entries.push(entry);
+        else byConnection.set(connection, [entry]);
+      }
     }
-    for (const connection of recipients) connection.enqueue(() => this.deliverTo(connection, fresh));
+    for (const [connection, entries] of byConnection) connection.enqueue(() => this.deliverTo(connection, entries));
   }
 
   private async deliverTo(connection: Connection, entries: readonly LogEntry[]) {
