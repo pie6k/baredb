@@ -223,14 +223,15 @@ private func best(_ outcomes: [Outcome]) -> Outcome {
 private func rowId(_ row: AccessRow) -> String { (row["id"] ?? .null).jsString }
 
 /// The rows and restricted fields a viewer reads in `source`, as the least fixpoint of the plan's terms. A parent absent
-/// from the source passes (the row is then pending) unless `knownAbsent` says it is gone.
-func evaluateRows(_ plan: AccessPlan, _ source: AccessRowSource, viewerId: String?, tokens: Set<String>, knownAbsent: (String, String) -> Bool) -> AccessEvaluation {
+/// from the source passes (the row is then pending) unless `knownAbsent` (parent model and id, row model and id) says it
+/// is gone for that row.
+func evaluateRows(_ plan: AccessPlan, _ source: AccessRowSource, viewerId: String?, tokens: Set<String>, knownAbsent: (String, String, String, String) -> Bool) -> AccessEvaluation {
   let models = plan.modelOrder
   var rows: [String: Set<String>] = [:]
   for model in models { rows[model] = [] }
   var pending = OrderedSet<String>()
 
-  func outcome(_ term: Term, _ row: AccessRow, checkPending: Bool) -> Outcome {
+  func outcome(_ term: Term, _ rowModel: String, _ row: AccessRow, checkPending: Bool) -> Outcome {
     var uncertain = false
     for atom in term.atoms {
       switch atom {
@@ -242,7 +243,7 @@ func evaluateRows(_ plan: AccessPlan, _ source: AccessRowSource, viewerId: Strin
         guard let parentId = row[column], !parentId.isNull else { return .fail }
         let id = parentId.jsString
         guard let parent = source.get(model, id) else {
-          if knownAbsent(model, id) { return .fail }
+          if knownAbsent(model, id, rowModel, rowId(row)) { return .fail }
           uncertain = true
           continue
         }
@@ -271,7 +272,7 @@ func evaluateRows(_ plan: AccessPlan, _ source: AccessRowSource, viewerId: Strin
       for row in source.rows(model) {
         let id = rowId(row)
         if rows[model]!.contains(id) { continue }
-        let result = best(plan.models[model]!.read.map { outcome($0, row, checkPending: true) })
+        let result = best(plan.models[model]!.read.map { outcome($0, model, row, checkPending: true) })
         if result == .fail { continue }
         rows[model]!.insert(id)
         if result == .pending { pending.insert("\(model):\(id)") }
@@ -287,7 +288,7 @@ func evaluateRows(_ plan: AccessPlan, _ source: AccessRowSource, viewerId: Strin
     for id in rows[model]! {
       guard let row = source.get(model, id) else { continue }
       for (field, terms) in restricted {
-        let result = best(terms.map { outcome($0, row, checkPending: false) })
+        let result = best(terms.map { outcome($0, model, row, checkPending: false) })
         if result != .fail { fields[model]![id, default: []].insert(field) }
         if result == .pending { pending.insert("\(model):\(id)") }
       }

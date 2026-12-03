@@ -556,6 +556,18 @@ const scenarios: { name: string; description: string; schema?: string; load?: "l
     ],
   },
   {
+    name: "parent-gone-before-child",
+    description:
+      "A parent removed at one position fails the edges of rows held from before it, not of a row the server sent later: that row was readable then, so it is staged and read again by id (the answer brings the parent).",
+    load: "all",
+    steps: [
+      ...member,
+      { do: "receive", packet: { syncId: "2", actions: [removed("issue", "i2", 2)] } },
+      { do: "receive", packet: { syncId: "3", actions: [full("comment", comment("c9", "i2"), 3)] } },
+      (previous) => ({ do: "answer", id: lastRequest(previous), result: answered(3, [{ actions: [full("issue", issue("i2"), 3), full("comment", comment("c9", "i2"), 3)] }]) }),
+    ],
+  },
+  {
     name: "lazy-replica",
     description: "With load: lazy every model is lazy: rows come in only through loads and the coverage they mark.",
     load: "lazy",

@@ -1493,10 +1493,14 @@ public final class Replica {
     return nil
   }
 
-  /// Whether a parent is known gone: a read answered it missing, or the server removed it, and it isn't held.
-  private func blocked(_ model: String, _ id: String) -> Bool {
+  /// Whether a parent is known gone for a row: a read answered it missing, or the server removed it, at or after the
+  /// row's own copy. A row the server sent later was readable then, so its parent may be back: fetched, not failed.
+  private func blocked(_ model: String, _ id: String, _ childModel: String, _ childId: String) -> Bool {
     if tableByName[model]?.rows[id]?.base != nil { return false }
-    return absent[rowKey(model, id)] != nil || tombstone(model, id) != nil
+    let gone = max(absent[rowKey(model, id)] ?? -1, tombstone(model, id) ?? -1)
+    if gone < 0 { return false }
+    guard let child = tableByName[childModel]?.rows[childId], child.base != nil else { return true }
+    return child.stamp <= gone
   }
 
   private func accessRow(_ row: RowState) -> AccessRow {
@@ -1581,7 +1585,8 @@ public final class Replica {
           let parentId = base[row.table.meta.fieldIndex[relation.fk]!]
           if parentId.isNull { continue }
           let parentKey = parentId.jsString
-          if tableByName[relation.parent]?.rows[parentKey]?.base != nil || absent[rowKey(relation.parent, parentKey)] != nil { continue }
+          // A parent read missing at or after the row's copy stays missing; one read missing before it is asked again.
+          if tableByName[relation.parent]?.rows[parentKey]?.base != nil || (absent[rowKey(relation.parent, parentKey)] ?? -1) >= row.stamp { continue }
           var ids = missing[relation.parent] ?? OrderedSet()
           ids.insert(parentKey)
           missing[relation.parent] = ids
@@ -1888,8 +1893,7 @@ public final class Replica {
       default: break
       }
     }
-    // A full revalidation read everything held: rows it brought need no reads of their own.
-    var events = AccessEvents(appeared: record.full ? [] : appeared)
+    var events = AccessEvents(appeared: appeared)
     if stamp >= cursor {
       let next = Set(result.tokens)
       let current = Set(tokens.elements)

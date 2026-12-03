@@ -335,8 +335,8 @@ export interface AccessEvaluation {
 export interface EvaluateOptions {
   /** Treat a parent absent from the source as passing: for every row, or for the rows this returns true for. */
   readonly absentParentPasses?: boolean | ((model: string, id: string) => boolean);
-  /** Parents known gone (deleted, or out of reach): edges to them fail even where absent parents pass. */
-  readonly knownAbsent?: (model: string, id: string) => boolean;
+  /** Parents known gone for this row (deleted, or out of reach): edges to them fail even where absent parents pass. */
+  readonly knownAbsent?: (model: string, id: string, childModel: string, childId: string) => boolean;
 }
 
 type Outcome = "pass" | "pending" | "fail";
@@ -367,7 +367,7 @@ function termOutcome(term: Term, model: string, row: AccessRow, evaluation: Eval
         if (parentId == null) return "fail";
         const parent = source.get(atom.model, String(parentId));
         if (!parent) {
-          if (options.knownAbsent?.(atom.model, String(parentId))) return "fail";
+          if (options.knownAbsent?.(atom.model, String(parentId), model, String(row.id))) return "fail";
           const passes = typeof options.absentParentPasses === "function" ? options.absentParentPasses(model, String(row.id)) : options.absentParentPasses;
           if (!passes) return "fail";
           pending = true;

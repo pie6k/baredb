@@ -348,7 +348,8 @@ export class Client {
       for (const column of COLUMNS[model]) {
         if (column.kind !== "fk" || row[column.name] == null) continue;
         const parentId = String(row[column.name]);
-        if (this.data[column.target!].has(parentId) || this.absent.has(k(column.target!, parentId))) continue;
+        // A parent read missing at or after the row's copy stays missing; one read missing before it is asked again.
+        if (this.data[column.target!].has(parentId) || (this.absent.get(k(column.target!, parentId)) ?? -1) >= (this.stamps.get(staged) ?? -1)) continue;
         let set = missing.get(column.target!);
         if (!set) missing.set(column.target!, (set = new Set()));
         set.add(parentId);
@@ -434,15 +435,18 @@ export class Client {
     // pass by evaluating against data where the absent parent is replaced with nothing and marked "known".
     const view = emptyData();
     for (const model of MODELS) for (const [id, row] of this.data[model]) view[model].set(id, row);
-    // Parents the server deleted (or took out of reach) are known gone, not "not yet shipped".
-    const blocked = new Set([...this.absent.keys(), ...(this.flag("stageDeletedParents") ? [] : this.tombs.keys())]);
+    // Parents the server deleted (or took out of reach) are known gone, not "not yet shipped", for rows whose copy is
+    // no newer: a row the server sent after the parent left was readable then, so the parent may be back.
+    const gone = (key: string) => Math.max(this.absent.get(key) ?? -1, this.flag("stageDeletedParents") ? -1 : (this.tombs.get(key) ?? -1));
     // A child whose edge points at a known-absent parent: drop that column so its edge term fails.
     for (const model of MODELS) for (const [id, row] of view[model]) {
       let changed: Record<string, unknown> | null = null;
       for (const column of COLUMNS[model]) {
         if (column.kind !== "fk" || row[column.name] == null) continue;
         const parentId = String(row[column.name]);
-        if (blocked.has(k(column.target!, parentId)) && !this.data[column.target!].has(parentId)) (changed ??= { ...row })[column.name] = null;
+        const parentGone = gone(k(column.target!, parentId));
+        const blocked = parentGone >= 0 && (this.stamps.get(k(model, id)) ?? -1) <= parentGone;
+        if (blocked && !this.data[column.target!].has(parentId)) (changed ??= { ...row })[column.name] = null;
       }
       if (changed) view[model].set(id, changed as Row);
     }
@@ -632,7 +636,6 @@ export class Client {
       for (const deferred of this.deferredScopes.splice(0)) this.sendRevalidation(deferred, false);
       this.cursor = Math.max(this.cursor, stamp);
     }
-    // A full revalidation read everything held: rows it brought need no reads of their own.
-    this.settle({ appeared: pending.full ? [] : appeared, gained, invalidated: [], plan: false });
+    this.settle({ appeared, gained, invalidated: [], plan: false });
   }
 }

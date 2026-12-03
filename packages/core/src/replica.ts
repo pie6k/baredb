@@ -1555,10 +1555,16 @@ export class Replica {
     return null;
   }
 
-  /** Whether a parent is known gone: a read answered it missing, or the server removed it, and it isn't held. */
-  private blocked(model: string, id: string): boolean {
+  /**
+   * Whether a parent is known gone for a row: a read answered it missing, or the server removed it, at or after the
+   * row's own copy. A row the server sent later was readable then, so its parent may be back: fetched, not failed.
+   */
+  private blocked(model: string, id: string, childModel: string, childId: string): boolean {
     if (this.tables[model]?.rows.get(id)?.base) return false;
-    return this.absent.has(rowKey(model, id)) || this.tombstone(model, id) !== undefined;
+    const gone = Math.max(this.absent.get(rowKey(model, id)) ?? -1, this.tombstone(model, id) ?? -1);
+    if (gone < 0) return false;
+    const child = this.tables[childModel]?.rows.get(childId);
+    return !child?.base || child.stamp <= gone;
   }
 
   /** Held server rows as the plan reads them. */
@@ -1581,7 +1587,7 @@ export class Replica {
     if (!plan || plan.hash !== this.planHash || !this.accessStale) return null;
     this.accessStale = false;
     // An edge to a parent known gone fails; a token the row names through the same foreign key still holds.
-    const evaluation = evaluateRows(plan, this.accessSource(), { id: this.viewerId, tokens: this.tokens }, { absentParentPasses: true, knownAbsent: (model, id) => this.blocked(model, id) });
+    const evaluation = evaluateRows(plan, this.accessSource(), { id: this.viewerId, tokens: this.tokens }, { absentParentPasses: true, knownAbsent: (model, id, childModel, childId) => this.blocked(model, id, childModel, childId) });
     this.received.clear();
     return evaluation;
   }
@@ -1658,7 +1664,8 @@ export class Replica {
         for (const relation of Object.values(row.table.meta.forward)) {
           const parentId = row.base[row.table.meta.fieldIndex[relation.fk]!];
           if (parentId == null) continue;
-          if (this.tables[relation.target]?.rows.get(String(parentId))?.base || this.absent.has(rowKey(relation.target, String(parentId)))) continue;
+          // A parent read missing at or after the row's copy stays missing; one read missing before it is asked again.
+          if (this.tables[relation.target]?.rows.get(String(parentId))?.base || (this.absent.get(rowKey(relation.target, String(parentId))) ?? -1) >= row.stamp) continue;
           let ids = missing.get(relation.target);
           if (!ids) missing.set(relation.target, (ids = new Set()));
           ids.add(String(parentId));
@@ -1967,7 +1974,7 @@ export class Replica {
       if (stamp >= this.cursor && result.syncId !== this.syncId) this.moveTo(result.syncId);
     }
     // A full revalidation read everything held: rows it brought need no reads of their own.
-    this.settleAccess({ appeared: record.full ? [] : appeared, gained, lost, invalidated: new Set(), plan: false });
+    this.settleAccess({ appeared, gained, lost, invalidated: new Set(), plan: false });
     if (record.full && this.awaitingFull) this.finishFull(stamp);
   }
 

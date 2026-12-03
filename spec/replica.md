@@ -185,14 +185,14 @@ The replica evaluates the access plan (`docs/sync-architecture.md` §5) over the
 
 - Each model's read **terms** are alternatives; a term holds when all its **atoms** do. Token atoms name a token the row's own columns give (`kind|row[column]`, `kind|row.id`, `kind|*`, `claim:<name>|*`, `public|*`, `authenticated|*`) that the viewer must hold; `deny` atoms one it must not hold; `local` atoms a condition on the row's columns (comparisons with the viewer's id hold only for a signed-in viewer, whose id is its `user|<id>` token); `edge` atoms that the parent the foreign key points at is visible; `parent` atoms a condition on that parent.
 - Visibility is a **least fixpoint**: rows passing a term without edges are roots, rows passing through edges must be reachable from a root. Models are visited in the plan's order, rows in insertion order, until nothing changes.
-- A parent that isn't on the device passes, unless it is known gone (a tombstone or absent mark and no `base`): the row is then *pending*, as is a row held only through a pending parent.
+- A parent that isn't on the device passes, unless it is known gone for that row (a tombstone or absent mark at or after the row's own stamp, and no `base`): the row is then *pending*, as is a row held only through a pending parent. A row the server sent after its parent left was readable then, so the parent may be back.
 - A restricted field is readable when its row is visible and one of the field's terms holds.
 
 After evaluation:
 
 - **Staging:** pending rows that weren't staged are staged and read again by id (one revalidation); staged rows that are no longer pending are unstaged. While its support was uncertain, the row's own changes may have been routed elsewhere, so the answer decides.
 - **Dropping:** every held row evaluation doesn't keep is tombstoned at the position just applied (the action's stamp, or the cursor) and loses its `base`; its sealed transactions not sent yet are settled `AccessLost`. An answer read before that position can't bring it back; later answers and actions can. Restricted fields the viewer no longer reads are hidden (undefined in `base`) and persisted.
-- **Missing parents:** for pending rows, the parents not on the device and not known missing are read by id.
+- **Missing parents:** for pending rows, the parents not on the device and not read missing at or after the row's stamp are read by id (an id the answer lacks is marked absent at its stamp).
 
 ### 7.4 Revalidation
 
@@ -203,7 +203,7 @@ What triggers a revalidation, after evaluation:
 - a **plan change**: a *full* revalidation, which blocks the stream (packets wait) and covers the eager models whole, every lazy coverage key and every held lazy row by id;
 - an **invalidation**, or lost tokens that a deny atom names (rows it kept out may be readable now): those models, eager ones whole, lazy ones by coverage key and held id (each key's held rows are read by id too: a row a key no longer returns may have moved);
 - **gained tokens**: for each, the rows of the eager models it grants (`token` item), and every lazy model's coverage keys and held rows;
-- **appeared** rows: the eager models below them (`subtree` items, one request per batch), and their held subtrees and the coverage keys of collections under them (by id and key, one request per batch). Rows a full revalidation brought are exempt: it read everything held.
+- **appeared** rows: the eager models below them (`subtree` items, one request per batch), and their held subtrees and the coverage keys of collections under them (by id and key, one request per batch).
 
 **answer(id, result)** applies an answer read at `result.stamp`, once the shell saw the stream reach that stamp:
 
