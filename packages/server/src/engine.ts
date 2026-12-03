@@ -864,7 +864,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     this.permissions = options.permissions;
     this.compiled = compilePlan(this.schema, options.permissions);
     this.plan = this.compiled.plan;
-    warnUnprovenRelations(this.schema, this.plan);
+    warnUnprovenRelations(this.schema, this.compiled);
     const storage = storageOf(this.schema);
     this.tables = options.tables ?? (storage ? new ExternalTables(this.schema, storage) : new NativeTables(this.schema));
     this.predicates = new PredicateCompiler(this.plan, this.tables);
@@ -2335,10 +2335,10 @@ function engineSchema<S extends AnySchema>(options: EngineOptions<S>): S {
 const warnedPlans = new Set<string>();
 
 /** Required relations the rules don't prove readable wherever their row is (see `unprovenRelations`), once per plan. */
-function warnUnprovenRelations(schema: AnySchema, plan: AccessPlan) {
-  if (warnedPlans.has(plan.hash)) return;
-  warnedPlans.add(plan.hash);
-  const unproven = unprovenRelations(schema, plan, (model, relation) => schema.meta[model]!.forward[relation]!.mayBeUnreadable === true);
+function warnUnprovenRelations(schema: AnySchema, compiled: CompiledAccess) {
+  if (warnedPlans.has(compiled.plan.hash)) return;
+  warnedPlans.add(compiled.plan.hash);
+  const unproven = unprovenRelations(schema, compiled, (model, relation) => schema.meta[model]!.forward[relation]!.mayBeUnreadable === true);
   if (!unproven.length) return;
   console.warn(
     `clientdb: the read rules don't prove these required relations readable wherever their row is, so a client may read them as null: ${unproven.join(", ")}. ` +

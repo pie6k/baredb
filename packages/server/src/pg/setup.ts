@@ -286,6 +286,7 @@ export interface SetupInput {
 export async function setupStatements(input: SetupInput, q: Queryable | null): Promise<string[]> {
   const statements = [...storageDDL(), ...input.tables.modelDDL()];
   if (input.rowLevelSecurity && input.tables.kind === "native") statements.push(...rowLevelSecurityDDL(input.schema));
+  if (q) statements.splice(0, statements.length, ...(await unsatisfied(statements, q)));
   const specs = captureSpecs(input.schema, input.compiled, input.permissions);
   const installed = q ? await installedTriggers(q) : [];
   const functions = q ? await installedFunctions(q) : new Map<string, string>();
@@ -310,6 +311,50 @@ export async function setupStatements(input: SetupInput, q: Queryable | null): P
   const names = new Set([...wanted].map(([table, args]) => captureFor(table, args).name));
   for (const name of functions.keys()) if (!names.has(name)) statements.push(`DROP FUNCTION IF EXISTS ${name}() CASCADE`);
   return statements;
+}
+
+/**
+ * The idempotent statements whose objects don't exist yet. Even `IF NOT EXISTS` DDL takes a lock on its table (an
+ * index a share lock, `ALTER TABLE` an exclusive one) that waits behind writers, so statements already satisfied are
+ * left out: setup with nothing to change locks no table.
+ */
+async function unsatisfied(statements: readonly string[], q: Queryable): Promise<string[]> {
+  const relation = /^CREATE (?:UNIQUE )?(TABLE|INDEX) IF NOT EXISTS (\S+)(?: ON (\S+))?/;
+  const column = /^ALTER TABLE (\S+) ADD COLUMN IF NOT EXISTS (\S+)/;
+  const security = /^(?:ALTER TABLE (\S+) (?:ENABLE|FORCE) ROW LEVEL SECURITY|DROP POLICY IF EXISTS clientdb_tenant ON (\S+)|CREATE POLICY clientdb_tenant ON (\S+))/;
+  const schemaOf = (table: string) => (table.includes(".") ? table.slice(0, table.indexOf(".")) : null);
+  const exists = async (name: string) => (await q.query(`SELECT to_regclass($1) IS NOT NULL AS found`, [name])).rows[0].found === true;
+  const secured = async (table: string) =>
+    (await q.query(`SELECT c.relrowsecurity AND c.relforcerowsecurity AND EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = c.oid AND p.polname = 'clientdb_tenant') AS found FROM pg_class c WHERE c.oid = to_regclass($1)`, [table])).rows[0]?.found === true;
+  const out: string[] = [];
+  for (const statement of statements) {
+    if (statement === "CREATE SCHEMA IF NOT EXISTS clientdb") {
+      if ((await q.query(`SELECT 1 FROM pg_namespace WHERE nspname = 'clientdb'`)).rowCount) continue;
+    } else if (relation.test(statement)) {
+      const [, kind, name, table] = relation.exec(statement)!;
+      const schema = kind === "INDEX" && table ? schemaOf(table) : null;
+      if (await exists(schema && !name!.includes(".") ? `${schema}.${name}` : name!)) continue;
+    } else if (column.test(statement)) {
+      const [, table, name] = column.exec(statement)!;
+      const found = await q.query(`SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass($1) AND attname = $2 AND NOT attisdropped`, [table, name!.replace(/"/g, "")]);
+      if (found.rowCount) continue;
+    } else if (security.test(statement)) {
+      const [, altered, dropped, created] = security.exec(statement)!;
+      if (await secured((altered ?? dropped ?? created)!)) continue;
+    }
+    out.push(statement);
+  }
+  return out;
+}
+
+/** Tables whose capture triggers the statements replace, in a fixed order. */
+export function triggerTables(statements: readonly string[]): string[] {
+  const tables = new Set<string>();
+  for (const statement of statements) {
+    const match = /^(?:DROP TRIGGER IF EXISTS \S+|CREATE TRIGGER \S+ AFTER \w+) ON (\S+)/.exec(statement);
+    if (match) tables.add(match[1]!);
+  }
+  return [...tables].sort();
 }
 
 /** Problems `setup: "verify"` reports: what `setupStatements` would change, beyond the idempotent DDL. */

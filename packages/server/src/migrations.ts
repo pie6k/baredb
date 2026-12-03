@@ -2,7 +2,7 @@ import { diffSnapshots, hashString, schemaSnapshot, stableStringify, type Schema
 import { randomBytes } from "node:crypto";
 import type { PoolClient } from "pg";
 import type { SyncEngine } from "./engine";
-import { setupProblems, setupStatements } from "./pg/setup";
+import { setupProblems, setupStatements, triggerTables } from "./pg/setup";
 import type { Queryable } from "./pg/tables";
 import { prunable, type PruneResult } from "./retention";
 
@@ -90,40 +90,67 @@ export async function setupDatabase(engine: SyncEngine, options: { printSql?: bo
   const client = await engine.pool.connect();
   try {
     await client.query(`SELECT pg_advisory_lock(hashtext('clientdb_setup'))`);
-    try {
-      await client.query("BEGIN");
-      await client.query(`SELECT set_config('clientdb.tenant', '*', true)`);
-      const statements = await setupStatements(input, client);
-      for (const statement of statements) await client.query(statement);
-      const stored = await storedPlan(client);
-      const refused = refusal(engine, stored, options.migrated ?? false);
-      if (refused) throw new Error(refused);
-      const version = servingVersion(engine);
-      const planChanged = stored !== null && stored.hash !== engine.plan.hash;
-      await client.query(
-        `INSERT INTO clientdb.plan (id, hash, plan, version, snapshot) VALUES (1, $1, $2, $3, $4) ON CONFLICT (id) DO UPDATE SET hash = EXCLUDED.hash, plan = EXCLUDED.plan, version = EXCLUDED.version, snapshot = EXCLUDED.snapshot`,
-        [engine.plan.hash, JSON.stringify(engine.plan), version, JSON.stringify(schemaSnapshot(engine.schema))],
-      );
-      if (planChanged) {
-        // Tokens computed under the old plan: a viewer's are stored again when it next connects.
-        await client.query(`DELETE FROM clientdb.viewer_tokens`);
-        const head = await client.query(`UPDATE clientdb.head SET head = head + 1 WHERE id = 1 RETURNING head`);
-        await client.query(`INSERT INTO clientdb.log (position, nonce, tenant_id, action) VALUES ($1, $2, '*', $3)`, [
-          head.rows[0].head,
-          randomBytes(6).toString("base64url"),
-          JSON.stringify({ kind: "plan", hash: engine.plan.hash }),
-        ]);
-        await client.query(`SELECT pg_notify('clientdb_log', '')`);
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await setupOnce(engine, input, client, options);
+      } catch (error) {
+        if (!retryableLockError(error) || attempt >= SETUP_ATTEMPTS) throw error;
+        await new Promise((resolve) => setTimeout(resolve, Math.min(1000, 50 * 2 ** attempt) * (0.5 + Math.random())));
       }
-      await client.query("COMMIT");
-      return { statements, planChanged };
-    } catch (error) {
-      await client.query("ROLLBACK").catch(() => {});
-      throw error;
     }
   } finally {
     await client.query(`SELECT pg_advisory_unlock(hashtext('clientdb_setup'))`).catch(() => {});
     client.release();
+  }
+}
+
+const SETUP_ATTEMPTS = 8;
+const SETUP_LOCK_TIMEOUT = "3s";
+
+/** Deadlock, serialization failure, or `lock_timeout`: setup lost a race with writers and runs again. */
+function retryableLockError(error: unknown): boolean {
+  const code = (error as { code?: string } | null)?.code;
+  return code === "40P01" || code === "40001" || code === "55P03";
+}
+
+async function setupOnce(engine: SyncEngine, input: ReturnType<SyncEngine["setupInput"]>, client: PoolClient, options: { migrated?: boolean }): Promise<{ statements: string[]; planChanged: boolean }> {
+  try {
+    await client.query("BEGIN");
+    // Waiting behind a long transaction on a synced table would hold up every write queued behind this lock.
+    await client.query(`SET LOCAL lock_timeout = '${SETUP_LOCK_TIMEOUT}'`);
+    await client.query(`SELECT set_config('clientdb.tenant', '*', true)`);
+    const statements = await setupStatements(input, client);
+    // Writers lock a synced table, then the clientdb tables its trigger writes: setup takes them in the same order.
+    // Tables this setup creates have no writers yet.
+    const tables = triggerTables(statements);
+    const existing = tables.length ? (await client.query(`SELECT name FROM unnest($1::text[]) WITH ORDINALITY AS t(name, n) WHERE to_regclass(name) IS NOT NULL ORDER BY n`, [tables])).rows.map((row) => String(row.name)) : [];
+    if (existing.length) await client.query(`LOCK TABLE ${existing.join(", ")} IN ACCESS EXCLUSIVE MODE`);
+    for (const statement of statements) await client.query(statement);
+    const stored = await storedPlan(client);
+    const refused = refusal(engine, stored, options.migrated ?? false);
+    if (refused) throw new Error(refused);
+    const version = servingVersion(engine);
+    const planChanged = stored !== null && stored.hash !== engine.plan.hash;
+    await client.query(
+      `INSERT INTO clientdb.plan (id, hash, plan, version, snapshot) VALUES (1, $1, $2, $3, $4) ON CONFLICT (id) DO UPDATE SET hash = EXCLUDED.hash, plan = EXCLUDED.plan, version = EXCLUDED.version, snapshot = EXCLUDED.snapshot`,
+      [engine.plan.hash, JSON.stringify(engine.plan), version, JSON.stringify(schemaSnapshot(engine.schema))],
+    );
+    if (planChanged) {
+      // Tokens computed under the old plan: a viewer's are stored again when it next connects.
+      await client.query(`DELETE FROM clientdb.viewer_tokens`);
+      const head = await client.query(`UPDATE clientdb.head SET head = head + 1 WHERE id = 1 RETURNING head`);
+      await client.query(`INSERT INTO clientdb.log (position, nonce, tenant_id, action) VALUES ($1, $2, '*', $3)`, [
+        head.rows[0].head,
+        randomBytes(6).toString("base64url"),
+        JSON.stringify({ kind: "plan", hash: engine.plan.hash }),
+      ]);
+      await client.query(`SELECT pg_notify('clientdb_log', '')`);
+    }
+    await client.query("COMMIT");
+    return { statements, planChanged };
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw error;
   }
 }
 
