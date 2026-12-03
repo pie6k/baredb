@@ -26,7 +26,7 @@ import { RuleInterpreter, type RowObject } from "./permissions/interpret";
 import { branchLabels, type ModelUpdateGroup, type Permissions, type Value } from "./permissions/ir";
 import { Router, UNROUTED, claimGroups, isClaimGroup, isVisible, sameGroups, sameRouting, type FieldReaders, type Routing } from "./permissions/routing";
 import { PgAccess } from "./pg/access";
-import { ExternalTables, NativeTables, type Queryable, type StoredRecord, type Tables } from "./pg/tables";
+import { ExternalTables, NativeTables, type MetaItem, type Queryable, type StoredRecord, type Tables } from "./pg/tables";
 import { isPool, looksPooled, openDatabase } from "./database";
 import pg from "pg";
 import { randomBytes } from "node:crypto";
@@ -252,6 +252,8 @@ class Rejection extends Error {
 }
 
 const RETRYABLE = new Set(["40P01", "40001"]);
+/** Captured writes turned into outbox rows per transaction. */
+const CHANGES_BATCH = 500;
 /** How often the background loop of `start()` prunes (see `retention`). */
 const PRUNE_INTERVAL = 3_600_000;
 
@@ -552,28 +554,48 @@ class TxWriter {
   }
 
   /**
-   * Records a write made outside the engine (e.g. by Prisma Client in the same transaction): "before" is
-   * the last synced snapshot, "after" the row as it is now. Rows removed by `ON DELETE CASCADE` or nulled
-   * by `ON DELETE SET NULL` are found through the snapshots of referencing rows.
+   * Records writes made outside the engine (e.g. by Prisma Client in the same transaction): "before" is the
+   * last synced snapshot, "after" the row as it is now, read with one statement per model. Rows removed by
+   * `ON DELETE CASCADE` or nulled by `ON DELETE SET NULL` are found through the snapshots of referencing rows.
    */
-  async recordExternal(model: string, id: string, seen = new Set<string>()) {
-    const key = `${model}:${id}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    const before = await this.db.tables.snapshot(this.db.client, this.db.tenantId, model, id);
-    const current = await this.db.getStored(model, id, true);
-    if (!before && !current) return;
-    // Already recorded (e.g. by changed() in the writing transaction, then again from the trigger queue).
-    if (before && current && stableStringify(before.row) === stableStringify(current.row)) return;
-    this.record(model, id, before?.row ?? null, before?.groups ?? [], current?.row ?? null);
-    if (current || !before) return;
-    for (const childMeta of Object.values(this.schema.meta)) {
-      for (const relation of Object.values(childMeta.forward)) {
-        if (relation.target !== model) continue;
-        const refs = await this.db.client.query(`SELECT id FROM clientdb_row WHERE tenant_id = $1 AND model = $2 AND data->>$3 = $4`, [this.db.tenantId, childMeta.name, relation.fk, id]);
-        for (const ref of refs.rows) await this.recordExternal(childMeta.name, ref.id as string, seen);
+  async recordExternal(changes: readonly { readonly model: string; readonly id: string }[], seen = new Set<string>()) {
+    const byModel = new Map<string, string[]>();
+    for (const { model, id } of changes) {
+      const key = `${model}:${id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const ids = byModel.get(model);
+      if (ids) ids.push(id);
+      else byModel.set(model, [id]);
+    }
+    const deleted = new Map<string, string[]>();
+    for (const [model, ids] of byModel) {
+      const befores = await this.db.tables.snapshots(this.db.client, this.db.tenantId, model, ids);
+      const currents = await this.db.getStoredMany(model, ids, true);
+      for (const id of ids) {
+        const before = befores.get(id);
+        const current = currents.get(id);
+        if (!before && !current) continue;
+        // Already recorded (e.g. by changed() in the writing transaction, then again from the trigger queue).
+        if (before && current && stableStringify(before.row) === stableStringify(current.row)) continue;
+        this.record(model, id, before?.row ?? null, before?.groups ?? [], current?.row ?? null);
+        if (current || !before) continue;
+        const ids = deleted.get(model);
+        if (ids) ids.push(id);
+        else deleted.set(model, [id]);
       }
     }
+    if (deleted.size === 0) return;
+    const referencing: { model: string; id: string }[] = [];
+    for (const childMeta of Object.values(this.schema.meta)) {
+      for (const relation of Object.values(childMeta.forward)) {
+        const ids = deleted.get(relation.target);
+        if (!ids) continue;
+        const refs = await this.db.client.query(`SELECT id FROM clientdb_row WHERE tenant_id = $1 AND model = $2 AND data->>$3 = ANY($4::text[])`, [this.db.tenantId, childMeta.name, relation.fk, ids]);
+        for (const ref of refs.rows) referencing.push({ model: childMeta.name, id: ref.id as string });
+      }
+    }
+    if (referencing.length) await this.recordExternal(referencing, seen);
   }
 
   /** Set-based re-tagging of pure-inherit children (and their children) of rows whose groups changed. */
@@ -596,6 +618,57 @@ class TxWriter {
       }
       await this.cascadeInherit(childModel, changed.map((r) => String(r.row.id)), groups, inherit, actions, emitted);
     }
+  }
+
+  /**
+   * Routes the target rows and stores the routings that changed (and of every written row), with one read, one
+   * revision allocation and one metadata write per model, then re-tags the children of rows whose groups changed.
+   */
+  private async reroute(
+    targets: readonly (readonly [string, ReadonlySet<string>])[],
+    inherit: Readonly<Record<string, { parent: string; fk: string }>>,
+    actions: LogAction[],
+    emitted: Set<string>,
+  ) {
+    const changed: { model: string; id: string; stored: StoredRecord; routing: Routing }[] = [];
+    for (const [model, ids] of targets) {
+      const stored = await this.db.getStoredMany(model, [...ids].filter((id) => !emitted.has(`${model}:${id}`)), false);
+      if (!this.engine.syncs(model)) {
+        // Rows clients never receive (serverOnly models, rules read them) keep their last value as the "before"
+        // state of the next external write, so a changed or deleted membership still re-routes.
+        for (const [id, record] of stored) if (this.written.has(`${model}:${id}`)) changed.push({ model, id, stored: record, routing: UNROUTED });
+        continue;
+      }
+      const parent = inherit[model];
+      const parents = parent ? await this.db.getStoredMany(parent.parent, [...new Set([...stored.values()].map((record) => record.row[parent.fk]).filter((id) => id != null).map(String))], false) : null;
+      for (const [id, record] of stored) {
+        const parentId = parent ? record.row[parent.fk] : null;
+        const routing: Routing = parent ? { groups: parentId == null ? [] : (parents!.get(String(parentId))?.groups ?? []), fieldReaders: {} } : await this.router.route(model, record.row);
+        if (!this.written.has(`${model}:${id}`) && sameRouting(routing, record)) continue;
+        changed.push({ model, id, stored: record, routing });
+      }
+    }
+    if (changed.length === 0) return;
+    const revisions = await this.db.nextRevisions(changed.length);
+    const byModel = new Map<string, MetaItem[]>();
+    changed.forEach((entry, index) => {
+      const items = byModel.get(entry.model) ?? [];
+      items.push({ id: entry.id, row: entry.stored.row, revision: revisions[index]!, ...entry.routing });
+      byModel.set(entry.model, items);
+      emitted.add(`${entry.model}:${entry.id}`);
+      if (this.engine.syncs(entry.model)) actions.push(upsertAction(entry.model, entry.id, revisions[index]!, entry.stored.row, entry.routing, entry.stored.groups));
+    });
+    for (const [model, items] of byModel) await this.db.tables.setMetaMany(this.db.client, this.db.tenantId, model, items);
+    // Children of parents that moved to the same groups are re-tagged together.
+    const moved = new Map<string, { model: string; groups: readonly string[]; ids: string[] }>();
+    for (const entry of changed) {
+      if (!this.engine.syncs(entry.model) || sameGroups(entry.routing.groups, entry.stored.groups)) continue;
+      const key = `${entry.model}\u0000${entry.routing.groups.join("\u0000")}`;
+      const group = moved.get(key) ?? { model: entry.model, groups: entry.routing.groups, ids: [] };
+      group.ids.push(entry.id);
+      moved.set(key, group);
+    }
+    for (const group of moved.values()) await this.cascadeInherit(group.model, group.ids, group.groups, inherit, actions, emitted);
   }
 
   /** Re-routes affected rows, computes membership deltas and returns the log actions. */
@@ -639,34 +712,9 @@ class TxWriter {
       actions.push({ kind: "row", model: entry.model, id: entry.id, revision: revision!, type: "delete", data: null, groups: [], oldGroups: entry.beforeGroups });
     }
     const emitted = new Set<string>();
-    const reroute = async (model: string, id: string) => {
-      if (emitted.has(`${model}:${id}`)) return;
-      const stored = await this.db.getStored(model, id, false);
-      if (!stored) return;
-      if (!this.engine.syncs(model)) {
-        // Rows clients never receive (serverOnly models, rules read them) keep their last value as the "before"
-        // state of the next external write, so a changed or deleted membership still re-routes.
-        if (!this.written.has(`${model}:${id}`)) return;
-        const [revision] = await this.db.nextRevisions(1);
-        await this.db.setRouting(model, id, UNROUTED, revision!, stored.row);
-        emitted.add(`${model}:${id}`);
-        return;
-      }
-      const parent = inherit[model];
-      const parentId = parent ? stored.row[parent.fk] : null;
-      const routing: Routing = parent
-        ? { groups: parentId == null ? [] : ((await this.db.getStored(parent.parent, String(parentId), false))?.groups ?? []), fieldReaders: {} }
-        : await this.router.route(model, stored.row);
-      if (!this.written.has(`${model}:${id}`) && sameRouting(routing, stored)) return;
-      const [revision] = await this.db.nextRevisions(1);
-      await this.db.setRouting(model, id, routing, revision!, stored.row);
-      emitted.add(`${model}:${id}`);
-      actions.push(upsertAction(model, id, revision!, stored.row, routing, stored.groups));
-      if (!sameGroups(routing.groups, stored.groups)) await this.cascadeInherit(model, [id], routing.groups, inherit, actions, emitted);
-    };
     // Rows routed by their own rules first; pure-inherit rows then read their (already updated) parent.
-    for (const [model, ids] of targets) if (!inherit[model]) for (const id of ids) await reroute(model, id);
-    for (const [model, ids] of targets) if (inherit[model]) for (const id of ids) await reroute(model, id);
+    await this.reroute([...targets].filter(([model]) => !inherit[model]), inherit, actions, emitted);
+    await this.reroute([...targets].filter(([model]) => inherit[model]), inherit, actions, emitted);
     for (const viewerId of [...viewers].sort()) {
       const lock = await this.db.client.query(`SELECT groups FROM clientdb_viewer_groups WHERE tenant_id = $1 AND viewer_id = $2 FOR UPDATE`, [this.db.tenantId, viewerId]);
       const old = new Set<string>((lock.rows[0]?.groups as string[] | undefined) ?? []);
@@ -815,7 +863,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   private leaseClient: PoolClient | null = null;
   private leader = false;
   private running = false;
-  private passRunning: Promise<number> | null = null;
+  private passRunning: Promise<unknown> | null = null;
   private wakeRequested = false;
   private timer: ReturnType<typeof setInterval> | null = null;
   private fanoutQueue: Promise<void> = Promise.resolve();
@@ -1031,13 +1079,18 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     }
     // Publishing always tails the log, so batches sequenced by other processes (inline/serverless) reach
     // this process's WebSocket connections too.
-    this.passRunning = (this.leader ? this.drainChanges().then(() => this.sequencePass()).then((n) => this.followAll().then(() => n)) : this.followPass()).finally(() => {
+    this.passRunning = (this.leader ? this.leaderPass() : this.followPass()).finally(() => {
       this.passRunning = null;
       if (this.wakeRequested) {
         this.wakeRequested = false;
         this.wake();
       }
     });
+  }
+
+  private async leaderPass() {
+    if (await this.sequenceStep()) this.wakeRequested = true;
+    await this.followAll();
   }
 
   /**
@@ -1050,16 +1103,20 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }
 
   /** Sequences until the outbox is empty (inline mode: after a push, before a pull). */
-  async sequenceNow(maxPasses = 100): Promise<number> {
-    await this.drainChanges();
-    let total = 0;
-    for (let i = 0; i < maxPasses; i++) {
-      const sequenced = await this.sequencePass();
-      total += sequenced;
-      if (sequenced === 0) break;
-    }
+  async sequenceNow(): Promise<void> {
+    while (await this.sequenceStep());
     if (this.connections.size) await this.followAll();
-    return total;
+  }
+
+  /**
+   * Turns one batch of captured writes into outbox rows, then runs one sequencing pass: captures arriving faster
+   * than they're drained delay the log instead of stopping it. True when either took a full batch (more wait);
+   * otherwise both took everything committed before they started.
+   */
+  private async sequenceStep(): Promise<boolean> {
+    const drained = await this.drainChangesOnce(CHANGES_BATCH);
+    const sequenced = await this.sequencePass();
+    return drained === CHANGES_BATCH || sequenced === (this.options.batchSize ?? 500);
   }
 
   private async sequencePass(): Promise<number> {
@@ -1798,11 +1855,8 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
 
   private async recordChanges(q: Queryable, tenantId: string, changes: readonly { readonly model: string; readonly id: string }[]): Promise<number> {
     const writer = new TxWriter(this as unknown as SyncEngine, new PgAccess(q, this.schema, tenantId, true, this.tables), systemSession(tenantId), true);
-    const seen = new Set<string>();
-    for (const change of changes) {
-      if (!this.schema.meta[change.model]) throw new Error(`Unknown model "${change.model}"`);
-      await writer.recordExternal(change.model, change.id, seen);
-    }
+    for (const change of changes) if (!this.schema.meta[change.model]) throw new Error(`Unknown model "${change.model}"`);
+    await writer.recordExternal(changes);
     const actions = await writer.finish();
     if (actions.length) await q.query(`INSERT INTO clientdb_outbox (tenant_id, client_id, client_transaction_id, actions) VALUES ($1, NULL, NULL, $2::jsonb)`, [tenantId, JSON.stringify(actions)]);
     this.wake();
@@ -1813,19 +1867,23 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
    * Turns rows recorded by the capture triggers (`clientdb_changes`) into sync-log entries, in batches.
    * Runs before every sequencing pass (inline in requests, or in `start()`'s background loop).
    */
-  async drainChanges(batchSize = 500): Promise<number> {
-    if (this.tables.kind !== "external") return 0;
+  async drainChanges(batchSize = CHANGES_BATCH): Promise<number> {
     let total = 0;
     for (;;) {
-      const drained = await this.withTenant("default", async (client) => {
-        const taken = await client.query(`DELETE FROM clientdb_changes WHERE id IN (SELECT id FROM clientdb_changes ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED) RETURNING model, row_id`, [batchSize]);
-        const changes = taken.rows.filter((change) => this.schema.meta[change.model]).map((change) => ({ model: change.model as string, id: change.row_id as string }));
-        if (changes.length) await this.recordChanges(client, "default", changes);
-        return taken.rows.length;
-      });
+      const drained = await this.drainChangesOnce(batchSize);
       total += drained;
       if (drained < batchSize) return total;
     }
+  }
+
+  private async drainChangesOnce(batchSize: number): Promise<number> {
+    if (this.tables.kind !== "external") return 0;
+    return this.withTenant("default", async (client) => {
+      const taken = await client.query(`DELETE FROM clientdb_changes WHERE id IN (SELECT id FROM clientdb_changes ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED) RETURNING model, row_id`, [batchSize]);
+      const changes = taken.rows.filter((change) => this.schema.meta[change.model]).map((change) => ({ model: change.model as string, id: change.row_id as string }));
+      if (changes.length) await this.recordChanges(client, "default", changes);
+      return taken.rows.length;
+    });
   }
 
   /**

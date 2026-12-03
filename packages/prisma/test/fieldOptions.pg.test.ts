@@ -41,7 +41,10 @@ describePg("field options on Prisma-managed tables", () => {
     expect(stored).toEqual({ id, number: 1, reference: "R-1", total: "49.00", code: "A-1" });
     const second = await tables.insert(client, "default", "invoice", { id: generateId(), number: null, reference: null, total: "0.1", code: "A-2" }, 2, { groups: ["g"], fieldReaders: {} });
     expect(second).toMatchObject({ number: 2, reference: "R-2", total: "0.10" });
-    expect((await tables.snapshot(client, "default", "invoice", id))?.row).toEqual(stored);
+    expect((await tables.snapshots(client, "default", "invoice", [id, "missing"])).get(id)?.row).toEqual(stored);
+    const many = await tables.getMany(client, "default", "invoice", [String(second.id), id, "missing"], "update");
+    expect([...many.keys()].sort()).toEqual([id, String(second.id)].sort());
+    expect(many.get(id)).toMatchObject({ row: stored, revision: 1, groups: ["g"] });
     expect((await tables.selectByGroups(client, "default", "invoice", ["g"], { field: "code", values: ["A-2"] })).map((record) => record.row.number)).toEqual([2]);
   });
 

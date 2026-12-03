@@ -43,6 +43,8 @@ export interface Tables {
   install(q: Queryable, options: { rowLevelSecurity?: boolean }): Promise<void>;
   nextRevisions(q: Queryable, count: number): Promise<number[]>;
   get(q: Queryable, tenantId: string, model: string, id: string, lock: "share" | "update" | null): Promise<StoredRecord | null>;
+  /** `get` for many rows in one statement (locks taken in id order), by id; missing rows are absent. */
+  getMany(q: Queryable, tenantId: string, model: string, ids: readonly string[], lock: "update" | null): Promise<Map<string, StoredRecord>>;
   find(q: Queryable, tenantId: string, model: string, field: string, value: unknown): Promise<RowObject[]>;
   /** Inserts the row, leaving generated fields without a value to the database; returns the row as stored. */
   insert(q: Queryable, tenantId: string, model: string, row: RowObject, revision: number, routing: Routing): Promise<RowObject>;
@@ -55,8 +57,11 @@ export interface Tables {
   delete(q: Queryable, tenantId: string, model: string, id: string): Promise<void>;
   /** Drops metadata of a row deleted outside the engine (external tables). */
   forget(q: Queryable, tenantId: string, model: string, id: string): Promise<void>;
-  /** The row as last synced (external tables), used as the "before" state of tracked writes. */
-  snapshot(q: Queryable, tenantId: string, model: string, id: string): Promise<StoredRecord | null>;
+  /**
+   * The rows as last synced (external tables), by id, locked: the "before" state of tracked writes. Rows never
+   * synced are absent.
+   */
+  snapshots(q: Queryable, tenantId: string, model: string, ids: readonly string[]): Promise<Map<string, StoredRecord>>;
   /**
    * Rows routed to any of `groups`, optionally only those whose `field` is one of `filter.values`. With
    * `limit`, at most that many rows, ordered by the filter field (rows of one value come together).
@@ -146,6 +151,14 @@ export class NativeTables implements Tables {
     return result.rows[0] ? this.record(model, result.rows[0]) : null;
   }
 
+  async getMany(q: Queryable, tenantId: string, model: string, ids: readonly string[], lock: "update" | null) {
+    const out = new Map<string, StoredRecord>();
+    if (ids.length === 0) return out;
+    const result = await q.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND id = ANY($2::text[]) ORDER BY id${lock === "update" ? " FOR UPDATE" : ""}`, [tenantId, ids]);
+    for (const record of result.rows) out.set(record.id as string, this.record(model, record));
+    return out;
+  }
+
   async find(q: Queryable, tenantId: string, model: string, field: string, value: unknown) {
     const result = await q.query(`SELECT * FROM ${tableName(model)} WHERE tenant_id = $1 AND ${quote(field)} = $2`, [tenantId, value]);
     return result.rows.map((r) => nativeRow(this.meta(model), r));
@@ -193,8 +206,8 @@ export class NativeTables implements Tables {
 
   async forget() {}
 
-  async snapshot() {
-    return null;
+  async snapshots() {
+    return new Map<string, StoredRecord>();
   }
 
   async selectByGroups(q: Queryable, tenantId: string, model: string, groups: readonly string[], filter?: RowFilter, limit?: number) {
@@ -437,6 +450,28 @@ export class ExternalTables implements Tables {
     return result.rows[0] ? this.record(model, result.rows[0]) : null;
   }
 
+  async getMany(q: Queryable, tenantId: string, model: string, ids: readonly string[], lock: "update" | null) {
+    const out = new Map<string, StoredRecord>();
+    if (ids.length === 0) return out;
+    const mapped = this.model(model);
+    if (mapped.key.length !== 1) {
+      for (const id of [...ids].sort()) {
+        const stored = await this.get(q, tenantId, model, id, lock);
+        if (stored) out.set(id, stored);
+      }
+      return out;
+    }
+    const key = mapped.key[0]!;
+    const result = await q.query(
+      `SELECT ${this.selectList(model)}, ${this.metaList()} FROM ${quote(mapped.table)} t
+       LEFT JOIN ${META} r ON r.tenant_id = $1 AND r.model = $2 AND r.id = ${this.idExpr(model)}
+       WHERE ${this.col(model, key)} = ANY($3${this.cast(model, key)}[]) ORDER BY ${this.col(model, key)}${lock === "update" ? " FOR UPDATE OF t" : ""}`,
+      [tenantId, model, ids],
+    );
+    for (const record of result.rows) out.set(String(record.id), this.record(model, record));
+    return out;
+  }
+
   async find(q: Queryable, _tenantId: string, model: string, field: string, value: unknown) {
     if (field === "id" && !("id" in this.model(model).columns)) {
       const row = await this.get(q, _tenantId, model, String(value), null);
@@ -511,16 +546,22 @@ export class ExternalTables implements Tables {
     await q.query(`DELETE FROM ${META} WHERE tenant_id = $1 AND model = $2 AND id = $3`, [tenantId, model, id]);
   }
 
-  async snapshot(q: Queryable, tenantId: string, model: string, id: string) {
-    const result = await q.query(`SELECT data, revision::text AS revision, groups, field_readers FROM ${META} WHERE tenant_id = $1 AND model = $2 AND id = $3 FOR UPDATE`, [tenantId, model, id]);
-    const stored = result.rows[0];
-    if (!stored) return null;
-    return {
-      row: (typeof stored.data === "string" ? JSON.parse(stored.data) : stored.data) as RowObject,
-      revision: Number(stored.revision),
-      groups: stored.groups as string[],
-      fieldReaders: stored.field_readers as FieldReaders,
-    };
+  async snapshots(q: Queryable, tenantId: string, model: string, ids: readonly string[]) {
+    const out = new Map<string, StoredRecord>();
+    if (ids.length === 0) return out;
+    const result = await q.query(
+      `SELECT id, data, revision::text AS revision, groups, field_readers FROM ${META} WHERE tenant_id = $1 AND model = $2 AND id = ANY($3::text[]) ORDER BY id FOR UPDATE`,
+      [tenantId, model, ids],
+    );
+    for (const stored of result.rows) {
+      out.set(stored.id as string, {
+        row: (typeof stored.data === "string" ? JSON.parse(stored.data) : stored.data) as RowObject,
+        revision: Number(stored.revision),
+        groups: stored.groups as string[],
+        fieldReaders: stored.field_readers as FieldReaders,
+      });
+    }
+    return out;
   }
 
   private visibleQuery(model: string, filter?: RowFilter, params: unknown[] = []) {

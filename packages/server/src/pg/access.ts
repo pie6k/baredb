@@ -41,6 +41,10 @@ export class PgAccess implements DataAccess {
     return this.tables.get(this.client, this.tenantId, model, id, forUpdate ? "update" : null);
   }
 
+  getStoredMany(model: string, ids: readonly string[], forUpdate: boolean): Promise<Map<string, StoredRecord>> {
+    return this.tables.getMany(this.client, this.tenantId, model, ids, forUpdate ? "update" : null);
+  }
+
   /** Returns the row as stored, with the values the database generated. */
   async insert(model: string, row: RowObject, revision: number, routing: Routing): Promise<RowObject> {
     const stored = await this.tables.insert(this.client, this.tenantId, model, row, revision, routing);

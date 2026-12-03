@@ -125,4 +125,18 @@ describePg("capture triggers", () => {
     expect(await engine.uncaptured()).toEqual(["order"]);
     await pool.query(schemaTriggersSql(schema));
   });
+
+  it("logs more captured writes than one drain takes, and the rows a database cascade deletes", async () => {
+    await pool.query(`INSERT INTO "Line" (id, "orderId", item) SELECT $1 || '-bulk-' || n, $1, 'bulk' FROM generate_series(1, 1200) n`, [order]);
+    await engine.sequenceNow();
+    const lines = await logged("line");
+    expect([...lines].filter(([id, type]) => id.startsWith(`${order}-bulk-`) && type === "upsert")).toHaveLength(1200);
+
+    await pool.query(`DELETE FROM "Order" WHERE id = $1`, [order]);
+    await engine.sequenceNow();
+    const after = await logged("line");
+    expect([...after].filter(([id]) => id.startsWith(order)).every(([, type]) => type === "delete")).toBe(true);
+    expect(await logged("order")).toContainEqual([order, "delete"]);
+    expect((await tracked("line")).filter((id) => id.startsWith(order))).toEqual([]);
+  });
 });
