@@ -1,0 +1,14 @@
+{
+  "name": "@clientdb/simulator",
+  "description": "Deterministic simulator of clientdb's sync protocol: random rules and concurrent histories checked against an oracle",
+  "version": "0.5.0",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "sim": "node --import tsx src/cli.ts"
+  }
+}
