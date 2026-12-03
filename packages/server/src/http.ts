@@ -38,7 +38,10 @@ export type SyncServerOptions = SessionOptions<AuthRequest> & {
   readonly inlineSequencing?: boolean;
   /** Warn on the first request about rows written outside clientdb (default: on unless `NODE_ENV` is `production`). */
   readonly warnUntracked?: boolean;
-  /** Answer browsers on other origins. Also refuses WebSockets from origins it doesn't allow. */
+  /**
+   * Answer browsers on other origins. Also refuses WebSockets from origins it doesn't allow. Without it, a page on
+   * another origin may open a WebSocket only with a sync token, never on the viewer's cookies.
+   */
   readonly cors?: CorsOptions;
   /** Largest request body and WebSocket message in bytes (default 16 MiB). */
   readonly bodyLimit?: number;
@@ -48,6 +51,17 @@ export type SyncServerOptions = SessionOptions<AuthRequest> & {
 interface LiveSession {
   readonly session: Session;
   readonly expiresAt: number | null;
+  /** The socket presented a sync token, a credential pages on other sites can't attach for the viewer. */
+  readonly fromToken: boolean;
+}
+
+/** Whether a WebSocket upgrade's `Origin` names the host it was sent to (an opaque `null` origin never does). */
+function sameOrigin(origin: string, host: string | undefined): boolean {
+  try {
+    return new URL(origin).host === host;
+  } catch {
+    return false;
+  }
 }
 
 export type { ClientMessage, ServerMessage };
@@ -156,7 +170,7 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
     if (!options.tokens) return null;
     const verified = await verifySyncToken(token, options.tokens.secret);
     if (!verified || (verified.session.viewer === null && !anonymous)) return null;
-    return { session: readOnly ? { ...verified.session, readOnly } : verified.session, expiresAt: verified.expiresAt };
+    return { session: readOnly ? { ...verified.session, readOnly } : verified.session, expiresAt: verified.expiresAt, fromToken: true };
   }
 
   async function callbackSession(request: AuthRequest): Promise<Session | null> {
@@ -168,7 +182,7 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
     const fromToken = token ? await tokenSession(token) : null;
     if (fromToken) return fromToken;
     const session = await callbackSession(request);
-    return session ? { session, expiresAt: null } : null;
+    return session ? { session, expiresAt: null, fromToken: false } : null;
   }
 
   const sessionOptions: SessionOptions<Request> = options.session
@@ -238,11 +252,14 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
     try {
       if (closing) return refuse("503 Service Unavailable");
       const origin = req.headers.origin;
-      if (options.cors && origin && new URL(origin).host !== req.headers.host && !originAllowed(options.cors, origin)) return refuse("403 Forbidden");
+      const crossOrigin = origin !== undefined && !sameOrigin(origin, req.headers.host);
+      if (crossOrigin && options.cors && !originAllowed(options.cors, origin)) return refuse("403 Forbidden");
       if (await engine.servingProblem()) return refuse("503 Service Unavailable");
       const request: AuthRequest = { headers: req.headers, url: new URL(req.url ?? "/", "http://localhost"), raw: req };
       const live = await authenticate(request);
       if (!live) return refuse("401 Unauthorized");
+      // Browsers attach cookies to WebSockets that any site opens, without a preflight.
+      if (crossOrigin && !options.cors && !live.fromToken) return refuse("403 Forbidden");
       wss.handleUpgrade(req, socket, head, (ws) => serveSocket(ws, live, request));
     } catch (error) {
       console.error("clientdb: WebSocket upgrade failed", error);
