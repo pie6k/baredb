@@ -154,7 +154,7 @@ final class SyncClient {
       } catch is ViewerChanged {
         continue
       } catch {
-        if !failed(error) { return }
+        if !running || !failed(error) { return }
       }
       guard running else { return }
       attempt += 1
@@ -166,6 +166,7 @@ final class SyncClient {
   /// or a refused session).
   @discardableResult
   func failed(_ error: Error) -> Bool {
+    guard running else { return false }
     db?.report(error)
     if let error = error as? SyncError {
       switch error {
@@ -230,6 +231,7 @@ final class SyncClient {
     setStatus(.bootstrapping)
     var syncId: String?
     for try await message in try await transport.bootstrap(models: models, lazy: lazy && models == nil) {
+      try checkRunning()
       switch message {
       case .meta(let version, let metaSyncId, let groups, let schemaHash, let session):
         try checkMeta(protocol: version, schemaHash: schemaHash)
@@ -327,6 +329,7 @@ final class SyncClient {
     hello.since = db.replica.syncId ?? "0"
     do {
       for try await message in try await transport.pull(PullRequest(hello: hello, transactions: outbox, pending: outbox.map(\.clientTransactionId))) {
+        try checkRunning()
         switch message {
         case .meta(let version, _, _, let schemaHash, let session):
           try checkMeta(protocol: version, schemaHash: schemaHash)
@@ -429,6 +432,7 @@ final class SyncClient {
     // A `sync()` whose pull failed is still waiting for one.
     if !syncCallers.isEmpty || !syncWaiters.isEmpty { Task { try? await self.sync() } }
     for try await message in connection.messages {
+      try checkRunning()
       switch message {
       case .hello(let session), .session(let session):
         // Another viewer than the stored data's: start over (the next connection resumes from scratch).
@@ -454,11 +458,21 @@ final class SyncClient {
   // MARK: Lazy loads and server queries
 
   func partial(_ loads: [LoadKey]) async throws -> LoadResult {
-    try await transport.partial(loads)
+    let result = try await transport.partial(loads)
+    try checkRunning()
+    return result
   }
 
   func query(_ request: QueryRequest) async throws -> QueryResult {
-    try await transport.query(request)
+    let result = try await transport.query(request)
+    try checkRunning()
+    return result
+  }
+
+  /// An answer that arrives after `stop()` is dropped: the database may be closed or cleared, or another
+  /// database may already use its storage.
+  private func checkRunning() throws {
+    if !running { throw CancellationError() }
   }
 }
 

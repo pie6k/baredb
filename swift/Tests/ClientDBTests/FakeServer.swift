@@ -158,7 +158,22 @@ actor FakeServer: SyncTransport {
   var pullFailure: SyncError?
   func setPullFailure(_ failure: SyncError?) { pullFailure = failure }
 
+  /// Pulls wait here while held.
+  private var heldPulls: [CheckedContinuation<Void, Never>]?
+  var heldPullCount: Int { heldPulls?.count ?? 0 }
+  func holdPulls() { heldPulls = [] }
+  func releasePulls() {
+    let waiting = heldPulls ?? []
+    heldPulls = nil
+    for pull in waiting { pull.resume() }
+  }
+  private func waitWhilePullsHeld() async {
+    guard heldPulls != nil else { return }
+    await withCheckedContinuation { heldPulls?.append($0) }
+  }
+
   nonisolated func pull(_ request: PullRequest) async throws -> AsyncThrowingStream<StreamMessage, Error> {
+    await waitWhilePullsHeld()
     if let failure = await pullFailure { throw failure }
     let messages = await pullMessages(request)
     if await losesAnswers { throw URLError(.networkConnectionLost) }

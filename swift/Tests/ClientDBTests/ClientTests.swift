@@ -725,6 +725,29 @@ struct SyncTests {
     await online.close()
   }
 
+  @Test func answersAfterCloseAreDropped() async throws {
+    let server = FakeServer(schema: .generated)
+    await server.seed("team", ["id": "t1", "name": "Core"])
+    await server.holdPulls()
+    let storage = MemoryStorage()
+    let first = try await open(server, storage: storage)
+    try await first.ready()
+    await eventually(on: server) { $0.heldPullCount == 1 }
+    await first.close()
+
+    // The pull sent before close is answered for another viewer: the closed database must not act on it.
+    await server.setSession(SessionState(viewer: SessionViewer(model: "user", id: "u-bob")))
+    await server.releasePulls()
+    try await Task.sleep(for: .milliseconds(50))
+    await first.flushStorage()
+    #expect(await server.bootstraps.count == 1)
+    #expect(first.teams["t1"] != nil)
+    #expect(first.syncStatus == .closed)
+    let stored = await storage.load()
+    #expect(stored?.session?.viewer?.id == "u-alice")
+    #expect(stored?.snapshot.rows["team"]?.isEmpty == false)
+  }
+
   @Test func clearForgetsLocalDataAndStartsOver() async throws {
     let server = FakeServer(schema: .generated)
     await server.seed("team", ["id": "t1", "name": "Core"])
