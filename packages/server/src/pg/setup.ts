@@ -15,7 +15,7 @@ import type { ModelSql, Queryable, Tables } from "./tables";
  *   `viewer_tokens` every viewer's tokens as last logged; `plan` the access plan served; `version` the storage version.
  */
 export const STORAGE_VERSION = 2;
-const CAPTURE_VERSION = 2;
+const CAPTURE_VERSION = 3;
 /** A bulk marker lists at most this many tokens; more make it model-wide. */
 export const BULK_TOKEN_LIMIT = 100;
 const ALIAS = "__row__";
@@ -44,7 +44,9 @@ export function storageDDL(): string[] {
  * The SQL is static, so Postgres plans each statement once per session. A statement over the threshold writes one bulk
  * marker per tenant; others one entry per changed row, old and new routing values joined on the key (a key change is a
  * delete plus an insert; rows an UPDATE left as they were write nothing). The sequencer is notified only when the
- * queue was empty: a busy drain keeps draining.
+ * queue was empty: a busy drain keeps draining. Empty means every id the queue handed out was drained, read from the
+ * sequence without visibility checks (counting committed entries meant checking every concurrent writer's entries); a
+ * writer whose entries roll back may leave a wake-up to the follow-up checks or the timer.
  */
 function captureFunction(name: string, fingerprint: string, args: readonly string[]): string {
   const [model, key, routing, tokens, bulkRows, tenant] = args as [string, string, string, string, string, string];
@@ -63,7 +65,7 @@ function captureFunction(name: string, fingerprint: string, args: readonly strin
   return `CREATE OR REPLACE FUNCTION ${name}() RETURNS trigger LANGUAGE plpgsql AS $capture$
 -- clientdb capture ${fingerprint}
 DECLARE
-  was_empty boolean := NOT EXISTS (SELECT 1 FROM clientdb.changes WHERE id > (SELECT drained FROM clientdb.head WHERE id = 1));
+  was_empty boolean := (SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM clientdb.changes_id_seq) <= (SELECT drained FROM clientdb.head WHERE id = 1);
   affected bigint;
 BEGIN
   IF TG_OP = 'TRUNCATE' THEN

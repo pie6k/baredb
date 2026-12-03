@@ -2328,7 +2328,12 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         client = await this.pool.connect();
         await this.loadServedVersion();
         await client.query("BEGIN");
-        const scoped = await client.query(`SELECT set_config('clientdb.tenant', $1, true), (SELECT version FROM clientdb.plan WHERE id = 1) AS version`, [session.tenant]);
+        // The queue is empty when every id it handed out was drained (as the capture trigger reads it).
+        const scoped = await client.query(
+          `SELECT set_config('clientdb.tenant', $1, true), (SELECT version FROM clientdb.plan WHERE id = 1) AS version,
+            (SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM clientdb.changes_id_seq) <= (SELECT drained FROM clientdb.head WHERE id = 1) AS queue_empty`,
+          [session.tenant],
+        );
         this.assertServedVersion(scoped.rows[0]!.version);
         if (clientId && !system) {
           // Idempotency: a client resending after a reconnect must not apply a transaction twice.
@@ -2353,8 +2358,8 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         for (const op of tx.operations) await writer.apply(op);
         if (clientId && !system) {
           await client.query(`INSERT INTO clientdb.changes (tenant_id, client_id, client_transaction_id) VALUES ($1, $2, $3)`, [session.tenant, clientId, tx.clientTransactionId]);
-          // As the capture trigger: only a queue that held nothing of other transactions needs waking.
-          await client.query(`SELECT pg_notify('clientdb_changes', '') FROM (SELECT 1) one WHERE NOT EXISTS (SELECT 1 FROM clientdb.changes WHERE id > (SELECT drained FROM clientdb.head WHERE id = 1) AND xid <> pg_current_xact_id())`);
+          // As the capture trigger: only a queue that was empty when the transaction began needs waking.
+          if (scoped.rows[0]!.queue_empty) await client.query(`SELECT pg_notify('clientdb_changes', '')`);
         }
         await client.query("COMMIT");
         this.wake();
