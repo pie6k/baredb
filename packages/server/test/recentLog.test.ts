@@ -1,47 +1,75 @@
+import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SyncAction } from "@clientdb/core";
 import { issuesSchema } from "@clientdb/fixtures";
-import { generateId } from "@clientdb/schema";
-import { createSession, type LogBatch, type SyncEngine } from "@clientdb/server";
+import { createSchema, generateId, model, t } from "@clientdb/schema";
+import { createSession, type LogAction, type LogBatch, type SyncEngine } from "@clientdb/server";
+import { compactLog } from "../src/engine";
 import { RecentLog } from "../src/recentLog";
 import { issuesPermissions } from "./issuesPermissions";
 import { describePg, freshEngine } from "./pg";
 
-const batch = (syncId: number): LogBatch => {
-  return { syncId, nonce: `n${syncId}`, tenantId: "t", clientId: null, clientTransactionId: null, actions: [] };
+const note = model({ title: t.string() });
+const schema = createSchema({ note });
+const GROUPS = ["a", "b", "c", "!a", "!b"];
+
+const batch = (syncId: number, actions: LogAction[] = [], options: { tenantId?: string; clientId?: string } = {}): LogBatch => {
+  const clientId = options.clientId ?? null;
+  return { syncId, nonce: `n${syncId}`, tenantId: options.tenantId ?? "t", clientId, clientTransactionId: clientId && `tx${syncId}`, actions };
 };
-const syncIds = (batches: readonly LogBatch[] | null) => {
-  return batches?.map((each) => each.syncId) ?? null;
+const upsert = (id: string, groups: string[], oldGroups: string[] = []): LogAction => {
+  return { kind: "row", model: "note", id, revision: 1, type: "upsert", data: { id, title: id }, groups, oldGroups };
 };
 
 describe("recent log", () => {
-  it("returns a range only when it holds all of it", () => {
+  it("selects a range only when it holds all of it, across evictions and gaps", () => {
     const recent = new RecentLog(4);
-    for (let syncId = 3; syncId <= 8; syncId++) recent.append(batch(syncId));
-    expect(syncIds(recent.range(4, 8))).toEqual([5, 6, 7, 8]);
-    expect(syncIds(recent.range(5, 7))).toEqual([6, 7]);
-    expect(recent.range(3, 8)).toBeNull();
-    expect(recent.range(6, 9)).toBeNull();
-    expect(recent.range(8, 8)).toEqual([]);
-  });
-
-  it("starts over after a gap and keeps nothing when its size is 0", () => {
-    const recent = new RecentLog(10);
-    recent.append(batch(1));
-    recent.append(batch(2));
-    recent.append(batch(5));
-    expect(recent.range(0, 2)).toBeNull();
-    expect(syncIds(recent.range(4, 5))).toEqual([5]);
+    for (let syncId = 1; syncId <= 100; syncId++) recent.append(batch(syncId, [upsert(`n${syncId}`, ["a"])]));
+    expect(recent.select("t", 96, 100, ["a"], [])!.actions.map((action) => action.kind === "row" && action.id)).toEqual(["n97", "n98", "n99", "n100"]);
+    expect(recent.select("t", 95, 100, ["a"], [])).toBeNull();
+    expect(recent.select("t", 97, 101, ["a"], [])).toBeNull();
+    expect(recent.select("t", 100, 100, ["a"], [])).toEqual({ actions: [], confirmed: [] });
+    recent.append(batch(105));
+    expect(recent.select("t", 98, 100, ["a"], [])).toBeNull();
+    expect(recent.select("t", 104, 105, ["a"], [])).toEqual({ actions: [], confirmed: [] });
     const off = new RecentLog(0);
     off.append(batch(1));
-    expect(off.range(0, 1)).toBeNull();
+    expect(off.select("t", 0, 1, [], [])).toBeNull();
   });
 
-  it("keeps the last batches across many evictions", () => {
-    const recent = new RecentLog(3);
-    for (let syncId = 1; syncId <= 100; syncId++) recent.append(batch(syncId));
-    expect(syncIds(recent.range(97, 100))).toEqual([98, 99, 100]);
-    expect(recent.range(96, 100)).toBeNull();
+  it("compacts to what the whole range compacts to, for any history, viewer and range", () => {
+    const action = fc.oneof(
+      { weight: 6, arbitrary: fc.record({ kind: fc.constant("row" as const), id: fc.constantFrom("r1", "r2", "r3", "r4"), type: fc.constantFrom("upsert" as const, "delete" as const), revision: fc.nat(50), groups: fc.subarray(GROUPS), oldGroups: fc.subarray(GROUPS) }) },
+      { weight: 1, arbitrary: fc.record({ kind: fc.constant("invalidate" as const), groups: fc.subarray(GROUPS) }) },
+    );
+    const history = fc.array(fc.record({ tenantId: fc.constantFrom("t", "u"), clientId: fc.option(fc.constantFrom("c1", "c2"), { nil: undefined }), actions: fc.array(action, { maxLength: 3 }) }), { minLength: 1, maxLength: 30 });
+    fc.assert(
+      fc.property(history, fc.nat(30), fc.nat(30), fc.subarray(["a", "b", "c"]), fc.integer({ min: 1, max: 40 }), (entries, sinceOffset, length, viewerGroups, limit) => {
+        const recent = new RecentLog(limit);
+        const batches = entries.map((entry, index) => {
+          const actions = entry.actions.map((generated): LogAction => {
+            if (generated.kind === "invalidate") return { kind: "invalidate", model: "note", groups: generated.groups };
+            const data = generated.type === "upsert" ? { id: generated.id, title: `${generated.id}@${index}` } : null;
+            return { kind: "row", model: "note", id: generated.id, revision: generated.revision, type: generated.type, data, groups: generated.groups, oldGroups: generated.oldGroups };
+          });
+          return batch(index + 1, actions, { tenantId: entry.tenantId, clientId: entry.clientId });
+        });
+        for (const each of batches) recent.append(each);
+        const since = Math.min(sinceOffset, batches.length);
+        const head = Math.min(since + length, batches.length);
+        const visible = new Set(viewerGroups);
+        const selected = recent.select("t", since, head, visible, ["c1"]);
+        if (since + 1 < batches.length - limit + 1 && head > since) {
+          expect(selected).toBeNull();
+          return;
+        }
+        const inRange = batches.filter((each) => each.syncId > since && each.syncId <= head && each.tenantId === "t");
+        expect(selected).not.toBeNull();
+        expect(compactLog(schema, selected!.actions, visible)).toEqual(compactLog(schema, inRange.flatMap((each) => each.actions), visible));
+        expect(selected!.confirmed).toEqual(inRange.filter((each) => each.clientId === "c1").map((each) => each.clientTransactionId));
+      }),
+      { numRuns: 500 },
+    );
   });
 });
 
@@ -87,10 +115,10 @@ describePg("catch-up from the recent log", () => {
     await engine.idle();
 
     const fromTable = env.another(issuesPermissions, { recentLogSize: 0 });
-    const range = vi.spyOn((engine as unknown as { recentLog: RecentLog }).recentLog, "range");
+    const select = vi.spyOn((engine as unknown as { recentLog: RecentLog }).recentLog, "select");
     const input = { session, clientId: "alice", since: start.syncId, knownGroups: meta.groups };
     const fromMemory = await pullAll(engine, input);
-    expect(range.mock.results.some((result) => result.value !== null)).toBe(true);
+    expect(select.mock.results.some((result) => result.value !== null)).toBe(true);
     expect(fromMemory).toEqual(await pullAll(fromTable, input));
     const end = fromMemory.at(-1) as { confirmed: string[] };
     expect(end.confirmed).toEqual(["t1"]);

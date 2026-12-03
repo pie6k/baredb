@@ -1699,9 +1699,8 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     if (rulesLost.length) this.accessRemoved(input.session, rulesLost, "rules");
     const covered = granted ? [...granted.covered] : [];
     if (input.since === null) return { actions, confirmed: [], covered };
-    const log = await this.logRange(client, tenantId, input.since, input.head);
-    const confirmed = new Set<string>();
-    for (const batch of log) if (batch.clientId !== null && input.clientIds.has(batch.clientId) && batch.clientTransactionId) confirmed.add(batch.clientTransactionId);
+    const log = await this.logRange(client, tenantId, input.since, input.head, current, input.clientIds);
+    const confirmed = new Set<string>(log.confirmed);
     if (input.pending.length) {
       // Committed and already sequenced (no longer in the outbox): its effects are at or below head.
       const done = await client.query(
@@ -1711,55 +1710,26 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       );
       for (const row of done.rows) confirmed.add(row.client_transaction_id);
     }
-    // Compact: only the latest action per row matters (each carries the full row and its groups), so a
-    // client never receives superseded historical states; the compacted action keeps the range-start
-    // groups (first action's oldGroups) so a row that left the viewer's groups mid-range still moves out.
-    // Rows come in the order of their latest action, invalidations in the order of their first.
-    type RowAction = Extract<LogAction, { kind: "row" }>;
-    const rows = new Map<string, Map<string, { action: RowAction; oldGroups: RowAction["oldGroups"]; order: number }>>();
-    const invalidations = new Map<string, { action: LogAction; order: number }>();
-    let order = 0;
-    for (const batch of log) {
-      for (const action of batch.actions) {
-        order++;
-        if (action.kind === "invalidate") {
-          const seen = invalidations.get(action.model);
-          if (seen) seen.action = action;
-          else invalidations.set(action.model, { action, order });
-          continue;
-        }
-        if (action.kind !== "row") continue;
-        let byId = rows.get(action.model);
-        if (!byId) rows.set(action.model, (byId = new Map()));
-        const seen = byId.get(action.id);
-        if (seen) {
-          seen.action = action;
-          seen.order = order;
-        } else byId.set(action.id, { action, oldGroups: action.oldGroups, order });
-      }
-    }
-    const projected: { action: SyncAction; order: number }[] = [];
-    for (const { action, order } of invalidations.values()) {
-      const out = projectFor(this.schema, action, current);
-      if (out) projected.push({ action: out, order });
-    }
-    for (const byId of rows.values()) {
-      for (const { action, oldGroups, order } of byId.values()) {
-        const out = projectFor(this.schema, action.oldGroups === oldGroups ? action : { ...action, oldGroups }, current);
-        if (out) projected.push({ action: out, order });
-      }
-    }
-    projected.sort((left, right) => left.order - right.order);
-    for (const { action } of projected) actions.push(action);
+    actions.push(...compactLog(this.schema, log.actions, current));
     return { actions, confirmed: [...confirmed], covered };
   }
 
-  /** The tenant's log batches with `since < syncId <= head`, from memory when this process published them all. */
-  private async logRange(client: PoolClient, tenantId: string, since: number, head: number): Promise<readonly Omit<LogBatch, "nonce">[]> {
-    const recent = this.recentLog.range(since, head);
-    if (recent) return recent.filter((batch) => batch.tenantId === tenantId);
-    const log = await client.query(`SELECT sync_id, client_id, client_transaction_id, actions FROM clientdb_log WHERE tenant_id = $1 AND sync_id > $2 AND sync_id <= $3 ORDER BY sync_id`, [tenantId, since, head]);
-    return log.rows.map((row) => ({ syncId: Number(row.sync_id), tenantId, clientId: row.client_id, clientTransactionId: row.client_transaction_id, actions: row.actions as LogAction[] }));
+  /**
+   * The tenant's log actions with `since < syncId <= head` and the transactions of `clientIds` among them. From
+   * memory when this process published the whole range: then only the actions `compactLog` can turn into
+   * something for a viewer of `groups`.
+   */
+  private async logRange(client: PoolClient, tenantId: string, since: number, head: number, groups: ReadonlySet<string>, clientIds: ReadonlySet<string>): Promise<{ actions: readonly LogAction[]; confirmed: readonly string[] }> {
+    const recent = this.recentLog.select(tenantId, since, head, groups, clientIds);
+    if (recent) return recent;
+    const log = await client.query(`SELECT client_id, client_transaction_id, actions FROM clientdb_log WHERE tenant_id = $1 AND sync_id > $2 AND sync_id <= $3 ORDER BY sync_id`, [tenantId, since, head]);
+    const actions: LogAction[] = [];
+    const confirmed: string[] = [];
+    for (const row of log.rows) {
+      actions.push(...(row.actions as LogAction[]));
+      if (clientIds.has(row.client_id) && row.client_transaction_id) confirmed.push(row.client_transaction_id);
+    }
+    return { actions, confirmed };
   }
 
   /**
@@ -2264,6 +2234,49 @@ export function rowArray(schema: AnySchema, model: string, row: RowObject): unkn
 }
 
 /** Per-recipient projection: the row as the viewer reads it, id-only delete (move-out or real delete), or nothing. */
+/**
+ * A log range as a viewer of `groups` receives it on catch-up. Only the latest action per row matters (each carries
+ * the full row and its groups), so a client never receives superseded states; it keeps the range's first
+ * `oldGroups`, so a row that left the viewer's groups mid-range still moves out. Rows come in the order of their
+ * latest action, invalidations in the order of their first.
+ */
+export function compactLog(schema: AnySchema, actions: Iterable<LogAction>, groups: ReadonlySet<string>): SyncAction[] {
+  type RowAction = Extract<LogAction, { kind: "row" }>;
+  const rows = new Map<string, Map<string, { action: RowAction; oldGroups: RowAction["oldGroups"]; order: number }>>();
+  const invalidations = new Map<string, { action: LogAction; order: number }>();
+  let order = 0;
+  for (const action of actions) {
+    order++;
+    if (action.kind === "invalidate") {
+      const seen = invalidations.get(action.model);
+      if (seen) seen.action = action;
+      else invalidations.set(action.model, { action, order });
+      continue;
+    }
+    if (action.kind !== "row") continue;
+    let byId = rows.get(action.model);
+    if (!byId) rows.set(action.model, (byId = new Map()));
+    const seen = byId.get(action.id);
+    if (seen) {
+      seen.action = action;
+      seen.order = order;
+    } else byId.set(action.id, { action, oldGroups: action.oldGroups, order });
+  }
+  const projected: { action: SyncAction; order: number }[] = [];
+  for (const { action, order } of invalidations.values()) {
+    const out = projectFor(schema, action, groups);
+    if (out) projected.push({ action: out, order });
+  }
+  for (const byId of rows.values()) {
+    for (const { action, oldGroups, order } of byId.values()) {
+      const out = projectFor(schema, action.oldGroups === oldGroups ? action : { ...action, oldGroups }, groups);
+      if (out) projected.push({ action: out, order });
+    }
+  }
+  projected.sort((left, right) => left.order - right.order);
+  return projected.map((entry) => entry.action);
+}
+
 export function projectFor(schema: AnySchema, action: LogAction, groups: ReadonlySet<string>): SyncAction | null {
   if (action.kind === "invalidate") return { type: "invalidate", model: action.model };
   if (action.kind !== "row") return null;

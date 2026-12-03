@@ -42,6 +42,11 @@ export function sameRouting(left: Routing, right: Routing): boolean {
 }
 
 /** Row groups starting with `!` are deny groups: a viewer holding the denied group must not see the row. */
+/** A deny group (`!group`): it hides the row from viewers holding `group` and never makes it visible. */
+export function isDenyGroup(group: string): boolean {
+  return group.charCodeAt(0) === DENY;
+}
+
 export function isVisible(rowGroups: readonly string[], viewerGroups: ReadonlySet<string>): boolean {
   let allowed = false;
   for (const group of rowGroups) {
