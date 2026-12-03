@@ -566,7 +566,7 @@ async function main() {
       const admin = new pg.Client({ connectionString: PG });
       await admin.connect();
       const version = (await admin.query(`SHOW server_version`)).rows[0].server_version as string;
-      const settings = (await admin.query(`SELECT name, setting, unit FROM pg_settings WHERE name IN ('shared_buffers', 'work_mem', 'max_connections', 'synchronous_commit', 'max_wal_size', 'effective_cache_size')`)).rows;
+      const settings = (await admin.query(`SELECT name, setting, unit FROM pg_settings WHERE name IN ('shared_buffers', 'work_mem', 'max_connections', 'synchronous_commit', 'max_wal_size', 'effective_cache_size', 'random_page_cost', 'fsync', 'wal_buffers', 'maintenance_work_mem', 'checkpoint_timeout')`)).rows;
       await admin.end();
       return { version, settings: Object.fromEntries(settings.map((row) => [row.name, `${row.setting}${row.unit ? ` ${row.unit}` : ""}`])) };
     })(),

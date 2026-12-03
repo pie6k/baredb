@@ -86,11 +86,17 @@ export interface PreparedDatabase {
  * capture triggers exist, then adopted by `engine.migrate()` (routing metadata for every row). The seeded
  * database is kept as a template, so later runs only copy it (and install the current capture triggers).
  */
+/** Templates seeded again in this process: `RESEED=1` seeds each once per run, not once per suite. */
+const reseeded = new Set<string>();
+
 export async function prepareDatabase(base: string, dataset: Dataset, log: (message: string) => void): Promise<PreparedDatabase> {
   const template = templateName(dataset);
   const exists = await withAdmin(base, async (admin) => (await admin.query(`SELECT 1 FROM pg_database WHERE datname = $1`, [template])).rowCount === 1);
   let seeded: PreparedDatabase["seeded"] = null;
-  if (!exists || process.env.RESEED === "1") seeded = await seedTemplate(base, dataset, template, log);
+  if (!exists || (process.env.RESEED === "1" && !reseeded.has(template))) {
+    seeded = await seedTemplate(base, dataset, template, log);
+    reseeded.add(template);
+  }
   const name = `clientdb_scale_run_${Date.now()}`;
   await withAdmin(base, (admin) => admin.query(`CREATE DATABASE ${name} TEMPLATE ${template}`));
   const url = databaseUrl(base, name);
