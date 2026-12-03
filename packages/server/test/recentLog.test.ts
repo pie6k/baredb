@@ -129,4 +129,52 @@ describePg("catch-up from the recent log", () => {
       [ids.issue, "Fourth"],
     ]);
   });
+
+  it("forgets what it kept when the database is restored from a backup, in the sequencing and in a following process", async () => {
+    const env = await freshEngine(issuesSchema, issuesPermissions);
+    cleanups.push(env.close);
+    await env.engine.stop();
+    const sequencing = env.another(issuesPermissions);
+    const following = env.another(issuesPermissions);
+    const follow = () => (following as unknown as { followAll(): Promise<void> }).followAll();
+    const fromTable = env.another(issuesPermissions, { recentLogSize: 0 });
+    const ids = { alice: generateId(), team: generateId(), issue: generateId() };
+    const rename = async (title: string) => {
+      await sequencing.systemWrite([{ type: "update", model: "issue", id: ids.issue, data: { title } }], { tenant });
+      await sequencing.sequenceNow();
+      await follow();
+    };
+    await sequencing.systemWrite(
+      [
+        { type: "create", model: "user", id: ids.alice, data: { id: ids.alice, name: "Alice" } },
+        { type: "create", model: "team", id: ids.team, data: { id: ids.team, name: "T" } },
+        { type: "create", model: "teamMember", id: generateId(), data: { id: generateId(), userId: ids.alice, teamId: ids.team, role: "admin" } },
+        { type: "create", model: "issue", id: ids.issue, data: { id: ids.issue, teamId: ids.team, title: "Backed up", hidden: false, assigneeId: null, updatedAt: 0, archivedAt: null, archivedBy: null } },
+      ],
+      { tenant },
+    );
+    await sequencing.sequenceNow();
+    await follow();
+    const session = createSession(ids.alice, { tenant });
+    const start = (await pullAll(fromTable, { session, clientId: "alice", since: "0", knownGroups: [] })).at(-1) as { syncId: string };
+    const meta = (await pullAll(fromTable, { session, clientId: "alice", since: start.syncId, knownGroups: [] }))[0] as { groups: string[] };
+    const backupHead = Number((await env.pool.query(`SELECT head FROM clientdb_head WHERE id = 1`)).rows[0].head);
+    for (const title of ["Lost 1", "Lost 2"]) {
+      const lost = generateId();
+      await sequencing.systemWrite([{ type: "create", model: "issue", id: lost, data: { id: lost, teamId: ids.team, title, hidden: false, assigneeId: null, updatedAt: 0, archivedAt: null, archivedBy: null } }], { tenant });
+      await sequencing.sequenceNow();
+      await follow();
+    }
+
+    await env.pool.query(`DELETE FROM clientdb_log WHERE sync_id > $1`, [backupHead]);
+    await env.pool.query(`UPDATE clientdb_head SET head = $1 WHERE id = 1`, [backupHead]);
+    for (const title of ["Restored 1", "Restored 2", "Restored 3"]) await rename(title);
+
+    const input = { session, clientId: "alice", since: start.syncId, knownGroups: meta.groups };
+    const expected = await pullAll(fromTable, input);
+    expect(JSON.stringify(expected)).toContain("Restored 3");
+    expect(JSON.stringify(expected)).not.toContain("Lost");
+    expect(await pullAll(sequencing, input)).toEqual(expected);
+    expect(await pullAll(following, input)).toEqual(expected);
+  });
 });

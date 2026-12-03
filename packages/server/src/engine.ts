@@ -1248,6 +1248,8 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       // Wakes the engines that publish the log to their connections, on commit.
       const head = await client.query(`UPDATE clientdb_head SET head = head + $1 WHERE id = 1 RETURNING head, pg_notify('clientdb_log', $2)::text AS notified`, [entries.length, this.instance]);
       const start = Number(head.rows[0].head) - entries.length + 1;
+      // The head went back: the database was restored from a backup, and the batches kept in memory are gone.
+      if (start <= this.lastPublished) this.recentLog.clear();
       batches = entries.map((entry, i) => ({ ...entry, syncId: start + i, nonce: randomBytes(6).toString("base64url") }));
       const values: unknown[] = [];
       const placeholders = batches.map((b, i) => {
@@ -1298,7 +1300,14 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }
 
   private async followPass(): Promise<number> {
-    const result = await this.pool.query(`SELECT sync_id, nonce, tenant_id, client_id, client_transaction_id, actions FROM clientdb_log WHERE sync_id > $1 ORDER BY sync_id LIMIT 1000`, [this.lastPublished]);
+    const result = await this.pool.query(
+      `SELECT sync_id, nonce, tenant_id, client_id, client_transaction_id, actions, (SELECT nonce FROM clientdb_log WHERE sync_id = $1) AS published_nonce FROM clientdb_log WHERE sync_id > $1 ORDER BY sync_id LIMIT 1000`,
+      [this.lastPublished],
+    );
+    // The last batch this process published isn't in the log any more (restored from a backup, or pruned): the
+    // batches kept in memory may not be the log's.
+    const kept = this.recentLog.last;
+    if (kept && result.rows.length && result.rows[0].published_nonce !== kept.nonce) this.recentLog.clear();
     // Sync ids have no gaps: missing ones were pruned (by another process) before this one published them, and
     // connections that still need them can't continue.
     let expected = this.lastPublished + 1;

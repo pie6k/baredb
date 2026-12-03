@@ -66,6 +66,11 @@ export class RecentLog {
     }
   }
 
+  /** The last batch appended, if it still holds it. */
+  get last(): LogBatch | undefined {
+    return this.batches[this.batches.length - 1];
+  }
+
   clear() {
     this.batches = [];
     this.start = 0;
