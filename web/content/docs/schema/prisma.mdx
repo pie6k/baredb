@@ -42,7 +42,7 @@ export type Schema = typeof schema;
 
 `prismaModels` is the generator's output, and this file is the only place that uses it. The schema also remembers which table and columns each model uses, so the rest of your code, server and client, only passes `schema` around.
 
-Everything is typed against your Prisma models: a misspelled model, field or relation is a type error on that key, and a runtime error that names it.
+Everything is typed against your Prisma models: a misspelled model (in `models`, `omit`, `notSecret` or a model list), field or relation is a type error on that key, and a runtime error that names it. To keep options in their own constant, check it with `satisfies FromPrismaOptions<typeof prismaModels>`.
 
 ### Top-level options
 

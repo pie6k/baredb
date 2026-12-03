@@ -78,7 +78,7 @@ export interface FromPrismaOptions<D extends PrismaDatamodel> {
    * Per-model options, keyed by Prisma model name: load mode, id prefix, restricted fields, archiving and relation options.
    * A model not listed syncs lazily, with no extra options.
    */
-  readonly models?: { readonly [N in PrismaModelName<D>]?: ModelOptionsFor<D, N> } & { readonly [name: string]: PrismaModelOptions };
+  readonly models?: { readonly [N in PrismaModelName<D>]?: ModelOptionsFor<D, N> };
 }
 
 /** Auth-library models that never sync unless `include` names them. */
@@ -194,13 +194,20 @@ type ModelsCheck<D extends PrismaDatamodel, O, Models> = {
       : `"${N & string}" is not a Prisma model`;
 };
 
-/** Type errors, on the offending key, for unknown options and for `models` entries naming unknown or unsynced models, fields or relations. */
+/** `omit` and `notSecret` keys. Inferred options skip excess property checks, so a typo next to a valid key needs this. */
+type ListingCheck<D extends PrismaDatamodel, Listing> = {
+  readonly [N in keyof Listing]: N extends PrismaModelName<D> ? Listing[N] : `"${N & string}" is not a Prisma model`;
+};
+
+/** Type errors, on the offending key, for unknown options and for `models`, `omit` and `notSecret` entries naming unknown or unsynced models, fields or relations. */
 type OptionsCheck<D extends PrismaDatamodel, O> = {
   readonly [K in keyof O]: K extends "models"
     ? ModelsCheck<D, O, O[K]>
-    : K extends keyof FromPrismaOptions<D>
-      ? O[K]
-      : `unknown option "${K & string}" (fromPrisma takes exclude, include, serverOnly, omit, notSecret, viewer and models)`;
+    : K extends "omit" | "notSecret"
+      ? ListingCheck<D, O[K]>
+      : K extends keyof FromPrismaOptions<D>
+        ? O[K]
+        : `unknown option "${K & string}" (fromPrisma takes exclude, include, serverOnly, omit, notSecret, viewer and models)`;
 };
 
 export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };

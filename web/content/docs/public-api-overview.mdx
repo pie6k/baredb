@@ -217,7 +217,7 @@ export type Schema = typeof schema;
 ```
 
 - `models` is keyed by Prisma model name. A model you don't list syncs lazily, with no extra options.
-- Fields and relations inside `models` are checked against your Prisma models: a misspelled one is a type error on that key. A misspelled model name is reported when the schema builds.
+- Model names, fields and relations are checked against your Prisma models: `models: { Licence: … }`, or `Licence` as a key of `omit` or `notSecret`, is a type error on that key, and `fromPrisma` throws naming it. Options written apart from the call are checked too with `satisfies FromPrismaOptions<typeof prismaModels>`.
 - `relations` takes the relation fields that hold the foreign key (`TeamMember.user`), with the same options as `t.belongsTo`. Putting one on the list side (`User.memberships`) is a type error, just as `belongsTo` only goes on the child.
 - Inverse names, `onDelete`, `@unique`, `Decimal` and `@default(autoincrement())` come from `schema.prisma`, so they aren't repeated here.
 - `archivable: true` stores archives in the model's own `archivedAt DateTime?` and `archivedBy String?` columns. Framecast's `Team` has both; on a model without them, `archivable` is a type error that names the missing columns.

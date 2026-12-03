@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { expectTypeOf } from "expect-type";
 import { describe, expect, it } from "vitest";
 import { storageOf, type ClientRow, type Insert, type Row } from "@clientdb/schema";
-import { clientdbPrismaModels, fromPrisma, prismaMapping, prismaTriggersSql, schemaTriggersSql } from "@clientdb/prisma";
+import { clientdbPrismaModels, fromPrisma, prismaMapping, prismaTriggersSql, schemaTriggersSql, type FromPrismaOptions } from "@clientdb/prisma";
 import { prismaModels as datamodel } from "./sharekit/generated/clientdb";
 import { invoices, ledger } from "./invoices";
 import { sharekitSchema, type SharekitSchema } from "./sharekit/sharekit";
@@ -271,6 +271,30 @@ describe("fromPrisma models", () => {
     // @ts-expect-error restricted moved into models
     expect(() => fromPrisma(datamodel, { ...base, restricted: { Upload: ["uploaderEmail"] } })).toThrow('fromPrisma: unknown option "restricted"');
     expect(() => fromPrisma(datamodel, { ...base, serverOnly: ["TeamInvite"], models: { TeamInvite: { load: "eager" } } })).toThrow("TeamInvite is serverOnly");
+  });
+
+  it("refuses misspelled model names in models, omit and notSecret, in types and at runtime", () => {
+    // @ts-expect-error 'Uplaod' does not exist: did you mean 'Upload'?
+    expect(() => fromPrisma(datamodel, { ...base, models: { Uplaod: { load: "eager" } } })).toThrow('models: "Uplaod" is not a Prisma model');
+    // @ts-expect-error "Tema" is not a Prisma model, even next to a valid name
+    expect(() => fromPrisma(datamodel, { ...base, models: { Upload: { load: "eager" }, Tema: { load: "eager" } } })).toThrow('models: "Tema" is not a Prisma model');
+    // @ts-expect-error model names are case-sensitive: the Prisma name, not the client's camelCase key
+    expect(() => fromPrisma(datamodel, { ...base, models: { uploadFile: { load: "eager" } } })).toThrow('models: "uploadFile" is not a Prisma model');
+    // @ts-expect-error "Uplaod" is not a Prisma model
+    expect(() => fromPrisma(datamodel, { notSecret: NOT_SECRET, omit: { ...SECRETS, Uplaod: ["ipHash"] } })).toThrow('omit: unknown model "Uplaod"');
+    // @ts-expect-error "Tema" is not a Prisma model
+    expect(() => fromPrisma(datamodel, { omit: SECRETS, notSecret: { ...NOT_SECRET, Tema: ["logoObjectKey"] } })).toThrow('notSecret: unknown model "Tema"');
+
+    // Options written apart from the call are checked too.
+    type Options = FromPrismaOptions<typeof datamodel>;
+    // @ts-expect-error 'Tema' does not exist in models
+    const annotated: Options = { models: { Tema: { load: "eager" } } };
+    // @ts-expect-error 'Tema' does not exist in models
+    const satisfying = { models: { Tema: { load: "eager" } } } satisfies Options;
+    const valid = { ...base, models: { Team: { load: "eager" }, UploadFile: { relations: { upload: { owned: true } } } } } satisfies Options;
+    expect(fromPrisma(datamodel, valid).meta.team.load).toBe("eager");
+    void annotated;
+    void satisfying;
   });
 
   it("refuses relations that don't hold a foreign key, in types and at runtime", () => {
