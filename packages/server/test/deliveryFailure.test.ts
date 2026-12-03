@@ -100,3 +100,26 @@ describePg("a connection whose delivery fails", () => {
     expect((engine as unknown as { connections: Set<Connection> }).connections.size).toBe(1);
   });
 });
+
+describePg("a process that falls behind the log's pruning", () => {
+  it("drops its connections that would miss pruned entries; resuming them starts over", async () => {
+    const { engine: lagging, ids, pool, another } = await framecast();
+    const olga = await olgaConnects(lagging, ids.olga);
+    const since = lastSyncId(olga.packets);
+    const knownGroups = groupsOf(olga.packets);
+
+    // Another process sequences a batch, and prunes the log through it before the lagging one published it.
+    const current = another(framecastPermissions);
+    await current.systemWrite([{ type: "update", model: "user", id: ids.olga, data: { name: "Olga Renamed" } }]);
+    await current.sequenceNow();
+    await pool.query(`DELETE FROM clientdb_log`);
+    await current.systemWrite([{ type: "update", model: "team", id: ids.studio, data: { name: "Studio 2" } }]);
+    await current.sequenceNow();
+
+    await lagging.sequenceNow();
+    await olga.connection.settled();
+    expect(olga.dropped).toHaveLength(1);
+    expect(olga.packets.filter((packet) => packet.syncId !== null).map((packet) => Number(packet.syncId))).toEqual([since]);
+    await expect(olgaConnects(lagging, ids.olga, { since, knownGroups })).rejects.toThrow(/pruned|older/);
+  });
+});

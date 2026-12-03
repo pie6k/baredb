@@ -690,9 +690,10 @@ export class Connection {
     return this.queue;
   }
 
-  private drop(error: unknown) {
+  /** Drops the connection: it can't continue from its cursor (see `ConnectOptions.abort`). */
+  drop(error: unknown) {
     if (this.closed) return;
-    console.error("clientdb: dropping a connection after a database error; its client resumes from its last sync id", error);
+    console.error("clientdb: dropping a connection; its client resumes from its last sync id", error);
     this.close();
     this.options.abort?.(error);
   }
@@ -1066,6 +1067,17 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
 
   private async followPass(): Promise<number> {
     const result = await this.pool.query(`SELECT sync_id, tenant_id, client_id, client_transaction_id, actions FROM clientdb_log WHERE sync_id > $1 ORDER BY sync_id LIMIT 1000`, [this.lastPublished]);
+    // Sync ids have no gaps: missing ones were pruned (by another process) before this one published them, and
+    // connections that still need them can't continue.
+    let expected = this.lastPublished + 1;
+    for (const row of result.rows) {
+      const syncId = Number(row.sync_id);
+      if (syncId > expected) {
+        const missing = `log entries ${expected}–${syncId - 1} were pruned before this process delivered them`;
+        for (const connection of this.connections) if (connection.cursor < syncId - 1) connection.drop(new Error(missing));
+      }
+      expected = syncId + 1;
+    }
     this.publish(result.rows.map((r) => ({ syncId: Number(r.sync_id), tenantId: r.tenant_id, clientId: r.client_id, clientTransactionId: r.client_transaction_id, actions: r.actions })));
     return result.rows.length;
   }
