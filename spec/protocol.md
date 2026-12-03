@@ -14,14 +14,17 @@ JSON everywhere; streams are NDJSON (one JSON value per line). Message shapes ar
 
 | Request | Response |
 |---|---|
-| `GET /bootstrap[?models=a,b][?load=lazy]` | NDJSON: `meta`; then per `eager` model, `rows`* and `done`; then the eager-relation cascade under those rows (`rows`* per model, without `done`) and one `covered` with its load keys; then `end`. With `models`, only those models are sent (a client refetching models whose hash changed), without a cascade. With `load=lazy`, only `meta` and `end` (a client that loads every model when it is read). |
+| `GET /bootstrap[?models=a,b][?load=lazy\|all]` | NDJSON: `meta`; then per `eager` model, `rows`* and `done`; then the eager-relation cascade under those rows (`rows`* per model, without `done`) and one `covered` with its load keys; then `end`. With `models`, only those models are sent (a client refetching models whose hash changed), without a cascade. With `load=lazy`, only `meta` and `end` (a client that loads every model when it is read). With `load=all`, every model the session reads, each as an eager model is sent (see [Load modes](#load-modes)). |
 | `POST /pull`, body `PullRequest` | NDJSON: `meta`; `actions`* (group delta, rows of newly granted groups with their eager-relation cascade, the log range compacted to the latest action per row; the first `actions` line carries the cascade's `covered`); `end` with `syncId`, `confirmed`, `rejected`. Or `reset` when the server can't catch the client up from `since` (see [Starting over](#starting-over)); its pushed `transactions` are then not applied. Otherwise pushed `transactions` are applied before pulling. |
 | `POST /push`, body `{ clientId, transactions }` | `{ results: [{ clientTransactionId, ok, duplicate?, rejection? }] }` |
 | `GET /partial?model=&field=&key=` | `LoadResult` JSON `{ actions, covered }`: `upsert` actions for the visible rows of `(model, field = key)` (or the whole model without `field`) and the eager-relation cascade under them; `covered` lists the load keys the response delivered completely (see below). `field` must be one of the model's `loadKeys`; other loads return nothing. |
 | `POST /partial`, body `{ loads: [{ model, field, key }] }` | The same for several loads at once (a client's reads in one tick), rows deduplicated; one cascade row limit for the whole response |
+| `POST /force-sync`, body `ForceSyncRequest` | `ForceSyncResult` JSON `{ actions, covered, repaired, missing }`: repairs rows a backend wrote without the server noticing (see [Force sync](#force-sync)). |
 | `POST /query`, body `QueryRequest` | `QueryResult` JSON `{ actions, covered, ids, cursor }`: one page of a server query (see below). Outside the model's query rules: 403 `{ t: "error", code: "Forbidden", message }`; malformed or over `maxLimit`: 400 with `code: "Validation"`. |
 | `WS /live` | client sends `hello` (a `Hello`), then `transactions`, `token` to renew a sync token, and `sync` barriers; server sends `hello` (the verified session) first, then `packet`, `session`, `synced` and `error`; or, after its `hello`, `reset` and closes the socket (see [Starting over](#starting-over)) |
 | `GET /token` | `{ token, expiresAt }`: a short-lived sync token carrying the verified session (servers with `tokens`) |
+
+A request the session may not make (a load mode beyond the session's, or a force sync without the permission) is answered 403 `{ t: "error", code: "NotAllowed", permission: "load" | "forceSync", message }`; on a WebSocket, the server sends that `error` and closes the socket with code 4403. The client stops instead of retrying.
 
 With inline sequencing (the default for HTTP servers), bootstraps, pulls, partial loads and queries first sequence pending changes (capture triggers and external tables), so a server without a background sequencer still answers from current data.
 
@@ -40,6 +43,8 @@ Every packet the barrier covers therefore arrives before `synced`. A barrier sen
 - `viewer`: `{ model, id }` for a row of the viewer model, or `null` for anonymous sessions.
 - `claims`: the names of the claims granted to the session, sorted.
 - `readOnly`: the server refuses the session's writes. Anonymous sessions are always read-only.
+
+Two more facts about the session stay on the server: the most it may load at once (`load`, see [Load modes](#load-modes)) and whether it may force sync rows (`forceSync`).
 
 Clients never send their viewer; stored local data belongs to the viewer it was stored for, and a client that sees another viewer deletes it. A client refuses writes locally while its session is read-only.
 
@@ -63,14 +68,14 @@ So each transaction is applied at most once. A client that resends within `reten
 
 Each request runs as one session: the viewer, its claims, whether it is read-only, and the tenant. A **claim** grants a global routing group `claim:<name>|*`; a session's groups are the groups its viewer's rules give it plus the groups of its claims, computed again on every request. Rows a claim lets the session read carry the claim's group.
 
-A **sync token** (`GET /token`) is an HS256 JWT with audience `clientdb-sync` carrying the whole session: `sub` (the viewer id, absent for anonymous sessions), `tenant`, `claims`, `readOnly`, `iat` and `exp`. A server that shares the token secret serves it without asking the app who is signed in.
+A **sync token** (`GET /token`) is an HS256 JWT with audience `clientdb-sync` carrying the whole session: `sub` (the viewer id, absent for anonymous sessions), `tenant`, `claims`, `readOnly`, `load`, `forceSync`, `iat` and `exp`. A server that shares the token secret serves it without asking the app who is signed in.
 
 A live WebSocket checks its session again while it is open:
 
 - Opened with a sync token: the client sends `{ t: "token", token }` with a new token before the current one expires; the server takes the new token's session. When the token expires without a renewal, the server closes the socket.
 - Opened otherwise (a cookie, or a token the app verifies): the server asks the app for the session again with the upgrade request, once per token lifetime (default 5 minutes).
 
-When the claims or the read-only flag changed, the server sends `{ t: "session", viewer, claims, readOnly }`, then a `packet` with the group delta: lost groups as `groups` removals (the client evicts what it can no longer reach), granted groups with their rows and cascade. When the session ended, belongs to another viewer, or its token expired, the server sends `{ t: "error", code: "Unauthorized" }` and closes the socket with code 4401; the client reconnects with fresh credentials.
+When the session no longer allows the socket's load mode, the server refuses it (`NotAllowed`, close code 4403). When the claims or the read-only flag changed, the server sends `{ t: "session", viewer, claims, readOnly }`, then a `packet` with the group delta: lost groups as `groups` removals (the client evicts what it can no longer reach), granted groups with their rows and cascade. When the session ended, belongs to another viewer, or its token expired, the server sends `{ t: "error", code: "Unauthorized" }` and closes the socket with code 4401; the client reconnects with fresh credentials.
 
 ## Rejections
 
@@ -96,7 +101,7 @@ A rejected transaction comes back in `rejected` as `{ clientTransactionId, code,
 - **Restricted fields follow access.** A row may arrive again with the same revision when the viewer gains a group that reveals a restricted field (with the newly granted groups' rows); the client replaces the row's values and `fieldGroups`. When a `groups` action removes every group through which the viewer reads a restricted field, the client hides the field and keeps the row. Changes of a field rule's outcome that depend on row data arrive as ordinary upserts with a new revision.
 - **Writes to restricted fields:** an update that changes a restricted field the viewer can't read is refused (`Forbidden`, `<model>.update <field> (the viewer can't read it)`), even when an update group lists the field. Creates may set restricted fields.
 - **Deletes:** `delete` with `moved: true` means the row left the viewer's groups. Without `moved`, the row was deleted on the server, and its cascading children are deleted with it.
-- `groups` actions change the session's memberships; the rows of newly granted groups follow in the same response or packet, with their eager-relation cascade, and `covered` (on the packet, or the first `actions` line of a pull) lists the cascade's load keys.
+- `groups` actions change the session's memberships; the rows of newly granted groups follow in the same response or packet, with their eager-relation cascade, and `covered` (on the packet, or the first `actions` line of a pull) lists the cascade's load keys. Which rows depends on the client's load mode: the eager models' for `"schema"`, every model's for `"all"`, none for `"lazy"` (it loads what it reads again, below).
 - After a `groups` action that adds or removes groups, the client treats what it learned under the old groups as unverified: lazy loads read as incomplete and load again, and answered server queries read as partial and are asked again.
 - `invalidate` asks the client to re-fetch a model through `/partial` without `field`.
 
@@ -116,7 +121,29 @@ Whenever a load delivers a row (a requested load in `/partial`, a whole-model lo
 
 ## What a client keeps
 
-A client holds the rows of eager models wholly, and of lazy models only the ones it loaded. An `upsert` for a row of a lazy model the client doesn't hold is kept only when a complete load matches it: its model loaded whole, or a load key in `covered` (or requested) with that value. Otherwise the client ignores it, so live updates don't pull unrequested rows onto the device. Rows it holds keep updating, and deletes always apply. A client created with `load: "lazy"` treats every model as lazy.
+A client holds the rows of eager models wholly, and of lazy models only the ones it loaded. An `upsert` for a row of a lazy model the client doesn't hold is kept only when a complete load matches it: its model loaded whole, or a load key in `covered` (or requested) with that value. Otherwise the client ignores it, so live updates don't pull unrequested rows onto the device. Rows it holds keep updating, and deletes always apply. A client created with `load: "lazy"` treats every model as lazy, and one created with `load: "all"` every model as eager.
+
+## Load modes
+
+A client says how much it downloads up front, and the session says the most it may: both are a `LoadMode`, ordered `"lazy"` < `"schema"` < `"all"`.
+
+| Mode | Bootstrap | Newly granted groups bring | Whole-model loads (`/partial` without `field`) |
+|---|---|---|---|
+| `"lazy"` | `meta` and `end` only | no rows | refused for a `"lazy"` session |
+| `"schema"` (default) | the eager models | the eager models' rows | allowed |
+| `"all"` | every synced model | every model's rows | allowed |
+
+The client sends its mode on every request that depends on it: `GET /bootstrap?load=`, the `load` of a pull and of the WebSocket `hello` (absent: `"schema"`). The server checks it against the session on every request (and on a socket's session checks) and refuses a mode beyond the session's with `NotAllowed` (`permission: "load"`). A `"lazy"` session also may not load a model whole. So a session the server answers with `load: "lazy"` (staff over every customer, say) can never download whole models, whatever its client asks for.
+
+## Force sync
+
+`POST /force-sync { model, ids }` (1 to 100 ids of one synced model) repairs rows a backend wrote without the server noticing: a table without capture triggers, a write that bypassed them, a restore. It needs a session with `forceSync` (else `NotAllowed`, `permission: "forceSync"`). Calls of one viewer run one at a time.
+
+1. The server reads the requested rows and, down `eager: true` relations, their children from the database: in the table, and among the rows as last synced, so rows inserted and deleted behind its back are both found (at most `cascadeRowLimit` children).
+2. Every row whose table row differs from its synced copy is recorded as a change, as the capture triggers would have; every checked row is routed again, and the groups of the viewers whose membership it defines computed again. The changes go to the log, so every client that can see them receives them. Engine-owned tables keep no synced copy: their rows are all sent again with a new revision.
+3. The answer is a `LoadResult` of `(model, "id", id)` for each requested id, as the viewer reads the rows after the repair (with their eager-relation cascade), plus `repaired`, the rows in it whose data or routing was out of date, and `missing`, the requested ids it doesn't hold. A hidden row and a missing row get the same answer.
+
+The client applies the answer like any load (marking each requested id covered, so rows it holds that are missing now are dropped), then pulls, so changes the repair made to rows outside the answer arrive too.
 
 A client tracking its loads for eviction (`eviction: { maxRows }`) may drop the rows of loads it used longest ago, with their coverage; it reads those collections as incomplete and loads them again. The server keeps no state about what a client holds, so nothing changes on the wire.
 

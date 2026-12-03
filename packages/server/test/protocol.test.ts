@@ -88,6 +88,21 @@ describePg("wire protocol v2 (spec/protocol.schema.json)", () => {
     const models = await handler(new Request("http://x/sync/bootstrap?models=team"));
     const lines = (await models.text()).trim().split("\n").map((l) => JSON.parse(l) as { t: string; model?: string });
     expect(lines.filter((m) => m.model).every((m) => m.model === "team")).toBe(true);
+
+    check("PullRequest", { protocol: PROTOCOL_VERSION, clientId: "x", since: "0", knownGroups: [], load: "all" });
+    check("ClientMessage", { t: "hello", protocol: PROTOCOL_VERSION, clientId: "x", since: null, knownGroups: [], load: "lazy" });
+    const everything: unknown[] = [];
+    for await (const m of engine.bootstrap(createSession(ids.bob, { tenant, load: "all" }), { load: "all" })) everything.push(m);
+    for (const m of everything) check("StreamMessage", m);
+    expect(everything.some((m) => (m as { model?: string }).model === "comment")).toBe(true);
+    const refused = await handler(new Request("http://x/sync/bootstrap?load=all"));
+    expect(refused.status).toBe(403);
+    check("ErrorMessage", await refused.json());
+    const forceSync = { model: "issue", ids: [ids.i2] };
+    check("ForceSyncRequest", forceSync);
+    const repaired = await engine.forceSync(createSession(ids.bob, { tenant, forceSync: true }), forceSync);
+    check("ForceSyncResult", repaired);
+    expect(repaired.missing).toEqual([]);
     bob.close();
     alice.close();
   });

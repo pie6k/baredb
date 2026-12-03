@@ -11,7 +11,7 @@ The replica is built from the schema IR (`clientdb.schema.json`, `spec/schema-ir
 - **Rows** are arrays in model field order; `id` is always field 0.
 - **Cascading children** of a model are the relations with `onDelete: "cascade"` whose `parent` is that model; a model's **cascading parents** are its own relations with `onDelete: "cascade"`. A model may have several.
 - **Indexes:** a model is indexed on every foreign key, every unique field and every declared index's first field. Buckets hold every *known* row (visible or not), keyed by its current `data` (§2).
-- **Coverage:** an `eager` model is always covered. For a `lazy` model, a read of `(field = key)` needs the coverage `(model, field, key)` when `field` is one of the model's `loadKeys` (`id`, the unique fields, then the `fk` of every relation whose `child` is the model), and the whole-model coverage `(model, null)` otherwise. The whole-model coverage covers every read of the model. A replica created with `load: "lazy"` (a client that bootstraps no rows) treats every model as lazy.
+- **Coverage:** an `eager` model is always covered. For a `lazy` model, a read of `(field = key)` needs the coverage `(model, field, key)` when `field` is one of the model's `loadKeys` (`id`, the unique fields, then the `fk` of every relation whose `child` is the model), and the whole-model coverage `(model, null)` otherwise. The whole-model coverage covers every read of the model. A replica created with `load: "lazy"` (a client that bootstraps no rows) treats every model as lazy, and one created with `load: "all"` (a client that bootstraps every model) treats every model as eager.
 
 ## 2. Row state
 
@@ -200,7 +200,7 @@ A conformance vector (`spec/vector.schema.json`) lists steps. After each step, t
 - `skipped` (undo and redo) and `unloaded` (commits containing a delete), when present;
 - `reload`.
 
-Step kinds: `ingest`, `commit` (with optional mode), `draft`, `revertDraft`, `discardPreview`, `save` (begin, `includeDraft` the listed rows, seal), `receive`, `undo`, `redo`, `undoGroup` (nested steps, observed once), `markCovered`, `beginLoad`, `finishLoad`, `reload` (`startReload`, `beginLoad`, `finishLoad` with the packet's actions, `finishReload`) and `load`. A vector with `load: "lazy"` runs against a replica created with that option.
+Step kinds: `ingest`, `commit` (with optional mode), `draft`, `revertDraft`, `discardPreview`, `save` (begin, `includeDraft` the listed rows, seal), `receive`, `undo`, `redo`, `undoGroup` (nested steps, observed once), `markCovered`, `beginLoad`, `finishLoad`, `reload` (`startReload`, `beginLoad`, `finishLoad` with the packet's actions, `finishReload`) and `load`. A vector with `load` (`"lazy"` or `"all"`) runs against a replica created with that option.
 
 ## 9. Predicates (`where`)
 
