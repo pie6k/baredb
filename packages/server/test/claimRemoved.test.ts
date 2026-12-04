@@ -335,7 +335,9 @@ describePg("a claim the session loses between requests", () => {
   // Revocation on the server while the client is idle: no requests, so only the socket's own session check sees it.
   it.each(["demoted", "revoked"] as const)("an idle live socket whose session the server %s stops getting staff writes after one check interval", async (outcome) => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true });
-    cleanups.push(() => vi.useRealTimers());
+    cleanups.push(() => {
+      vi.useRealTimers();
+    });
     const env = await freshEngine(framecastSchema, framecastPermissions);
     cleanups.push(env.close);
     const ids = await seedFramecast(env.engine);
