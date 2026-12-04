@@ -1,7 +1,7 @@
 import { effectiveTokens, readers, rowTokens, type AccessRowSource, type Atom } from "@clientdb/core";
 import type { AnySchema } from "@clientdb/schema";
 import { randomBytes } from "node:crypto";
-import type { PoolClient } from "pg";
+import type { PoolClient, QueryResult } from "pg";
 import type { Permissions } from "./permissions/ir";
 import type { RowObject } from "./permissions/interpret";
 import { viewerTokens, type CompiledAccess } from "./permissions/plan";
@@ -164,7 +164,15 @@ async function prefetchAncestors(context: DrainContext, access: PgAccess, rows: 
  * as of this state too, so a child's action reaches whoever read it through its parent before a change of the parent
  * logged after it (`World.asBefore` of the simulator).
  */
-async function statesBefore(context: DrainContext, client: PoolClient, tenantId: string, list: readonly Change[], queue: readonly QueueEntry[]) {
+async function statesBefore(
+  context: DrainContext,
+  client: PoolClient,
+  tenantId: string,
+  list: readonly Change[],
+  queue: readonly QueueEntry[],
+  queuedAfter: readonly { tenant_id: string; model: string; row_id: string; old: Record<string, unknown> }[],
+  more: boolean,
+) {
   const wanted = new Set<string>();
   for (const change of list) {
     const meta = context.schema.meta[change.model];
@@ -184,6 +192,13 @@ async function statesBefore(context: DrainContext, client: PoolClient, tenantId:
     const k = `${entry.model}\u0000${entry.id}`;
     if (wanted.has(k) && !out.has(k)) out.set(k, entry.old);
   }
+  for (const row of queuedAfter) {
+    const k = `${row.model}\u0000${row.row_id}`;
+    if (row.tenant_id !== tenantId || !wanted.has(k) || out.has(k)) continue;
+    const sql = context.tables.sql(row.model);
+    if (sql) out.set(k, sql.fromJson(row.old));
+  }
+  if (!more) return out;
   const rest = [...wanted].filter((k) => !out.has(k)).map((k) => k.split("\u0000"));
   if (!rest.length) return out;
   const queued = await client.query(
@@ -221,13 +236,15 @@ export async function notifyFollowers(client: Pick<PoolClient, "query">) {
  * is retried. Returns how many entries it took and the entries it appended.
  */
 export async function drain(context: DrainContext, client: PoolClient, batchSize: number): Promise<{ taken: number; entries: LogEntry[] }> {
-  // The head row lock, then the batch taken off the queue, in one statement.
-  const locked = await client.query(
+  // The head row lock and the batch taken off the queue in one statement, then the old routing of entries queued after
+  // it (up to `batchSize` of them; `statesBefore` reads more when that is all of them), in one round trip.
+  const limit = Math.max(1, Math.floor(batchSize));
+  const [locked, queuedAfter] = (await client.query(
     `WITH h AS (SELECT head FROM clientdb.head WHERE id = 1 FOR UPDATE),
-      taken AS (DELETE FROM clientdb.changes WHERE id IN (SELECT id FROM clientdb.changes ORDER BY id LIMIT $1) RETURNING id, xid::text AS xid, tenant_id, model, row_id, old, new, bulk, client_id, client_transaction_id)
-    SELECT h.head, taken.* FROM h LEFT JOIN taken ON TRUE ORDER BY taken.id`,
-    [batchSize],
-  );
+      taken AS (DELETE FROM clientdb.changes WHERE id IN (SELECT id FROM clientdb.changes ORDER BY id LIMIT ${limit}) RETURNING id, xid::text AS xid, tenant_id, model, row_id, old, new, bulk, client_id, client_transaction_id)
+    SELECT h.head, taken.* FROM h LEFT JOIN taken ON TRUE ORDER BY taken.id;
+    SELECT tenant_id, model, row_id, old FROM clientdb.changes WHERE old IS NOT NULL AND bulk IS NULL ORDER BY id LIMIT ${limit}`,
+  )) as unknown as [QueryResult, QueryResult];
   const head = Number(locked.rows[0].head);
   const taken = { rows: locked.rows.filter((row) => row.id !== null) };
   if (taken.rows.length === 0) return { taken: 0, entries: [] };
@@ -305,7 +322,7 @@ export async function drain(context: DrainContext, client: PoolClient, batchSize
       if (current) walked.push({ model: change.model, row: current });
       for (const routing of [change.old, ...change.oldExtra, change.next]) if (routing) walked.push({ model: change.model, row: routing });
     }
-    const before = await statesBefore(context, client, tenantId, list, queue);
+    const before = await statesBefore(context, client, tenantId, list, queue, queuedAfter.rows, queuedAfter.rows.length === limit);
     if (before.size) befores.set(tenantId, before);
     for (const [k, row] of before) walked.push({ model: k.slice(0, k.indexOf("\u0000")), row });
     await prefetchAncestors(context, access, walked);
