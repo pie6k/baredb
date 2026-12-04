@@ -33,7 +33,16 @@ async function slowDownloadSetup() {
   );
   await engine.sequenceNow();
   const database = (env.pool as unknown as { options: { connectionString: string } }).options.connectionString.split("/").pop()!;
-  const heldTransactions = async () => Number((await env.pool.query(`SELECT count(*) FROM pg_stat_activity WHERE datname = $1 AND state = 'idle in transaction'`, [database])).rows[0].count);
+  // A page's own transaction is idle in transaction for an instant between its statements; a held one stays so.
+  const heldTransactions = async () =>
+    Number(
+      (
+        await env.pool.query(
+          `SELECT count(*) FROM pg_stat_activity WHERE datname = $1 AND state = 'idle in transaction' AND clock_timestamp() - state_change > interval '250 milliseconds'`,
+          [database],
+        )
+      ).rows[0].count,
+    );
   const push = (send: (request: Request) => Promise<Response>, base: string) =>
     send(
       new Request(`${base}/push`, {
