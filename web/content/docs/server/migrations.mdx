@@ -31,11 +31,36 @@ clientdb: dry run, nothing applied (would apply nothing · schema changes addFie
 
 From code, `engine.migrationPlan()` returns the same as an object: pending migrations, schema changes, the tables whose triggers setup would install or replace, whether the access plan changes, and what pruning would delete. Its `refusal` says why `migrate()` would stop, or is null.
 
-## Old clients reload, by design
+## When setup runs
 
-The schema has a stable hash, also computed per model and per field. It covers fields, relations (with `onDelete` and `eager`) and each model's `load` mode, so a client still running an older bundle can't, for example, treat a model that became lazy as fully on the device. Every bootstrap and pull carries the hash, and a client whose hash differs stops with `SchemaOutdatedError`. There are no compatibility shims or support windows: every client runs the current schema.
+Setup stores the schema and rules a release serves. From then on, a process of an older release refuses sync requests (`503 NotMigrated`) rather than serve old rules, and clients retry until they reach the new release. So run it when the new release starts serving, not while the old one still serves production:
 
-On the client, `db.$status` becomes `"outdated"`. Show a "new version available" prompt and reload.
+- with the default `setup: "auto"`, do nothing: the new release's first request sets up the database;
+- with `setup: "verify"`, apply the printed setup SQL right before the new release takes traffic;
+- run `clientdb migrate` (data migrations, pruning) after the release is live, or right before it takes traffic when its code needs the migrated data. Not in a build step that runs while the old release serves.
+
+## Deploys and open tabs
+
+The schema has a stable hash, also computed per model and per field. It covers fields, relations (with `onDelete` and `eager`) and each model's `load` mode, so a client still running an older bundle can't, for example, treat a model that became lazy as fully on the device.
+
+Every bootstrap, pull and live connection carries the client's hash of each model it has, and the server's `meta` its own. The server sends a client only the models whose hash matches, so a tab opened before a deploy that only added models keeps syncing what it knows. `db.$version` says where the client stands:
+
+| `db.$version` | When | The client |
+|---|---|---|
+| `"current"` | same schema as the server | syncs |
+| `"updateAvailable"` | the server has models this bundle lacks; every model it has is unchanged | syncs and writes as usual; offer a reload when convenient |
+| `"reloadRequired"` | a model it has changed or is gone on the server, or the server's rules make one of its models depend on one it lacks | stops syncing (`db.$status` is `"outdated"`), every write throws `SchemaOutdatedError`, and `onReloadRequired` runs once |
+
+By default, `"reloadRequired"` asks "This app was updated. Reload now to keep working?" with `confirm()` and reloads. Pass your own prompt instead:
+
+```ts title="src/sync/db.ts"
+export const db = createDatabaseClient({
+  schema,
+  onReloadRequired: ({ reload }) => toast("A new version is available", { action: { label: "Reload", onClick: reload } }),
+});
+```
+
+There are no compatibility shims for a changed model: a client never reads a shape it wasn't built for.
 
 With [storage](/docs/storage) on, only the models whose shape changed are dropped and fetched again (`GET …/bootstrap?models=…`); everything else stays on disk.
 

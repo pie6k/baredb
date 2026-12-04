@@ -49,24 +49,34 @@ No `runtime` or `dynamic` exports: route handlers run on Node.js by default (`pg
 
 ## The release step
 
-Run migrations before the new build starts serving:
+Apply your Prisma migrations in the build, and let the engine set itself up when the new release serves its first request:
 
 ```json title="package.json"
 {
   "scripts": {
-    "vercel-build": "prisma migrate deploy && clientdb migrate src/sync/engine.ts && next build"
+    "vercel-build": "prisma migrate deploy && next build"
   }
 }
 ```
 
-`clientdb migrate` imports your engine module, runs `engine.migrate()` on `DIRECT_URL` (it brings schema `clientdb` and the capture triggers up to date, applies your data migrations and stores the access plan), prints what it did (for example `clientdb: migrated (applied nothing · access plan changed (clients revalidate))`), prunes what `retention` no longer keeps, and closes the connection. `clientdb migrate src/sync/engine.ts --dry-run` prints what it would do without changing anything. It is safe to run on every deploy, and optional with the default `setup: "auto"`: the first engine to start sets up the database itself.
+Don't run `clientdb setup` or `clientdb migrate` in the build. Setup stores the new release's schema and rules, and from then on the release still serving production refuses sync requests (`503 NotMigrated`), so that it can't serve old rules: run in the build, that lasts the whole build. With the default `setup: "auto"`, the first request the new release serves sets up the database, so the old release stops serving only once the new one has taken over. Keep Prisma migrations additive (new tables and nullable columns) so the old code tolerates them while the build runs.
+
+Open tabs then talk to the new release. Those whose models are unchanged keep syncing (`db.$version` is `"updateAvailable"`); those whose models changed stop writing and offer a reload. See [Deploys and open tabs](/docs/server/migrations#deploys-and-open-tabs).
+
+With [versioned data migrations](/docs/server/migrations#versioned-migrations) or `retention`, run `clientdb migrate` after the release is live, from a post-deploy job or a cron route:
+
+```bash
+npx clientdb migrate src/sync/engine.ts
+```
+
+It imports your engine module, runs `engine.migrate()` on `DIRECT_URL` (it brings schema `clientdb` and the capture triggers up to date, applies your data migrations and stores the access plan), prints what it did (for example `clientdb: migrated (applied 1 (backfill due dates))`), prunes what `retention` no longer keeps, and closes the connection. `--dry-run` prints what it would do without changing anything, which is safe in the build.
 
 ## Preview branches
 
-Each Neon branch has its own schema `clientdb` and log, so preview deployments are isolated. Clients built for another schema get `SchemaOutdated` and reload, so a preview and production never mix state.
+Each Neon branch has its own schema `clientdb` and log, so preview deployments are isolated. Each device keeps its own state per origin, so a preview and production never mix state.
 
 ## What to watch
 
 - **Throughput**: inline sequencing reached 1,184 tx/s across 8 instances in the benchmark. If you outgrow it, run a WebSocket server with `engine.start()` elsewhere; route handlers keep working against the same log.
-- **Log growth**: `retention: { log: "30d" }` keeps 30 days of the sync log; every deploy prunes the rest (with no long-running process, nothing prunes hourly). A client that last synced before the oldest kept entry loads afresh and keeps its unsent changes. `engine.prune()` from a cron job prunes between deploys.
+- **Log growth**: `retention: { log: "30d" }` keeps 30 days of the sync log; `clientdb migrate` after each deploy prunes the rest (with no long-running process, nothing prunes hourly). A client that last synced before the oldest kept entry loads afresh and keeps its unsent changes. `engine.prune()` from a cron job prunes between deploys.
 - **Scale-to-zero**: fine. Nothing holds a slot or a long-lived session.

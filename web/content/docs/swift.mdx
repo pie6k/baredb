@@ -177,7 +177,7 @@ struct TodosView: View {
 
 ## Status and concurrency
 
-`db.syncStatus` is `idle`, `bootstrapping`, `syncing`, `online`, `offline(reason)` (retried with backoff), `outdated(reason)` (the server runs another protocol or schema version; update the app) or `closed`. `try await db.sync()` returns once the device has everything the server had when it was called.
+`db.syncStatus` is `idle`, `bootstrapping`, `syncing`, `online`, `offline(reason)` (retried with backoff), `outdated(reason)` (the server runs another protocol, or changed a model this build uses; update the app) or `closed`. `db.version` is `.current`, `.updateAvailable` (the server only added models: sync goes on, offer an update) or `.reloadRequired` (a model this build uses changed: writes throw `SyncError.schemaOutdated`, and `SyncOptions(onReloadRequired:)` runs once so you can ask the user to update). `try await db.sync()` returns once the device has everything the server had when it was called.
 
 The database and entities live on the main actor; network IO and JSON decoding run off it.
 

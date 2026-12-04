@@ -20,7 +20,8 @@ function fakeServer(state: { viewer: string | null } = { viewer: "alice" }) {
   const urls: string[] = [];
   const fetch: typeof globalThis.fetch = async (input) => {
     const url = String(input);
-    urls.push(url);
+    // Every request names the client's model hashes; these tests are about the rest of the address.
+    urls.push(url.replace(/[?&]modelHashes=[^&]*/, (match) => (match.startsWith("?") ? "?" : "")).replace(/\?$/, "").replace("?&", "?"));
     const viewer = state.viewer === null ? null : { model: "user", id: state.viewer };
     const meta: StreamMessage = { t: "meta", protocol: PROTOCOL_VERSION, syncId: "1", tokens: state.viewer ? [`user:${state.viewer}`] : [], planHash: "", schemaHash: issuesSchema.hash, viewer, claims: [], readOnly: viewer === null };
     const lines: StreamMessage[] = url.includes("/bootstrap")

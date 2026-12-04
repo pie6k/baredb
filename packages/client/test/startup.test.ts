@@ -17,7 +17,8 @@ function fakeServer() {
   const urls: string[] = [];
   const fetch: typeof globalThis.fetch = async (input) => {
     const requested = String(input);
-    urls.push(requested);
+    // Every request names the client's model hashes; these tests are about the rest of the address.
+    urls.push(requested.replace(/[?&]modelHashes=[^&]*/, (match) => (match.startsWith("?") ? "?" : "")).replace(/\?$/, "").replace("?&", "?"));
     const status = state.failures.shift();
     if (status !== undefined) return new Response("unavailable", { status });
     if (requested.endsWith("/partial")) return Response.json(state.partial);

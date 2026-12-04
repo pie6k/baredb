@@ -27,8 +27,15 @@ public struct SyncOptions: Sendable {
   public var pollInterval: Duration?
   /// Delay between local writes and the push that carries them (HTTP mode), to batch fast edits.
   public var pushDelay: Duration
+  /// Called once when the server changed a model this client uses (`ClientDB.version` is `.reloadRequired`): this
+  /// build can't sync anymore, so writes throw until the app updates. Show your own prompt here.
+  public var onReloadRequired: (@MainActor @Sendable () -> Void)?
 
-  public init(transport: any SyncTransport, realtime: Bool = false, pollInterval: Duration? = .seconds(30), pushDelay: Duration = .milliseconds(20)) {
+  public init(
+    transport: any SyncTransport, realtime: Bool = false, pollInterval: Duration? = .seconds(30), pushDelay: Duration = .milliseconds(20),
+    onReloadRequired: (@MainActor @Sendable () -> Void)? = nil
+  ) {
+    self.onReloadRequired = onReloadRequired
     self.transport = transport
     self.realtime = realtime
     self.pollInterval = pollInterval
@@ -39,9 +46,11 @@ public struct SyncOptions: Sendable {
   /// as `Authorization: Bearer` on every request, the WebSocket included, for the server's `session()` to verify.
   public init(
     url: URL, realtime: Bool = false, pollInterval: Duration? = .seconds(30), session: URLSession = .shared,
-    token: @escaping @Sendable () async throws -> String? = { nil }
+    token: @escaping @Sendable () async throws -> String? = { nil }, onReloadRequired: (@MainActor @Sendable () -> Void)? = nil
   ) {
-    self.init(transport: HTTPTransport(baseURL: url, session: session, token: token), realtime: realtime, pollInterval: pollInterval)
+    self.init(
+      transport: HTTPTransport(baseURL: url, session: session, token: token), realtime: realtime, pollInterval: pollInterval,
+      onReloadRequired: onReloadRequired)
   }
 }
 
@@ -220,13 +229,22 @@ final class SyncClient {
     for transaction in transactions where transaction.clientId != own { others.insert(transaction.clientId) }
     return Hello(
       clientId: own, since: db?.replica.syncId, knownTokens: db?.replica.tokens.elements ?? [], planHash: db?.replica.planHash, clientIds: others.elements,
-      load: load, interest: interest ? db?.replica.interest() : nil)
+      load: load, interest: interest ? db?.replica.interest() : nil, modelHashes: db?.schema.syncedModelHashes)
   }
 
-  private func checkMeta(protocol version: Int, schemaHash: String) throws {
+  private func checkMeta(protocol version: Int, schemaHash: String, modelHashes: [String: String]?, plan: AccessPlan?) throws {
     guard let db else { return }
     if version != protocolVersion { throw SyncError.server(code: "ProtocolMismatch", message: "server speaks protocol \(version)") }
-    if schemaHash != db.schema.hash { throw SyncError.schemaOutdated(server: schemaHash, client: db.schema.hash) }
+    let next = schemaVersion(clientSchemaHash: db.schema.hash, clientModelHashes: db.schema.syncedModelHashes, serverSchemaHash: schemaHash, serverModelHashes: modelHashes, plan: plan)
+    let first = next == .reloadRequired && db.version != .reloadRequired
+    if db.version != next { db.version = next }
+    if next == .reloadRequired {
+      if first {
+        db.writesRefused = SyncError.schemaOutdated(server: schemaHash, client: db.schema.hash)
+        options.onReloadRequired?()
+      }
+      throw SyncError.schemaOutdated(server: schemaHash, client: db.schema.hash)
+    }
   }
 
   // MARK: Bootstrap
@@ -236,11 +254,11 @@ final class SyncClient {
     guard let db else { return }
     setStatus(.bootstrapping)
     var syncId: String?
-    for try await message in try await transport.bootstrap(models: models, load: load) {
+    for try await message in try await transport.bootstrap(models: models, load: load, modelHashes: db.schema.syncedModelHashes) {
       try checkRunning()
       switch message {
-      case .meta(let version, let metaSyncId, let tokens, let planHash, let plan, let schemaHash, let session):
-        try checkMeta(protocol: version, schemaHash: schemaHash)
+      case .meta(let version, let metaSyncId, let tokens, let planHash, let plan, let schemaHash, let modelHashes, let session):
+        try checkMeta(protocol: version, schemaHash: schemaHash, modelHashes: modelHashes, plan: plan)
         db.verified(session)
         if models != nil { continue }
         syncId = metaSyncId
@@ -361,8 +379,8 @@ final class SyncClient {
         }
         sentInterest = interest.sent
         switch message {
-        case .meta(let version, _, _, _, _, let schemaHash, let session):
-          try checkMeta(protocol: version, schemaHash: schemaHash)
+        case .meta(let version, _, _, _, let plan, let schemaHash, let modelHashes, let session):
+          try checkMeta(protocol: version, schemaHash: schemaHash, modelHashes: modelHashes, plan: plan)
           if db.verified(session) { throw ViewerChanged() }
         case .actions(let actions):
           db.receive(SyncPacket(syncId: nil, actions: actions))

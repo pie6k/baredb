@@ -975,4 +975,36 @@ struct SyncTests {
       return
     }
   }
+
+  @Test func newerServerWithUnchangedModelsKeepsSyncing() async throws {
+    let server = FakeServer(schema: .generated)
+    await server.setSchemaHash("newer")
+    await server.setModelHashes(Schema.generated.syncedModelHashes.merging(["label": "new model"]) { current, _ in current })
+    let db = try await open(server)
+    try await db.ready()
+    #expect(db.version == .updateAvailable)
+    _ = try db.teams.create(.init(name: "Still writable"))
+    await db.close()
+  }
+
+  @Test func changedModelRequiresReloadAndRefusesWrites() async throws {
+    let server = FakeServer(schema: .generated)
+    await server.setSchemaHash("newer")
+    await server.setModelHashes(Schema.generated.syncedModelHashes.merging(["issue": "changed"]) { _, changed in changed })
+    let calls = ReloadCalls()
+    let db = try await ClientDB.open(
+      schema: .generated, storage: MemoryStorage(),
+      sync: SyncOptions(transport: server, pollInterval: nil, pushDelay: .zero, onReloadRequired: { calls.count += 1 }),
+      environment: testEnvironment())
+    await #expect(throws: (any Error).self) { try await db.ready() }
+    #expect(db.version == .reloadRequired)
+    #expect(calls.count == 1)
+    #expect(throws: SyncError.self) { try db.teams.create(.init(name: "Refused")) }
+    await db.close()
+  }
+}
+
+@MainActor
+final class ReloadCalls {
+  var count = 0
 }

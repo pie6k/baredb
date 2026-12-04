@@ -25,6 +25,8 @@ import {
   type SyncPacket,
   type WireRow,
   type WireTransaction,
+  schemaVersion,
+  type SchemaVersion,
 } from "@clientdb/core";
 import { isClaim, type AnySchema, type Claim, type ModelNames, type ViewerModel } from "@clientdb/schema";
 import { ClientView, sameSession, sameViewer, type ClientOptions } from "./client";
@@ -97,6 +99,12 @@ export interface DatabaseClientOptions<S extends AnySchema, M extends ModelsOpti
   readonly focusTarget?: EventTarget;
   /** Network and storage errors (the client keeps running and retries); `$status` shows `offline`. */
   readonly onError?: (error: Error) => void;
+  /**
+   * Called once when the server changed a model this client uses (`$version` is `"reloadRequired"`): this code can't
+   * sync anymore, so writes are refused until the page reloads. `reload()` reloads the page. Default: in a browser, a
+   * `confirm` dialog that reloads when accepted; elsewhere, nothing.
+   */
+  readonly onReloadRequired?: (event: { readonly reload: () => void }) => void;
 }
 
 /** The session the server verified (`db.$session`). Reactive. */
@@ -142,6 +150,13 @@ export interface DatabaseApi<S extends AnySchema, M = {}> {
   readonly $lastSyncId: string | null;
   /** Sync state; reactive. */
   readonly $status: SyncStatus;
+  /**
+   * How the server's schema compares with this client's, after the last answer that said. `"current"`: the same.
+   * `"updateAvailable"`: a newer server, but every model this client uses is unchanged, so it keeps syncing (offer a
+   * reload). `"reloadRequired"`: a model it uses changed, so it stops syncing and refuses writes (see `onReloadRequired`).
+   * Reactive.
+   */
+  readonly $version: SchemaVersion;
   /** `leader` owns the connection; `follower` tabs relay through it. Single-tab clients are leaders. */
   readonly $role: "leader" | "follower";
   /** Runs `fn` as one transaction: applied immediately, sent atomically, undone as one step. */
@@ -395,10 +410,16 @@ class HttpTransport {
 
   constructor(
     private readonly options: Pick<DatabaseClientOptions<AnySchema, {}>, "url" | "token" | "fetch" | "live">,
-    private readonly schemaHash: string,
+    private readonly schema: AnySchema,
   ) {
     this.doFetch = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
+    this.modelHashes = Object.fromEntries(Object.values(schema.meta).filter((meta) => !meta.serverOnly).map((meta) => [meta.name, meta.hash]));
   }
+
+  /** This client's hash of each model it syncs: the server sends it only models whose hash matches. */
+  readonly modelHashes: Readonly<Record<string, string>>;
+  /** Told how the server's schema compares with this client's, on every response that says (see `SchemaVersion`). */
+  versionChanged: (version: SchemaVersion, serverHash: string) => void = () => {};
 
   /** Resolved on first use, not at creation: a module-level client is also evaluated during SSR (no `location`). */
   get base(): string {
@@ -465,7 +486,12 @@ class HttpTransport {
 
   private async *checked(messages: AsyncGenerator<StreamMessage>): AsyncGenerator<StreamMessage> {
     for await (const message of messages) {
-      if (message.t === "meta" && (message.protocol !== PROTOCOL_VERSION || message.schemaHash !== this.schemaHash)) throw new SchemaOutdatedError(message.schemaHash, this.schemaHash);
+      if (message.t === "meta") {
+        if (message.protocol !== PROTOCOL_VERSION) throw new SchemaOutdatedError(message.schemaHash, this.schema.hash);
+        const version = schemaVersion({ schemaHash: this.schema.hash, modelHashes: this.modelHashes }, message, message.plan);
+        this.versionChanged(version, message.schemaHash);
+        if (version === "reloadRequired") throw new SchemaOutdatedError(message.schemaHash, this.schema.hash);
+      }
       if (message.t === "error") throw new Error(`${message.code}: ${message.message}`);
       yield message;
     }
@@ -480,11 +506,12 @@ class HttpTransport {
     if (options.models) params.models = options.models.join(",");
     if (options.load !== "schema") params.load = options.load;
     if (options.planHash !== null) params.planHash = options.planHash;
+    params.modelHashes = Object.entries(this.modelHashes).map(([model, hash]) => `${model}:${hash}`).join(",");
     return this.stream("/bootstrap", {}, params);
   }
 
   pull(body: object) {
-    return this.stream("/pull", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ protocol: PROTOCOL_VERSION, ...body }) });
+    return this.stream("/pull", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ protocol: PROTOCOL_VERSION, modelHashes: this.modelHashes, ...body }) });
   }
 
   /**
@@ -1165,6 +1192,7 @@ function createDriver(host: DriverHost): Driver {
             clientIds,
             ...(load === "schema" ? {} : { load }),
             ...(interest ? { interest } : {}),
+            modelHashes: http.modelHashes,
           } satisfies ClientMessage),
         );
         if (transactions.length) {
@@ -1441,10 +1469,30 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
 export function createDatabaseClient<S extends AnySchema, const M extends ModelsOption<S> = {}>(options: DatabaseClientOptions<S, M> & RegisterCheck<S, M>): ClientDb<S, M> | ReadOnlyClientDb<S, M> {
   const networked = options.network !== false && !options.transport;
   if (networked && options.multiTab && !options.storage) throw new Error("multiTab needs storage: tabs share the outbox through it");
-  const http = networked ? new HttpTransport(options, options.schema.hash) : null;
+  const http = networked ? new HttpTransport(options, options.schema) : null;
   let driver: Driver | null = null;
   let status: SyncStatus = "idle";
   let statusAtom: ReactiveAtom | null = null;
+  let version: SchemaVersion = "current";
+  let versionAtom: ReactiveAtom | null = null;
+  if (http) {
+    http.versionChanged = (next, serverHash) => {
+      if (next === version) return;
+      const first = next === "reloadRequired" && version !== "reloadRequired";
+      version = next;
+      versionAtom?.changed();
+      if (!first) return;
+      view.refuseWrites(new SchemaOutdatedError(serverHash, options.schema.hash));
+      const reload = () => (globalThis as { location?: { reload(): void } }).location?.reload();
+      if (options.onReloadRequired) return options.onReloadRequired({ reload });
+      const confirm = (globalThis as { confirm?: (message: string) => boolean }).confirm;
+      if (typeof confirm === "function" && (globalThis as { location?: unknown }).location) {
+        setTimeout(() => {
+          if (confirm("This app was updated. Reload now to keep working?")) reload();
+        }, 0);
+      }
+    };
+  }
   let storage: ClientStorage | null = null;
   let cleared: Promise<void> = Promise.resolve();
 
@@ -1623,6 +1671,10 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
     $viewer: () => {
       const viewer = view.viewer;
       return viewer ? (view.getEntity(viewer.model, viewer.id) ?? null) : null;
+    },
+    $version: () => {
+      (versionAtom ??= view.reactivity.atom("sync.version")).report();
+      return version;
     },
     $status: () => {
       (statusAtom ??= view.reactivity.atom("sync.status")).report();

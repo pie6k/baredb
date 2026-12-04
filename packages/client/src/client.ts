@@ -906,8 +906,15 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
    * Writes
    * ------------------------------------------------------------------------------------------ */
 
+  /** A client that can't sync anymore (the server changed a model it uses): writes throw `error` until the page reloads. */
+  refuseWrites(error: Error) {
+    this.writesRefused = error;
+  }
+  private writesRefused: Error | null = null;
+
   private assertWritable() {
     if (this.previewing) return;
+    if (this.writesRefused) throw this.writesRefused;
     if (this.options.readOnly) throw new ReadOnlyError("This client is read-only (createDatabaseClient({ readOnly: true }))");
     const session = this.verifiedSession;
     if (session?.readOnly) throw new ReadOnlyError(session.viewer === null ? "This client is read-only (anonymous session)" : "This client is read-only (the server's session is read-only)");

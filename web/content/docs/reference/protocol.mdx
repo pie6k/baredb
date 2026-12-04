@@ -18,7 +18,7 @@ Everything a client implementation needs lives in the repo's `spec/` folder. The
 
 ## Wire protocol v3
 
-JSON everywhere; streams are NDJSON (one JSON value per line). `PROTOCOL_VERSION = 3` is sent in `meta`, the client's `hello` and pull requests. A server answers a mismatched version with an `error` (`code: "ProtocolMismatch"`). A schema hash mismatch makes the client stop with `SchemaOutdated` and reload.
+JSON everywhere; streams are NDJSON (one JSON value per line). `PROTOCOL_VERSION = 3` is sent in `meta`, the client's `hello` and pull requests. A server answers a mismatched version with an `error` (`code: "ProtocolMismatch"`). See [Schema versions](#schema-versions) for clients of another schema.
 
 ### Encoding
 
@@ -157,3 +157,13 @@ Key rules from `spec/replica.md`:
 - **`expand`** turns each operation into row effects and undo steps. A delete visits cascading children recursively, sets `setNull` references to null, and fails on `restrict` references.
 - **Server input:** a copy older than the held one or a tombstone loses; at the same stamp only an answer wins. After every batch the replica evaluates the access plan: rows it no longer grants are dropped (their unsent transactions rejected with `AccessLost`) and tombstoned at the position just applied; rows held only through a parent that isn't on the device are read again by id.
 - **Undo** builds inverse operations from the recorded steps, skipping fields whose current value isn't what the transaction wrote, and reports them.
+
+## Schema versions
+
+`meta` carries the server's `schemaHash` and `modelHashes` (each synced model's hash). The client sends its own `modelHashes` in the bootstrap query (`modelHashes=issue:3f2a…,team:9c1b…`), in each `PullRequest` and in the WebSocket `hello`. The server then delivers rows and invalidations only of models whose hash matches the client's (bootstrap, pull and live), so a client never receives a shape it wasn't built for. A client that sends no `modelHashes` gets every model, as before.
+
+The client compares the two:
+
+- same `schemaHash`: `current`;
+- every model it has has the same hash on the server, and no read rule of one of them follows an edge or parent to a model it lacks: `updateAvailable`. It keeps syncing and writing;
+- otherwise, or when `meta` has no `modelHashes` (an older server): `reloadRequired`. It stops syncing with `SchemaOutdated`, refuses local writes and asks the user to reload.

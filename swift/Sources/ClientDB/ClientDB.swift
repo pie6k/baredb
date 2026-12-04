@@ -29,6 +29,11 @@ public final class ClientDB {
   public let clientId: String
   /// Sync state (idle without a server).
   public internal(set) var syncStatus: SyncStatus = .idle
+  /// How the server's schema compares with this build's (see `SchemaVersion`). `.updateAvailable`: keeps syncing,
+  /// offer an update. `.reloadRequired`: stopped syncing, and writes throw (see `SyncOptions.onReloadRequired`).
+  public internal(set) var version: SchemaVersion = .current
+  /// Set when the server changed a model this build uses: every write throws it.
+  @ObservationIgnored var writesRefused: Error?
   /// A realtime (WebSocket) connection is open.
   public internal(set) var isLive = false
   public private(set) var canUndo = false
@@ -251,6 +256,7 @@ public final class ClientDB {
 
   private func assertWritable() throws {
     if openPreview != nil { return }
+    if let writesRefused { throw writesRefused }
     if isReadOnly { throw CoreError(.readOnly, "This database is read-only (opened with readOnly: true)") }
     if let session = verifiedSession, session.readOnly {
       throw CoreError(.readOnly, session.viewer == nil ? "This database is read-only (anonymous session)" : "This database is read-only (the server's session is read-only)")

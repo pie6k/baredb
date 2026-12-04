@@ -54,6 +54,9 @@ actor FakeServer: SyncTransport {
 
   func setReject(_ reject: @escaping @Sendable (WireTransaction) -> String?) { self.reject = reject }
   func setSchemaHash(_ hash: String) { schemaHash = hash }
+  /// The server's per-model hashes in `meta` (nil: a server before 0.6.4).
+  var modelHashes: [String: String]?
+  func setModelHashes(_ hashes: [String: String]?) { modelHashes = hashes }
   func setSession(_ session: SessionState) { self.session = session }
   /// Commits past the client's position and forgets the positions up to there (a restore from a backup).
   func restoreFromBackup() {
@@ -159,7 +162,7 @@ actor FakeServer: SyncTransport {
   }
 
   private var meta: StreamMessage {
-    .meta(protocol: protocolVersion, syncId: String(syncId), tokens: tokens, planHash: plan.hash, plan: plan, schemaHash: schemaHash, session: session)
+    .meta(protocol: protocolVersion, syncId: String(syncId), tokens: tokens, planHash: plan.hash, plan: plan, schemaHash: schemaHash, modelHashes: modelHashes, session: session)
   }
 
   nonisolated func bootstrap(models: [String]?, load: LoadMode) async throws -> AsyncThrowingStream<StreamMessage, Error> {

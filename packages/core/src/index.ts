@@ -75,3 +75,4 @@ export {
   validateCondition,
 } from "./where";
 export { checkVector, createReplica, normalize, observe, runStep, type Observation, type Step, type StepInput, type Vector } from "./conformance";
+export { schemaVersion, type SchemaIdentity, type SchemaVersion } from "./schemaVersion";

@@ -178,6 +178,8 @@ export type BootstrapMessage =
 export interface BootstrapOptions {
   /** Only these of the models the load mode sends (a client refetching models whose hash changed). */
   readonly models?: readonly string[];
+  /** The client's hash of each model it has: models whose hash differs from the server's aren't sent. */
+  readonly modelHashes?: Readonly<Record<string, string>>;
   /**
    * `"lazy"`: no rows, only `meta` and `end` (a client that loads every model lazily). `"all"`: every model the
    * session can read. Default `"schema"`: the eager models. Refused (`NotAllowedError`) beyond the session's `load`.
@@ -689,6 +691,8 @@ export interface ConnectOptions {
   readonly clientIds?: readonly string[];
   /** The addresses the client wants changes of (see `Hello.interest`); absent: every change it may read. */
   readonly interest?: readonly string[];
+  /** The client's hash of each model it has (`Hello.modelHashes`): it receives changes only of models whose hash matches. */
+  readonly modelHashes?: Readonly<Record<string, string>>;
   /** In-process clients (`connectClient`): resolves once what the client started on received packets (loads, revalidations) is applied; `idle()` waits for it. */
   readonly applied?: () => Promise<void>;
   /**
@@ -737,6 +741,7 @@ export class Connection {
       walk: new Set(),
       interest: options.interest ? new Set(options.interest) : null,
       planHash: options.planHash ?? null,
+      models: engine.compatibleModels(options.modelHashes),
     };
   }
 
@@ -1554,6 +1559,18 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }
 
   /** The models a client loading as `load` holds whole: what its bootstrap sends. */
+  /** The hash of each model clients sync (`MetaMessage.modelHashes`). */
+  get modelHashes(): Readonly<Record<string, string>> {
+    return (this.modelHashesCache ??= Object.fromEntries(Object.values(this.schema.meta).filter((meta) => !meta.serverOnly).map((meta) => [meta.name, meta.hash])));
+  }
+  private modelHashesCache: Readonly<Record<string, string>> | null = null;
+
+  /** The models a client with these hashes can read: those whose hash is the server's. Null: the client didn't say (every model). */
+  compatibleModels(hashes: Readonly<Record<string, string>> | undefined): ReadonlySet<string> | null {
+    if (!hashes || typeof hashes !== "object") return null;
+    return new Set(Object.entries(this.modelHashes).filter(([model, hash]) => hashes[model] === hash).map(([model]) => model));
+  }
+
   wholeModels(load: LoadMode): string[] {
     if (load === "lazy") return [];
     if (load === "schema") return this.eagerModels();
@@ -1681,6 +1698,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       planHash: this.plan.hash,
       ...(planHash !== this.plan.hash ? { plan: this.plan } : {}),
       schemaHash: this.schema.hash,
+      modelHashes: this.modelHashes,
       ...this.sessionState(session),
     };
   }
@@ -1697,7 +1715,8 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     if (options.sequenceInline !== false) await this.sequenceNow();
     await this.storeViewer(session);
     const batchSize = options.batchSize ?? 2000;
-    const wholeModels = this.wholeModels(load);
+    const compatible = this.compatibleModels(options.modelHashes);
+    const wholeModels = this.wholeModels(load).filter((model) => !compatible || compatible.has(model));
     const models = wholeModels.filter((model) => !options.models || options.models.includes(model));
     // Each page is read in a short transaction of its own, and the connection goes back to the pool before the page is
     // sent: a device that reads slowly, or vanishes without closing, holds no connection and no open transaction.
@@ -1793,6 +1812,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       });
       const byModel = new Map<string, WireRow[]>();
       for (const row of reader.rows) {
+        if (compatible && !compatible.has(row.model)) continue;
         let rows = byModel.get(row.model);
         if (!rows) byModel.set(row.model, (rows = []));
         rows.push(wireRow(this.schema, row, head));
@@ -2054,6 +2074,8 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     planHash?: string | null;
     clientIds?: readonly string[];
     interest?: readonly string[];
+    /** See `ConnectOptions.modelHashes`. */
+    modelHashes?: Readonly<Record<string, string>>;
     replays?: readonly Replay[];
     pending?: readonly string[];
     transactions?: readonly WireTransaction[];
@@ -2103,6 +2125,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         clientIds,
         walk: new Set(input.knownTokens),
         interest: input.interest ? new Set(input.interest) : null,
+        models: this.compatibleModels(input.modelHashes),
         planHash: input.planHash ?? null,
       };
       const { actions, confirmed } = await this.catchUp(client, input.session, state, since.position, head, tokens);

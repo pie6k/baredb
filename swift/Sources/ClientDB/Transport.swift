@@ -48,6 +48,8 @@ public protocol LiveConnection: Sendable {
 public protocol SyncTransport: Sendable {
   /// `models`: only these of the models `load` holds whole (`.lazy`: no rows at all, the session's meta only).
   func bootstrap(models: [String]?, load: LoadMode) async throws -> AsyncThrowingStream<StreamMessage, Error>
+  /// The same, naming the client's model hashes: models whose hash differs from the server's aren't sent.
+  func bootstrap(models: [String]?, load: LoadMode, modelHashes: [String: String]?) async throws -> AsyncThrowingStream<StreamMessage, Error>
   func pull(_ request: PullRequest) async throws -> AsyncThrowingStream<StreamMessage, Error>
   func push(clientId: String, transactions: [WireTransaction]) async throws -> [PushResult]
   /// Rows of lazy models for every load key in `loads` (with their eager relations), in one request.
@@ -65,6 +67,9 @@ public protocol SyncTransport: Sendable {
 
 extension SyncTransport {
   public func partial(_ loads: [LoadKey], clientId: String?) async throws -> LoadResult { try await partial(loads) }
+  public func bootstrap(models: [String]?, load: LoadMode, modelHashes: [String: String]?) async throws -> AsyncThrowingStream<StreamMessage, Error> {
+    try await bootstrap(models: models, load: load)
+  }
 }
 
 /// URLSession transport: NDJSON over HTTP and a WebSocket, both with `Authorization: Bearer`.
@@ -148,7 +153,12 @@ public struct HTTPTransport: SyncTransport {
   }
 
   public func bootstrap(models: [String]?, load: LoadMode) async throws -> AsyncThrowingStream<StreamMessage, Error> {
+    try await bootstrap(models: models, load: load, modelHashes: nil)
+  }
+
+  public func bootstrap(models: [String]?, load: LoadMode, modelHashes: [String: String]?) async throws -> AsyncThrowingStream<StreamMessage, Error> {
     var query: [URLQueryItem] = []
+    if let modelHashes { query.append(URLQueryItem(name: "modelHashes", value: modelHashes.keys.sorted().map { "\($0):\(modelHashes[$0]!)" }.joined(separator: ","))) }
     if let models { query.append(URLQueryItem(name: "models", value: models.joined(separator: ","))) }
     if load != .schema { query.append(URLQueryItem(name: "load", value: load.rawValue)) }
     return try await ndjson(request("bootstrap", query: query))

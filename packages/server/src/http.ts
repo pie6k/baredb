@@ -487,6 +487,7 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
             planHash: typeof message.planHash === "string" ? message.planHash : null,
             clientIds: message.clientIds,
             interest: Array.isArray(message.interest) ? message.interest : undefined,
+            modelHashes: message.modelHashes && typeof message.modelHashes === "object" ? message.modelHashes : undefined,
             ...transport,
           });
         } catch (error) {

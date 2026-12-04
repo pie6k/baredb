@@ -150,6 +150,7 @@ export const db = createDatabaseClient({
 | `token` | | `() => token`, sent as `Authorization: Bearer …`, for other origins and native apps. Same-origin cookies need nothing |
 | `reconnect` | 250 ms to 10 s | `{ minDelayMs, maxDelayMs }`: backoff between retries |
 | `onError` | | network and storage errors; the client keeps retrying |
+| `onReloadRequired` | asks `confirm(…)`, then reloads | `({ reload }) => void`: called once when a deploy changed a model this client uses. Writes throw from then on; show your own prompt and call `reload()`. See [Deploys and open tabs](/docs/server/migrations#deploys-and-open-tabs) |
 
 ### Syncing on demand
 
@@ -185,10 +186,11 @@ import { db } from "@/sync/db";
 db.$status; // "idle" | "loading" | "bootstrapping" | "connecting" | "online" | "offline" | "outdated" | "closed"
 await db.$ready(); // eager models usable, from storage or the network; starts the client
 db.$role; // "leader" | "follower": which tab holds the connection
+db.$version; // "current" | "updateAvailable" | "reloadRequired": this bundle's schema against the server's
 await db.$close();
 ```
 
-`"outdated"` means the server runs another protocol or schema version: reload the app. `$ready()` rejects then, and when the server refuses the session.
+`"outdated"` means the server runs another protocol, or a schema in which a model this client uses changed (`$version` is `"reloadRequired"`): reload the app. `$ready()` rejects then, and when the server refuses the session. A newer server that only added models leaves the client syncing, with `$version` `"updateAvailable"`.
 
 ## Performance
 

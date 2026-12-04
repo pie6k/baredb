@@ -15,6 +15,8 @@ export interface StreamState {
   readonly walk: Set<string>;
   readonly interest: Set<string> | null;
   planHash: string | null;
+  /** The models the client can read, its hash matching the server's (`Hello.modelHashes`); null: every model. */
+  readonly models?: ReadonlySet<string> | null;
 }
 
 export interface Delivered {
@@ -87,9 +89,11 @@ export function deliver(schema: AnySchema, plan: AccessPlan, entries: Iterable<L
     }
     if (action.kind === "invalidate") {
       if (action.lazyOnly && !state.interest) continue;
-      if (action.tokens === null || action.tokens.some((token) => state.walk.has(token))) out.actions.push({ type: "invalidate", models: action.models, ...(action.lazyOnly ? { lazyOnly: true } : {}) });
+      const models = state.models ? action.models.filter((model) => state.models!.has(model)) : action.models;
+      if (models.length && (action.tokens === null || action.tokens.some((token) => state.walk.has(token)))) out.actions.push({ type: "invalidate", models, ...(action.lazyOnly ? { lazyOnly: true } : {}) });
       continue;
     }
+    if (state.models && !state.models.has(action.model)) continue;
     if (!holdsAny(state.walk, action.tokens) && !holdsAny(state.walk, action.edgeKeys)) continue;
     if (state.interest && !holdsAny(state.interest, action.addresses)) continue;
     const decided = decide(schema, plan, action, entry.position, state.walk, state.viewerId);

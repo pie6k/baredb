@@ -260,8 +260,10 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
       const load = loadParameter(url.searchParams.get("load"));
       if (!load) return json({ t: "error", code: "Validation", message: 'load must be "lazy", "schema" or "all"' }, 400);
       assertLoadAllowed(session, load);
+      const hashes = url.searchParams.get("modelHashes");
       const bootstrap = engine.bootstrap(session, {
         models: models ? models.split(",") : undefined,
+        modelHashes: hashes === null ? undefined : Object.fromEntries(hashes.split(",").filter(Boolean).map((pair) => [pair.slice(0, pair.lastIndexOf(":")), pair.slice(pair.lastIndexOf(":") + 1)])),
         load,
         planHash: url.searchParams.get("planHash"),
         sequenceInline: inline,
@@ -289,6 +291,7 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
             planHash: typeof body.planHash === "string" ? body.planHash : null,
             clientIds: body.clientIds,
             interest,
+            modelHashes: body.modelHashes && typeof body.modelHashes === "object" ? body.modelHashes : undefined,
             replays: Array.isArray(body.replays) ? body.replays : undefined,
             pending: body.pending,
             transactions: body.transactions,

@@ -1,6 +1,6 @@
 # Wire protocol v3
 
-JSON everywhere; streams are NDJSON (one JSON value per line). Message shapes are in `protocol.schema.json`, and the server's output is validated against it in tests. Version: `PROTOCOL_VERSION = 3`, sent in `meta`, the client's `hello` and pull requests. A server answers a mismatched version with an `error` (`code: "ProtocolMismatch"`). A schema hash mismatch makes the client stop with `SchemaOutdated` and reload.
+JSON everywhere; streams are NDJSON (one JSON value per line). Message shapes are in `protocol.schema.json`, and the server's output is validated against it in tests. Version: `PROTOCOL_VERSION = 3`, sent in `meta`, the client's `hello` and pull requests. A server answers a mismatched version with an `error` (`code: "ProtocolMismatch"`). See [Schema versions](#schema-versions) for clients of another schema.
 
 The design behind it (local routing, tokens, the access plan, revalidation) is `docs/sync-architecture.md`; the client state machine that consumes it is `replica.md`.
 
@@ -27,7 +27,7 @@ The server routes each logged action to the connections whose tokens can read it
 
 | Request | Response |
 |---|---|
-| `GET /bootstrap[?models=a,b][?load=lazy\|all][?planHash=]` | NDJSON: `meta` (with `tokens`, `planHash`, and `plan` unless `planHash` names it); then per eager model, `rows`* and `done`; then the eager-relation cascade under those rows (`rows`* per model, without `done`) and one `covered` with its load keys; then `end`. With `models`, only those models are sent (a client refetching models whose hash changed), without a cascade. With `load=lazy`, only `meta` and `end`. With `load=all`, every model the session reads, each as an eager model is sent (see [Load modes](#load-modes)). |
+| `GET /bootstrap[?models=a,b][?load=lazy\|all][?planHash=][?modelHashes=]` | NDJSON: `meta` (with `tokens`, `planHash`, and `plan` unless `planHash` names it); then per eager model, `rows`* and `done`; then the eager-relation cascade under those rows (`rows`* per model, without `done`) and one `covered` with its load keys; then `end`. With `models`, only those models are sent (a client refetching models whose hash changed), without a cascade. With `load=lazy`, only `meta` and `end`. With `load=all`, every model the session reads, each as an eager model is sent (see [Load modes](#load-modes)). |
 | `POST /pull`, body `PullRequest` | NDJSON: `meta` (without `tokens`: changes to the client's `knownTokens` arrive as `tokens` actions); `actions`* (the log range from `since`, compacted to the latest action per row, filtered by the client's [interest](#interest) when it has one); `replay`* (one per requested replay); `end` with `syncId`, `confirmed`, `rejected`. Or a single `revalidate` or `reset` line (see [Starting over](#starting-over)), or `interestUnknown` (see [Interest](#interest)); its pushed `transactions` are then not applied. Otherwise pushed `transactions` are applied before pulling. |
 | `POST /push`, body `{ clientId, transactions }` | `{ results: [{ clientTransactionId, ok, duplicate?, rejection? }] }` |
 | `GET /partial?model=&field=&key=` | `LoadResult` JSON `{ actions, covered, stamp, tokens, planHash }`: `upsert` actions for the readable rows of `(model, field = key)` (or the whole model without `field`), the eager-relation cascade under them, and every row they need to be readable (see [Required parents](#required-parents)); `covered` lists the load keys it delivered completely. `field` must be one of the model's `loadKeys`. |
@@ -214,3 +214,13 @@ A client tracking its loads for eviction (`eviction: { maxRows }`) may drop the 
 The model's rules decide what may be asked: `defineModelRules(schema, model, { query: { fields: { email: ["is", "endsWith"] }, maxLimit: 100 } })` lists the fields `where` may filter on, each with its operators. A model without `query`, a field or operator not listed, or a `limit` over `maxLimit` is refused. Any field but JSON and restricted fields may order; restricted fields can't be listed in `fields` either (`Forbidden`). Results are limited to rows the viewer may read, as for any load, with restricted fields hidden as for any delivery.
 
 The answer is a `LoadResult` plus `ids` (the page's rows in order) and `cursor` (`{ value, id }`: the order field's value and the id of the page's last row while more rows match, else null). Its `actions` hold the page's rows and their eager-relation cascade; `covered` holds `(model, "id", id)` for each row of the page and the cascade's load keys. The client applies it like any load: the rows become ordinary rows, merged with the matching rows it already holds, and the query's result is cut at `cursor` so rows the server hasn't sent yet never show between pages.
+
+## Schema versions
+
+`meta` carries the server's `schemaHash` and `modelHashes` (each synced model's hash). The client sends its own `modelHashes` in the bootstrap query (`modelHashes=issue:3f2a…,team:9c1b…`), in each `PullRequest` and in the WebSocket `hello`. The server then delivers rows and invalidations only of models whose hash matches the client's (bootstrap, pull and live), so a client never receives a shape it wasn't built for. A client that sends no `modelHashes` gets every model, as before.
+
+The client compares the two:
+
+- same `schemaHash`: `current`;
+- every model it has has the same hash on the server, and no read rule of one of them follows an edge or parent to a model it lacks: `updateAvailable`. It keeps syncing and writing;
+- otherwise, or when `meta` has no `modelHashes` (an older server): `reloadRequired`. It stops syncing with `SchemaOutdated`, refuses local writes and asks the user to reload.

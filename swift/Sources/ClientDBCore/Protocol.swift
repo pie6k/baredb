@@ -221,6 +221,13 @@ public struct LoadKey: Sendable, Hashable {
 
 private func loadKeys(_ json: JSONValue?) throws -> [LoadKey] { try (json?.arrayValue ?? []).map(LoadKey.init(json:)) }
 
+private func stringMap(_ json: JSONValue?) -> [String: String]? {
+  guard let object = json?.objectValue else { return nil }
+  var map: [String: String] = [:]
+  for (key, value) in object { if let string = value.stringValue { map[key] = string } }
+  return map
+}
+
 private func plan(_ json: JSONValue?) throws -> AccessPlan? {
   guard let json, !json.isNull else { return nil }
   return try AccessPlan(json: json)
@@ -449,8 +456,11 @@ public struct Hello: Sendable, Hashable {
   public var load: LoadMode
   /// The addresses whose row changes the client wants (lazy models); nil: every change the viewer may read.
   public var interest: [String]?
+  /// The client's hash of each model it has: the server sends it changes only of models whose hash matches.
+  public var modelHashes: [String: String]?
 
-  public init(clientId: String, since: String?, knownTokens: [String], planHash: String?, clientIds: [String] = [], load: LoadMode = .schema, interest: [String]? = nil) {
+  public init(clientId: String, since: String?, knownTokens: [String], planHash: String?, clientIds: [String] = [], load: LoadMode = .schema, interest: [String]? = nil, modelHashes: [String: String]? = nil) {
+    self.modelHashes = modelHashes
     self.clientId = clientId
     self.since = since
     self.knownTokens = knownTokens
@@ -468,6 +478,7 @@ public struct Hello: Sendable, Hashable {
     if !clientIds.isEmpty { object["clientIds"] = stringList(clientIds) }
     if load != .schema { object["load"] = .string(load.rawValue) }
     if let interest { object["interest"] = stringList(interest) }
+    if let modelHashes { object["modelHashes"] = .object(JSONObject(modelHashes.keys.sorted { $0.jsLess($1) }.map { ($0, .string(modelHashes[$0]!)) })) }
     return object
   }
 }
@@ -752,7 +763,8 @@ public struct ForceSyncResult: Sendable, Hashable {
 
 /// NDJSON lines of `GET …/bootstrap` and `POST …/pull`.
 public enum StreamMessage: Sendable, Hashable {
-  case meta(protocol: Int, syncId: String, tokens: [String], planHash: String, plan: AccessPlan?, schemaHash: String, session: SessionState)
+  /// `modelHashes`: the server's hash of each model it syncs (nil from a server before 0.6.4).
+  case meta(protocol: Int, syncId: String, tokens: [String], planHash: String, plan: AccessPlan?, schemaHash: String, modelHashes: [String: String]?, session: SessionState)
   case rows(model: String, rows: [WireRow])
   case done(model: String)
   /// Load keys the bootstrap's eager-relation cascade delivered completely.
@@ -774,7 +786,9 @@ public enum StreamMessage: Sendable, Hashable {
     case "meta":
       self = .meta(
         protocol: json["protocol"]?.intValue ?? 0, syncId: json["syncId"]?.stringValue ?? "0", tokens: strings(json["tokens"]),
-        planHash: json["planHash"]?.stringValue ?? "", plan: try plan(json["plan"]), schemaHash: json["schemaHash"]?.stringValue ?? "", session: SessionState(json: json))
+        planHash: json["planHash"]?.stringValue ?? "", plan: try plan(json["plan"]), schemaHash: json["schemaHash"]?.stringValue ?? "",
+        modelHashes: stringMap(json["modelHashes"]),
+        session: SessionState(json: json))
     case "rows": self = .rows(model: try string(json, "model"), rows: (json["rows"]?.arrayValue ?? []).map { $0.arrayValue ?? [] })
     case "done": self = .done(model: try string(json, "model"))
     case "covered": self = .covered(try loadKeys(json["covered"]))

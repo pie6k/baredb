@@ -124,7 +124,7 @@ More in the [Swift guide](https://clientdb.com/docs/swift):
 - Memory: `ClientDB.open(…, eviction: .maxRows(5_000))` keeps at most that many rows. Past it, the loads used longest ago (a todo's comments, a server query's pages) are dropped whole, and a query over them reads `.partial` and loads again when read. What the app still holds stays: a `LiveQuery`, a `ServerQuery` or an entity keeps the loads it reads. Eager models and rows with unsent writes or drafts always stay.
 - Session: `db.session` has the signed-in `viewer`, its `claims` and `readOnly`; `db.viewer(User.self)` is the viewer's row. Writes in a read-only session (or with `open(…, readOnly: true)`) throw `CoreError` `.readOnly`. Restricted fields the viewer may not read are `nil`, with `todo.isHidden(\.secret)`; generated fields are read-only.
 - `try await db.sync()` returns once the device has everything the server had when it was called. `await db.clear()` deletes the local data and loads it again (signing out); a different viewer's stored data is deleted automatically.
-- `db.syncStatus` is `bootstrapping`, `syncing`, `online`, `offline(reason)` (retried with backoff) or `outdated` (the server runs a newer protocol or schema; update the app).
+- `db.syncStatus` is `bootstrapping`, `syncing`, `online`, `offline(reason)` (retried with backoff) or `outdated` (the server runs a newer protocol, or changed a model this build uses; update the app). `db.version` is `.current`, `.updateAvailable` (the server only added models; sync goes on) or `.reloadRequired` (writes throw; `SyncOptions(onReloadRequired:)` runs once).
 
 Add your own logic in extensions of the generated classes; never edit the generated files:
 

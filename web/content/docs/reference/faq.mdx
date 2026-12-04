@@ -38,7 +38,7 @@ The last write committed on the server wins, per field, on every client. Edits t
 
 ## What about old app versions?
 
-They reload. A schema hash mismatch puts the client in `outdated` state. There are no compatibility windows by design.
+They keep working when the deploy only added models: the server sends them the models they know, and `db.$version` is `"updateAvailable"`. When a model they use changed, `db.$version` becomes `"reloadRequired"`, writes throw, and the client asks to reload (`onReloadRequired`). There are no compatibility shims for changed models by design.
 
 ## My component doesn't update when data changes
 

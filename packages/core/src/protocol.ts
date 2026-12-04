@@ -113,6 +113,11 @@ export interface Hello {
    * `model.field=value`, `model:*`. Without it, the server sends every row change the viewer may read.
    */
   readonly interest?: readonly string[];
+  /**
+   * The client's own hash of each model it has (`ModelMeta.hash`): the server sends it changes only of models whose hash
+   * matches its own, so a client older than the server never receives rows it can't read. Absent: every model.
+   */
+  readonly modelHashes?: Readonly<Record<string, string>>;
 }
 
 /**
@@ -309,6 +314,11 @@ export type MetaMessage = {
   /** Sent when the client's plan hash differs. */
   readonly plan?: AccessPlan;
   readonly schemaHash: string;
+  /**
+   * The server's hash of each model clients sync. A client compares them with its own: models it has with the same
+   * hash keep syncing; one it has that the server changed or no longer has means it must reload.
+   */
+  readonly modelHashes?: Readonly<Record<string, string>>;
 } & SessionState;
 
 /** NDJSON lines of `GET …/bootstrap` and `POST …/pull`. */

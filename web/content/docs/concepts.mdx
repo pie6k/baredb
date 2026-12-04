@@ -73,7 +73,7 @@ The client keeps, per row, the **server base** and the stack of **pending transa
 
 ## Schema hashes
 
-The schema has a stable hash (also per model and per field) over fields, relations including `onDelete` and `eager`, and load modes. A client whose hash differs from the server's gets `SchemaOutdatedError` and must reload: by design there is no support for old clients. See [Migrations](/docs/server/migrations).
+The schema has a stable hash (also per model and per field) over fields, relations including `onDelete` and `eager`, and load modes. A client keeps syncing a newer server whose models it has are unchanged (`db.$version` is `"updateAvailable"`); when one of them changed, it gets `SchemaOutdatedError` and must reload: by design there is no support for old shapes of a model. See [Migrations](/docs/server/migrations).
 
 ## The layers of the client
 

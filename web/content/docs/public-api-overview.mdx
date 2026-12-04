@@ -1085,4 +1085,4 @@ npx clientdb migrate src/sync/engine.ts --dry-run   # prints what it would chang
 npx clientdb migrate src/sync/engine.ts
 ```
 
-With `setup: "verify"`, until `clientdb setup` has run for the current schema the sync routes answer `503 NotMigrated`. A deploy with changed rules announces the new access plan, and clients revalidate under it. Clients on an older schema see `$status === "outdated"` and reload. See [Migrations](/docs/server/migrations).
+With `setup: "verify"`, until `clientdb setup` has run for the current schema the sync routes answer `503 NotMigrated`. A deploy with changed rules announces the new access plan, and clients revalidate under it. Clients whose models changed see `$version === "reloadRequired"` and reload; clients of a deploy that only added models keep syncing with `$version === "updateAvailable"`. See [Migrations](/docs/server/migrations).

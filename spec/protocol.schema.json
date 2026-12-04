@@ -420,6 +420,11 @@
         "protocol": { "const": 3 },
         "clientId": { "type": "string" },
         "since": { "type": ["string", "null"] },
+        "modelHashes": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "The client's hash of each model it has: the server sends it changes only of models whose hash matches its own."
+        },
         "knownTokens": {
           "$ref": "#/$defs/Tokens",
           "description": "The viewer's tokens as of since."
@@ -542,6 +547,11 @@
               "description": "Sent when the client's plan hash differs."
             },
             "schemaHash": { "type": "string" },
+            "modelHashes": {
+              "type": "object",
+              "additionalProperties": { "type": "string" },
+              "description": "The server's hash of each model clients sync: a client keeps syncing when every model it has is unchanged (updateAvailable), and must reload otherwise."
+            },
             "viewer": { "$ref": "#/$defs/SessionViewer" },
             "claims": { "$ref": "#/$defs/Claims" },
             "readOnly": { "$ref": "#/$defs/ReadOnly" }
