@@ -369,7 +369,7 @@ describePg("claims with values over HTTP and WebSockets", () => {
     expect(names(db.channel.all)).toEqual(["general", "launch"]);
 
     hostTeam.set(ids.ann, ids.beta);
-    await until(() => db.channel.get(ids.betaInternal) !== undefined && db.channel.get(ids.general) === undefined && db.tag.count === 1);
+    await until(() => db.channel.get(ids.betaInternal) !== undefined && db.channel.get(ids.partners) !== undefined && db.channel.get(ids.general) === undefined && db.tag.count === 1);
     expect(db.$session.claims.currentTeam).toBe(ids.beta);
     expect(names(db.channel.all)).toEqual(["beta-internal", "launch", "partners"]);
     expect(names(db.tag.all)).toEqual(["later"]);
