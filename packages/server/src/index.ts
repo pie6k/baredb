@@ -21,6 +21,7 @@ export {
   type RowRef,
   type RuleSet,
   type Rule,
+  type ValidateDatabase,
   type ValidateInput,
   type Viewer,
   type ViewerIdRef,

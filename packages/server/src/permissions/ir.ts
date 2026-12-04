@@ -219,8 +219,11 @@ export interface ModelPermissions<S extends AnySchema, N extends ModelNames<S>> 
   readonly delete?: { readonly when: Rule<S, N> };
   /** Governs archive and unarchive. */
   readonly archive?: { readonly when: Rule<S, N> };
-  /** Arbitrary async check run in the write transaction (aggregates are fine here). Return an error message to refuse. */
-  readonly validate?: (input: ValidateInput) => Promise<string | null> | string | null;
+  /**
+   * Arbitrary async check run in the write transaction (aggregates are fine here). Return an error message to refuse.
+   * `before` and `after` are rows of this model, and `db.find` reads rows of any model, typed by the schema.
+   */
+  readonly validate?: (input: ValidateInput<Row<S, N>, ValidateDatabase<S>>) => Promise<string | null> | string | null;
   /**
    * Allows server queries (`db.user.query({ where, orderBy, limit })`): the fields `where` may filter on, each with
    * its operators, and the largest page. Results are still limited to rows the viewer may read. Without it the model
@@ -276,13 +279,19 @@ export interface ModelQueryRules {
   readonly maxLimit: number;
 }
 
-export interface ValidateInput {
+/** Reads rows in `validate`'s transaction: rows of `model` whose `field` equals `value`. */
+export interface ValidateDatabase<S extends AnySchema> {
+  find<M extends ModelNames<S>>(model: M, field: keyof Row<S, M> & string, value: unknown): Promise<Row<S, M>[]>;
+}
+
+/** What `validate` receives: rows of the written model (`R`), and reads (`D`) typed by the schema. */
+export interface ValidateInput<R extends object = Record<string, unknown>, D = { find(model: string, field: string, value: unknown): Promise<Record<string, unknown>[]> }> {
   readonly operation: "create" | "update" | "delete" | "archive" | "unarchive";
-  readonly before: Record<string, unknown> | null;
-  readonly after: Record<string, unknown> | null;
+  readonly before: R | null;
+  readonly after: R | null;
   /** The verified viewer's id (null for system writes). */
   readonly viewer: string | null;
-  readonly db: { find(model: string, field: string, value: unknown): Promise<Record<string, unknown>[]> };
+  readonly db: D;
 }
 
 /**
