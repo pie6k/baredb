@@ -144,7 +144,7 @@ export const todoRules = defineModelRules(schema, "todo", {
 });
 ```
 
-`$.anyOf` passes when any one of its branches does. Each key is a short label for a branch, and an array means every condition in it must hold. The labels show up in errors, for example `Forbidden: todo.delete (author: no, admin: no)`. `enforce` lists fields that must equal a value. Here every todo this user creates must have their own id as `authorId`, so nobody can create a todo in someone else's name. The browser sends `authorId: db.$session.viewerId` itself; a write with any other value is rejected with `Forbidden: todo.authorId must equal the viewer's id`. Rules only check, they never change data.
+`$.anyOf` passes when any one of its branches does. Each key is a short label for a branch, and an array means every condition in it must hold. The labels show up in errors, for example `Forbidden: todo.delete (author: no, admin: no)`. `enforce` lists fields that must equal a value. Here every todo this user creates must have their own id as `authorId`, so nobody can create a todo in someone else's name. The browser sends `authorId: db.$viewerId` itself; a write with any other value is rejected with `Forbidden: todo.authorId must equal the viewer's id`. Rules only check, they never change data.
 
 ```ts title="src/sync/permissions/member.ts"
 import { defineModelRules } from "@clientdb/server";

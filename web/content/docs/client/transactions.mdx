@@ -12,7 +12,7 @@ Wrap several writes in `db.$transaction` to send them as one atomic server trans
 import { db, type Todo } from "@/sync/db";
 
 export async function splitTodo(todo: Todo, secondTitle: string) {
-  const viewerId = db.$session.viewerId;
+  const viewerId = db.$viewerId;
   if (!viewerId) {
     throw new Error("Not signed in");
   }

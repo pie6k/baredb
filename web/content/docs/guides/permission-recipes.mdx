@@ -132,7 +132,7 @@ export const notificationRules = defineModelRules(schema, "notification", {
 });
 ```
 
-`enforce` means "must equal": the client creates drafts with `authorId: db.$session.viewerId`, and a draft created with anyone else's id is rejected with `Forbidden: draft.authorId must equal the viewer's id (got …)`. `authorId` isn't in any update group, so nobody can hand a draft to someone else either.
+`enforce` means "must equal": the client creates drafts with `authorId: db.$viewerId`, and a draft created with anyone else's id is rejected with `Forbidden: draft.authorId must equal the viewer's id (got …)`. `authorId` isn't in any update group, so nobody can hand a draft to someone else either.
 
 ## Children inherit their parent's access
 

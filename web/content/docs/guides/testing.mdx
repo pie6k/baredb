@@ -23,7 +23,7 @@ test("renaming a todo", async () => {
     viewer: { model: "user", id: "alice" },
   });
 
-  const todo = db.todo.create({ projectId: "launch", authorId: db.$session.viewerId!, title: "New" });
+  const todo = db.todo.create({ projectId: "launch", authorId: db.$viewerId!, title: "New" });
   await todo.update({ title: "Renamed" }).confirmed;
   expect(db.todo.get(todo.id)?.title).toBe("Renamed");
 });

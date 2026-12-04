@@ -53,7 +53,7 @@ A write changes the replica first, so every query that reads it updates on this 
 ```ts
 import { db } from "@/sync/db";
 
-const todo = db.todo.create({ projectId, authorId: db.$session.viewerId!, title: "Write release notes" });
+const todo = db.todo.create({ projectId, authorId: db.$viewerId!, title: "Write release notes" });
 todo.id; // already there: ids are generated on the device
 
 const handle = todo.update({ done: true }); // on screen now
@@ -133,7 +133,7 @@ export const todoRules = defineModelRules(schema, "todo", {
 ```
 
 - **Read rules decide which rows ever reach a device.** The server filters before it sends, so a private todo never leaves the server for someone who may not see it. There is nothing to hide in the UI, because it isn't there.
-- **Write rules check every change.** `when` says who may make it. `enforce` lists fields that must equal a value: here, a new todo's `authorId` must be the signed-in user. Rules only check, they never change data, which is why the client passes `authorId: db.$session.viewerId` itself and shows the right author at once.
+- **Write rules check every change.** `when` says who may make it. `enforce` lists fields that must equal a value: here, a new todo's `authorId` must be the signed-in user. Rules only check, they never change data, which is why the client passes `authorId: db.$viewerId` itself and shows the right author at once.
 - **Some data never leaves the server.** Mark a model `serverOnly: true` (with Prisma, list it in the `serverOnly` option of `fromPrisma`): rules can still read it, but devices never receive it and the client has no API for it. For single columns, such as a password hash, the `omit` option of `fromPrisma` does the same. A column only some users may see, such as a license key, is [restricted](/docs/guides/permission-recipes#fields-only-some-users-may-see): it has a read rule of its own.
 
 See [Schema](/docs/schema) and [Permissions](/docs/server/permissions).

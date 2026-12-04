@@ -284,8 +284,8 @@ describePg("IndexedDB persistence and multi-tab", () => {
 
     viewer = ids.alice;
     await follower.$sync();
-    await until(() => leader.$session.viewerId === ids.alice && leader.issue.get(hidden) !== undefined);
-    await until(() => follower.$session.viewerId === ids.alice && follower.issue.get(hidden) !== undefined && follower.issue.get(ids.i1) !== undefined);
+    await until(() => leader.$viewerId === ids.alice && leader.issue.get(hidden) !== undefined);
+    await until(() => follower.$viewerId === ids.alice && follower.issue.get(hidden) !== undefined && follower.issue.get(ids.i1) !== undefined);
   });
 
   it("a tab opened while the leader's write of a packet is still pending gets that packet", async () => {

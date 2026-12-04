@@ -304,7 +304,8 @@ See [Archive vs delete](/docs/server/archive-delete).
 | Property | Meaning |
 |---|---|
 | `db.$viewer` | the signed-in user's own row, as verified by the server (`db.$viewer?.name`), or `null` |
-| `db.$session` | what the server verified: `viewerId`, `claims`, `readOnly` and `hasClaim(claim)` |
+| `db.$viewerId` | the signed-in user's id, as verified by the server, or `null`; available before their row loads, for the creator column of a new row: `authorId: db.$viewerId!` |
+| `db.$session` | the rest of what the server verified: `claims`, `readOnly` and `hasClaim(claim)` |
 | `db.$status` | `"bootstrapping"`, `"online"`, `"offline"`, `"outdated"` and so on |
 | `db.$pendingCount` | transactions not yet confirmed |
 | `db.$lastSyncId` | the last sync id applied |

@@ -10,7 +10,7 @@ A transaction the server refuses is dropped from the device's pending changes (t
 | Code | Meaning | Fix |
 |---|---|---|
 | `Forbidden` | a write rule refused it; the message names the branches that failed, e.g. `Forbidden: todo.delete (author: no, admin: no)`, or for an update the fields no group allows (`todo.update isPrivate (not in any update group)`) | check the model's `create`, `update`, `delete` or `archive` rule; `when` must hold before and after an update |
-| `Forbidden` (enforce) | `todo.authorId must equal the viewer's id (got "…")` | send the enforced value from the device: `authorId: db.$session.viewerId` |
+| `Forbidden` (enforce) | `todo.authorId must equal the viewer's id (got "…")` | send the enforced value from the device: `authorId: db.$viewerId` |
 | `Forbidden` (restricted field) | `project.update inviteCode (the viewer can't read it)`, even when the value sent is the stored one | only viewers who can read a restricted field may change it, or name it in an update |
 | `ReadOnly` | the session is read-only: the route says `readOnly: true`, the session callback returned `readOnly: true`, or the session is anonymous | expected; the client's write methods throw `ReadOnlyError` before sending |
 | `Validation` | an unknown field or model, a missing required field, a value that doesn't fit the field (`todo.done must be a boolean (got "yes")`: the wrong type, a value outside an enum, or null in a field that isn't nullable), a `validate()` message, a generated field, a changed primary key, or a value a database constraint refused | fix the input; the message names the field, or for database constraints the operation and model |

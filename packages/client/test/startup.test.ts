@@ -60,7 +60,7 @@ it("a failed first request leaves the client offline and retrying; $ready() reso
   await until(() => outcome !== "pending");
   expect(outcome).toBe("resolved");
   expect(db.$status).toBe("online");
-  expect(db.$session.viewerId).toBe("alice");
+  expect(db.$viewerId).toBe("alice");
   expect(server.urls.filter((requested) => requested.endsWith("/bootstrap"))).toHaveLength(3);
   expect(errors).toHaveLength(2);
   expect(errors[0]).toBeInstanceOf(SyncRequestError);
@@ -77,7 +77,7 @@ it("a refused session rejects $ready(), and the reconnect triggers still bring t
   expect(server.urls).toHaveLength(1);
   focusTarget.dispatchEvent(new Event("focus"));
   await until(() => db.$status === "online");
-  expect(db.$session.viewerId).toBe("alice");
+  expect(db.$viewerId).toBe("alice");
 });
 
 it("an outdated client stops: $ready() rejects and nothing is retried", async () => {
@@ -95,7 +95,7 @@ it('load: "lazy" bootstraps no rows and keeps only what it loads: held rows upda
   const { db } = start(server, { load: "lazy" });
   await db.$ready();
   expect(server.urls[0]).toBe(`${url}/bootstrap?load=lazy`);
-  expect(db.$session.viewerId).toBe("alice");
+  expect(db.$viewerId).toBe("alice");
   expect(db.$view.replica.tables.user!.rows.size).toBe(0);
 
   server.state.partial = { actions: [{ type: "upsert", model: "issue", id: "i1", stamp: 1, row: issueRow("i1", "First") }], covered: [], stamp: 1, tokens: ["user:alice"], planHash: "" };

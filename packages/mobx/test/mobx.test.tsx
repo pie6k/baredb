@@ -90,7 +90,7 @@ describe("observer() with mobxReactivity", () => {
   it("re-renders when the session the server verified changes", () => {
     const db = localDb();
     const Badge = observer(function Badge() {
-      return <span>{`${db.$session.viewerId ?? "anonymous"} ${db.$session.hasClaim("staff") ? "staff" : "customer"} ${db.$session.readOnly ? "read-only" : "writable"}`}</span>;
+      return <span>{`${db.$viewerId ?? "anonymous"} ${db.$session.hasClaim("staff") ? "staff" : "customer"} ${db.$session.readOnly ? "read-only" : "writable"}`}</span>;
     });
     const view = render(<Badge />);
     expect(view.container.textContent).toBe("anonymous customer writable");

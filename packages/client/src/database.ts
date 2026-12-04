@@ -101,8 +101,6 @@ export interface DatabaseClientOptions<S extends AnySchema, M extends ModelsOpti
 
 /** The session the server verified (`db.$session`). Reactive. */
 export interface ClientSession {
-  /** The signed-in viewer's id (null when anonymous or not known yet). */
-  readonly viewerId: string | null;
   /** Writes throw: the client was created with `readOnly: true`, or the server reports a read-only session. */
   readonly readOnly: boolean;
   /** Names of the claims the server granted, sorted. */
@@ -129,7 +127,12 @@ export interface DatabaseApi<S extends AnySchema, M = {}> {
   readonly $reactivity: Reactivity;
   /** The signed-in viewer's own row (null when anonymous or not known yet). Reactive. */
   readonly $viewer: ViewerEntity<S> | null;
-  /** The session the server verified: viewer id, claims, read-only. Reactive. */
+  /**
+   * The signed-in viewer's id, as the server verified it (null when anonymous or not known yet), available before their
+   * row loads: `db.todo.create({ authorId: db.$viewerId!, … })`. Reactive.
+   */
+  readonly $viewerId: string | null;
+  /** The rest of the session the server verified: claims and read-only. Reactive. */
   readonly $session: ClientSession;
   readonly $clientId: string;
   readonly $canUndo: boolean;
@@ -1515,9 +1518,6 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
   };
 
   const session: ClientSession = {
-    get viewerId() {
-      return view.session?.viewer?.id ?? null;
-    },
     get readOnly() {
       return options.readOnly === true || view.session?.readOnly === true;
     },
@@ -1619,6 +1619,7 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
     $pendingCount: () => view.replica.pendingCount,
     $lastSyncId: () => view.replica.syncId,
     $session: () => session,
+    $viewerId: () => view.session?.viewer?.id ?? null,
     $viewer: () => {
       const viewer = view.viewer;
       return viewer ? (view.getEntity(viewer.model, viewer.id) ?? null) : null;

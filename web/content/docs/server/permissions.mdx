@@ -216,7 +216,7 @@ A module works too: `definePermissions(schema, modelRules)`, after `import * as 
 
 - **A missing write rule refuses that operation.** No `delete` rule: nobody deletes from a device; your backend still can.
 - **`when` must hold before and after the change**, for updates, so nobody can move a row out of their reach or into someone else's.
-- **`enforce`** lists fields that must equal `$.viewer.id` or a literal: `enforce: ($) => ({ authorId: $.viewer.id, status: "open" })`, or `enforce: { status: "open" }` without the viewer. It applies to every row the viewer creates, and to updates that change those fields. A write with another value is refused with `Forbidden`, naming the field: `todo.authorId must equal the viewer's id`. Rules only check, they never fill anything in: the device sends `authorId: db.$session.viewerId` itself, so the right value shows at once.
+- **`enforce`** lists fields that must equal `$.viewer.id` or a literal: `enforce: ($) => ({ authorId: $.viewer.id, status: "open" })`, or `enforce: { status: "open" }` without the viewer. It applies to every row the viewer creates, and to updates that change those fields. A write with another value is refused with `Forbidden`, naming the field: `todo.authorId must equal the viewer's id`. Rules only check, they never fill anything in: the device sends `authorId: db.$viewerId` itself, so the right value shows at once.
 - **`validate`** is for what conditions can't express, such as "at most 50 todos per project". `before` and `after` are rows of the model, typed by the schema, so `after.titel` is a compile error. `viewer` is the viewer's id, and `db.find(model, field, value)` reads rows of any model, typed by its name and field:
 
 ```ts title="src/sync/permissions/todo.ts"

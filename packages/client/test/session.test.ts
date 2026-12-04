@@ -22,7 +22,7 @@ const readOnlyClient = () => {
 describe("db.$session", () => {
   it("reports the verified viewer, claims and read-only flag, reactively", () => {
     const { db } = setup();
-    expect(db.$session.viewerId).toBe(ids.alice);
+    expect(db.$viewerId).toBe(ids.alice);
     expect(db.$session.readOnly).toBe(false);
     expect(db.$session.claims).toEqual([]);
     const isStaff = db.$computed(() => {
@@ -37,7 +37,7 @@ describe("db.$session", () => {
 
     db.$view.setSession({ viewer: { model: "user", id: ids.bob }, claims: [], readOnly: true });
     expect(isStaff.get()).toBe(false);
-    expect(db.$session.viewerId).toBe(ids.bob);
+    expect(db.$viewerId).toBe(ids.bob);
     expect(db.$session.readOnly).toBe(true);
   });
 });

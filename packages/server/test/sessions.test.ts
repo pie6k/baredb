@@ -342,7 +342,7 @@ describePg("live sessions", () => {
     await until(() => db.$status === "online" && db.team.count === 2);
     expect(db.$session.hasClaim($staff)).toBe(true);
     expect(db.$session.claims).toEqual(["staff"]);
-    expect(db.$session.viewerId).toBe(ids.ann);
+    expect(db.$viewerId).toBe(ids.ann);
     const seen: boolean[] = [];
     const stop = db.$effect(() => {
       seen.push(db.$session.hasClaim("staff"));

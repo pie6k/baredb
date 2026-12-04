@@ -82,9 +82,9 @@ it("does no IO when created and starts on first use", async () => {
 it("knows the viewer the server verified", async () => {
   const server = fakeServer();
   const db = start({ fetch: server.fetch });
-  expect(db.$session.viewerId).toBeNull();
+  expect(db.$viewerId).toBeNull();
   await db.$ready();
-  expect(db.$session.viewerId).toBe("alice");
+  expect(db.$viewerId).toBe("alice");
   expect((db.$viewer as { name?: string } | null)?.name).toBe("ALICE");
 });
 
@@ -103,7 +103,7 @@ it("deletes stored data of another viewer and loads the new viewer's", async () 
   const second = start({ fetch: server.fetch, storage: indexedDb({ name }) });
   await second.$ready();
   await second.$sync();
-  expect(second.$session.viewerId).toBe("bob");
+  expect(second.$viewerId).toBe("bob");
   expect(second.user.all.map((user) => user.id)).toEqual(["bob"]);
 });
 
@@ -115,7 +115,7 @@ it("$clear() deletes local data and starts again, empty, on next use", async () 
   expect(db.user.count).toBe(1);
   await db.$clear();
   expect(db.$status).toBe("idle");
-  expect(db.$session.viewerId).toBeNull();
+  expect(db.$viewerId).toBeNull();
   expect(db.$view.replica.tables.user!.rows.size).toBe(0);
   server.urls.length = 0;
   await db.$ready();

@@ -45,7 +45,7 @@ No route segment config is needed: route handlers run on Node.js by default (Pos
 | `readOnly` | the session may read but not write: its writes are refused with `ReadOnly`, and the client's write methods throw `ReadOnlyError` |
 | `tenant` | for engine-owned tables split by tenant (see [Postgres](/docs/server/postgres#tenancy)); Prisma tables have one |
 
-The device learns the outcome: `db.$session.viewerId`, `db.$session.claims`, `db.$session.hasClaim($support)` and `db.$session.readOnly`.
+The device learns the outcome: `db.$viewerId`, `db.$session.claims`, `db.$session.hasClaim($support)` and `db.$session.readOnly`.
 
 ### Options
 
@@ -162,7 +162,7 @@ export function AddTodo({ projectId }: { projectId: string }) {
     <button
       onClick={async () => {
         await db.$action(() => {
-          return addTodo(projectId, db.$session.viewerId!, "Write the launch post");
+          return addTodo(projectId, db.$viewerId!, "Write the launch post");
         });
         // the todo the server action wrote is on this device now
       }}

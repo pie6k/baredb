@@ -11,7 +11,7 @@ Every write changes the data on the user's device immediately and is sent to you
 ```ts
 import { db } from "@/sync/db";
 
-const todo = db.todo.create({ projectId, authorId: db.$session.viewerId!, title: "Write release notes" }); // visible at once
+const todo = db.todo.create({ projectId, authorId: db.$viewerId!, title: "Write release notes" }); // visible at once
 ```
 
 - Omitted fields take their defaults. A missing required field throws a `Validation` error synchronously.
@@ -172,7 +172,7 @@ import { schema } from "./schema";
 
 export class Todo extends Model(schema, "todo") {
   get isMine() {
-    return this.authorId === db.$session.viewerId;
+    return this.authorId === db.$viewerId;
   }
 
   toggle() {

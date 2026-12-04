@@ -71,7 +71,7 @@ describePg("HTTP + WebSocket transport", () => {
     await alice.$ready();
     await Promise.all([alice.$ready(), bob.$ready()]);
     expect(alice.issue.count).toBe(2);
-    expect(alice.$session.viewerId).toBe(ids.alice);
+    expect(alice.$viewerId).toBe(ids.alice);
     expect((alice.$viewer as { name?: string } | null)?.name).toBe("Alice");
     expect(bob.issue.all.map((i) => i.title)).toEqual(["Visible"]);
     expect(bob.$status).toBe("online");
@@ -139,7 +139,7 @@ describePg("HTTP + WebSocket transport", () => {
     expect(outdated.$status).toBe("outdated");
     const anon = client(null);
     await anon.$ready();
-    expect(anon.$session.viewerId).toBeNull();
+    expect(anon.$viewerId).toBeNull();
     expect(anon.issue.count).toBe(0);
     expect(() => anon.issue.create({ teamId: ids.team, title: "x" })).toThrow(/read-only/);
   });
