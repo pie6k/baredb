@@ -26,5 +26,5 @@
       "@clientdb/prisma": ["./packages/prisma/src/index.ts"]
     }
   },
-  "include": ["packages/*/src", "packages/*/test", "bench/*.ts", "bench/scale/*.ts", "bench/suites", "spec/tools"]
+  "include": ["packages/*/src", "packages/*/test", "bench/*.ts", "bench/scale/*.ts", "bench/suites", "spec/tools", "docs-check/check.ts"]
 }

@@ -1,0 +1,118 @@
+// The docs' example app: the landing page's schema.prisma, plus what the docs pages add to it.
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+generator clientdb {
+  provider = "node ../../../packages/prisma/bin/clientdb-prisma.mjs"
+  output   = "../src/generated/clientdb"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model User {
+  id           String   @id @default(uuid())
+  name         String
+  email        String   @unique
+  passwordHash String
+  memberships   Member[]
+  todos         Todo[]
+  comments      Comment[]
+  notes         Note[]
+  notifications Notification[]
+  blocks        Block[]
+}
+
+model Project {
+  id         String   @id @default(uuid())
+  name       String
+  inviteCode String?
+  isPublic   Boolean   @default(false)
+  archivedAt DateTime?
+  archivedBy String?
+  members    Member[]
+  todos      Todo[]
+  invites    Invite[]
+}
+
+model Member {
+  id        String  @id @default(uuid())
+  role      Role    @default(member)
+  user      User    @relation(fields: [userId], references: [id])
+  userId    String
+  project   Project @relation(fields: [projectId], references: [id])
+  projectId String
+
+  @@unique([projectId, userId])
+}
+
+enum Role {
+  member
+  admin
+}
+
+model Todo {
+  id        String    @id @default(uuid())
+  title     String
+  done      Boolean   @default(false)
+  isPrivate Boolean   @default(false)
+  createdAt DateTime  @default(now())
+  project   Project   @relation(fields: [projectId], references: [id])
+  projectId String
+  author    User      @relation(fields: [authorId], references: [id])
+  authorId  String
+  comments  Comment[]
+  blocks    Block[]
+}
+
+model Comment {
+  id        String   @id @default(uuid())
+  body      String
+  createdAt DateTime @default(now())
+  todo      Todo     @relation(fields: [todoId], references: [id], onDelete: Cascade)
+  todoId    String
+  author    User     @relation(fields: [authorId], references: [id])
+  authorId  String
+}
+
+// Models the permission recipes add
+
+model Note {
+  id       String @id @default(uuid())
+  body     String
+  author   User   @relation(fields: [authorId], references: [id])
+  authorId String
+}
+
+model Notification {
+  id        String   @id @default(uuid())
+  text      String
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id])
+  userId    String
+}
+
+model Announcement {
+  id    String  @id @default(uuid())
+  title String
+  draft Boolean @default(true)
+}
+
+model Block {
+  id     String @id @default(uuid())
+  todo   Todo   @relation(fields: [todoId], references: [id], onDelete: Cascade)
+  todoId String
+  user   User   @relation(fields: [userId], references: [id])
+  userId String
+}
+
+model Invite {
+  id        String   @id @default(uuid())
+  code      String   @unique
+  createdAt DateTime @default(now())
+  project   Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  projectId String
+}

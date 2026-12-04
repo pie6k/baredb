@@ -12,6 +12,11 @@ const REMOVED = [
   { pattern: /engine\.(changed|reconcile|resync|uncaptured)\(/, instead: "nothing: the capture triggers see every write" },
   { pattern: /\bclientdb_(row|outbox|log|head|viewer_groups|group_touch|changes|transactions)\b/, instead: "the tables of schema clientdb (clientdb.changes, clientdb.log, …)" },
   { pattern: /\bwarnUntracked\b|untracked-rows|knownGroups|\$groups\b|fieldGroups/, instead: "the v3 equivalents (tokens, hidden fields)" },
+  { pattern: /\$staff\b|\$\.claims\.|\bclaim\.(boolean|string|strings|idOf|idsOf)\(|\$session\.claims\b|\bhasClaim\b|\bisGranted\(|\bvalues?\(of:/, instead: "declareClaim(name) (.uuid(), .string()), $.claim(claim) in rules and db.$session.claim(claim)" },
+  { pattern: /\$session\.viewerId\b/, instead: "db.$viewerId" },
+  { pattern: /\bcompileAccess\b|\.explain\(\)/, instead: "compilePlan(schema, permissions)" },
+  { pattern: /\binclude:\s*\[/, instead: "fromPrisma's sync, exclude and syncAuthModels" },
+  { pattern: /\bmutators?\b|\$call\(/, instead: "your own server actions, called through db.$action" },
 ];
 
 function* files(directory: string): Generator<string> {
@@ -23,8 +28,8 @@ function* files(directory: string): Generator<string> {
   }
 }
 
-it("docs, READMEs and the website show no removed options", () => {
-  const sources = [...files(join(root, "web/content")), ...files(join(root, "web/app")), ...files(join(root, "web/components")), join(root, "README.md"), ...readdirSync(join(root, "packages")).map((name) => join(root, "packages", name, "README.md"))];
+it("docs, READMEs and the website show no removed options or APIs", () => {
+  const sources = [...files(join(root, "web/content")), ...files(join(root, "web/app")), ...files(join(root, "web/components")), join(root, "README.md"), join(root, "swift/README.md"), ...readdirSync(join(root, "packages")).map((name) => join(root, "packages", name, "README.md"))];
   const found: string[] = [];
   for (const path of sources) {
     let text: string;

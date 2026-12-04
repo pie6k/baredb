@@ -35,6 +35,8 @@ jobs:
         run: yarn workspace @clientdb/server test:next
         env:
           NEXT_TELEMETRY_DISABLED: "1"
+      - name: Every TypeScript snippet in the docs, READMEs and landing page type-checks
+        run: yarn docs:check
       - name: Spec vectors are up to date
         run: yarn spec:generate && git diff --exit-code spec/
       - run: yarn test
