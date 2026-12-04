@@ -356,15 +356,19 @@ public struct RevalidateRequest: Sendable, Hashable {
   public let items: [RevalidateItem]
   public let digests: [String: String]
   public let planHash: String?
+  /// The asking client: a server with its socket open closes that socket when this request's session differs.
+  public var clientId: String?
 
-  public init(items: [RevalidateItem], digests: [String: String], planHash: String?) {
+  public init(items: [RevalidateItem], digests: [String: String], planHash: String?, clientId: String? = nil) {
     self.items = items
     self.digests = digests
     self.planHash = planHash
+    self.clientId = clientId
   }
 
   public var json: JSONValue {
     var object: JSONObject = ["items": .array(items.map(\.json)), "planHash": planHash.map(JSONValue.string) ?? .null]
+    if let clientId { object["clientId"] = .string(clientId) }
     if !digests.isEmpty { object["digests"] = .object(JSONObject(digests.keys.sorted { $0.jsLess($1) }.map { ($0, .string(digests[$0]!)) })) }
     return .object(object)
   }
@@ -711,13 +715,20 @@ public let forceSyncMaxIds = 100
 public struct ForceSyncRequest: Sendable, Hashable {
   public var model: String
   public var ids: [String]
+  /// The asking client (see `RevalidateRequest.clientId`).
+  public var clientId: String?
 
-  public init(model: String, ids: [String]) {
+  public init(model: String, ids: [String], clientId: String? = nil) {
     self.model = model
     self.ids = ids
+    self.clientId = clientId
   }
 
-  public var json: JSONValue { ["model": .string(model), "ids": stringList(ids)] }
+  public var json: JSONValue {
+    var object: JSONObject = ["model": .string(model), "ids": stringList(ids)]
+    if let clientId { object["clientId"] = .string(clientId) }
+    return .object(object)
+  }
 }
 
 /// Answer to `POST …/force-sync`: the requested rows (and their eager-relation cascade) as the viewer reads them now,

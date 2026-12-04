@@ -475,6 +475,18 @@ final class SyncClient {
     for (_, continuation) in waiting { continuation.resume(returning: nil) }
   }
 
+  /// An answer showed the requests' session holding other tokens than the socket's (credentials switched to another
+  /// role of the same user): the socket reconnects, so the server resolves its session from the current credentials.
+  /// At most once per `sessionReconnectInterval`, in case both keep disagreeing.
+  private func sessionDiverged() {
+    guard let live, Date().timeIntervalSince(lastSessionReconnect) >= Self.sessionReconnectInterval else { return }
+    lastSessionReconnect = Date()
+    live.close()
+  }
+
+  private static let sessionReconnectInterval: TimeInterval = 10
+  private var lastSessionReconnect = Date.distantPast
+
   private func runLive() async throws {
     guard let db, running else { return }
     let connection = try await transport.connect(hello(db.replica.outbox(), interest: true))
@@ -483,7 +495,9 @@ final class SyncClient {
     db.isLive = true
     sentTransactionIds = []
     firstSentOnSocket = []
+    db.replica.onSessionDiverged = { [weak self] in MainActor.assumeIsolated { self?.sessionDiverged() } }
     defer {
+      db.replica.onSessionDiverged = nil
       live = nil
       liveReady = false
       endBarriers()
@@ -533,7 +547,7 @@ final class SyncClient {
   // MARK: Lazy loads and server queries
 
   func partial(_ loads: [LoadKey]) async throws -> LoadResult {
-    let result = try await transport.partial(loads)
+    let result = try await transport.partial(loads, clientId: db?.clientId)
     try checkRunning()
     return result
   }
@@ -545,12 +559,16 @@ final class SyncClient {
   }
 
   func revalidate(_ request: RevalidateRequest) async throws -> RevalidateResult {
+    var request = request
+    request.clientId = db?.clientId
     let result = try await transport.revalidate(request)
     try checkRunning()
     return result
   }
 
   func forceSync(_ request: ForceSyncRequest) async throws -> ForceSyncResult {
+    var request = request
+    request.clientId = db?.clientId
     let result = try await transport.forceSync(request)
     try checkRunning()
     return result

@@ -52,6 +52,8 @@ public protocol SyncTransport: Sendable {
   func push(clientId: String, transactions: [WireTransaction]) async throws -> [PushResult]
   /// Rows of lazy models for every load key in `loads` (with their eager relations), in one request.
   func partial(_ loads: [LoadKey]) async throws -> LoadResult
+  /// The same, naming the asking client (see `RevalidateRequest.clientId`).
+  func partial(_ loads: [LoadKey], clientId: String?) async throws -> LoadResult
   /// One page of a server query.
   func query(_ request: QueryRequest) async throws -> QueryResult
   /// Reads held rows again (`POST …/revalidate`).
@@ -59,6 +61,10 @@ public protocol SyncTransport: Sendable {
   /// Reads rows again from the database (`POST …/force-sync`).
   func forceSync(_ request: ForceSyncRequest) async throws -> ForceSyncResult
   func connect(_ hello: Hello) async throws -> any LiveConnection
+}
+
+extension SyncTransport {
+  public func partial(_ loads: [LoadKey], clientId: String?) async throws -> LoadResult { try await partial(loads) }
 }
 
 /// URLSession transport: NDJSON over HTTP and a WebSocket, both with `Authorization: Bearer`.
@@ -159,13 +165,18 @@ public struct HTTPTransport: SyncTransport {
   }
 
   public func partial(_ loads: [LoadKey]) async throws -> LoadResult {
-    let body: JSONValue = [
+    try await partial(loads, clientId: nil)
+  }
+
+  public func partial(_ loads: [LoadKey], clientId: String?) async throws -> LoadResult {
+    var body: JSONObject = [
       "loads": .array(
         loads.map { load in
           ["model": .string(load.model), "field": load.field.map(JSONValue.string) ?? .null, "key": load.field == nil ? .null : .string(load.key.jsString)]
         })
     ]
-    return try LoadResult(json: await json(request("partial", method: "POST", body: body)))
+    if let clientId { body["clientId"] = .string(clientId) }
+    return try LoadResult(json: await json(request("partial", method: "POST", body: .object(body))))
   }
 
   public func query(_ query: QueryRequest) async throws -> QueryResult {

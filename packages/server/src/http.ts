@@ -84,6 +84,11 @@ function packetFrame(packet: SyncPacket): Buffer {
 }
 
 /** Whether a WebSocket upgrade's `Origin` names the host it was sent to (an opaque `null` origin never does). */
+/** Whether two sessions give the same access: one viewer and tenant, the same claims and read-only flag. */
+function sameSession(a: Session, b: Session): boolean {
+  return a.viewer === b.viewer && a.tenant === b.tenant && a.readOnly === b.readOnly && a.claims.join("\n") === b.claims.join("\n");
+}
+
 function sameOrigin(origin: string, host: string | undefined): boolean {
   try {
     return new URL(origin).host === host;
@@ -222,14 +227,24 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
         tokens: options.tokens,
       }
     : { tokens: options.tokens! };
-  const fetchHandler = createFetchHandler(engine, {
-    ...sessionOptions,
-    anonymous: options.anonymous,
-    readOnly: options.readOnly,
-    inlineSequencing: options.inlineSequencing,
-    cors: options.cors,
-    bodyLimit,
-  });
+  /** Open sockets by client id, each told the session that client's HTTP requests resolve. */
+  const socketsByClient = new Map<string, Set<(session: Session) => void>>();
+  const fetchHandler = createFetchHandler(
+    engine,
+    {
+      ...sessionOptions,
+      anonymous: options.anonymous,
+      readOnly: options.readOnly,
+      inlineSequencing: options.inlineSequencing,
+      cors: options.cors,
+      bodyLimit,
+    },
+    {
+      requestSession: (clientId, session) => {
+        for (const compare of socketsByClient.get(clientId) ?? []) compare(session);
+      },
+    },
+  );
 
   const servesPath = (path: string | undefined) => {
     const { pathname } = new URL(path ?? "/", "http://localhost");
@@ -466,6 +481,21 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
           if (refusal) return refuse(refusal);
           await engine.updateSession(connection, current);
         }
+        // The client's requests resolve their session from its current credentials, this socket's from those it opened
+        // with (a cookie switched since): when they differ, nothing more is routed here, and the client reconnects.
+        const clientId = message.clientId;
+        const compare = (session: Session) => {
+          if (sameSession(session, current)) return;
+          connection?.close();
+          ws.close(4409, "session changed, reconnect");
+        };
+        let compares = socketsByClient.get(clientId);
+        if (!compares) socketsByClient.set(clientId, (compares = new Set()));
+        compares.add(compare);
+        ws.once("close", () => {
+          compares.delete(compare);
+          if (!compares.size && socketsByClient.get(clientId) === compares) socketsByClient.delete(clientId);
+        });
         for (const queued of pending.splice(0)) handle(connection, queued);
         return;
       }

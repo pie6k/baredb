@@ -740,6 +740,10 @@
       "type": "object",
       "required": ["items"],
       "properties": {
+        "clientId": {
+          "type": "string",
+          "description": "The asking client: a server with that client's socket open closes the socket (code 4409) when this request's session differs from the socket's."
+        },
         "items": {
           "type": "array",
           "items": { "$ref": "#/$defs/RevalidateItem" }
@@ -804,6 +808,10 @@
       "type": "object",
       "required": ["model", "ids"],
       "properties": {
+        "clientId": {
+          "type": "string",
+          "description": "The asking client: a server with that client's socket open closes the socket (code 4409) when this request's session differs from the socket's."
+        },
         "model": { "type": "string" },
         "ids": {
           "type": "array",

@@ -1,6 +1,7 @@
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, expect, it } from "vitest";
+import { WebSocket as NodeWebSocket } from "ws";
 import { createDatabaseClient } from "@clientdb/client";
 import { createSyncServer, requestToken } from "@clientdb/server";
 import { $staff, framecastPermissions, framecastSchema, seedFramecast } from "./framecast";
@@ -196,5 +197,138 @@ describePg("a claim the session loses between requests", () => {
     await new Promise((resolve) => setTimeout(resolve, 500));
     await settled();
     expect(calls.filter((call) => call === "revalidate" || call === "partial")).toEqual([]);
+  });
+
+  // The socket keeps the cookie it opened with; the app's requests carry the new one.
+  it("a live socket whose session differs from the requests' after a cookie switch reconnects, and gets nothing the new session can't read", async () => {
+    const env = await freshEngine(framecastSchema, framecastPermissions);
+    cleanups.push(env.close);
+    const ids = await seedFramecast(env.engine);
+    await env.engine.idle();
+    const cookieSession = (cookie: string | undefined) => {
+      const role = /role=(\w+)/.exec(cookie ?? "")?.[1];
+      return { viewer: ids.sam, claims: [$staff(role === "admin")], load: "lazy" as const };
+    };
+    const sync = createSyncServer(env.engine, { session: (request) => cookieSession(request.headers.cookie) });
+    const server: Server = createServer();
+    sync.attach(server);
+    await new Promise<void>((resolve) => server.listen(0, resolve));
+    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    cleanups.push(() => sync.close());
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/sync`;
+    let cookie = "role=admin";
+    const calls: string[] = [];
+    const sockets: { cookie: string; closedWith: number | null }[] = [];
+    // A browser sends the cookie it has on the socket's upgrade request too.
+    class CookieWebSocket extends NodeWebSocket {
+      constructor(address: string | URL) {
+        super(address, { headers: { cookie } });
+        const socket = { cookie, closedWith: null as number | null };
+        sockets.push(socket);
+        this.on("close", (code) => (socket.closedWith = code));
+      }
+    }
+    const db = createDatabaseClient({
+      schema: framecastSchema,
+      url,
+      live: true,
+      load: "lazy",
+      WebSocket: CookieWebSocket as unknown as typeof globalThis.WebSocket,
+      fetch: (input, init) => {
+        calls.push(new URL(String(input)).pathname.split("/").pop()!);
+        return fetch(input, { ...init, headers: { ...(init?.headers as Record<string, string>), cookie } });
+      },
+    });
+    cleanups.push(() => db.$close());
+    await db.$ready();
+    db.subscription.where({ id: ids.personal }).all;
+    db.user.where({ id: ids.sam }).all;
+    await db.$sync();
+    await db.$sync();
+    expect(db.subscription.get(ids.personal)).toBeTruthy();
+    expect(db.$tokens.has("claim:staff|*")).toBe(true);
+    expect(sockets).toHaveLength(1);
+
+    cookie = "role=plain";
+    calls.length = 0;
+    db.user.where({ id: ids.ada }).all;
+    const deadline = Date.now() + 3_000;
+    while ((db.$tokens.has("claim:staff|*") || db.subscription.get(ids.personal) || sockets.at(-1)!.cookie !== "role=plain" || db.$status !== "online") && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+    await Promise.race([db.$sync(), new Promise((_, reject) => setTimeout(() => reject(new Error(`$sync didn't settle: ${calls.join(" ")}`)), 3_000))]);
+    expect(db.$tokens.has("claim:staff|*")).toBe(false);
+    expect(db.subscription.get(ids.personal)).toBeUndefined();
+    expect(db.user.get(ids.sam)).toBeTruthy();
+    // The server closed the socket opened with the admin cookie; the client reconnected with the plain one.
+    expect(sockets[0]).toEqual({ cookie: "role=admin", closedWith: 4409 });
+    expect(sockets.at(-1)).toMatchObject({ cookie: "role=plain", closedWith: null });
+
+    // A staff-only change reaches the client neither as a row nor as a request it must make.
+    calls.length = 0;
+    await env.engine.systemWrite([{ type: "update", model: "subscription", id: ids.personal, data: { plan: "enterprise" } }]);
+    await env.engine.idle();
+    await db.$sync();
+    expect(db.subscription.get(ids.personal)).toBeUndefined();
+    expect(calls.filter((call) => call === "revalidate" || call === "partial")).toEqual([]);
+  });
+
+  // The socket is served by another instance than the requests, which can't tell it the session changed.
+  it("a client reconnects its socket on another instance when answers show another session than the socket's", async () => {
+    const env = await freshEngine(framecastSchema, framecastPermissions);
+    cleanups.push(env.close);
+    const ids = await seedFramecast(env.engine);
+    await env.engine.idle();
+    const options = {
+      session: (request: { headers: Record<string, string | string[] | undefined> }) => ({ viewer: ids.sam, claims: [$staff(/role=admin/.test(String(request.headers.cookie ?? "")))], load: "lazy" as const }),
+      tokens: { secret: "x".repeat(32) },
+    };
+    const listen = async () => {
+      const sync = createSyncServer(env.engine, options);
+      const server: Server = createServer();
+      sync.attach(server);
+      await new Promise<void>((resolve) => server.listen(0, resolve));
+      cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+      cleanups.push(() => sync.close());
+      return `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/sync`;
+    };
+    const requests = await listen();
+    const live = await listen();
+    let cookie = "role=admin";
+    const calls: string[] = [];
+    const db = createDatabaseClient({
+      schema: framecastSchema,
+      url: requests,
+      live: { url: live },
+      load: "lazy",
+      WebSocket: NodeWebSocket as unknown as typeof globalThis.WebSocket,
+      fetch: (input, init) => {
+        calls.push(new URL(String(input)).pathname.split("/").pop()!);
+        return fetch(input, { ...init, headers: { ...(init?.headers as Record<string, string>), cookie } });
+      },
+    });
+    cleanups.push(() => db.$close());
+    await db.$ready();
+    db.subscription.where({ id: ids.personal }).all;
+    db.user.where({ id: ids.sam }).all;
+    await db.$sync();
+    await db.$sync();
+    expect(db.subscription.get(ids.personal)).toBeTruthy();
+
+    cookie = "role=plain";
+    calls.length = 0;
+    db.user.where({ id: ids.ada }).all;
+    const deadline = Date.now() + 3_000;
+    while (calls.filter((call) => call === "token").length < 1 || db.$status !== "online") {
+      if (Date.now() > deadline) throw new Error(`no reconnect: ${calls.join(" ")}`);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    await db.$sync();
+    expect(db.$tokens.has("claim:staff|*")).toBe(false);
+    expect(db.subscription.get(ids.personal)).toBeUndefined();
+    calls.length = 0;
+    await env.engine.systemWrite([{ type: "update", model: "subscription", id: ids.personal, data: { plan: "enterprise" } }]);
+    await env.engine.idle();
+    await db.$sync();
+    expect(db.subscription.get(ids.personal)).toBeUndefined();
+    expect(calls).toEqual([]);
   });
 });

@@ -212,6 +212,8 @@ export interface RevalidateRequest {
   readonly digests?: Readonly<Record<string, string>>;
   /** The access plan the client evaluates with: the answer carries the plan when it differs. */
   readonly planHash?: string | null;
+  /** The asking client: a server with that client's socket open closes the socket (code 4409) when this request's session differs from the socket's. */
+  readonly clientId?: string;
 }
 
 /** An item's rows (`upsert` actions, required parents included); for `ids`, the requested ids it doesn't return. */
@@ -279,6 +281,8 @@ export interface QueryResult extends LoadResult {
 export interface ForceSyncRequest {
   readonly model: string;
   readonly ids: readonly string[];
+  /** The asking client (see `RevalidateRequest.clientId`). */
+  readonly clientId?: string;
 }
 
 export const FORCE_SYNC_MAX_IDS = 100;

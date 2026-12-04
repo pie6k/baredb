@@ -386,6 +386,8 @@ class HttpTransport {
   private readonly doFetch: typeof fetch;
   private resolvedBase: string | null = null;
   private resolvedLiveBase: string | null | undefined;
+  /** Sent with reads, so a server can tell this client's open socket that its session changed. */
+  clientId: () => string | null = () => null;
   private syncToken: { token: string; expiresAt: number } | null = null;
 
   constructor(
@@ -498,7 +500,7 @@ class HttpTransport {
 
   private async partialChunk(loads: readonly LoadKey[]): Promise<LoadResult> {
     const { url, headers } = await this.request("/partial");
-    const body = { loads: loads.map((load) => ({ model: load.model, field: load.field, key: load.field === null ? null : String(load.key) })) };
+    const body = { clientId: this.clientId() ?? undefined, loads: loads.map((load) => ({ model: load.model, field: load.field, key: load.field === null ? null : String(load.key) })) };
     const res = await this.doFetch(url, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body) });
     if (!res.ok) throw await requestFailure(res, "partial load");
     return (await res.json()) as LoadResult;
@@ -507,7 +509,7 @@ class HttpTransport {
   /** Reads held rows again (`POST /revalidate`). */
   async revalidate(request: RevalidateRequest): Promise<RevalidateResult> {
     const { url, headers } = await this.request("/revalidate");
-    const res = await this.doFetch(url, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(request) });
+    const res = await this.doFetch(url, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify({ ...request, clientId: this.clientId() ?? undefined }) });
     if (!res.ok) throw await requestFailure(res, "revalidate");
     return (await res.json()) as RevalidateResult;
   }
@@ -523,7 +525,7 @@ class HttpTransport {
   /** Reads rows again (`POST /force-sync`). */
   async forceSync(request: ForceSyncRequest): Promise<ForceSyncResult> {
     const { url, headers } = await this.request("/force-sync");
-    const res = await this.doFetch(url, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(request) });
+    const res = await this.doFetch(url, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify({ ...request, clientId: this.clientId() ?? undefined }) });
     if (!res.ok) throw await requestFailure(res, "forceSync");
     return (await res.json()) as ForceSyncResult;
   }
@@ -571,8 +573,11 @@ interface DriverHost {
   readonly cleared: Promise<void>;
 }
 
+const SESSION_RECONNECT_MS = 10_000;
+
 function createDriver(host: DriverHost): Driver {
   const { view, http, storage, options } = host;
+  http.clientId = () => view.clientId;
   const realtime = !!options.live;
   const load = options.load ?? "schema";
   const lazy = load === "lazy";
@@ -614,6 +619,22 @@ function createDriver(host: DriverHost): Driver {
   /** The socket once its `hello` is sent, and its barriers waiting for `synced` (resolved with false when it closes). */
   let liveSocket: WebSocket | null = null;
   const barriers = new Map<string, (answered: boolean) => void>();
+  /**
+   * An answer showed the requests' session holding other tokens than the socket's (a cookie switched to another role
+   * of the same user): the socket reconnects, so the server resolves its session from the current credentials. At
+   * most once per `SESSION_RECONNECT_MS`, in case both keep disagreeing.
+   */
+  let sessionReconnectAt = -Infinity;
+  view.replica.onSessionDiverged = () => {
+    if (!liveSocket || Date.now() - sessionReconnectAt < SESSION_RECONNECT_MS) return;
+    sessionReconnectAt = Date.now();
+    // A sync token carries the session it was minted with: the reconnect asks for a new one.
+    http.forgetLiveToken();
+    liveSocket.close();
+  };
+  cleanups.push(() => {
+    view.replica.onSessionDiverged = null;
+  });
   let connecting: Promise<void> | null = null;
   /** A fresh load after the server answered `reset` (see `startOver`). */
   let starting: Promise<void> | null = null;

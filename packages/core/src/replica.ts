@@ -369,6 +369,12 @@ export class Replica {
    * pass it to `finishLoad` as `askedAt`.
    */
   requestGeneration = 0;
+  /**
+   * Called when an answer shows the session that read it holds other tokens than the stream gave this replica (a claim
+   * the requests' session gained or lost, which the open socket's session doesn't know of): the socket should
+   * reconnect, so the server resolves its session again.
+   */
+  onSessionDiverged: (() => void) | null = null;
   /** A full revalidation is pending: stream packets wait for it (`queued`), other answers are asked again after it. */
   awaitingFull = false;
   private readonly queued: SyncPacket[] = [];
@@ -1279,6 +1285,7 @@ export class Replica {
     }
     const keys = result.covered.map((load) => coverageKey(load.model, load.field, load.key));
     this.replaySince(result.stamp, result.tokens, keys, rows);
+    this.checkSession(result.tokens, result.stamp);
     const { gained, lost } = this.adoptTokens(result.tokens, false);
     this.settleAccess({ ...NO_EVENTS, appeared, gained, lost });
     const tracked = record && (record.keys.size || record.rows.size) ? record : null;
@@ -2092,6 +2099,7 @@ export class Replica {
         for (const id of item.ids.ids) if (!returned.has(rowKey(item.ids.model, id))) this.removeHeld(item.ids.model, id, stamp, true);
       }
     }
+    this.checkSession(result.tokens, stamp);
     const { gained, lost } = this.adoptTokens(result.tokens, record.full && stamp >= this.cursor);
     if (record.full) {
       this.baseline = Math.max(this.baseline, stamp);
@@ -2245,6 +2253,16 @@ export class Replica {
    * cursor repositions it (`repositions`): rows only they grant would be held without the stream routing their
    * changes (a socket's session can lag the requests').
    */
+  /**
+   * An answer no newer than the stream, read after the tokens last changed in it, names the tokens the stream would
+   * have given by then: other tokens mean the stream's session isn't the requests'.
+   */
+  private checkSession(tokens: readonly string[], stamp: number) {
+    if (stamp > this.cursor || !this.onSessionDiverged) return;
+    if (tokens.length === this.tokens.size && tokens.every((token) => this.tokens.has(token))) return;
+    this.onSessionDiverged();
+  }
+
   private adoptTokens(tokens: readonly string[], repositions: boolean): { gained: string[]; lost: string[] } {
     const next = new Set(tokens);
     const gained = repositions ? tokens.filter((token) => !this.tokens.has(token)) : [];

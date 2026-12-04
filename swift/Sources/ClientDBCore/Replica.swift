@@ -387,6 +387,10 @@ public final class Replica {
   /// the same stamp (a session's claim changes at a position without a log entry), it may hold older rows or tokens.
   /// Shells pass it to `finishLoad` as `askedAt`.
   public private(set) var requestGeneration = 0
+  /// Called when an answer shows the session that read it holds other tokens than the stream gave this replica (a
+  /// claim the requests' session gained or lost, which the open socket's session doesn't know of): the socket should
+  /// reconnect, so the server resolves its session again.
+  public var onSessionDiverged: (() -> Void)?
   /// A full revalidation is pending: stream packets wait for it, other answers are asked again after it.
   public private(set) var awaitingFull = false
   private var queued: [SyncPacket] = []
@@ -1211,6 +1215,7 @@ public final class Replica {
     }
     let keys = result.covered.map(\.coverageKey)
     replaySince(result.stamp, result.tokens, keys, rows)
+    checkSession(result.tokens, stamp: result.stamp)
     var events = AccessEvents(appeared: appeared)
     (events.gained, events.lost) = adoptTokens(result.tokens, repositions: false)
     settleAccess(events)
@@ -1914,6 +1919,7 @@ public final class Replica {
     // stream brought newer copies of (the answer didn't replace those, and they were evaluated against older parents).
     let above = record.full ? aboveNewer(stamp) : nil
     var events = AccessEvents(appeared: above.map { above in appeared.filter { above.contains($0) } } ?? appeared)
+    checkSession(result.tokens, stamp: stamp)
     (events.gained, events.lost) = adoptTokens(result.tokens, repositions: record.full && stamp >= cursor)
     if record.full {
       baseline = max(baseline, stamp)
@@ -2059,6 +2065,14 @@ public final class Replica {
   /// doesn't carry). Tokens it lacks are gone. Tokens it adds come with the stream instead, unless a full revalidation
   /// at the cursor repositions it (`repositions`): rows only they grant would be held without the stream routing
   /// their changes (a socket's session can lag the requests').
+  /// An answer no newer than the stream, read after the tokens last changed in it, names the tokens the stream would
+  /// have given by then: other tokens mean the stream's session isn't the requests'.
+  private func checkSession(_ read: [String], stamp: Int) {
+    guard stamp <= cursor, let onSessionDiverged else { return }
+    if read.count == tokens.count && read.allSatisfy({ tokens.contains($0) }) { return }
+    onSessionDiverged()
+  }
+
   private func adoptTokens(_ read: [String], repositions: Bool) -> (gained: [String], lost: [String]) {
     let next = Set(read)
     let current = Set(tokens.elements)

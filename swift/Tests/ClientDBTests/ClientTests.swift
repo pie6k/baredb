@@ -713,6 +713,25 @@ struct SyncTests {
     await db.close()
   }
 
+  @Test func answersReadUnderAnotherSessionReconnectTheSocket() async throws {
+    let server = FakeServer(schema: .generated)
+    await server.seed("team", ["id": "t1", "name": "Core"])
+    await seedIssue(server, "i1")
+    await server.seed("comment", ["id": "c1", "issueId": "i1", "body": "hello"])
+    let db = try await ClientDB.open(schema: .generated, sync: SyncOptions(transport: server, realtime: true, pollInterval: nil), environment: testEnvironment())
+    await eventually { db.isLive }
+    #expect(await server.connects == 1)
+    // The requests' session lost the staff claim (credentials switched); the socket's still has it.
+    await server.setTokens(["public|*", "authenticated|*", "user|u-alice"])
+    let comments = db.issues["i1"]!.comments
+    _ = comments.rows
+    await eventually(on: server) { $0.connects == 2 }
+    #expect(await server.connects == 2)
+    await eventually { db.isLive }
+    #expect(!db.replica.tokens.contains("claim:staff|*"))
+    await db.close()
+  }
+
   @Test func realtimeFallsBackToPolling() async throws {
     let server = FakeServer(schema: .generated)
     await server.setLiveEnabled(false)

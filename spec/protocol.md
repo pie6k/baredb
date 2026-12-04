@@ -100,6 +100,8 @@ A live WebSocket checks its session again while it is open:
 
 When the session no longer allows the socket's load mode, the server refuses it (`NotAllowed`, close code 4403). When the claims or the read-only flag changed, the server sends `{ t: "session", viewer, claims, readOnly }`, then a `packet` at the socket's position with a `tokens` action for the claims gained and lost. When the session ended, belongs to another viewer, or its token expired, the server sends `{ t: "error", code: "Unauthorized" }` and closes the socket with code 4401; the client reconnects with fresh credentials.
 
+The socket keeps the credentials it opened with (a cookie, a token in its URL), while the client's requests carry its current ones. Reads (`/partial`, `/revalidate`, `/force-sync`) and pulls and pushes name the client (`clientId`): when a request's session differs from the open socket's of that client (viewer, tenant, claims or read-only flag), the server routes nothing more to the socket and closes it with code 4409; the client reconnects, and the server resolves the socket's session from the current credentials. A client also reconnects its socket itself when an answer no newer than its stream names other tokens than the stream gave it (the socket may be served by another instance); at most once every 10 seconds.
+
 ## Rejections
 
 A rejected transaction comes back in `rejected` as `{ clientTransactionId, code, message }`. Its optimistic changes are undone on the client.

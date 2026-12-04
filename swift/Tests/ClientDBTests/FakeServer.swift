@@ -357,12 +357,16 @@ actor FakeServer: SyncTransport {
   var barriers: [String] = []
 
   func setLiveEnabled(_ enabled: Bool) { liveEnabled = enabled }
+  func setTokens(_ tokens: [String]) { self.tokens = tokens }
+  /// Sockets opened so far.
+  var connects = 0
 
   nonisolated func connect(_ hello: Hello) async throws -> any LiveConnection { try await open(hello) }
 
   private func open(_ hello: Hello) throws -> FakeLive {
     guard liveEnabled else { throw NSError(domain: NSURLErrorDomain, code: NSURLErrorUnsupportedURL) }
     let live = FakeLive(server: self)
+    connects += 1
     let since = positionStamp(hello.since)
     if since < restoredBefore {
       live.resetting = true

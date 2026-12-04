@@ -127,6 +127,8 @@ export type PullRequestBody = PullRequest;
 
 /** Body of `POST …/partial`: the load keys a client read in one tick. */
 export interface PartialRequestBody {
+  /** The asking client: a server with its socket open closes that socket when this request's session differs. */
+  readonly clientId?: string;
   readonly loads: readonly { readonly model: string; readonly field: string | null; readonly key: string | null }[];
 }
 
@@ -183,7 +185,12 @@ function ndjson(iterator: AsyncIterator<unknown> | Iterator<unknown>): Response 
  * `{ t: "error", code: "NotAllowed", permission, message }`.
  * - `GET  …/token` (with `tokens`): a short-lived sync token carrying the signed-in session.
  */
-export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOptions): (request: Request) => Promise<Response> {
+/** Internal to `createSyncServer`: told the session each request from a client resolved (its open socket compares). */
+export interface FetchHandlerHooks {
+  requestSession?(clientId: string, session: Session): void;
+}
+
+export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOptions, hooks: FetchHandlerHooks = {}): (request: Request) => Promise<Response> {
   if (options.tokens) assertSecret(options.tokens.secret, "createFetchHandler({ tokens })");
   const inline = options.inlineSequencing !== false;
   const anonymous = options.anonymous === true;
@@ -203,6 +210,10 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
   if (options.cors?.origin === "*" && options.cors.credentials) throw new Error('clientdb: cors.credentials needs explicit origins, not origin: "*"');
 
   const interests = new InterestCache();
+  const seen = (body: unknown, session: Session) => {
+    const clientId = (body as { clientId?: unknown } | null)?.clientId;
+    if (typeof clientId === "string" && hooks.requestSession) hooks.requestSession(clientId, session);
+  };
 
   const handle = async (request: Request): Promise<Response> => {
     const problem = await engine.servingProblem();
@@ -229,6 +240,7 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
       const body = (await readJson(request, bodyLimit)) as PullRequestBody;
       if (!body?.clientId || body.since === undefined || body.since === null) return json({ error: "clientId and since are required" }, 400);
       if (body.protocol !== PROTOCOL_VERSION) return json({ t: "error", code: "ProtocolMismatch", message: `server speaks protocol ${PROTOCOL_VERSION}` }, 409);
+      seen(body, session);
       const load = loadParameter(body.load ?? null);
       if (!load) return json({ t: "error", code: "Validation", message: 'load must be "lazy", "schema" or "all"' }, 400);
       assertLoadAllowed(session, load);
@@ -256,6 +268,7 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
     if (route === "push" && request.method === "POST") {
       const body = (await readJson(request, bodyLimit)) as PushRequestBody;
       if (!body?.clientId || !Array.isArray(body.transactions)) return json({ error: "clientId and transactions are required" }, 400);
+      seen(body, session);
       const results = await engine.push({ session, clientId: body.clientId, transactions: body.transactions, sequenceInline: inline });
       return json({ results });
     }
@@ -267,6 +280,7 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
     if (route === "partial" && request.method === "POST") {
       const body = (await readJson(request, bodyLimit)) as PartialRequestBody;
       if (!Array.isArray(body?.loads) || body.loads.length > 1000) return json({ error: "loads (at most 1000) are required" }, 400);
+      seen(body, session);
       const loads = body.loads.map((load) => ({ model: String(load.model), field: load.field ?? null, key: load.field == null ? null : load.key }));
       return json(await engine.partialMany(session, loads, { sequenceInline: inline }));
     }
@@ -277,10 +291,12 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
     if (route === "revalidate" && request.method === "POST") {
       const body = (await readJson(request, bodyLimit)) as RevalidateRequest;
       if (!Array.isArray(body?.items)) return json({ t: "error", code: "Validation", message: "items are required" }, 400);
+      seen(body, session);
       return json(await engine.revalidate(session, body, { sequenceInline: inline }));
     }
     if (route === "force-sync" && request.method === "POST") {
       const body = (await readJson(request, bodyLimit)) as ForceSyncRequest;
+      seen(body, session);
       return json(await engine.forceSync(session, body, { sequenceInline: inline }));
     }
     return json({ error: "not found" }, 404);
