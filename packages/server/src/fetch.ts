@@ -42,6 +42,12 @@ export type FetchHandlerOptions = SessionOptions<Request> & {
    * device made offline, so keep it well above your largest expected backlog.
    */
   readonly bodyLimit?: number;
+  /**
+   * Called with every request that failed on the server's side: an unexpected error (answered 500), a transient
+   * database error (503), or a response stream (bootstrap, pull) that failed after it started. Refusals and invalid
+   * requests aren't reported. Without it, failures are logged with `console.error`.
+   */
+  readonly onError?: (error: unknown, request: Request) => void;
 };
 
 export interface CorsOptions {
@@ -145,7 +151,7 @@ function loadParameter(value: unknown): LoadMode | null {
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
 
-function ndjson(iterator: AsyncIterator<unknown> | Iterator<unknown>): Response {
+function ndjson(iterator: AsyncIterator<unknown> | Iterator<unknown>, failed: (error: unknown) => void = () => {}): Response {
   const encoder = new TextEncoder();
   const stream = new ReadableStream<Uint8Array>({
     async pull(controller) {
@@ -154,6 +160,7 @@ function ndjson(iterator: AsyncIterator<unknown> | Iterator<unknown>): Response 
         if (done) controller.close();
         else controller.enqueue(encoder.encode(`${JSON.stringify(value)}\n`));
       } catch (error) {
+        failed(error);
         controller.error(error);
       }
     },
@@ -210,6 +217,14 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
   if (options.cors?.origin === "*" && options.cors.credentials) throw new Error('clientdb: cors.credentials needs explicit origins, not origin: "*"');
 
   const interests = new InterestCache();
+  const report = (error: unknown, request: Request, logged: string) => {
+    if (!options.onError) return console.error(logged, error);
+    try {
+      options.onError(error, request);
+    } catch (thrown) {
+      console.error("clientdb: onError threw", thrown);
+    }
+  };
   const seen = (body: unknown, session: Session) => {
     const clientId = (body as { clientId?: unknown } | null)?.clientId;
     if (typeof clientId === "string" && hooks.requestSession) hooks.requestSession(clientId, session);
@@ -234,7 +249,7 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
         planHash: url.searchParams.get("planHash"),
         sequenceInline: inline,
       });
-      return ndjson(bootstrap[Symbol.asyncIterator]());
+      return ndjson(bootstrap[Symbol.asyncIterator](), (error) => report(error, request, "clientdb: bootstrap stream failed"));
     }
     if (route === "pull" && request.method === "POST") {
       const body = (await readJson(request, bodyLimit)) as PullRequestBody;
@@ -263,6 +278,7 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
             sequenceInline: inline,
           })
           [Symbol.asyncIterator](),
+        (error) => report(error, request, "clientdb: pull stream failed"),
       );
     }
     if (route === "push" && request.method === "POST") {
@@ -322,10 +338,10 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
       else if (error instanceof RequestError) response = json({ t: "error", code: error.code, message: error.message }, error.code === "Forbidden" ? 403 : 400);
       else if (error instanceof NotAllowedError) response = json({ t: "error", code: "NotAllowed", permission: error.permission, message: error.message }, 403);
       else if (error instanceof Unavailable) {
-        console.error("clientdb: request failed on a transient database error", error.cause);
+        report(error, request, "clientdb: request failed on a transient database error");
         response = json({ t: "error", code: "Unavailable", message: error.message }, 503);
       } else {
-        console.error("clientdb: request failed", error);
+        report(error, request, "clientdb: request failed");
         // Database errors name tables and constraints; outside development, clients only learn that it failed.
         response = json({ error: isProduction() ? "internal error" : (error as Error).message }, 500);
       }

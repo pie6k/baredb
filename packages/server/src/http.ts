@@ -43,6 +43,11 @@ export type SyncServerOptions = SessionOptions<AuthRequest> & {
   readonly cors?: CorsOptions;
   /** Largest request body and WebSocket message in bytes (default 16 MiB). */
   readonly bodyLimit?: number;
+  /**
+   * Called with every request that failed on the server's side (see `FetchHandlerOptions.onError`), and with
+   * WebSocket upgrades and live connections that failed. Without it, failures are logged with `console.error`.
+   */
+  readonly onError?: (error: unknown, request: { readonly method: string; readonly url: string }) => void;
 };
 
 /** A live socket's session, and when the sync token it came from expires (null: from `session()`). */
@@ -238,6 +243,7 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
       inlineSequencing: options.inlineSequencing,
       cors: options.cors,
       bodyLimit,
+      onError: options.onError,
     },
     {
       requestSession: (clientId, session) => {
@@ -251,6 +257,15 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
     return pathname === base || pathname.startsWith(`${base}/`);
   };
 
+  const report = (error: unknown, request: { readonly method?: string; readonly url?: string | URL }, logged: string) => {
+    if (!options.onError) return console.error(logged, error);
+    try {
+      options.onError(error, { method: request.method ?? "GET", url: String(request.url ?? "") });
+    } catch (thrown) {
+      console.error("clientdb: onError threw", thrown);
+    }
+  };
+
   /** Answers one request through the fetch handler; never rejects. */
   async function serve(req: NodeRequest, res: ServerResponse, body: unknown) {
     try {
@@ -258,7 +273,7 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
       rawRequests.set(request, req);
       await sendFetchResponse(res, await fetchHandler(request));
     } catch (error) {
-      console.error("clientdb: request failed", error);
+      report(error, req, "clientdb: request failed");
       if (!res.headersSent) res.writeHead(500, { "content-type": "application/json" }).end(JSON.stringify({ error: "internal error" }));
       else res.destroy();
     }
@@ -305,7 +320,7 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
       if (crossOrigin && !options.cors && !live.fromToken) return refuse("403 Forbidden");
       wss.handleUpgrade(req, socket, head, (ws) => serveSocket(ws, live, request));
     } catch (error) {
-      console.error("clientdb: WebSocket upgrade failed", error);
+      report(error, req, "clientdb: WebSocket upgrade failed");
       refuse("500 Internal Server Error");
     }
   }
@@ -388,7 +403,7 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
       }
       open.barrier().then(
         (syncId) => send({ t: "synced", id: message.id, syncId }),
-        (error: Error) => console.error("clientdb: sync barrier failed", error),
+        (error: Error) => report(error, { method: "GET", url: request.url }, "clientdb: sync barrier failed"),
       );
     };
 
@@ -421,7 +436,7 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
       checkTimer =
         expiresAt === null
           ? setTimeout(() => {
-              checking = checking.then(async () => apply(await callbackSession(request))).catch((error: Error) => console.error("clientdb: session check failed", error));
+              checking = checking.then(async () => apply(await callbackSession(request))).catch((error: Error) => report(error, { method: "GET", url: request.url }, "clientdb: session check failed"));
               void checking.then(() => schedule(null));
             }, checkEveryMs)
           : setTimeout(() => end("the sync token expired"), Math.max(0, expiresAt - Date.now()));
@@ -472,7 +487,7 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
             return;
           }
           if (error instanceof NotAllowedError) return refuse(error);
-          console.error("clientdb: connecting a socket failed", error);
+          report(error, { method: "GET", url: request.url }, "clientdb: connecting a socket failed");
           ws.close(1011, "server error, reconnect");
           return;
         }

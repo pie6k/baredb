@@ -134,8 +134,9 @@ syncServer.attachWebSocket(server);
 | `cors` | off | `{ origin, credentials? }`: let browser pages on other origins call the endpoints |
 | `bodyLimit` | 16 MiB | largest request body and WebSocket message; bigger ones get 413 |
 | `start` | `true` | start the engine's sequencer now and stop it in `close()`; `false` if you do both yourself |
+| `onError` | `console.error` | `(error, { method, url }) => void`: failed requests and streams, as on the [handler](/docs/transports/http#options), and failed WebSocket upgrades, live connections and session checks |
 
-`cors` and `bodyLimit` work the same on `createFetchHandler` and the Next.js handler.
+`cors`, `bodyLimit` and `onError` work the same on `createFetchHandler` and the Next.js handler.
 
 ## Clients on another origin
 
