@@ -12,10 +12,11 @@ const usage = "usage: clientdb <migrate|setup> <module that exports the engine> 
 const help = `${usage}
 
   migrate      imports the module, runs engine.migrate() on a direct connection (DIRECT_URL when set),
-               then engine.prune(), and prints what they did. Run it in your deploy step, after your
-               Prisma migrations.
-  --dry-run    prints what migrate would do and changes nothing.
-  setup        installs schema clientdb, the capture triggers and the access plan (engine.setup()).
+               then engine.prune(), and prints what they did. Run it once the new release serves: from
+               then on, processes of older releases refuse sync requests. Not in a build step.
+  --dry-run    prints what migrate would do and changes nothing (safe anywhere).
+  setup        installs schema clientdb, the capture triggers and the access plan (engine.setup()). The
+               engine does this on its first request with the default setup: "auto".
   --print-sql  prints the SQL setup would run and changes nothing: save it as a migration of your own
                and create the engine with setup: "verify".
 
