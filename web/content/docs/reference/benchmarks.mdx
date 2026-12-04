@@ -12,11 +12,11 @@ Everything runs on one machine with no network latency, so the numbers measure e
 | Write rate, 1,000 WebSocket clients | Commit → visible p50 / p95 / p99 | Server CPU | Postgres CPU |
 |---|---|---|---|
 | 50 writes/s | 2.9 / 4.8 / 5.6 ms | 9% | 11% |
-| 300 writes/s | 2.0 / 3.6 / 4.8 ms | 31% | 43% |
+| 300 writes/s | 2.0 / 3.5 / 5.5 ms | 28% | 49% |
 | 1,000 writes/s | 3.2 / 5.2 / 8.4 ms | 53% | 80% |
-| 2,000 writes/s | 5.7 / 10.6 / 24.8 ms | 58% | 115% |
+| 2,000 writes/s | 4.8–5.1 / 7.0–8.4 / 10.6–15.3 ms | 53% | 102% |
 | 3,000 writes/s | 8.6 / 21.9 / 49–203 ms | 63% | 115% |
-| 4,000 writes/s | 13.6 / 37.5 / 59.9 ms | 64% | 134% |
+| 4,000 writes/s | 10.5–11.6 / 20.4–29.9 / 34.3–47.5 ms | 58% | 134% |
 | 5,000 writes/s | 48.5 / 374 / 481 ms | 64% | 163% |
 
 CPU is in percent of one core. Writers sustain 5,000 Prisma writes/s (write p50 2.8 ms); above about 4,000 writes/s the single draining process is the limit.
@@ -24,12 +24,12 @@ CPU is in percent of one core. Writers sustain 5,000 Prisma writes/s (write p50 
 | Connected clients, 300 writes/s | Commit → visible p50 / p99 | Server CPU |
 |---|---|---|
 | 1,000 WebSocket | 2.2 / 7.3 ms | 37% |
-| 10,000 WebSocket | 3.9–5.7 / 12–26 ms | 72–80% |
-| 20,000 WebSocket (one process, saturated) | 323 / 831 ms | 111% |
-| 5,000 polling over HTTP every 5 s | 2.6 / 5.0 s | 72% |
-| 10,000 polling every 5 s | 3.9 / 7.3 s | 98% |
+| 10,000 WebSocket | 2.9–3.6 / 8.5–11.1 ms | 54–64% |
+| 20,000 WebSocket (one process) | 5.6–15.4 / 17–49 ms | 81–91% |
+| 5,000 polling over HTTP every 5 s | 2.6 / 5.0 s | 56% |
+| 10,000 polling every 5 s | 2.6 / 5.0 s | 77% |
 
-One server process handles about 50,000 WebSocket deliveries/s; above that, run several (they follow the log via `LISTEN`).
+One server process handles 20,000 WebSockets and about 60,000 deliveries/s (heap about 650 MB, RSS about 800 MB at 20,000); above that, run several (they follow the log via `LISTEN`).
 
 | Other | Result |
 |---|---|
@@ -45,7 +45,7 @@ One server process handles about 50,000 WebSocket deliveries/s; above that, run 
 |---|---|---|---|---|---|
 | No triggers | 29,422 | 0.51 / 1.44 ms | 0.082 ms | 370 B | 0.109 ms |
 | Capture triggers, nothing draining | 15,164–16,563 | 0.91–1.00 / 2.04–2.17 ms | 0.17–0.19 ms | 650 B | 0.16–0.17 ms |
-| Triggers and the engine draining | 7,491–7,848 | 1.80–1.89 / 5.53–5.58 ms | 0.35–0.37 ms | 1,760 B | 0.20 ms |
+| Triggers and the engine draining | 10,500–10,766 | 1.25 / 4.48 ms | 0.21 ms | 1,751 B | 0.25 ms |
 
 One statement changing 10,000 rows is logged as one invalidation: 111–119 ms for the statement, delivered 4 ms later, with 390 bytes of WAL per row.
 
@@ -76,17 +76,17 @@ The first pull after loading many rows sends their addresses once (7 KB for 100 
 
 | Metric | Result |
 |---|---|
-| Seeding through the engine (500 rows/tx) | 3,570 rows/s |
-| Bootstrap in process, admin (25,000 issues) / member (20,000) | 369 / 303 ms |
-| HTTP NDJSON bootstrap into a client, admin: cold / warm snapshot cache | 187 / 126 ms |
-| Write latency (permission checks + write + capture), p50 / p99 | 1.44 / 4.71 ms |
-| Commit → visible on another client, p50 / p99 | 2.81 / 6.85 ms |
-| Throughput, background drain, 16 concurrent writers: committed / delivered | 2,623 / 2,606 tx/s |
-| Catch-up after 1,000 changes offline (reconnect) | 13.6 ms |
-| Promote → all 5,000 hidden issues usable on the member's client | 132 ms |
-| Demote → hidden issues evicted | 59 ms |
-| Hide one issue → move-out on the member's client | 31 ms |
-| Hide an issue with 2,000 comments | 1.3 ms |
+| Seeding through the engine (500 rows/tx) | 5,530 rows/s |
+| Bootstrap in process, admin (25,000 issues) / member (20,000) | 382 / 289 ms |
+| HTTP NDJSON bootstrap into a client, admin: cold / warm snapshot cache | 222–242 / 128–130 ms |
+| Write latency (permission checks + write + capture), p50 / p99 | 1.06 / 2.57 ms |
+| Commit → visible on another client, p50 / p99 | 2.38 / 5.56 ms |
+| Throughput, background drain, 16 concurrent writers: committed / delivered | 3,277 / 3,253 tx/s |
+| Catch-up after 1,000 changes offline (reconnect) | 10.1 ms |
+| Promote → all 5,000 hidden issues usable on the member's client | 51–62 ms |
+| Demote → hidden issues evicted | 20–28 ms |
+| Hide one issue → move-out on the member's client | 3.9–4.3 ms |
+| Hide an issue with 2,000 comments | 0.8 ms |
 
 ## Socket-free mode
 
@@ -94,11 +94,11 @@ No `engine.start()`, draining inline in requests. Measured through the fetch-sta
 
 | Metric | Result |
 |---|---|
-| Push of one transaction incl. inline draining, p50 / p99 | 3.09 / 5.53 ms |
-| Pull with nothing new, p50 / p99 | 1.16 / 2.95 ms |
-| Push + pull in one request, p50 / p99 | 4.40 / 7.17 ms |
-| Pull after 1,000 changes (compacted, streamed) | 75 ms, 214 KB |
-| Throughput, 8 concurrent serverless instances | 667 tx/s |
+| Push of one transaction incl. inline draining, p50 / p99 | 2.6–3.0 / 4.3–16 ms |
+| Pull with nothing new, p50 / p99 | 1.18 / 2.43 ms |
+| Push + pull in one request, p50 / p99 | 3.85 / 8.0 ms |
+| Pull after 1,000 changes (compacted, streamed) | 68 ms |
+| Throughput, 8 concurrent serverless instances | 770–800 tx/s (920–1,050 on single-row pushes, `bench:serverless`) |
 
 Inline drains from many instances serialize on a transaction-scoped advisory lock, which caps throughput below the background drain.
 
