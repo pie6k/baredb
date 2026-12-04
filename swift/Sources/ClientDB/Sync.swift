@@ -60,7 +60,13 @@ extension ClientDB {
   /// share it). With a live socket, a barrier on the socket instead of a pull.
   public func sync() async throws {
     guard let sync else { throw SyncError.notConnected }
-    try await sync.sync()
+    do {
+      try await sync.sync()
+    } catch {
+      // Sets the status as a background sync's failure would (an outdated client stops syncing).
+      sync.failed(error)
+      throw error
+    }
   }
 }
 
