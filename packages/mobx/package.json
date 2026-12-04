@@ -1,7 +1,7 @@
 {
   "name": "@clientdb/mobx",
   "description": "MobX integration for clientdb: every entity, relation and query becomes MobX-observable",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",

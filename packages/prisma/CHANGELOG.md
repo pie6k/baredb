@@ -1,5 +1,13 @@
 # @clientdb/prisma
 
+## 0.8.1
+
+### Patch Changes
+
+- Updated dependencies [13e1589]
+  - @clientdb/server@0.8.1
+  - @clientdb/schema@0.8.1
+
 ## 0.8.0
 
 ### Minor Changes

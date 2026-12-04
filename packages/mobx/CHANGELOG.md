@@ -1,5 +1,12 @@
 # @clientdb/mobx
 
+## 0.8.1
+
+### Patch Changes
+
+- Updated dependencies [ca1db18]
+  - @clientdb/client@0.8.1
+
 ## 0.8.0
 
 ### Patch Changes
