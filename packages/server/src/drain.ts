@@ -203,7 +203,7 @@ async function statesBefore(
   if (!rest.length) return out;
   const queued = await client.query(
     `SELECT DISTINCT ON (model, row_id) model, row_id, old FROM clientdb.changes
-      WHERE tenant_id = $1 AND old IS NOT NULL AND (model, row_id) IN (SELECT * FROM unnest($2::text[], $3::text[]))
+      WHERE id > (SELECT drained FROM clientdb.head WHERE id = 1) AND tenant_id = $1 AND old IS NOT NULL AND (model, row_id) IN (SELECT * FROM unnest($2::text[], $3::text[]))
       ORDER BY model, row_id, id`,
     [tenantId, rest.map(([model]) => model), rest.map(([, id]) => id)],
   );
@@ -243,7 +243,7 @@ export async function drain(context: DrainContext, client: PoolClient, batchSize
     `WITH h AS (SELECT head FROM clientdb.head WHERE id = 1 FOR UPDATE),
       taken AS (DELETE FROM clientdb.changes WHERE id IN (SELECT id FROM clientdb.changes ORDER BY id LIMIT ${limit}) RETURNING id, xid::text AS xid, tenant_id, model, row_id, old, new, bulk, client_id, client_transaction_id)
     SELECT h.head, taken.* FROM h LEFT JOIN taken ON TRUE ORDER BY taken.id;
-    SELECT tenant_id, model, row_id, old FROM clientdb.changes WHERE old IS NOT NULL AND bulk IS NULL ORDER BY id LIMIT ${limit}`,
+    SELECT tenant_id, model, row_id, old FROM clientdb.changes WHERE id > (SELECT drained FROM clientdb.head WHERE id = 1) AND old IS NOT NULL AND bulk IS NULL ORDER BY id LIMIT ${limit}`,
   )) as unknown as [QueryResult, QueryResult];
   const head = Number(locked.rows[0].head);
   const taken = { rows: locked.rows.filter((row) => row.id !== null) };
