@@ -1,6 +1,6 @@
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { WebSocket as NodeWebSocket } from "ws";
 import { createDatabaseClient } from "@clientdb/client";
 import { createSyncServer, requestToken } from "@clientdb/server";
@@ -330,5 +330,88 @@ describePg("a claim the session loses between requests", () => {
     await db.$sync();
     expect(db.subscription.get(ids.personal)).toBeUndefined();
     expect(calls).toEqual([]);
+  });
+
+  // Revocation on the server while the client is idle: no requests, so only the socket's own session check sees it.
+  it.each(["demoted", "revoked"] as const)("an idle live socket whose session the server %s stops getting staff writes after one check interval", async (outcome) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+    cleanups.push(() => vi.useRealTimers());
+    const env = await freshEngine(framecastSchema, framecastPermissions);
+    cleanups.push(env.close);
+    const ids = await seedFramecast(env.engine);
+    await env.engine.idle();
+    // The cookie never changes; the server's allowlist (or session store) does.
+    let allowlisted = true;
+    let revoked = false;
+    const sync = createSyncServer(env.engine, {
+      session: (request) => (revoked || !/session=sam/.test(String(request.headers.cookie)) ? null : { viewer: ids.sam, claims: [$staff(allowlisted)], load: "lazy" }),
+    });
+    const server: Server = createServer();
+    sync.attach(server);
+    await new Promise<void>((resolve) => server.listen(0, resolve));
+    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    cleanups.push(() => sync.close());
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/sync`;
+    const sockets: { closedWith: number | null; frames: string[] }[] = [];
+    class CookieWebSocket extends NodeWebSocket {
+      constructor(address: string | URL) {
+        super(address, { headers: { cookie: "session=sam" } });
+        const socket = { closedWith: null as number | null, frames: [] as string[] };
+        sockets.push(socket);
+        this.on("message", (data) => socket.frames.push(String(data)));
+        this.on("close", (code) => (socket.closedWith = code));
+      }
+    }
+    const calls: string[] = [];
+    const db = createDatabaseClient({
+      schema: framecastSchema,
+      url,
+      live: true,
+      load: "lazy",
+      WebSocket: CookieWebSocket as unknown as typeof globalThis.WebSocket,
+      fetch: (input, init) => {
+        calls.push(new URL(String(input)).pathname.split("/").pop()!);
+        return fetch(input, { ...init, headers: { ...(init?.headers as Record<string, string>), cookie: "session=sam" } });
+      },
+    });
+    cleanups.push(() => db.$close());
+    await db.$ready();
+    db.subscription.where({ id: ids.personal }).all;
+    await db.$sync();
+    await db.$sync();
+    expect(db.subscription.get(ids.personal)).toBeTruthy();
+    const socket = sockets[0]!;
+    await env.engine.systemWrite([{ type: "update", model: "subscription", id: ids.personal, data: { plan: "team" } }]);
+    await env.engine.idle();
+    await db.$sync();
+    expect(socket.frames.some((frame) => frame.includes(ids.personal) && frame.includes("team"))).toBe(true);
+
+    if (outcome === "demoted") allowlisted = false;
+    else revoked = true;
+    calls.length = 0;
+    // Nothing happens before the check: the old session stands until then.
+    await vi.advanceTimersByTimeAsync(299_000);
+    expect(db.$tokens.has("claim:staff|*")).toBe(true);
+    await vi.advanceTimersByTimeAsync(1_500);
+    const deadline = Date.now() + 3_000;
+    while ((outcome === "demoted" ? db.$tokens.has("claim:staff|*") : socket.closedWith === null) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+    if (outcome === "demoted") {
+      expect(db.$tokens.has("claim:staff|*")).toBe(false);
+      expect(db.subscription.get(ids.personal)).toBeUndefined();
+      expect(socket.closedWith).toBeNull();
+    } else {
+      expect(socket.closedWith).toBe(4401);
+    }
+    expect(calls.filter((call) => call !== "partial" && call !== "revalidate")).toEqual([]);
+
+    // Staff writes stop arriving on any socket of this client.
+    const framesBefore = sockets.map((each) => each.frames.length);
+    await env.engine.systemWrite([{ type: "update", model: "subscription", id: ids.personal, data: { plan: "enterprise" } }]);
+    await env.engine.idle();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const later = sockets.flatMap((each, index) => each.frames.slice(framesBefore[index] ?? 0));
+    expect(later.filter((frame) => frame.includes(ids.personal))).toEqual([]);
+    // A revoked session reaches nothing, not even an eviction: the client keeps its copy and reports `Unauthorized`.
+    if (outcome === "demoted") expect(db.subscription.get(ids.personal)).toBeUndefined();
   });
 });
