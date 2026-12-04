@@ -284,14 +284,14 @@ describePg("claims with values: one team per host", () => {
     const client = await connectClient(engine, { viewer: ids.ann, claims: { currentTeam: ids.acme } });
     expect(names(client.db.channel.all)).toEqual(["general", "launch"]);
     await client.setSession({ claims: { currentTeam: ids.beta } });
-    await until(() => client.db.channel.count === 3);
+    await until(() => client.db.channel.count === 3 && client.db.tag.count === 1 && client.db.user.count === 2);
     expect(names(client.db.channel.all)).toEqual(["beta-internal", "launch", "partners"]);
     expect(names(client.db.tag.all)).toEqual(["later"]);
     expect(names(client.db.user.all)).toEqual(["Ann", "Bob"]);
     expect(client.db.message.get(ids.hello)).toBeUndefined();
     expect(client.db.$session.claims.currentTeam).toBe(ids.beta);
     await client.setSession({ claims: { currentTeam: ids.acme } });
-    await until(() => client.db.channel.count === 2);
+    await until(() => client.db.channel.count === 2 && client.db.tag.count === 1 && client.db.tag.get(ids.acmeTag) !== undefined);
     expect(names(client.db.channel.all)).toEqual(["general", "launch"]);
     expect(client.db.tag.get(ids.betaTag)).toBeUndefined();
   });
@@ -304,7 +304,7 @@ describePg("claims with values: one team per host", () => {
     const link = generateId();
     await engine.systemWrite([create("channelLink", link, { channelId: ids.betaInternal, teamId: ids.acme })]);
     await engine.idle();
-    await until(() => acmeHost.db.channel.get(ids.betaInternal) !== undefined);
+    await until(() => acmeHost.db.channel.get(ids.betaInternal) !== undefined && acmeHost.db.message.get(ids.secretNote) !== undefined);
     expect(acmeHost.db.message.get(ids.secretNote)?.body).toBe("beta only");
     expect(betaHost.db.channel.count).toBe(3);
     // Gamma shares #partners with Acme too: Ann's Acme host gets it.
