@@ -24,7 +24,9 @@ import type { Project } from "@/sync/db";
 
 export function OpenTodos({ project }: { project: Project }) {
   const titles = useLive(() => {
-    return project.todos.where({ done: false }).orderBy("updatedAt", "desc").all.map((todo) => todo.title);
+    return project.todos.where({ done: false }).orderBy("createdAt", "desc").all.map((todo) => {
+      return todo.title;
+    });
   });
   const count = useLive(() => {
     return project.todos.count;
@@ -65,7 +67,7 @@ const TodoRow = live(({ todo }: { todo: Todo }) => {
 
 export function TodoList({ projectId }: { projectId: string }) {
   const todos = useLive(() => {
-    return db.todo.where({ projectId }).orderBy("updatedAt", "desc").all;
+    return db.todo.where({ projectId }).orderBy("createdAt", "desc").all;
   });
   return (
     <ul>

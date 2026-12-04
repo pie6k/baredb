@@ -398,35 +398,43 @@ export const schema = fromPrisma(prismaModels, {
     Member: { load: "eager" },
     Todo: { load: "eager" },
   },
-});`,
+});
+export type Schema = typeof schema;`,
   },
   localClient: {
     title: "src/sync/db.ts",
     lang: "ts",
     code: `
-import { createDatabaseClient, indexedDb } from "@clientdb/client";
-import { schema } from "./schema";
+import { createDatabaseClient, indexedDb, type EntitiesOf } from "@clientdb/client";
+import { schema, type Schema } from "./schema";
 
+// First visit: downloads the data. Later visits: reads it from the device.
 export const db = createDatabaseClient({ schema, storage: indexedDb() });
 
-await db.$ready(); // first visit: downloads the data. Later visits: reads it from the device.`,
+export type Todo = EntitiesOf<Schema>["Todo"];`,
   },
   localWrites: {
     title: "src/app/actions.ts",
     lang: "ts",
     code: `
-import { db } from "@/sync/db";
+import { db, type Todo } from "@/sync/db";
 
-const todo = db.todo.get(todoId)!;        // an object, not a promise
-todo.update({ done: true });              // on screen now, saved in the background
-todo.project.todos.where({ done: false }).count; // already counts the change
+export function completeTodo(todo: Todo) {
+  todo.update({ done: true }); // on screen now, saved in the background
+  return todo.project.todos.where({ done: false }).count; // already counts the change
+}
 
-db.$transaction(() => {                            // several changes, saved together
-  db.todo.create({ projectId: todo.projectId, authorId: db.$session.viewerId!, title: "Write release notes" });
-  todo.update({ title: "Ship v2" });
-});
+export function shipRelease(todo: Todo) {
+  // several changes, saved together
+  db.$transaction(() => {
+    db.todo.create({ projectId: todo.projectId, authorId: db.$viewerId!, title: "Write release notes" });
+    todo.update({ title: "Ship v2" });
+  });
+}
 
-db.$undo();                               // undo is built in`,
+export function undoLastChange() {
+  db.$undo(); // undo is built in
+}`,
   },
   localCommentsLive: {
     title: "src/app/Comments.tsx · live()",

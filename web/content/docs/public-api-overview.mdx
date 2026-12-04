@@ -4,7 +4,7 @@ navTitle: "API overview"
 description: "Every part of clientdb's public API in one example app: schema, permissions, sessions, the server, clients, reads, writes and operations."
 ---
 
-This page walks through every part of the public API in one example app, from the schema to the deploy step. Each section links to the page that covers its part in depth.
+This page walks through every part of the public API in one example app, from the schema to deploys. Each section links to the page that covers its part in depth.
 
 ## The example app
 
@@ -177,7 +177,6 @@ Framecast's `schema.prisma` already describes every model, field and relation. `
 
 ```ts title="src/sync/schema.ts"
 import { fromPrisma } from "@clientdb/prisma";
-import { claim } from "@clientdb/schema";
 import { prismaModels } from "@/generated/clientdb";
 
 export const schema = fromPrisma(prismaModels, {
@@ -534,7 +533,7 @@ Only the admin route sets `staff` (see [Server setup](#nextjs)). A staff member 
 
 clientdb calls the session callback on every HTTP request, and on a live WebSocket each time its sync token renews (every 5 minutes by default, `tokens.ttlSeconds`). So when the two-day staff login ends, the next check sets no `staff`, and the server removes from that device every row it could read only as staff. Nothing else to set up: a claim lasts as long as your callback keeps setting it.
 
-On the client, `db.$viewer` is the signed-in user's row, and `db.$session` holds the rest of what the server verified: `claims` (each declared claim, typed) and `readOnly`.
+On the client, `db.$viewerId` is the signed-in user's id and `db.$viewer` their row. `db.$session` holds the rest of what the server verified: `db.$session.claim(staffClaim)` reads a claim, typed by its kind, and `db.$session.readOnly` says whether writes are refused.
 
 ```ts title="src/app/admin/session.ts"
 import { adminDb } from "@/sync/adminDb";
@@ -582,6 +581,7 @@ export const syncTokens: SyncTokenOptions = { secret };
 
 ```ts title="src/app/api/sync/[...path]/route.ts"
 import { clientdbHandler } from "@clientdb/server/next";
+import { logger } from "@/lib/logger";
 import { engine } from "@/sync/engine";
 import { getSyncSession } from "@/sync/session";
 import { syncTokens } from "@/sync/tokens";
@@ -591,6 +591,10 @@ export const { GET, POST } = clientdbHandler(engine, {
     return getSyncSession(request, { asStaff: false });
   },
   tokens: syncTokens, // adds GET …/token, for the live server below
+  // failures on the server's side, such as a lost database connection; refusals aren't reported
+  onError: (error, request) => {
+    logger.error("sync request failed", { error, url: request.url });
+  },
 });
 ```
 
@@ -1002,6 +1006,51 @@ export function cancel(subscription: DB["Subscription"]) {
 
 `optimistic` receives the client with its write methods, so a read-only client such as the admin panel can preview too: `optimistic: (db) => { db.payment.get(payment.id)?.update({ status: "refunded" }); }`.
 
+## Server logic in a device's transaction
+
+Some logic must run with a device's own change, in the same commit: Framecast keeps an audit entry for every seat assignment, and refuses one past the subscription's seats. `beforeCommit` sees every row a device's transaction wrote, before it commits, and writes with Prisma in that transaction. `messages` words the refusals devices are told about:
+
+```ts title="src/sync/engine.ts"
+import { prismaTransaction } from "@clientdb/prisma";
+import { createEngine, defineMessages, TransactionRejected } from "@clientdb/server";
+import { prisma } from "@/lib/prisma";
+import { hooks } from "./hooks";
+import { permissions } from "./permissions";
+import { schema } from "./schema";
+
+const messages = defineMessages(schema, {
+  conflict: { team: { slug: "Another team already uses this address." } }, // a duplicate of a unique key
+  forbidden: { license: { update: "Only the subscription's owner or a team admin can assign seats." } },
+});
+
+export const engine = createEngine({
+  permissions,
+  hooks,
+  messages,
+  retention: { log: "30d", archived: "90d" },
+  transaction: prismaTransaction(prisma), // Prisma's interactive transactions, on Prisma 5, 6 and 7
+  async beforeCommit(writes, $) {
+    for (const { before, after } of writes.of("license")) {
+      if (!after || before?.assigneeId === after.assigneeId) {
+        continue;
+      }
+      const subscription = await $.transaction.subscription.findUniqueOrThrow({ where: { id: after.subscriptionId } });
+      const assignedSeats = await $.transaction.license.count({ where: { subscriptionId: after.subscriptionId, assigneeId: { not: null } } });
+      if (assignedSeats > subscription.seats) {
+        throw new TransactionRejected("Validation", `This subscription has ${subscription.seats} seats.`);
+      }
+      await $.transaction.auditEntry.create({ data: { actorId: $.viewer.id!, action: "license.assign", targetId: after.id } });
+    }
+  },
+});
+```
+
+- The audit entry commits with the assignment or not at all. `AuditEntry` is `serverOnly`, so it never reaches a device.
+- Throwing refuses the device's whole transaction, and it's rolled back on screen. `TransactionRejected` tells the device your code and message; the dashboard shows it through `useTransactionErrors` (below).
+- `$.afterCommit(work)` runs `work` once the transaction committed, for email and calls to other services.
+
+See [Server logic in the same transaction](/docs/server/engine#server-logic-in-the-same-transaction) and [Refusals in your words](/docs/server/engine#refusals-in-your-words).
+
 ## Sync status
 
 ```tsx title="src/app/dashboard/Providers.tsx"
@@ -1016,6 +1065,9 @@ function SyncIndicator() {
   const status = useLive(() => {
     return dashboardDb.$status; // "bootstrapping" | "online" | "offline" | "outdated" | …
   });
+  const version = useLive(() => {
+    return dashboardDb.$version; // "current" | "updateAvailable" | "reloadRequired"
+  });
   const pendingCount = useLive(() => {
     return dashboardDb.$pendingCount;
   });
@@ -1023,7 +1075,7 @@ function SyncIndicator() {
     toast.error(rejection.message);
   });
 
-  if (status === "outdated") {
+  if (version === "updateAvailable") {
     return (
       <button
         onClick={() => {
@@ -1049,6 +1101,8 @@ export function Providers({ children }: { children: ReactNode }) {
   );
 }
 ```
+
+`"updateAvailable"` means a deploy added models this bundle doesn't know: everything keeps working, so the indicator only offers a reload. When a model the bundle uses changed, `$version` is `"reloadRequired"`, syncing stops, and `onReloadRequired` (by default a `confirm()`) asks to reload; see [Deploys and open tabs](/docs/server/migrations#deploys-and-open-tabs).
 
 `ready` shows the fallback until the eager models are usable, from IndexedDB or the network. A failed first load retries instead of failing; `$ready()` rejects only when the client is outdated or the server refuses the session.
 
@@ -1082,8 +1136,7 @@ export const hooks: EngineHooks = {
 `retention` on the engine (see [Server setup](#nextjs)) prunes the sync log after 30 days; the shortest allowed is `"1h"`. A client last synced before the oldest kept entry revalidates what it holds and resumes, keeping its unsent changes. The ids of applied transactions are kept for `retention.transactions` (by default the longer of `log` and 90 days), so a resend never applies twice: after that, a resend the server may have applied is rejected with `Stale`. `archived: "90d"` deletes teams archived for more than 90 days, with their members, and the deletes reach every device (see [Archive and delete](/docs/server/archive-delete)). Pruning runs on every `clientdb migrate`, hourly in a process that called `engine.start()`, and whenever you call `engine.prune()`.
 
 ```bash
-# deploy step, after Prisma's own migrations
-npx prisma migrate deploy
+# once the new release is live (the default setup: "auto" already set up the database on its first request)
 npx clientdb migrate src/sync/engine.ts --dry-run   # prints what it would change, and changes nothing
 npx clientdb migrate src/sync/engine.ts
 ```

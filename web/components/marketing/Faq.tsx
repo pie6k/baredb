@@ -64,7 +64,9 @@ const QUESTIONS: { question: string; answer: ReactNode }[] = [
       <>
         Yes. Your existing routes and server actions keep working for things like aggregates, emails or payments, and
         their writes reach devices through the triggers. <code>db.$action</code> calls one and waits until its changes
-        are on the device, optionally showing the outcome at once.{" "}
+        are on the device, optionally showing the outcome at once. Logic that must run with a device&rsquo;s own
+        change, such as a history entry or a check across rows, goes in <code>beforeCommit</code>, in the same
+        transaction.{" "}
         <Link href="/docs/client/mutations#server-logic-with-action">Server logic</Link>
       </>
     ),
@@ -73,9 +75,9 @@ const QUESTIONS: { question: string; answer: ReactNode }[] = [
     question: "How do I change my schema later?",
     answer: (
       <>
-        Change your Prisma schema and migrate as usual, then run <code>clientdb migrate</code> when you deploy. When you
-        add or remove a synced model, generate the triggers migration again too. Devices running an older version of
-        your app notice the change and reload, so nobody is ever on an outdated schema.{" "}
+        Change your Prisma schema and migrate as usual. When the new release starts serving, the engine brings its
+        triggers up to date on its own. Open tabs keep working through a deploy that only adds models, and offer a
+        reload when a model they use changed, so nobody writes against an outdated schema.{" "}
         <Link href="/docs/server/migrations">Migrations</Link>
       </>
     ),

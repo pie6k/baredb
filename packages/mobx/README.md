@@ -28,13 +28,16 @@ class ProjectStats {
     makeAutoObservable(this);
   }
 
-  get progress() { // a normal MobX computed, over clientdb data
+  // a normal MobX computed, over clientdb data
+  get progress() {
     const { todos } = this.project;
     return todos.count ? todos.where({ done: true }).count / todos.count : 0;
   }
 }
 
-export const Progress = observer(({ stats }: { stats: ProjectStats }) => <progress value={stats.progress} />);
+export const Progress = observer(({ stats }: { stats: ProjectStats }) => {
+  return <progress value={stats.progress} />;
+});
 ```
 
 See [Reactivity](https://clientdb.com/docs/client/reactivity). Full documentation: [clientdb.com/docs](https://clientdb.com/docs).

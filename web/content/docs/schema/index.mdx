@@ -126,8 +126,12 @@ Only numbers can be `.generated()` on engine-owned tables. On Prisma's tables, a
 A relation is declared once, on the model that holds the key:
 
 ```ts
-// in `todo`:
-author: t.belongsTo("user", { inverse: "todos" }),
+import { model, t } from "@clientdb/schema";
+
+const todo = model({
+  title: t.string(),
+  author: t.belongsTo("user", { inverse: "todos" }),
+});
 ```
 
 That one line adds three things:
@@ -161,8 +165,12 @@ Cascading says nothing about who may read the row. Give the comment a read rule 
 `eager: true` means: whenever a target row arrives on a device, the rows that point at it through this relation come with it, however the target arrived. If comments should travel with their todo instead of loading on first read, mark the relation:
 
 ```ts
-// in `comment`:
-todo: t.belongsTo("todo", { inverse: "comments", onDelete: "cascade", eager: true }),
+import { model, t } from "@clientdb/schema";
+
+const comment = model({
+  body: t.string(),
+  todo: t.belongsTo("todo", { inverse: "comments", onDelete: "cascade", eager: true }),
+});
 ```
 
 The cascade has fixed limits, so loading one row can't pull in a whole database:
@@ -173,14 +181,18 @@ The cascade has fixed limits, so loading one row can't pull in a whole database:
 
 ### Parents a viewer may not read
 
-A required relation always points at a row, but the viewer may not be allowed to read that row: a team's members can read the team, not necessarily its owner's user row. The engine checks every required relation when it starts and warns when the read rules don't prove the target readable wherever the row is. Either fix the rules (add `$.canRead(team.owner)` to the row's rule, or give the target a rule that covers the row's readers), or mark the relation:
+A required relation always points at a row, but the viewer may not be allowed to read that row: a todo stays in its project when its author leaves, and the members who remain can no longer read the author's user row. The engine checks every required relation when it starts and warns when the read rules don't prove the target readable wherever the row is. Either fix the rules (add `$.canRead(todo.author)` to the row's rule, or give the target a rule that covers the row's readers), or mark the relation:
 
 ```ts
-// in `team`:
-owner: t.belongsTo("user", { inverse: "ownedTeams" }).mayBeUnreadable(),
+import { model, t } from "@clientdb/schema";
+
+const todo = model({
+  title: t.string(),
+  author: t.belongsTo("user", { inverse: "todos" }).mayBeUnreadable(),
+});
 ```
 
-`team.owner` is then typed `User | null` on clients (the key column `ownerId` stays a `string`), and reads as `null` for viewers who can't read the owner. With Prisma: `models: { Team: { relations: { owner: { mayBeUnreadable: true } } } }`.
+`todo.author` is then typed `User | null` on clients (the key column `authorId` stays a `string`), and reads as `null` for viewers who can't read the author. With Prisma: `models: { Todo: { relations: { author: { mayBeUnreadable: true } } } }`.
 
 ## Load modes
 

@@ -85,12 +85,12 @@ import { schema } from "./schema";
 export const messages = defineMessages(schema, {
   // A duplicate, by model and unique key: the key's fields joined with commas, as declared.
   conflict: {
-    tag: { "teamId,nameKey": "Your team already has a tag with this name." },
+    member: { "projectId,userId": "They're already a member of this project." },
     user: { email: "Someone already uses this email." },
   },
   // A rule that refused, by model and operation (create, update, delete, archive).
   forbidden: {
-    tag: { update: "Only admins and the tag's creator can rename it." },
+    todo: { delete: "Only the todo's author or a project admin can delete it." },
   },
   // Whatever nothing above names, by code.
   fallback: {
@@ -103,44 +103,51 @@ export const messages = defineMessages(schema, {
 ```
 
 ```ts title="src/sync/engine.ts"
+import { createEngine } from "@clientdb/server";
+import { messages } from "./messages";
+import { permissions } from "./permissions";
+
 export const engine = createEngine({ permissions, messages });
 ```
 
-- **Duplicates are recognized by key, not by index name.** When Postgres refuses a duplicate, the engine looks the index up in Postgres's catalog: its table and its columns. It then maps them to the model and fields, so `Tag_teamId_nameKey_key` never appears in your code, and any naming works. Unique keys come from `.unique()` fields and the `unique` model option; with Prisma, from `@unique` and `@@unique` in `schema.prisma`.
+- **Duplicates are recognized by key, not by index name.** When Postgres refuses a duplicate, the engine looks the index up in Postgres's catalog: its table and its columns. It then maps them to the model and fields, so `Member_projectId_userId_key` never appears in your code, and any naming works. Unique keys come from `.unique()` fields and the `unique` model option; with Prisma, from `@unique` and `@@unique` in `schema.prisma` (here `@@unique([projectId, userId])` on `Member`).
 - **Typed:** a model, unique key or operation that doesn't exist is a compile error, and an error when the module loads.
-- **Your own words pass through:** a message `validate` returns, and one thrown from `beforeCommit` with `TransactionRejected`, reach the device as they are:
-
-```ts
-import { TransactionRejected } from "@clientdb/server";
-
-// in beforeCommit
-if (activeSlots > 20) throw new TransactionRejected("Validation", "A request can have at most 20 slots.");
-```
-
-- Without `messages`, or for a refusal no entry covers, devices get clientdb's own wording, such as `tag.update name (admin: no)`.
+- **Your own words pass through:** a message `validate` returns, and one thrown from `beforeCommit` with `TransactionRejected` ([below](#server-logic-in-the-same-transaction)), reach the device as they are.
+- Without `messages`, or for a refusal no entry covers, devices get clientdb's own wording, such as `todo.delete (author: no, admin: no)`.
 
 ### Server logic in the same transaction
 
 A device's change can run your own server logic, written with your own ORM, and commit with it or not at all: record history, update counters, check rules that span several rows, set server-clock timestamps.
 
 ```ts title="src/sync/engine.ts"
-import { createEngine } from "@clientdb/server";
 import { prismaTransaction } from "@clientdb/prisma";
-import { prisma } from "@/lib/prisma";
+import { createEngine, TransactionRejected } from "@clientdb/server";
 import { sendMentionEmails } from "@/lib/email";
+import { prisma } from "@/lib/prisma";
+import { messages } from "./messages";
 import { permissions } from "./permissions";
 
 export const engine = createEngine({
   permissions,
+  messages,
   transaction: prismaTransaction(prisma, { timeoutMs: 20_000 }),
   async beforeCommit(writes, $) {
-    for (const { before, after } of writes.of("todo")) {
-      if (after && before?.done === false && after.done) {
-        await $.transaction.activity.create({ data: { todoId: after.id, actorId: $.viewer.id!, kind: "completed" } });
+    for (const { operation, after } of writes.of("todo")) {
+      if (operation !== "create" || !after) {
+        continue;
+      }
+      // reads the transaction's own writes: the new todo counts
+      const todoCount = await $.transaction.todo.count({ where: { projectId: after.projectId } });
+      if (todoCount > 500) {
+        throw new TransactionRejected("Validation", "A project holds at most 500 todos.");
       }
     }
-    for (const { after } of writes.of("comment")) {
-      if (after) $.afterCommit(() => sendMentionEmails(after.id));
+    for (const { operation, after } of writes.of("comment")) {
+      if (operation === "create" && after) {
+        $.afterCommit(() => {
+          return sendMentionEmails(after.id);
+        });
+      }
     }
   },
 });
@@ -149,7 +156,7 @@ export const engine = createEngine({
 - **`transaction`** opens the transaction the engine writes a client's change in. `prismaTransaction(prisma, { timeoutMs, maxWaitMs, isolationLevel })` uses Prisma's interactive transactions on Prisma 5, 6 and 7. The engine runs its own statements on the same transaction. Without `transaction`, the engine uses its own pool, and `$.transaction` is that transaction's `pg` client.
 - **`beforeCommit(writes, $)`** runs once per client transaction, after the rules accepted every operation and before the commit. `writes` lists every row the transaction wrote, in order, cascades included: `{ model, id, operation, before, after }`, with `operation` one of `create`, `update`, `delete`, `archive` and `unarchive`. `writes.of("todo")` gives one model's writes, typed by it. `$` has `viewer`, `session`, `clientId`, `transactionId`, `transaction` (your ORM's transaction client), `sql` (raw SQL on the same transaction) and `afterCommit`.
 - **Writes the hook makes** commit with the device's change, and sync to every device like any other write, through the capture triggers. They aren't in `writes`.
-- **Throwing** refuses the whole transaction: nothing of it commits, the device's change is rolled back on the device, and the device is told `Validation` with a generic message. The error is logged.
+- **Throwing** refuses the whole transaction: nothing of it commits, and the device's change is rolled back on the device. `TransactionRejected(code, message)` tells the device that code and your message, as above. Any other error tells it `Validation` with a generic message, and is logged.
 - **`$.afterCommit(work)`** runs `work` once the transaction committed, and never for one that rolled back, before the device hears back. Use it for email and calls to other services. A failure is logged and never undoes the commit.
 - `beforeCommit` isn't called for `engine.systemWrite`, your server's own writes.
 
@@ -180,7 +187,7 @@ export async function GET() {
 
 | Call | What it does |
 |---|---|
-| `npx clientdb migrate src/sync/engine.ts` | the deploy step: runs `engine.migrate()`, then `engine.prune()` when the engine sets `retention`, prints what they did and closes the pool |
+| `npx clientdb migrate src/sync/engine.ts` | after a release is live (see [when setup runs](/docs/server/migrations#when-setup-runs)): runs `engine.migrate()`, then `engine.prune()` when the engine sets `retention`, prints what they did and closes the pool |
 | `npx clientdb migrate src/sync/engine.ts --dry-run` | prints what that would do, and changes nothing |
 | `npx clientdb setup src/sync/engine.ts [--print-sql]` | creates schema `clientdb` and the capture triggers (`engine.setup()`); with `--print-sql`, prints the SQL for a migration of your own |
 | `engine.migrate()` | brings schema `clientdb` and the triggers up to date, applies pending migrations and stores the access plan (a new plan makes clients revalidate). It needs a direct connection: a pooler URL is refused |

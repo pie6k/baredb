@@ -32,17 +32,27 @@ export type Todo = DB["Todo"];
 // src/app/actions.ts
 import { db } from "@/sync/db";
 
-const todos = db.todo.where({ projectId, done: false }).orderBy("createdAt").all; // no await
+export function openTodos(projectId: string) {
+  return db.todo.where({ projectId, done: false }).orderBy("createdAt").all; // no await
+}
 
-const todo = db.todo.get(todoId)!;
-todo.update({ done: true }); // on screen now, saved in the background
+export function completeTodo(todoId: string) {
+  const todo = db.todo.get(todoId)!;
+  todo.update({ done: true }); // on screen now, saved in the background
+}
 
-db.$transaction(() => {      // several changes, saved together
-  db.todo.create({ projectId, authorId: db.$viewerId!, title: "Write release notes" });
-  todo.update({ title: "Ship v2" });
-});
+export function shipRelease(todoId: string) {
+  const todo = db.todo.get(todoId)!;
+  db.$transaction(() => {
+    // several changes, saved together
+    db.todo.create({ projectId: todo.projectId, authorId: db.$viewerId!, title: "Write release notes" });
+    todo.update({ title: "Ship v2" });
+  });
+}
 
-db.$undo();
+export function undoLastChange() {
+  db.$undo();
+}
 ```
 
 Everything is reactive: use [`@clientdb/react`](../react) or [`@clientdb/mobx`](../mobx), or `db.$computed()` and `db.$effect()` without a UI library.
@@ -52,6 +62,8 @@ Everything is reactive: use [`@clientdb/react`](../react) or [`@clientdb/mobx`](
 - `createDatabaseClient`: queries, relations, writes, transactions, undo and drafts. See [Queries](https://clientdb.com/docs/client/queries) and [Writes](https://clientdb.com/docs/client/mutations).
 - `indexedDb()`: storage in the browser; several tabs share one connection. See [Storage](https://clientdb.com/docs/storage).
 - `Model(schema, "todo")`: a base class to extend models with your own methods and getters.
+- `db.$viewerId` and `db.$viewer`: the signed-in user, as the server verified them; `db.$session.claim(…)` reads a claim.
+- `db.$version` and `onReloadRequired`: open tabs keep working through deploys that only add models, and offer a reload when a model they use changed. See [Migrations](https://clientdb.com/docs/server/migrations#deploys-and-open-tabs).
 - `createTestClient` (`@clientdb/client/testing`): a client wired to an in-memory server, for tests. See [Testing](https://clientdb.com/docs/guides/testing).
 
 Full documentation: [clientdb.com/docs](https://clientdb.com/docs).

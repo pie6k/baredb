@@ -69,13 +69,19 @@ Prisma tables use a single tenant, and you never pass one: the engine refuses a 
 
 With `rowLevelSecurity: true`, every engine transaction sets `clientdb.tenant`, and Postgres policies keep queries inside that tenant, as defense in depth.
 
-```ts
-const engine = createEngine({ permissions, rowLevelSecurity: true });
+```ts title="src/sync/engine.ts"
+import { createEngine } from "@clientdb/server";
+import { permissions } from "./permissions";
+
+export const engine = createEngine({ permissions, rowLevelSecurity: true });
 
 // your own queries, with the same guard
-await engine.withTenant(orgId, async (client) => {
-  await client.query("SELECT …");
-});
+export async function todoCount(tenantId: string) {
+  return engine.withTenant(tenantId, async (client) => {
+    const result = await client.query("SELECT count(*) FROM m_todo");
+    return Number(result.rows[0].count);
+  });
+}
 ```
 
 <Callout type="warning">

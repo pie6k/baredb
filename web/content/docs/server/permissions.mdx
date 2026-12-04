@@ -220,11 +220,19 @@ A module works too: `definePermissions(schema, modelRules)`, after `import * as 
 - **`validate`** is for what conditions can't express, such as "at most 50 todos per project". `before` and `after` are rows of the model, typed by the schema, so `after.titel` is a compile error. `viewer` is the viewer's id, and `db.find(model, field, value)` reads rows of any model, typed by its name and field:
 
 ```ts title="src/sync/permissions/todo.ts"
-validate: async ({ operation, after, db }) => {
-  if (operation !== "create" || !after) return null;
-  const todos = await db.find("todo", "projectId", after.projectId); // Row<Schema, "todo">[]
-  return todos.length >= 50 ? "A project holds at most 50 todos" : null;
-},
+import { defineModelRules } from "@clientdb/server";
+import { schema } from "../schema";
+
+export const todoRules = defineModelRules(schema, "todo", {
+  // read, create, update, delete and query as above
+  validate: async ({ operation, after, db }) => {
+    if (operation !== "create" || !after) {
+      return null;
+    }
+    const todos = await db.find("todo", "projectId", after.projectId); // Row<Schema, "todo">[]
+    return todos.length >= 50 ? "A project holds at most 50 todos" : null;
+  },
+});
 ```
 
 ### Update field groups
@@ -284,11 +292,47 @@ clientdb checks the session again on every request, and on a live connection eve
 
 ### One team per host
 
+This one needs an app with several companies in it, so it leaves the todo app: teams, their memberships, and the tags, channels and requests that belong to a team.
+
+```ts title="src/sync/schema.ts" app="teams"
+import { createSchema, model, t } from "@clientdb/schema";
+
+const user = model({ name: t.string() }, { load: "eager" });
+const team = model({ name: t.string() }, { load: "eager" });
+const membership = model(
+  {
+    team: t.belongsTo("team", { inverse: "memberships" }),
+    user: t.belongsTo("user", { inverse: "memberships" }),
+    role: t.enum(["member", "admin"]).default("member"),
+  },
+  { load: "eager" },
+);
+const tag = model({ team: t.belongsTo("team", { inverse: "tags" }), name: t.string() });
+const channel = model({ team: t.belongsTo("team", { inverse: "channels" }), name: t.string() });
+const channelLink = model({
+  channel: t.belongsTo("channel", { inverse: "links", onDelete: "cascade" }),
+  team: t.belongsTo("team", { inverse: "channelLinks" }),
+});
+const message = model({
+  channel: t.belongsTo("channel", { inverse: "messages", onDelete: "cascade" }),
+  author: t.belongsTo("user", { inverse: "messages" }),
+  body: t.string(),
+});
+const request = model({ team: t.belongsTo("team", { inverse: "requests" }), title: t.string() });
+const share = model({
+  request: t.belongsTo("request", { inverse: "shares", onDelete: "cascade" }),
+  user: t.belongsTo("user", { inverse: "shares" }),
+  team: t.belongsTo("team", { inverse: "shares" }),
+});
+
+export const schema = createSchema({ user, team, membership, tag, channel, channelLink, message, request, share });
+```
+
 On `acme.example.com` the app shows Acme only, even to someone who is also in Beta. The session callback sets the team from the host, after checking membership:
 
-```ts title="app/api/sync/[teamId]/[...path]/route.ts"
+```ts title="src/app/api/sync/[teamId]/[...path]/route.ts" app="teams"
 import { createFetchHandler } from "@clientdb/server";
-import { getSignedInUser, isTeamMember } from "@/auth";
+import { getSignedInUser, isTeamMember } from "@/lib/auth";
 import { currentTeamClaim } from "@/sync/claims";
 import { engine } from "@/sync/engine";
 
@@ -297,7 +341,9 @@ async function handleSyncRequest(request: Request, { params }: { params: Promise
   const handler = createFetchHandler(engine, {
     session: async (incoming) => {
       const user = await getSignedInUser(incoming.headers);
-      if (!user) return null;
+      if (!user) {
+        return null;
+      }
       // The claim grants what the rules say, so set it only for the user's own teams.
       return { viewer: user.id, claims: [currentTeamClaim((await isTeamMember(user.id, teamId)) ? teamId : null)] };
     },
@@ -310,15 +356,22 @@ export { handleSyncRequest as GET, handleSyncRequest as POST };
 
 The membership rules read the claim, so every model that uses them is narrowed to that team. The team switcher keeps a rule without it:
 
-```ts title="src/sync/permissions/team.ts"
+```ts title="src/sync/permissions/team.ts" app="teams"
 import { defineModelRules, defineRule } from "@clientdb/server";
 import { currentTeamClaim } from "../claims";
 import { schema } from "../schema";
 
 // Any of the viewer's teams: the team switcher.
-export const memberOfAnyTeam = defineRule(schema, "team", (team, $) => {
-  return team.memberships.some((membership) => membership.userId.is($.viewer.id));
-}, { name: "team.member" });
+export const memberOfAnyTeam = defineRule(
+  schema,
+  "team",
+  (team, $) => {
+    return team.memberships.some((membership) => {
+      return membership.userId.is($.viewer.id);
+    });
+  },
+  { name: "team.member" },
+);
 
 // A member of the team, and it's the team this session is about.
 export const memberOf = defineRule(schema, "team", (team, $) => {
@@ -326,25 +379,35 @@ export const memberOf = defineRule(schema, "team", (team, $) => {
 });
 
 export const adminOf = defineRule(schema, "team", (team, $) => {
-  const isAdmin = team.memberships.some((membership) => $.and(membership.userId.is($.viewer.id), membership.role.is("admin")));
+  const isAdmin = team.memberships.some((membership) => {
+    return $.and(membership.userId.is($.viewer.id), membership.role.is("admin"));
+  });
   return $.and(isAdmin, team.id.is($.claim(currentTeamClaim)));
 });
 
 export const teamRules = defineModelRules(schema, "team", {
-  read: (team) => memberOfAnyTeam(team),
+  read: (team) => {
+    return memberOfAnyTeam(team);
+  },
 });
 ```
 
-```ts title="src/sync/permissions/tag.ts"
+```ts title="src/sync/permissions/tag.ts" app="teams"
 import { defineModelRules } from "@clientdb/server";
 import { currentTeamClaim } from "../claims";
 import { schema } from "../schema";
 import { memberOf } from "./team";
 
 export const tagRules = defineModelRules(schema, "tag", {
-  read: (tag) => memberOf(tag.team),
-  // New tags belong to the host's team.
-  create: { when: (tag) => memberOf(tag.team), enforce: ($) => ({ teamId: $.claim(currentTeamClaim) }) },
+  read: (tag) => {
+    return memberOf(tag.team);
+  },
+  create: {
+    when: (tag) => {
+      return memberOf(tag.team);
+    },
+    enforce: ($) => ({ teamId: $.claim(currentTeamClaim) }), // new tags belong to the host's team
+  },
 });
 ```
 
@@ -354,26 +417,48 @@ export const tagRules = defineModelRules(schema, "tag", {
 
 In a chat app, a channel belongs to one team and appears in every team it's shared with, through a `channelLink` row per team. The channel rule names the links, and `memberOf` (above) narrows it to the host's team:
 
-```ts title="src/sync/permissions/channel.ts"
+```ts title="src/sync/permissions/channel.ts" app="teams"
 import { defineModelRules } from "@clientdb/server";
 import { schema } from "../schema";
 import { adminOf, memberOf } from "./team";
 
 // A channel shows in each team it's linked to: its own team and every team it's shared with.
 export const channelRules = defineModelRules(schema, "channel", {
-  read: (channel) => channel.links.some((link) => memberOf(link.team)),
-  update: { when: (channel) => adminOf(channel.team), fields: ["name"] },
+  read: (channel) => {
+    return channel.links.some((link) => {
+      return memberOf(link.team);
+    });
+  },
+  update: {
+    when: (channel) => {
+      return adminOf(channel.team);
+    },
+    fields: ["name"],
+  },
 });
 
 // Sharing a channel is a link that an admin of the channel's own team creates.
 export const channelLinkRules = defineModelRules(schema, "channelLink", {
-  read: (link, $) => $.canRead(link.channel),
-  create: { when: (link, $) => $.and($.canRead(link.channel), adminOf(link.channel.team)) },
+  read: (link, $) => {
+    return $.canRead(link.channel);
+  },
+  create: {
+    when: (link, $) => {
+      return $.and($.canRead(link.channel), adminOf(link.channel.team));
+    },
+  },
 });
 
 export const messageRules = defineModelRules(schema, "message", {
-  read: (message, $) => $.canRead(message.channel),
-  create: { when: (message, $) => $.canRead(message.channel), enforce: ($) => ({ authorId: $.viewer.id }) },
+  read: (message, $) => {
+    return $.canRead(message.channel);
+  },
+  create: {
+    when: (message, $) => {
+      return $.canRead(message.channel);
+    },
+    enforce: ($) => ({ authorId: $.viewer.id }),
+  },
 });
 ```
 
@@ -383,7 +468,7 @@ Ann is in Acme and Beta. On Acme's host she sees Acme's channels and Beta's chan
 
 A branch without the claim isn't narrowed. A request Gamma shares with Bob, who is only in Beta, shows on his Beta host:
 
-```ts title="src/sync/permissions/request.ts"
+```ts title="src/sync/permissions/request.ts" app="teams"
 import { defineModelRules } from "@clientdb/server";
 import { schema } from "../schema";
 import { memberOf } from "./team";
@@ -392,7 +477,9 @@ export const requestRules = defineModelRules(schema, "request", {
   read: (request, $) => {
     return $.anyOf({
       team: memberOf(request.team),
-      sharedWithMe: request.shares.some((share) => share.userId.is($.viewer.id)),
+      sharedWithMe: request.shares.some((share) => {
+        return share.userId.is($.viewer.id);
+      }),
     });
   },
 });
@@ -424,7 +511,7 @@ Fully typed through your relations:
 | `$.group("auditors")`, `$.group("guests", todo.projectId)` | an [explicit group](/docs/server/access-plan#explicit-groups) |
 | `$.not(condition)` | only for [deny rules](#deny-rules) |
 
-The labels in `$.anyOf` show up in `explain()` and in errors, so a refused write says which branches failed:
+The labels in `$.anyOf` show up in errors and in the compiled plan, so a refused write says which branches failed:
 
 ```text
 Forbidden: todo.delete (author: no, admin: no)
@@ -436,10 +523,15 @@ Forbidden: todo.delete (author: no, admin: no)
 
 A read rule that is exactly `$.canRead(parent)` makes each row readable by whoever can read its parent:
 
-```ts
-read: (comment, $) => {
-  return $.canRead(comment.todo);
-},
+```ts title="src/sync/permissions/comment.ts"
+import { defineModelRules } from "@clientdb/server";
+import { schema } from "../schema";
+
+export const commentRules = defineModelRules(schema, "comment", {
+  read: (comment, $) => {
+    return $.canRead(comment.todo);
+  },
+});
 ```
 
 The engine stores such rows with their parent's access. When the parent's access changes, for example when a todo with 2,000 comments becomes private, the children are re-tagged in bulk, one `UPDATE … RETURNING` per level, and users who lose the todo lose its comments with it. A child with [restricted fields](#restricted-fields) or a rule that adds conditions (`$.and($.canRead(comment.todo), …)`) still works; its rows are routed one by one instead.
@@ -458,10 +550,15 @@ The full list of rejected shapes, and how clientdb turns rules into an access pl
 
 Every read branch needs a condition on the viewer. A rule like `read: (todo) => { return todo.isPrivate.is(false); }` would let every signed-in user of the app read every public todo, so it is a compile error. Say so explicitly when that is what you mean:
 
-```ts
-read: (todo, $) => {
-  return $.and($.authenticated, todo.isPrivate.is(false)); // any signed-in user, never anonymous
-},
+```ts title="src/sync/permissions/todo.ts"
+import { defineModelRules } from "@clientdb/server";
+import { schema } from "../schema";
+
+export const todoRules = defineModelRules(schema, "todo", {
+  read: (todo, $) => {
+    return $.and($.authenticated, todo.isPrivate.is(false)); // any signed-in user, never anonymous
+  },
+});
 ```
 
 `$.public` includes anonymous visitors too. When your session callback returns `null` and the handler sets `anonymous: true`, the request gets an anonymous, read-only session that sees only `$.public` rows. Without `anonymous: true`, `null` is answered with 401.
@@ -472,4 +569,4 @@ read: (todo, $) => {
 
 ## Testing your rules
 
-`compileAccess(permissions).explain()` prints how clientdb understood your rules, branch labels included. To check what each user actually receives and which writes are refused, see [Testing](/docs/guides/testing). clientdb's own test suite checks the engine against a reference implementation of the rules: after any sequence of changes, every simulated user must hold exactly what the rules allow.
+`compilePlan(schema, permissions).plan` is how clientdb understood your rules, branch labels included (see [Inspecting the compiled rules](/docs/server/engine#inspecting-the-compiled-rules)). To check what each user actually receives and which writes are refused, see [Testing](/docs/guides/testing). clientdb's own test suite checks the engine against a reference implementation of the rules: after any sequence of changes, every simulated user must hold exactly what the rules allow.

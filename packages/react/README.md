@@ -17,17 +17,27 @@ import { db, type Todo } from "@/sync/db";
 
 // useLive() re-renders the component when the value it returns changes
 export function Todos({ projectId }: { projectId: string }) {
-  const todos = useLive(() => db.todo.where({ projectId }).orderBy("createdAt").all);
-  return <ul>{todos.map((todo) => <TodoRow key={todo.id} todo={todo} />)}</ul>;
+  const todos = useLive(() => {
+    return db.todo.where({ projectId }).orderBy("createdAt").all;
+  });
+  return (
+    <ul>
+      {todos.map((todo) => {
+        return <TodoRow key={todo.id} todo={todo} />;
+      })}
+    </ul>
+  );
 }
 
 // live() re-renders the component when anything it read changes
-const TodoRow = live(({ todo }: { todo: Todo }) => (
-  <li>
-    <input type="checkbox" checked={todo.done} onChange={() => todo.update({ done: !todo.done })} />
-    {todo.title}
-  </li>
-));
+const TodoRow = live(({ todo }: { todo: Todo }) => {
+  return (
+    <li>
+      <input type="checkbox" checked={todo.done} onChange={() => { todo.update({ done: !todo.done }); }} />
+      {todo.title}
+    </li>
+  );
+});
 ```
 
 ## What's inside

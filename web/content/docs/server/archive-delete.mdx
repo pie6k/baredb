@@ -43,13 +43,32 @@ A model without both columns is a type error that names them. In a [TypeScript s
 
 Who may archive is the `archive` rule, for archiving and unarchiving alike:
 
-```ts
-// in projectRules, src/sync/permissions/project.ts
-archive: {
-  when: (project) => {
-    return isAdmin(project);
+```ts title="src/sync/permissions/project.ts"
+import { defineModelRules, defineRule } from "@clientdb/server";
+import { schema } from "../schema";
+
+export const isMember = defineRule(schema, "project", (project, $) => {
+  return project.members.some((member) => {
+    return member.userId.is($.viewer.id);
+  });
+});
+
+export const isAdmin = defineRule(schema, "project", (project, $) => {
+  return project.members.some((member) => {
+    return $.and(member.userId.is($.viewer.id), member.role.is("admin"));
+  });
+});
+
+export const projectRules = defineModelRules(schema, "project", {
+  read: (project) => {
+    return isMember(project);
   },
-},
+  archive: {
+    when: (project) => {
+      return isAdmin(project);
+    },
+  },
+});
 ```
 
 On the device:

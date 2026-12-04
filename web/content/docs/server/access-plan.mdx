@@ -32,13 +32,19 @@ Session tokens come from the session alone. The others are **viewer-side tokens*
 ## How rules become atoms
 
 ```ts title="src/sync/permissions/todo.ts"
-read: (todo, $) => {
-  return $.anyOf({
-    shared: $.and(isMember(todo.project), todo.isPrivate.is(false)),
-    author: todo.authorId.is($.viewer.id),
-    admin: isAdmin(todo.project),
-  });
-},
+import { defineModelRules } from "@clientdb/server";
+import { schema } from "../schema";
+import { isAdmin, isMember } from "./project";
+
+export const todoRules = defineModelRules(schema, "todo", {
+  read: (todo, $) => {
+    return $.anyOf({
+      shared: $.and(isMember(todo.project), todo.isPrivate.is(false)),
+      author: todo.authorId.is($.viewer.id),
+      admin: isAdmin(todo.project),
+    });
+  },
+});
 ```
 
 compiles to three terms:
@@ -62,7 +68,7 @@ Print the plan with:
 
 ```ts title="scripts/plan.ts"
 import { compilePlan } from "@clientdb/server";
-import { schema } from "../src/schema";
+import { schema } from "../src/sync/schema";
 import { permissions } from "../src/sync/permissions";
 
 console.log(JSON.stringify(compilePlan(schema, permissions).plan, null, 2));
@@ -121,14 +127,23 @@ export const permissions = definePermissions(schema, [userRules, projectRules, m
 
 Rules refer to a group by name with `$.group`, alone or anchored at a column of the row; `definePermissions` fails on a name it doesn't define:
 
-```ts
-read: (todo, $) => {
-  return $.anyOf({ member: isMember(todo.project), auditor: $.group("auditors") });
-},
+```ts title="src/sync/permissions/rules.ts"
+import { defineModelRules } from "@clientdb/server";
+import { schema } from "../schema";
+import { isMember } from "./project";
+
+export const todoRules = defineModelRules(schema, "todo", {
+  read: (todo, $) => {
+    return $.anyOf({ member: isMember(todo.project), auditor: $.group("auditors") });
+  },
+});
+
 // anchored: members() returns project ids, and the rule says which one the row needs
-read: (project, $) => {
-  return $.anyOf({ member: isMember(project), guest: $.group("guests", project.id) });
-},
+export const projectRules = defineModelRules(schema, "project", {
+  read: (project, $) => {
+    return $.anyOf({ member: isMember(project), guest: $.group("guests", project.id) });
+  },
+});
 ```
 
 ## What the compiler rejects

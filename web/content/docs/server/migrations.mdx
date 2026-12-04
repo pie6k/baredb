@@ -54,9 +54,15 @@ Every bootstrap, pull and live connection carries the client's hash of each mode
 By default, `"reloadRequired"` asks "This app was updated. Reload now to keep working?" with `confirm()` and reloads. Pass your own prompt instead:
 
 ```ts title="src/sync/db.ts"
+import { createDatabaseClient } from "@clientdb/client";
+import { toast } from "@/components/toast";
+import { schema } from "./schema";
+
 export const db = createDatabaseClient({
   schema,
-  onReloadRequired: ({ reload }) => toast("A new version is available", { action: { label: "Reload", onClick: reload } }),
+  onReloadRequired: ({ reload }) => {
+    toast("A new version is available", { action: { label: "Reload", onClick: reload } });
+  },
 });
 ```
 
@@ -82,7 +88,7 @@ await engine.close();
 
 ## Versioned migrations
 
-Data migrations run in the deploy step, once each:
+Data migrations run with `clientdb migrate`, once each:
 
 ```ts title="src/sync/engine.ts"
 import { createEngine, migration } from "@clientdb/server";

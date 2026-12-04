@@ -31,19 +31,29 @@ Writes outside `db.$transaction` are still transactions, one per call.
 
 The client keeps a local history of this client's transactions.
 
-```ts
-import { db } from "@/sync/db";
+```ts title="src/app/projects/history.ts"
+import { db, type Todo } from "@/sync/db";
 
-db.$undo(); // UndoResult | null
-db.$redo();
-db.$canUndo; // reactive
-db.$canRedo;
+export function completeAll(todos: Todo[]) {
+  db.$undoGroup(() => {
+    // one transaction per todo, undone as one step
+    for (const todo of todos) {
+      todo.update({ done: true });
+    }
+  });
+}
 
-db.$undoGroup(() => {
-  // several transactions as one undo step
-  todo.update({ done: true });
-  otherTodo.update({ done: true });
-});
+export function undo() {
+  return db.$undo(); // UndoResult | null
+}
+
+export function redo() {
+  return db.$redo();
+}
+
+export function canUndo() {
+  return db.$canUndo; // reactive, like db.$canRedo
+}
 ```
 
 - **Undo sends inverse transactions.** Undoing a hard delete restores the subtree with its original ids.

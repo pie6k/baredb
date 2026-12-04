@@ -87,16 +87,17 @@ The session can carry everything a real `session()` callback returns:
 
 ## Checking rules without a database
 
-`compileAccess(permissions).explain()` prints the compiled plan; a rule that can't be routed throws `AccessCompileError` when the engine or plan is created, so a unit test that just builds the plan catches it in CI.
+`compilePlan(schema, permissions)` compiles your read rules into the [access plan](/docs/server/access-plan); its `plan` is what clients receive, with each term named by its `$.anyOf` label or `defineRule` name (see [Inspecting the compiled rules](/docs/server/engine#inspecting-the-compiled-rules)). A rule that can't be routed throws `AccessCompileError` there, as it does when the engine is created, so a unit test that just builds the plan catches it in CI.
 
 ```ts title="test/rules.test.ts"
-import { compileAccess } from "@clientdb/server";
+import { compilePlan } from "@clientdb/server";
 import { expect, test } from "vitest";
 import { permissions } from "../src/sync/permissions";
+import { schema } from "../src/sync/schema";
 
 test("permissions compile", () => {
   expect(() => {
-    return compileAccess(permissions);
+    return compilePlan(schema, permissions);
   }).not.toThrow();
 });
 ```

@@ -111,27 +111,15 @@ export const todoRules = defineModelRules(schema, "todo", {
 });
 ```
 
-Some columns only some viewers may read, such as a project's `billingEmail`. Mark them restricted (`fromPrisma(prismaModels, { models: { Project: { restricted: ["billingEmail"] } } })`, or `.restricted()` on a hand-written field) and give them a field rule: the row reaches every member, the field only admins, and everyone else gets `undefined`:
-
-```ts
-export const projectRules = defineModelRules(schema, "project", {
-  read: {
-    when: (project) => {
-      return isMember(project);
-    },
-    fields: {
-      billingEmail: (project) => {
-        return isAdmin(project);
-      },
-    },
-  },
-});
-```
+Some columns only some viewers may read, such as a project's `inviteCode`. Mark them restricted (`models: { Project: { restricted: ["inviteCode"] } }` in `fromPrisma`) and give each a field rule, such as `inviteCode: (project) => { return isAdmin(project); }`: the row reaches every member, the field only admins, and everyone else gets `undefined`. See [restricted fields](https://clientdb.com/docs/server/permissions#restricted-fields).
 
 A comment is readable whenever its todo is. `$.canRead` reuses the todo's read rule, and when a todo turns private its comments leave the same devices:
 
 ```ts
 // src/sync/permissions/comment.ts
+import { defineModelRules } from "@clientdb/server";
+import { schema } from "../schema";
+
 export const commentRules = defineModelRules(schema, "comment", {
   read: (comment, $) => {
     return $.canRead(comment.todo);
@@ -170,7 +158,10 @@ export const { GET, POST } = clientdbHandler(engine, {
   // Who is asking: the signed-in user, or null
   session: async (request) => {
     const session = await getSession(request);
-    return session ? { viewer: session.userId } : null;
+    if (!session) {
+      return null;
+    }
+    return { viewer: session.userId };
   },
 });
 ```
@@ -206,18 +197,20 @@ export const Todos = live(({ projectId }: { projectId: string }) => {
   const todos = db.todo.where({ projectId }).orderBy("createdAt").all;
   return (
     <ul>
-      {todos.map((todo) => (
-        <li key={todo.id}>
-          <input type="checkbox" checked={todo.done} onChange={() => todo.update({ done: !todo.done })} />
-          {todo.title}
-        </li>
-      ))}
+      {todos.map((todo) => {
+        return (
+          <li key={todo.id}>
+            <input type="checkbox" checked={todo.done} onChange={() => { todo.update({ done: !todo.done }); }} />
+            {todo.title}
+          </li>
+        );
+      })}
     </ul>
   );
 });
 ```
 
-The [quick start](https://clientdb.com/docs/quick-start) walks through the same steps in an existing Next.js + Prisma app, including the one-time setup: clientdb's bookkeeping tables, the triggers that pick up writes your server makes with Prisma, and the deploy step.
+The [quick start](https://clientdb.com/docs/quick-start) walks through the same steps in an existing Next.js + Prisma app. There is no setup step: on first start the engine creates its own bookkeeping schema in your Postgres, and the triggers that pick up writes your server makes with Prisma.
 
 ---
 
@@ -230,7 +223,7 @@ Normally, every endpoint checks permissions on its own, and every screen fetches
 - **Fetched once, used by every screen.** Two screens showing the same todos don't each call the server and show a spinner: the data is fetched once, and every screen queries it on the device.
 - **Feels like raw data, secure by design.** Your code reads and changes data like plain objects, yet a device only ever holds the rows its user may see, and the server checks every change.
 
-Changes your server makes elsewhere, in server actions, webhooks or scripts, keep using Prisma as before. Postgres triggers pick them up and send them to every device that may see them.
+Changes your server makes elsewhere, in server actions, webhooks or scripts, keep using Prisma as before. Postgres triggers pick them up and send them to every device that may see them. Server logic that must run with a device's change, such as a history entry or a check across rows, goes in `beforeCommit`, in the same transaction.
 
 ## All accessible data, preloaded at once
 
@@ -255,22 +248,31 @@ export const schema = fromPrisma(prismaModels, {
     // Comment stays lazy. Its relation says onDelete: Cascade in schema.prisma, so a todo's comments are deleted with it.
   },
 });
+export type Schema = typeof schema;
 ```
 
 ```ts
 // src/app/actions.ts
 import { db } from "@/sync/db";
 
-const todo = db.todo.get(todoId)!;        // an object, not a promise
-todo.update({ done: true });              // on screen now, saved in the background
-todo.project.todos.where({ done: false }).count; // already counts the change
+export function completeTodo(todoId: string) {
+  const todo = db.todo.get(todoId)!; // an object, not a promise
+  todo.update({ done: true }); // on screen now, saved in the background
+  return todo.project.todos.where({ done: false }).count; // already counts the change
+}
 
-db.$transaction(() => {                   // several changes, saved together
-  db.todo.create({ projectId: todo.projectId, authorId: db.$viewerId!, title: "Write release notes" });
-  todo.update({ title: "Ship v2" });
-});
+export function shipRelease(todoId: string) {
+  const todo = db.todo.get(todoId)!;
+  db.$transaction(() => {
+    // several changes, saved together
+    db.todo.create({ projectId: todo.projectId, authorId: db.$viewerId!, title: "Write release notes" });
+    todo.update({ title: "Ship v2" });
+  });
+}
 
-db.$undo();                               // undo is built in
+export function undoLastChange() {
+  db.$undo(); // undo is built in
+}
 ```
 
 ## Offline first, with nothing to build
@@ -289,14 +291,19 @@ When someone changes something, everyone who can see it gets the change, without
 
 ```ts
 // src/sync/db.ts
-import { createDatabaseClient, indexedDb } from "@clientdb/client";
-import { schema } from "./schema";
+"use client";
+import { createDatabaseClient, indexedDb, type EntitiesOf } from "@clientdb/client";
+import { schema, type Schema } from "./schema";
 
 export const db = createDatabaseClient({
   schema,
   storage: indexedDb(),
   live: true, // push over a WebSocket; without it, syncs on load, on focus and after writes
 });
+
+export type DB = EntitiesOf<Schema>;
+export type Todo = DB["Todo"];
+export type Project = DB["Project"];
 ```
 
 On serverless hosts like Vercel, apps sync over plain HTTP instead: on load, when the tab gets focus, and after each change. After a lost connection, the app fetches only what it missed.
@@ -324,11 +331,11 @@ struct TodosView: View {
 }
 ```
 
-To add it to an app in Xcode: **File → Add Package Dependencies…**, paste `https://github.com/pie6k/clientdb`, pick version `0.6.0` or later, and add the **ClientDB** and **ClientDBSQLite** products. Put your `clientdb.schema.json` in the target and enable **ClientDBPlugin** under Build Phases → Run Build Tool Plug-ins; Xcode asks once to trust the plugin (on CI, pass `-skipPackagePluginValidation` to `xcodebuild`). Details in [swift/README.md](swift/README.md#install).
+To add it to an app in Xcode: **File → Add Package Dependencies…**, paste `https://github.com/pie6k/clientdb`, pick version `0.8.0` or later, and add the **ClientDB** and **ClientDBSQLite** products. Put your `clientdb.schema.json` in the target and enable **ClientDBPlugin** under Build Phases → Run Build Tool Plug-ins; Xcode asks once to trust the plugin (on CI, pass `-skipPackagePluginValidation` to `xcodebuild`). Details in [swift/README.md](swift/README.md#install).
 
 ## Plugs into the libraries you already use
 
-Every field, relation and query is reactive: when data changes, whatever reads it updates. Use the React hooks from `@clientdb/react`, plug in MobX with `@clientdb/mobx`, or use `computed()` and `effect()` without any UI library.
+Every field, relation and query is reactive: when data changes, whatever reads it updates. Use the React hooks from `@clientdb/react`, plug in MobX with `@clientdb/mobx`, or use `db.$computed()` and `db.$effect()` without any UI library.
 
 ```tsx
 // src/app/Progress.tsx
@@ -337,8 +344,12 @@ import type { Project } from "@/sync/db";
 
 // useLive() re-renders the component when the returned value changes
 export function Progress({ project }: { project: Project }) {
-  const done = useLive(() => project.todos.where({ done: true }).count);
-  const total = useLive(() => project.todos.count);
+  const done = useLive(() => {
+    return project.todos.where({ done: true }).count;
+  });
+  const total = useLive(() => {
+    return project.todos.count;
+  });
   return <progress value={done} max={total} />;
 }
 ```
@@ -352,7 +363,7 @@ clientdb is a library, not a platform.
 - **Your tables, your schema.** Data stays in your Postgres tables, shaped by your Prisma schema. clientdb doesn't copy it anywhere else and never changes your tables.
 - **No extra service.** It runs inside your Next.js app or Node.js server. No hosted backend, no separate sync server, no database extensions.
 - **Any Postgres.** Neon, Supabase, RDS, or Postgres on your laptop. It works on serverless hosts like Vercel without a background process.
-- **Easy to leave.** Remove the route, the triggers and the small bookkeeping tables clientdb adds, and your app's data is exactly where it always was.
+- **Easy to leave.** Remove the route, the triggers and the small `clientdb` schema with clientdb's bookkeeping, and your app's data is exactly where it always was.
 
 ## It's really fast
 
@@ -377,7 +388,7 @@ Measured on one machine with local Postgres, so network time is excluded. Detail
 | [`@clientdb/client`](packages/client) | The database on the device: live queries, optimistic writes, undo, offline storage, sync |
 | [`@clientdb/react`](packages/react) | `live()`, `useLive()` and `DatabaseProvider` for React |
 | [`@clientdb/mobx`](packages/mobx) | Makes every entity and query MobX-observable |
-| [`@clientdb/prisma`](packages/prisma) | Builds the schema from your Prisma models; the generator and triggers |
+| [`@clientdb/prisma`](packages/prisma) | Builds the schema from your Prisma models (Prisma 5, 6 and 7): the generator, and `prismaTransaction` for server logic in a device's transaction |
 | [`@clientdb/schema`](packages/schema) | Models, fields and relations in TypeScript, shared by server and clients |
 | [`@clientdb/core`](packages/core) | The platform-neutral sync core and protocol types that the clients build on |
 | [Swift](swift) | `ClientDB` for iPhone and Mac: generated models, SwiftUI, SQLite |

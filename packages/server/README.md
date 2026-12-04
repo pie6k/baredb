@@ -75,22 +75,26 @@ export const { GET, POST } = clientdbHandler(engine, {
   // Who is asking: the signed-in user, or null
   session: async (request) => {
     const session = await getSession(request);
-    return session ? { viewer: session.userId } : null;
+    if (!session) {
+      return null;
+    }
+    return { viewer: session.userId };
   },
 });
 ```
 
 On a plain Node.js server, `createSyncServer` adds the realtime WebSocket and plugs into node:http (`attach`), Express (`middleware`), Fastify (`fastify`) or Hono (`fetch`). See [Node.js servers](https://clientdb.com/docs/transports/node).
 
-In your deploy step, after your Prisma migrations, run `npx clientdb migrate <module that exports the engine>` (`--dry-run` prints what it would do). It also prunes the sync log and old archived rows when the engine sets `retention: { log: "30d", archived: "90d" }`. The endpoint refuses to serve until the current schema and rules are migrated.
+There is no setup step: on its first request the engine creates its own Postgres schema, `clientdb`, and the triggers that pick up writes your server makes with Prisma or SQL (`setup: "auto"`). Rather ship that DDL as a migration of your own? `npx clientdb setup <module that exports the engine> --print-sql` prints it, and `setup: "verify"` checks it. Once a release is live, `npx clientdb migrate <module>` applies versioned data migrations and prunes the sync log and old archived rows when the engine sets `retention: { log: "30d", archived: "90d" }` (`--dry-run` prints what it would do). See [Migrations](https://clientdb.com/docs/server/migrations#when-setup-runs).
 
 ## What's inside
 
 - `defineModelRules`, `defineRule`, `definePermissions`: typed permission rules. See [Permissions](https://clientdb.com/docs/server/permissions).
-- `createEngine`: the sync engine, with `hooks` for rejected writes and removed access, `retention`, `prune()` and `systemWrite()`. See [Engine](https://clientdb.com/docs/server/engine).
-- `clientdbHandler` (`@clientdb/server/next`), `createFetchHandler` and `createSyncServer`: the endpoint for Next.js, any fetch-style runtime, or a Node.js server with WebSocket push. See [HTTP](https://clientdb.com/docs/transports/http) and [WebSocket](https://clientdb.com/docs/transports/websocket).
+- `createEngine`: the sync engine, with `hooks` for rejected writes and removed access, `retention`, `prune()` and `systemWrite()`. `transaction` and `beforeCommit` run your own server logic in a device's transaction (`$.afterCommit` for email and other calls once it committed), and `messages: defineMessages(schema, …)` words refusals for your users; `TransactionRejected` refuses with your own message. See [Engine](https://clientdb.com/docs/server/engine).
+- `declareClaim`, from `@clientdb/schema`: facts the session callback sets, such as an active staff login (`claims: [staffClaim(isStaff)]`), read in rules with `$.claim(staffClaim)`. See [Claims](https://clientdb.com/docs/server/permissions#claims-values-the-session-callback-sets).
+- `clientdbHandler` (`@clientdb/server/next`), `createFetchHandler` and `createSyncServer`: the endpoint for Next.js, any fetch-style runtime, or a Node.js server with WebSocket push. Each takes `onError` for failures on the server's side. See [HTTP](https://clientdb.com/docs/transports/http) and [WebSocket](https://clientdb.com/docs/transports/websocket).
 - `testEngine` (`@clientdb/server/testing`): an engine on a real Postgres for end-to-end permission tests. See [Testing](https://clientdb.com/docs/guides/testing).
-- The `clientdb` command: `clientdb migrate [--dry-run]`.
+- The `clientdb` command: `clientdb setup [--print-sql]` and `clientdb migrate [--dry-run]`.
 
 Full documentation: [clientdb.com/docs](https://clientdb.com/docs).
 

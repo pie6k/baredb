@@ -205,7 +205,7 @@ Logic that must run on the server (charging a card, sending an email) stays in y
 
 ```ts
 import { db } from "@/sync/db";
-import { inviteTeammate } from "./actions"; // a server action that writes with Prisma and sends an email
+import { inviteTeammate } from "@/app/projects/actions"; // a server action that writes with Prisma and sends an email
 
 await db.$action(() => {
   return inviteTeammate(projectId, "sam@example.com");

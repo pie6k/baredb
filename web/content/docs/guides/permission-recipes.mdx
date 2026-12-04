@@ -1,126 +1,123 @@
 ---
 title: "Permission recipes"
-description: "Copy-paste read and write rules for the common shapes: team membership, roles, owner-only, inherited access, public and signed-in data, staff claims, restricted fields and deny lists."
+description: "Copy-paste read and write rules for the common shapes: project membership, roles, owner-only, inherited access, public and signed-in data, staff claims, restricted fields and deny lists."
 ---
 
 Each recipe is a `defineModelRules(schema, "model", { … })` call that lives in that model's file and is combined with the others by `definePermissions(schema, [...])` (see [Permissions](/docs/server/permissions)). Read rules describe access through who the user is related to (see [why some read rules are rejected](/docs/server/permissions#why-some-read-rules-are-rejected)); write rules can check anything.
 
-The recipes share one app: teams with members, projects and issues. The conditions they reuse live in the team's file:
+The recipes use the todo app from the [quick start](/docs/quick-start): users, projects, project members with the role `member` or `admin`, todos and their comments. A few recipes add a small model of their own, such as notes or invites; each says so. The conditions they reuse are defined once, in their own file:
 
-```ts title="src/sync/permissions/team.ts"
+```ts title="src/sync/permissions/conditions.ts"
 import { defineRule } from "@clientdb/server";
 import { schema } from "../schema";
 
 export const isMember = defineRule(
   schema,
-  "team",
-  (team, $) => {
-    return team.members.some((member) => {
+  "project",
+  (project, $) => {
+    return project.members.some((member) => {
       return member.userId.is($.viewer.id);
     });
   },
-  { name: "team.member" },
+  { name: "project.member" },
 );
 
 export const isAdmin = defineRule(
   schema,
-  "team",
-  (team, $) => {
-    return team.members.some((member) => {
-      return $.and(member.userId.is($.viewer.id), member.role.in(["owner", "admin"]));
+  "project",
+  (project, $) => {
+    return project.members.some((member) => {
+      return $.and(member.userId.is($.viewer.id), member.role.is("admin"));
     });
   },
-  { name: "team.admin" },
+  { name: "project.admin" },
 );
 ```
 
-## Team membership
+## Project membership
 
 ```ts title="src/sync/permissions/project.ts"
 import { defineModelRules } from "@clientdb/server";
 import { schema } from "../schema";
-import { isMember } from "./team";
+import { isAdmin, isMember } from "./conditions";
 
 export const projectRules = defineModelRules(schema, "project", {
   read: (project) => {
-    return isMember(project.team);
-  },
-  create: {
-    when: (project) => {
-      return isMember(project.team);
-    },
+    return isMember(project);
   },
   update: {
     when: (project) => {
-      return isMember(project.team);
+      return isAdmin(project);
     },
     fields: ["name"],
   },
 });
 ```
 
-Adding someone to a team (a new `teamMember` row) sends them the team's data; removing them takes it off their devices.
+Adding someone to a project (a new `member` row) sends them the project's data; removing them takes it off their devices.
 
 ## Roles, and fields only some roles may change
 
-```ts title="src/sync/permissions/issue.ts"
+```ts title="src/sync/permissions/todo.ts"
 import { defineModelRules } from "@clientdb/server";
 import { schema } from "../schema";
-import { isAdmin, isMember } from "./team";
+import { isAdmin, isMember } from "./conditions";
 
-export const issueRules = defineModelRules(schema, "issue", {
-  read: (issue, $) => {
+export const todoRules = defineModelRules(schema, "todo", {
+  read: (todo, $) => {
     return $.anyOf({
-      visible: [issue.hidden.is(false), isMember(issue.team)],
-      hidden: [issue.hidden, isAdmin(issue.team)],
+      shared: [todo.isPrivate.is(false), isMember(todo.project)],
+      admin: isAdmin(todo.project),
     });
   },
   update: [
     {
       fields: ["title", "done"],
-      when: (issue) => {
-        return isMember(issue.team);
+      when: (todo) => {
+        return isMember(todo.project);
       },
     },
     {
-      fields: ["hidden"],
-      when: (issue) => {
-        return isAdmin(issue.team);
+      fields: ["isPrivate"],
+      when: (todo) => {
+        return isAdmin(todo.project);
       },
     },
   ],
 });
 ```
 
-`update` takes field groups, each with its own condition. An update passes when every field it changes belongs to a group whose `when` holds, before and after the change: a member may rename an issue, only an admin may hide it, and a member's update that touches `hidden` is refused as a whole.
+`update` takes field groups, each with its own condition. An update passes when every field it changes belongs to a group whose `when` holds, before and after the change: a member may rename a todo, only an admin may make it private, and a member's update that touches `isPrivate` is refused as a whole.
 
-When someone is promoted or demoted, admin-only rows appear on or disappear from their devices automatically. Use `in([...])` for several roles inside one rule function, not `$.or` of two `is`.
+When someone is promoted or demoted, admin-only rows appear on or disappear from their devices automatically. With more roles, use `member.role.in(["owner", "admin"])` inside one rule function, not `$.or` of two `is`.
 
 ## Owner only
 
-```ts title="src/sync/permissions/draft.ts"
+Personal notes, and notifications, belong to one user each:
+
+```ts title="src/sync/permissions/note.ts"
 import { defineModelRules } from "@clientdb/server";
 import { schema } from "../schema";
 
-export const draftRules = defineModelRules(schema, "draft", {
-  read: (draft, $) => {
-    return draft.authorId.is($.viewer.id);
+export const noteRules = defineModelRules(schema, "note", {
+  read: (note, $) => {
+    return note.authorId.is($.viewer.id);
   },
   create: {
-    when: (_draft, $) => {
+    when: (_note, $) => {
       return $.authenticated;
     },
     enforce: ($) => ({ authorId: $.viewer.id }),
   },
   update: {
-    when: (draft, $) => {
-      return draft.authorId.is($.viewer.id);
+    when: (note, $) => {
+      return note.authorId.is($.viewer.id);
     },
     fields: ["body"],
   },
   delete: {
-    when: (draft, $) => {
-      return draft.authorId.is($.viewer.id);
+    when: (note, $) => {
+      return note.authorId.is($.viewer.id);
     },
   },
 });
@@ -132,7 +129,7 @@ export const notificationRules = defineModelRules(schema, "notification", {
 });
 ```
 
-`enforce` means "must equal": the client creates drafts with `authorId: db.$viewerId`, and a draft created with anyone else's id is rejected with `Forbidden: draft.authorId must equal the viewer's id (got …)`. `authorId` isn't in any update group, so nobody can hand a draft to someone else either.
+`enforce` means "must equal": the client creates notes with `authorId: db.$viewerId`, and a note created with anyone else's id is rejected with `Forbidden: note.authorId must equal the viewer's id (got …)`. `authorId` isn't in any update group, so nobody can hand a note to someone else either.
 
 ## Children inherit their parent's access
 
@@ -144,39 +141,32 @@ import { schema } from "../schema";
 
 export const commentRules = defineModelRules(schema, "comment", {
   read: (comment, $) => {
-    return $.canRead(comment.issue);
+    return $.canRead(comment.todo);
   },
   create: {
     when: (comment, $) => {
-      return $.canRead(comment.issue);
+      return $.canRead(comment.todo);
     },
     enforce: ($) => ({ authorId: $.viewer.id }),
   },
 });
-
-// attachments are never written by clients: a read rule is all they need
-export const attachmentRules = defineModelRules(schema, "attachment", {
-  read: (attachment, $) => {
-    return $.canRead(attachment.comment);
-  },
-});
 ```
 
-When the parent is hidden or moved, its children follow it, re-tagged in bulk. `$.canRead` always uses the parent's whole read rule; to allow only some of its branches, write those branches in the child's rule.
+When the todo becomes private or moves to another project, its comments follow it, re-tagged in bulk. `$.canRead` always uses the parent's whole read rule; to allow only some of its branches, write those branches in the child's rule.
 
-## Users who share a team
+## Users who share a project
 
 ```ts title="src/sync/permissions/user.ts"
 import { defineModelRules } from "@clientdb/server";
 import { schema } from "../schema";
-import { isMember } from "./team";
+import { isMember } from "./conditions";
 
 export const userRules = defineModelRules(schema, "user", {
   read: (user, $) => {
     return $.anyOf({
       self: user.id.is($.viewer.id),
       teammate: user.memberships.some((membership) => {
-        return isMember(membership.team);
+        return isMember(membership.project);
       }),
     });
   },
@@ -184,6 +174,8 @@ export const userRules = defineModelRules(schema, "user", {
 ```
 
 ## Every signed-in user
+
+Announcements to everyone who uses the app:
 
 ```ts title="src/sync/permissions/announcement.ts"
 import { defineModelRules } from "@clientdb/server";
@@ -200,16 +192,18 @@ A branch with no viewer condition, like `announcement.draft.is(false)` alone, is
 
 ## Public, including anonymous visitors
 
-```ts title="src/sync/permissions/post.ts"
+A project marked public is readable by anyone with the link:
+
+```ts title="src/sync/permissions/project.ts"
 import { defineModelRules } from "@clientdb/server";
 import { schema } from "../schema";
-import { isMember } from "./team";
+import { isMember } from "./conditions";
 
-export const postRules = defineModelRules(schema, "post", {
-  read: (post, $) => {
+export const projectRules = defineModelRules(schema, "project", {
+  read: (project, $) => {
     return $.anyOf({
-      published: [post.published, $.public],
-      team: isMember(post.team),
+      public: [project.isPublic, $.public],
+      member: isMember(project),
     });
   },
 });
@@ -231,33 +225,33 @@ Your `session()` callback sets it, per request. A claim is whatever it sets, so 
 
 ```ts title="src/app/api/sync/[...path]/route.ts"
 import { clientdbHandler } from "@clientdb/server/next";
-import { getSession } from "@/lib/auth";
-import { engine } from "@/sync/engine";
+import { auth } from "@/lib/auth";
 import { staffClaim } from "@/sync/claims";
+import { engine } from "@/sync/engine";
 
 export const { GET, POST } = clientdbHandler(engine, {
   session: async (request) => {
-    const session = await getSession(request);
+    const session = await auth.api.getSession({ headers: request.headers });
     if (!session) {
       return null;
     }
-    return { viewer: session.userId, claims: [staffClaim(session.isStaff)] };
+    return { viewer: session.user.id, claims: [staffClaim(session.user.role === "staff")] };
   },
 });
 ```
 
-Rules use it like any other condition:
+Rules use it like any other condition. Here support staff read every project:
 
-```ts title="src/sync/permissions/ticket.ts"
+```ts title="src/sync/permissions/project.ts"
 import { defineModelRules } from "@clientdb/server";
-import { schema } from "../schema";
-import { isMember } from "./team";
 import { staffClaim } from "../claims";
+import { schema } from "../schema";
+import { isMember } from "./conditions";
 
-export const ticketRules = defineModelRules(schema, "ticket", {
-  read: (ticket, $) => {
+export const projectRules = defineModelRules(schema, "project", {
+  read: (project, $) => {
     return $.anyOf({
-      team: isMember(ticket.team),
+      member: isMember(project),
       staff: $.claim(staffClaim),
     });
   },
@@ -266,26 +260,43 @@ export const ticketRules = defineModelRules(schema, "ticket", {
 
 On the client, `db.$session.claim(staffClaim)` tells the UI whether to show the staff tools. When a session loses a claim, the rows it granted leave the device on the next sync. Claims can also hold ids, such as the team a host shows: see [one team per host](/docs/server/permissions#one-team-per-host).
 
-A fact that is a column of the user's own row works too: `$.viewer.row.role.in(["support"])` compares the viewer's row with fixed values, and changing the column updates what they see.
+A fact that is a column of the user's own row works too: `$.viewer.row.name.is("…")` compares the viewer's row with a fixed value, and changing the column updates what they see.
 
 ## Fields only some users may see
 
-Mark the field `.restricted()` in the schema (or list it under `restricted` in `fromPrisma`). The model's read rule then becomes `{ when, fields }`: everyone `when` allows receives the row, and each restricted field reaches only the people its own rule allows. Others get the row without it.
+Mark the field restricted in the schema (`restricted` in `fromPrisma`, or `.restricted()` in a TypeScript schema):
+
+```ts title="src/sync/schema.ts"
+import { fromPrisma } from "@clientdb/prisma";
+import { prismaModels } from "../generated/clientdb";
+
+export const schema = fromPrisma(prismaModels, {
+  omit: { User: ["passwordHash"] },
+  models: {
+    User: { load: "eager", restricted: ["email"] },
+    Project: { load: "eager" },
+    Member: { load: "eager" },
+    Todo: { load: "eager" },
+  },
+});
+export type Schema = typeof schema;
+```
+
+The model's read rule then becomes `{ when, fields }`: everyone `when` allows receives the row, and each restricted field reaches only the people its own rule allows. Others get the row without it.
 
 ```ts title="src/sync/permissions/user.ts"
 import { defineModelRules } from "@clientdb/server";
-import { schema } from "../schema";
-import { isMember } from "./team";
 import { staffClaim } from "../claims";
+import { schema } from "../schema";
+import { isMember } from "./conditions";
 
-// in the schema: email: t.string().unique().restricted()
 export const userRules = defineModelRules(schema, "user", {
   read: {
     when: (user, $) => {
       return $.anyOf({
         self: user.id.is($.viewer.id),
         teammate: user.memberships.some((membership) => {
-          return isMember(membership.team);
+          return isMember(membership.project);
         }),
       });
     },
@@ -305,17 +316,19 @@ On a device without access, `user.email` is `undefined` (the type says so), and 
 
 ## Deny lists
 
-```ts title="src/sync/permissions/document.ts"
+A `block` row hides one todo from one member:
+
+```ts title="src/sync/permissions/todo.ts"
 import { defineModelRules } from "@clientdb/server";
 import { schema } from "../schema";
-import { isMember } from "./team";
+import { isMember } from "./conditions";
 
-export const documentRules = defineModelRules(schema, "document", {
-  read: (document, $) => {
-    const blocked = document.blocks.some((block) => {
+export const todoRules = defineModelRules(schema, "todo", {
+  read: (todo, $) => {
+    const blocked = todo.blocks.some((block) => {
       return block.userId.is($.viewer.id);
     });
-    return $.and($.not(blocked), isMember(document.team));
+    return $.and($.not(blocked), isMember(todo.project));
   },
 });
 ```
@@ -324,25 +337,28 @@ A whole-rule deny withholds the row from blocked users even when another branch 
 
 ## Rules that need data the router can't see
 
-Use an [explicit group](/docs/server/access-plan#explicit-groups) with your own membership function, or a `validate` function for write-side checks such as uniqueness or quotas:
+Use an [explicit group](/docs/server/access-plan#explicit-groups) with your own membership function, or a `validate` function for write-side checks such as uniqueness or quotas. Here each project holds at most 50 invites:
 
-```ts title="src/sync/permissions/inviteLink.ts"
+```ts title="src/sync/permissions/invite.ts"
 import { defineModelRules } from "@clientdb/server";
 import { schema } from "../schema";
-import { isMember } from "./team";
+import { isAdmin } from "./conditions";
 
-export const inviteLinkRules = defineModelRules(schema, "inviteLink", {
+export const inviteRules = defineModelRules(schema, "invite", {
+  read: (invite) => {
+    return isAdmin(invite.project);
+  },
   create: {
-    when: (link) => {
-      return isMember(link.team);
+    when: (invite) => {
+      return isAdmin(invite.project);
     },
   },
   validate: async ({ operation, after, db }) => {
-    if (operation !== "create") {
+    if (operation !== "create" || !after) {
       return null;
     }
-    const links = await db.find("inviteLink", "teamId", after!.teamId);
-    return links.length >= 50 ? "Link limit reached" : null;
+    const invites = await db.find("invite", "projectId", after.projectId);
+    return invites.length >= 50 ? "A project holds at most 50 invites" : null;
   },
 });
 ```

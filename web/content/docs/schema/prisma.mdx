@@ -106,11 +106,7 @@ model Project {
 
 ### Secret-looking columns
 
-A column whose name contains `token`, `secret`, `hash`, `password`, `salt` or `key` must be listed in `omit`, in `models.<Model>.restricted`, or in `notSecret`; otherwise `fromPrisma` is a type error and a runtime error that name it. So an `apiToken` column added in a later migration can't reach browsers by accident:
-
-```ts
-notSecret: { Attachment: ["storageKey"] }, // an object storage path, fine to send
-```
+A column whose name contains `token`, `secret`, `hash`, `password`, `salt` or `key` must be listed in `omit`, in `models.<Model>.restricted`, or in `notSecret`; otherwise `fromPrisma` is a type error and a runtime error that name it. So an `apiToken` column added in a later migration can't reach browsers by accident. A column that only looks secret, such as an object storage path, is listed as fine to send: `notSecret: { Attachment: ["storageKey"] }`.
 
 ## How Prisma maps
 
@@ -206,8 +202,10 @@ export const engine = createEngine({
   permissions,
   transaction: prismaTransaction(prisma, { timeoutMs: 20_000 }),
   async beforeCommit(writes, $) {
-    for (const { after } of writes.of("member")) {
-      if (after) await $.transaction.auditLog.create({ data: { actorId: $.viewer.id!, action: "member.changed", subjectId: after.id } });
+    for (const { operation, after } of writes.of("member")) {
+      if (operation === "create" && after) {
+        await $.transaction.notification.create({ data: { userId: after.userId, text: "You were added to a project" } });
+      }
     }
   },
 });
@@ -221,7 +219,7 @@ There is nothing to adopt: rows that existed before clientdb are read from your 
 
 - With the default `setup: "auto"`, deploy as usual; the first engine to start installs schema `clientdb` and the triggers.
 - With `setup: "verify"`, run your migrations (including the one `clientdb setup --print-sql` printed) before the new version starts.
-- `npx clientdb migrate src/sync/engine.ts` runs your [data migrations](/docs/server/migrations) and prunes old log entries; run it in your deploy step when you use them.
+- `npx clientdb migrate src/sync/engine.ts` runs your [data migrations](/docs/server/migrations) and prunes old log entries; run it once a release is live when you use them (see [when setup runs](/docs/server/migrations#when-setup-runs)).
 
 When your rules change, the new access plan is announced to connected clients, which revalidate what they hold under it.
 

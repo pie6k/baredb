@@ -225,7 +225,7 @@ export function getLlmsIndex() {
     });
     return `## ${section.title}\n\n${lines.join("\n")}`;
   });
-  return `# clientdb\n\n> clientdb: your Postgres, right in the client. Instant, and safe by one set of permission rules. A type-safe, local-first sync engine for Postgres apps. Clients hold a live, offline-capable replica of exactly the rows they may read, derived from typed permission rules. Prisma integration, a Next.js route handler with no sockets, React/MobX and Swift clients.\n\nThe full docs as one file: ${SITE_ORIGIN}/llms-full.txt\n\n${sections.join("\n\n")}\n`;
+  return `# clientdb\n\n> clientdb: your Postgres, right in the client. Instant, and safe by one set of permission rules. A type-safe, local-first sync engine for Postgres apps. Clients hold a live, offline-capable replica of exactly the rows they may read, derived from typed permission rules. Prisma integration (Prisma 5, 6 and 7), a Next.js route handler with no sockets, React/MobX and Swift clients.\n\nThe full docs as one file: ${SITE_ORIGIN}/llms-full.txt\n\n${sections.join("\n\n")}\n`;
 }
 
 /** `llms-full.txt`: every docs page in reading order, as Markdown. */
