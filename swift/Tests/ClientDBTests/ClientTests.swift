@@ -891,6 +891,8 @@ struct SyncTests {
     }
     let db = try await open(server)
     try await db.ready()
+    // An answer to a request sent before the bootstrap's tokens arrive is asked again: query once they are there.
+    try await db.sync()
     let query = db.comments.query(where: .startsWith(\.body, "a"), sortedBy: \.body, limit: 2)
     #expect(db.comments.query(where: .startsWith(\.body, "a"), sortedBy: \.body, limit: 2) === query, "interned by request")
     #expect(query.status == .loading, "the first read asks the server")
