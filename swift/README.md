@@ -28,7 +28,7 @@ With SwiftPM instead of an Xcode project:
 ```swift
 // Package.swift
 dependencies: [
-  .package(url: "https://github.com/pie6k/clientdb", from: "0.6.2"),
+  .package(url: "https://github.com/pie6k/clientdb", from: "0.6.3"),
 ],
 targets: [
   .target(
