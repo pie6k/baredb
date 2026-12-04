@@ -382,7 +382,7 @@ Measured on one machine with local Postgres, so network time is excluded. Detail
 | [`@clientdb/core`](packages/core) | The platform-neutral sync core and protocol types that the clients build on |
 | [Swift](swift) | `ClientDB` for iPhone and Mac: generated models, SwiftUI, SQLite |
 
-Install them from npm, for example `npm install @clientdb/schema @clientdb/client @clientdb/server @clientdb/prisma @clientdb/react`; [Installation](https://clientdb.com/docs/installation) has the details. Requirements: Node 22+, Postgres 14+, TypeScript 5.5+, and Prisma 7 for the Prisma integration.
+Install them from npm, for example `npm install @clientdb/schema @clientdb/client @clientdb/server @clientdb/prisma @clientdb/react`; [Installation](https://clientdb.com/docs/installation) has the details. Requirements: Node 22+, Postgres 14+, TypeScript 5.5+, and Prisma 5, 6 or 7 for the Prisma integration.
 
 ## Working on clientdb
 

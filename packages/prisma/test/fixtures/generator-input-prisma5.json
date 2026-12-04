@@ -1,0 +1,493 @@
+{
+ "prisma": "5.22.0",
+ "datamodel": "datasource db {\n  provider = \"postgresql\"\n  url      = env(\"DATABASE_URL\")\n}\n\ngenerator clientdb {\n  provider = \"node ./dump.mjs\"\n  output   = \"../out\"\n}\n\n/// Accounts sign in with email.\nmodel Account {\n  id        String   @id @default(uuid()) @db.Uuid\n  email     String   @unique @db.VarChar(320) // not @db.Text\n  name      String?  @default(\"@db.Fake(1) // not a comment\")\n  role      Role     @default(member)\n  balance   Decimal  @default(0) @db.Decimal(12, 2)\n  seq       BigInt   @default(autoincrement())\n  short     String   @default(nanoid(12))\n  external  String   @default(cuid()) @map(\"external_id\")\n  token     String   @default(dbgenerated(\"gen_random_uuid()\")) @db.Uuid\n  createdAt DateTime @default(now()) @db.Timestamptz(3)\n  updatedAt DateTime @updatedAt @db.Timestamptz(3)\n  bits      String?  @db.Bit(8)\n  tags      String[] @db.Text\n  meta      Json     @default(\"{}\") @db.JsonB\n  /// The account's posts.\n  posts     Post[]\n\n  @@index([email]) // @db.Ignored\n  @@map(\"accounts\")\n}\n\nenum Role {\n  member\n  admin\n}\n\nmodel Post {\n  id        String  @id @default(uuid(7))\n  accountId String  @db.Uuid\n  account   Account @relation(fields: [accountId], references: [id], onDelete: Cascade)\n  title     String  @db.VarChar(200)\n  slug      String\n  rank      Int     @db.SmallInt\n\n  @@unique([accountId, slug])\n}\n\nmodel PostTag {\n  postId String @db.Uuid\n  tag    String @db.Citext\n\n  @@id([postId, tag])\n}\n",
+ "dmmf": {
+  "datamodel": {
+   "enums": [
+    {
+     "name": "Role",
+     "values": [
+      {
+       "name": "member",
+       "dbName": null
+      },
+      {
+       "name": "admin",
+       "dbName": null
+      }
+     ],
+     "dbName": null
+    }
+   ],
+   "models": [
+    {
+     "name": "Account",
+     "dbName": "accounts",
+     "fields": [
+      {
+       "name": "id",
+       "kind": "scalar",
+       "isList": false,
+       "isRequired": true,
+       "isUnique": false,
+       "isId": true,
+       "isReadOnly": false,
+       "hasDefaultValue": true,
+       "type": "String",
+       "default": {
+        "name": "uuid(4)",
+        "args": []
+       },
+       "isGenerated": false,
+       "isUpdatedAt": false
+      },
+      {
+       "name": "email",
+       "kind": "scalar",
+       "isList": false,
+       "isRequired": true,
+       "isUnique": true,
+       "isId": false,
+       "isReadOnly": false,
+       "hasDefaultValue": false,
+       "type": "String",
+       "isGenerated": false,
+       "isUpdatedAt": false
+      },
+      {
+       "name": "name",
+       "kind": "scalar",
+       "isList": false,
+       "isRequired": false,
+       "isUnique": false,
+       "isId": false,
+       "isReadOnly": false,
+       "hasDefaultValue": true,
+       "type": "String",
+       "default": "@db.Fake(1) // not a comment",
+       "isGenerated": false,
+       "isUpdatedAt": false
+      },
+      {
+       "name": "role",
+       "kind": "enum",
+       "isList": false,
+       "isRequired": true,
+       "isUnique": false,
+       "isId": false,
+       "isReadOnly": false,
+       "hasDefaultValue": true,
+       "type": "Role",
+       "default": "member",
+       "isGenerated": false,
+       "isUpdatedAt": false
+      },
+      {
+       "name": "balance",
+       "kind": "scalar",
+       "isList": false,
+       "isRequired": true,
+       "isUnique": false,
+       "isId": false,
+       "isReadOnly": false,
+       "hasDefaultValue": true,
+       "type": "Decimal",
+       "default": 0,
+       "isGenerated": false,
+       "isUpdatedAt": false
+      },
+      {
+       "name": "seq",
+       "kind": "scalar",
+       "isList": false,
+       "isRequired": true,
+       "isUnique": false,
+       "isId": false,
+       "isReadOnly": false,
+       "hasDefaultValue": true,
+       "type": "BigInt",
+       "default": {
+        "name": "autoincrement",
+        "args": []
+       },
+       "isGenerated": false,
+       "isUpdatedAt": false
+      },
+      {
+       "name": "short",
+       "kind": "scalar",
+       "isList": false,
+       "isRequired": true,
+       "isUnique": false,
+       "isId": false,
+       "isReadOnly": false,
+       "hasDefaultValue": true,
+       "type": "String",
+       "default": {
+        "name": "nanoid(12)",
+        "args": [
+         12
+        ]
+       },
+       "isGenerated": false,
+       "isUpdatedAt": false
+      },
+      {
+       "name": "external",
+       "dbName": "external_id",
+       "kind": "scalar",
+       "isList": false,
+       "isRequired": true,
+       "isUnique": false,
+       "isId": false,
+       "isReadOnly": false,
+       "hasDefaultValue": true,
+       "type": "String",
+       "default": {
+        "name": "cuid",
+        "args": []
+       },
+       "isGenerated": false,
+       "isUpdatedAt": false
+      },
+      {
+       "name": "token",
+       "kind": "scalar",
+       "isList": false,
+       "isRequired": true,
+       "isUnique": false,
+       "isId": false,
+       "isReadOnly": false,
+       "hasDefaultValue": true,
+       "type": "String",
+       "default": {
+        "name": "dbgenerated",
+        "args": [
+         "gen_random_uuid()"
+        ]
+       },
+       "isGenerated": false,
+       "isUpdatedAt": false
+      },
+      {
+       "name": "createdAt",
+       "kind": "scalar",
+       "isList": false,
+       "isRequired": true,
+       "isUnique": false,
+       "isId": false,
+       "isReadOnly": false,
+       "hasDefaultValue": true,
+       "type": "DateTime",
+       "default": {
+        "name": "now",
+        "args": []
+       },
+       "isGenerated": false,
+       "isUpdatedAt": false
+      },
+      {
+       "name": "updatedAt",
+       "kind": "scalar",
+       "isList": false,
+       "isRequired": true,
+       "isUnique": false,
+       "isId": false,
+       "isReadOnly": false,
+       "hasDefaultValue": false,
+       "type": "DateTime",
+       "isGenerated": false,
+       "isUpdatedAt": true
+      },
+      {
+       "name": "bits",
+       "kind": "scalar",
+       "isList": false,
+       "isRequired": false,
+       "isUnique": false,
+       "isId": false,
+       "isReadOnly": false,
+       "hasDefaultValue": false,
+       "type": "String",
+       "isGenerated": false,
+       "isUpdatedAt": false
+      },
+      {
+       "name": "tags",
+       "kind": "scalar",
+       "isList": true,
+       "isRequired": true,
+       "isUnique": false,
+       "isId": false,
+       "isReadOnly": false,
+       "hasDefaultValue": false,
+       "type": "String",
+       "isGenerated": false,
+       "isUpdatedAt": false
+      },
+      {
+       "name": "meta",
+       "kind": "scalar",
+       "isList": false,
+       "isRequired": true,
+       "isUnique": false,
+       "isId": false,
+       "isReadOnly": false,
+       "hasDefaultValue": true,
+       "type": "Json",
+       "default": "{}",
+       "isGenerated": false,
+       "isUpdatedAt": false
+      },
+      {
+       "name": "posts",
+       "kind": "object",
+       "isList": true,
+       "isRequired": true,
+       "isUnique": false,
+       "isId": false,
+       "isReadOnly": false,
+       "hasDefaultValue": false,
+       "type": "Post",
+       "relationName": "AccountToPost",
+       "relationFromFields": [],
+       "relationToFields": [],
+       "isGenerated": false,
+       "isUpdatedAt": false,
+       "documentation": "The account's posts."
+      }
+     ],
+     "primaryKey": null,
+     "uniqueFields": [],
+     "uniqueIndexes": [],
+     "isGenerated": false,
+     "documentation": "Accounts sign in with email."
+    },
+    {
+     "name": "Post",
+     "dbName": null,
+     "fields": [
+      {
+       "name": "id",
+       "kind": "scalar",
+       "isList": false,
+       "isRequired": true,
+       "isUnique": false,
+       "isId": true,
+       "isReadOnly": false,
+       "hasDefaultValue": true,
+       "type": "String",
+       "default": {
+        "name": "uuid(7)",
+        "args": []
+       },
+       "isGenerated": false,
+       "isUpdatedAt": false
+      },
+      {
+       "name": "accountId",
+       "kind": "scalar",
+       "isList": false,
+       "isRequired": true,
+       "isUnique": false,
+       "isId": false,
+       "isReadOnly": true,
+       "hasDefaultValue": false,
+       "type": "String",
+       "isGenerated": false,
+       "isUpdatedAt": false
+      },
+      {
+       "name": "account",
+       "kind": "object",
+       "isList": false,
+       "isRequired": true,
+       "isUnique": false,
+       "isId": false,
+       "isReadOnly": false,
+       "hasDefaultValue": false,
+       "type": "Account",
+       "relationName": "AccountToPost",
+       "relationFromFields": [
+        "accountId"
+       ],
+       "relationToFields": [
+        "id"
+       ],
+       "relationOnDelete": "Cascade",
+       "isGenerated": false,
+       "isUpdatedAt": false
+      },
+      {
+       "name": "title",
+       "kind": "scalar",
+       "isList": false,
+       "isRequired": true,
+       "isUnique": false,
+       "isId": false,
+       "isReadOnly": false,
+       "hasDefaultValue": false,
+       "type": "String",
+       "isGenerated": false,
+       "isUpdatedAt": false
+      },
+      {
+       "name": "slug",
+       "kind": "scalar",
+       "isList": false,
+       "isRequired": true,
+       "isUnique": false,
+       "isId": false,
+       "isReadOnly": false,
+       "hasDefaultValue": false,
+       "type": "String",
+       "isGenerated": false,
+       "isUpdatedAt": false
+      },
+      {
+       "name": "rank",
+       "kind": "scalar",
+       "isList": false,
+       "isRequired": true,
+       "isUnique": false,
+       "isId": false,
+       "isReadOnly": false,
+       "hasDefaultValue": false,
+       "type": "Int",
+       "isGenerated": false,
+       "isUpdatedAt": false
+      }
+     ],
+     "primaryKey": null,
+     "uniqueFields": [
+      [
+       "accountId",
+       "slug"
+      ]
+     ],
+     "uniqueIndexes": [
+      {
+       "name": null,
+       "fields": [
+        "accountId",
+        "slug"
+       ]
+      }
+     ],
+     "isGenerated": false
+    },
+    {
+     "name": "PostTag",
+     "dbName": null,
+     "fields": [
+      {
+       "name": "postId",
+       "kind": "scalar",
+       "isList": false,
+       "isRequired": true,
+       "isUnique": false,
+       "isId": false,
+       "isReadOnly": false,
+       "hasDefaultValue": false,
+       "type": "String",
+       "isGenerated": false,
+       "isUpdatedAt": false
+      },
+      {
+       "name": "tag",
+       "kind": "scalar",
+       "isList": false,
+       "isRequired": true,
+       "isUnique": false,
+       "isId": false,
+       "isReadOnly": false,
+       "hasDefaultValue": false,
+       "type": "String",
+       "isGenerated": false,
+       "isUpdatedAt": false
+      }
+     ],
+     "primaryKey": {
+      "name": null,
+      "fields": [
+       "postId",
+       "tag"
+      ]
+     },
+     "uniqueFields": [],
+     "uniqueIndexes": [],
+     "isGenerated": false
+    }
+   ],
+   "types": [],
+   "indexes": [
+    {
+     "model": "Account",
+     "type": "id",
+     "isDefinedOnField": true,
+     "fields": [
+      {
+       "name": "id"
+      }
+     ]
+    },
+    {
+     "model": "Account",
+     "type": "unique",
+     "isDefinedOnField": true,
+     "fields": [
+      {
+       "name": "email"
+      }
+     ]
+    },
+    {
+     "model": "Account",
+     "type": "normal",
+     "isDefinedOnField": false,
+     "fields": [
+      {
+       "name": "email"
+      }
+     ]
+    },
+    {
+     "model": "Post",
+     "type": "id",
+     "isDefinedOnField": true,
+     "fields": [
+      {
+       "name": "id"
+      }
+     ]
+    },
+    {
+     "model": "Post",
+     "type": "unique",
+     "isDefinedOnField": false,
+     "fields": [
+      {
+       "name": "accountId"
+      },
+      {
+       "name": "slug"
+      }
+     ]
+    },
+    {
+     "model": "PostTag",
+     "type": "id",
+     "isDefinedOnField": false,
+     "fields": [
+      {
+       "name": "postId"
+      },
+      {
+       "name": "tag"
+      }
+     ]
+    }
+   ]
+  }
+ }
+}

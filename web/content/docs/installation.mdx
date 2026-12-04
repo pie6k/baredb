@@ -8,7 +8,7 @@ description: "Install the clientdb packages from npm."
 - Node 22 or newer
 - Postgres 14 or newer (CI runs 16 and 17)
 - TypeScript 5.5 or newer (the repo itself uses TypeScript 7)
-- Prisma 7, if you use the Prisma integration
+- Prisma 5, 6 or 7, if you use the Prisma integration (see [Prisma versions](/docs/schema/prisma#prisma-versions))
 
 ## Add the packages
 
@@ -23,7 +23,7 @@ npm install @clientdb/schema @clientdb/client @clientdb/server @clientdb/prisma 
 | `@clientdb/schema` | models, fields, relations and claims, shared by server and clients |
 | `@clientdb/client` | the database on the device; test helpers in `@clientdb/client/testing` |
 | `@clientdb/server` | permission rules, the sync engine, the route handler (`@clientdb/server/next`), test helpers (`@clientdb/server/testing`) and the `clientdb` command |
-| `@clientdb/prisma` | builds the schema from your Prisma models; the generator, the bookkeeping models and the triggers (`clientdb-prisma`) |
+| `@clientdb/prisma` | builds the schema from your Prisma models, and the generator that reads them (`clientdb-prisma`). It installs none of Prisma's packages: it works with the Prisma your app has |
 | `@clientdb/react` | `live()`, `useLive()` and `DatabaseProvider` |
 | `@clientdb/mobx` | instead of, or next to, `@clientdb/react`: makes the data MobX-observable (`mobx` is a peer dependency) |
 

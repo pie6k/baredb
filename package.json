@@ -31,6 +31,7 @@
     "bench:reads": "node --import tsx bench/readPath.ts",
     "bench:scale": "node --max-old-space-size=4096 --import tsx bench/scale/run.ts",
     "sim": "node --import tsx packages/simulator/src/cli.ts",
+    "test:prisma-fixtures": "node packages/prisma/fixtures/run.mjs",
     "spec:generate": "node --import tsx spec/tools/generate.ts",
     "web": "yarn workspace @clientdb/web",
     "build": "yarn workspaces foreach --all --no-private --topological run build",

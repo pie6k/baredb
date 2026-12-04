@@ -3,6 +3,7 @@
 // engine.migrate() on a direct connection (DIRECT_URL when set) and engine.prune(), prints the results and closes
 // the pool. With --dry-run it prints what they would do instead. `clientdb setup <module>` installs schema
 // `clientdb` and the capture triggers; with --print-sql it prints the SQL instead, for a migration of your own.
+import { existsSync } from "node:fs";
 import { findEngine, loadAppModule } from "./appModule";
 import type { MigrateResult, MigrationPlan } from "./migrations";
 import type { PruneResult } from "./retention";
@@ -16,7 +17,9 @@ const help = `${usage}
   --dry-run    prints what migrate would do and changes nothing.
   setup        installs schema clientdb, the capture triggers and the access plan (engine.setup()).
   --print-sql  prints the SQL setup would run and changes nothing: save it as a migration of your own
-               and create the engine with setup: "verify".`;
+               and create the engine with setup: "verify".
+
+Reads .env.local and .env from the working directory first (variables already set win).`;
 
 async function main(argv: readonly string[]) {
   const [command, path] = argv;
@@ -25,6 +28,7 @@ async function main(argv: readonly string[]) {
     return;
   }
   if ((command !== "migrate" && command !== "setup") || !path) throw new Error(usage);
+  loadEnvFiles();
   const flag = argv.indexOf("--export");
   const engine = findEngine(await loadAppModule(path), flag >= 0 ? argv[flag + 1] : undefined, `clientdb ${command}`);
   try {
@@ -45,6 +49,18 @@ async function main(argv: readonly string[]) {
     console.log(`clientdb: pruned (${describePrune(await engine.prune()).join(" · ")})`);
   } finally {
     await engine.close();
+  }
+}
+
+/**
+ * `.env.local`, then `.env`, from the working directory, as the Prisma CLI and Next.js read them: an app's
+ * DATABASE_URL usually lives there. Variables already set win, and so does `.env.local` over `.env`.
+ */
+function loadEnvFiles() {
+  for (const file of [".env.local", ".env"]) {
+    if (!existsSync(file)) continue;
+    process.loadEnvFile(file);
+    console.error(`clientdb: environment variables loaded from ${file}`);
   }
 }
 

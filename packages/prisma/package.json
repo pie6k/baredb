@@ -39,8 +39,15 @@
   },
   "dependencies": {
     "@clientdb/schema": "workspace:*",
-    "@clientdb/server": "workspace:*",
-    "@prisma/generator-helper": "^7.10.1"
+    "@clientdb/server": "workspace:*"
+  },
+  "peerDependencies": {
+    "prisma": ">=5.0.0"
+  },
+  "peerDependenciesMeta": {
+    "prisma": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@clientdb/client": "workspace:*",

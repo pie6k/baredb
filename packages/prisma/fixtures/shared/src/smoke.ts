@@ -1,0 +1,62 @@
+// The fixture app's end-to-end check: writes through Prisma Client reach a client over HTTP, and a client's writes
+// land in Prisma's uuid, varchar, decimal and timestamptz columns as Prisma reads them.
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { createDatabaseClient } from "@clientdb/client";
+import { createSyncServer } from "@clientdb/server";
+import { prisma } from "@/lib/prisma";
+import { engine } from "@/sync/engine";
+import { schema } from "@/sync/schema";
+
+function check(condition: unknown, message: string): asserts condition {
+  if (!condition) throw new Error(`smoke: ${message}`);
+}
+
+async function eventually(condition: () => boolean, message: string) {
+  for (let attempt = 0; attempt < 100 && !condition(); attempt++) await new Promise((resolve) => setTimeout(resolve, 50));
+  check(condition(), message);
+}
+
+const alice = await prisma.user.create({ data: { email: "alice@example.com", name: "Alice" } });
+const bob = await prisma.user.create({ data: { email: "bob@example.com", name: "Bob" } });
+const project = await prisma.project.create({ data: { name: "Launch", budget: "1234.50" } });
+await prisma.member.create({ data: { projectId: project.id, userId: alice.id, role: "admin" } });
+const fromPrisma = await prisma.todo.create({ data: { projectId: project.id, authorId: alice.id, title: "Written by Prisma" } });
+
+const sync = createSyncServer(engine, { session: (request) => ({ viewer: request.headers.authorization?.slice("Bearer ".length) ?? null }) });
+const server = createServer();
+sync.attach(server);
+await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/sync`;
+
+const db = createDatabaseClient({ schema, url, token: () => alice.id });
+try {
+  await db.$ready();
+  await db.$sync();
+  check(db.todo.get(fromPrisma.id)?.title === "Written by Prisma", "a todo Prisma Client created reaches the client");
+  check(db.project.get(project.id)?.budget === "1234.50", `the decimal budget arrives exactly (${db.project.get(project.id)?.budget})`);
+  check(typeof db.user.get(alice.id)?.createdAt === "number", "timestamptz arrives as a timestamp");
+  check(!db.user.get(bob.id), "Bob, in no project of Alice's, stays on the server");
+
+  // The client creates a todo: its id and externalRef are UUIDs it generates, into @db.Uuid columns.
+  const created = db.todo.create({ projectId: project.id, authorId: alice.id, title: "Written by the client" });
+  await db.$sync();
+  const stored = await prisma.todo.findUnique({ where: { id: created.id } });
+  check(stored?.title === "Written by the client", "the client's todo is in Prisma's table");
+  check(/^[0-9a-f-]{36}$/.test(stored.externalRef) && stored.externalRef === created.externalRef, "its externalRef is the client's UUID");
+  check(stored.updatedAt instanceof Date, "@updatedAt is filled in");
+
+  // Prisma Client writes again: an update and a delete reach the client.
+  await prisma.todo.update({ where: { id: created.id }, data: { done: true, title: "Done in Prisma" } });
+  await prisma.todo.delete({ where: { id: fromPrisma.id } });
+  await engine.sequenceNow();
+  await db.$sync();
+  await eventually(() => db.todo.get(created.id)?.done === true && !db.todo.get(fromPrisma.id), "Prisma's update and delete reach the client");
+  console.log("smoke: ok");
+} finally {
+  await db.$close();
+  await sync.close();
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  await engine.close();
+  await prisma.$disconnect();
+}

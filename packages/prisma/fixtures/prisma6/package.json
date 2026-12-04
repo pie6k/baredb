@@ -1,0 +1,10 @@
+{
+  "name": "clientdb-fixture-prisma6",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@prisma/client": "6.19.3",
+    "prisma": "6.19.3",
+    "tsx": "^4.21.0"
+  }
+}

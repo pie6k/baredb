@@ -294,10 +294,14 @@ __metadata:
     "@clientdb/server": "workspace:*"
     "@prisma/adapter-pg": "npm:^7.10.1"
     "@prisma/client": "npm:^7.10.1"
-    "@prisma/generator-helper": "npm:^7.10.1"
     pg: "npm:^8.23.1"
     prisma: "npm:^7.10.1"
     tsx: "npm:^4.23.15"
+  peerDependencies:
+    prisma: ">=5.0.0"
+  peerDependenciesMeta:
+    prisma:
+      optional: true
   bin:
     clientdb-prisma: ./bin/clientdb-prisma.mjs
   languageName: unknown
@@ -1296,13 +1300,6 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@prisma/dmmf@npm:7.10.1":
-  version: 7.10.1
-  resolution: "@prisma/dmmf@npm:7.10.1"
-  checksum: 10c0/f1422ae819bc44b2b15f1906c4f96034be48413a7dae86ef1b8bed0b362637a487eb1ac00169a5d92f1a2bdc318d8e7b71b395e982d70f3b71de364402c81ab8
-  languageName: node
-  linkType: hard
-
 "@prisma/driver-adapter-utils@npm:7.10.1":
   version: 7.10.1
   resolution: "@prisma/driver-adapter-utils@npm:7.10.1"
@@ -1339,24 +1336,6 @@ __metadata:
     "@prisma/engines-version": "npm:8.1.0-1.d1b3f377ca835d73fd50954a5e22128b9ebdd6b8"
     "@prisma/get-platform": "npm:7.10.1"
   checksum: 10c0/7af52d9105043ff2fb56ac38aaa57606ea56731bb3f3f6c5e1dc2adefa3f8b67cffc381460dedf55d6d118ef2d99c4dbe46a7989f70a2204f70d9c6819227876
-  languageName: node
-  linkType: hard
-
-"@prisma/generator-helper@npm:^7.10.1":
-  version: 7.10.1
-  resolution: "@prisma/generator-helper@npm:7.10.1"
-  dependencies:
-    "@prisma/debug": "npm:7.10.1"
-    "@prisma/dmmf": "npm:7.10.1"
-    "@prisma/generator": "npm:7.10.1"
-  checksum: 10c0/63249efc299f316bd5cc963c4b2c863961cf86efca186b1ac25005bbe359f1119f3f2ed5ce6c3f5e305948c6ef857b9c6dc1b40c35015610a5241b8443dbff94
-  languageName: node
-  linkType: hard
-
-"@prisma/generator@npm:7.10.1":
-  version: 7.10.1
-  resolution: "@prisma/generator@npm:7.10.1"
-  checksum: 10c0/9c59ee7376a5ede6c75968aa9a290f343b746f993cffc62c6de3e5d0b221809aa21e13810c3ec99f3912d27eca9a5512f75e9dfd66538628e49cf7c3ea3721d8
   languageName: node
   linkType: hard
 

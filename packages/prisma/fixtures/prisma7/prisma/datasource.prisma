@@ -1,0 +1,13 @@
+datasource db {
+  provider = "postgresql"
+}
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+generator clientdb {
+  provider = "clientdb-prisma"
+  output   = "../src/generated/clientdb"
+}

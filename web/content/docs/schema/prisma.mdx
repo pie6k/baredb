@@ -19,7 +19,7 @@ generator clientdb {
 
 `prisma generate` now also writes `src/generated/clientdb/index.ts`: your Prisma models as plain `as const` data. It has literal types, so `fromPrisma` can type every model and field from it, and it is safe to import in the browser. Nothing else is generated: entity classes are built at runtime.
 
-The generator fails with a clear message until clientdb's own tables are in `schema.prisma` (see [below](#clientdbs-tables-as-prisma-models)).
+The generator runs under Prisma 5, 6 and 7, and nothing else goes into `schema.prisma` (see [Prisma versions](#prisma-versions)).
 
 ## `fromPrisma(prismaModels, options)`
 
@@ -119,6 +119,33 @@ notSecret: { Attachment: ["storageKey"] }, // an object storage path, fine to se
 | `onDelete: Cascade`, `SetNull`, other (`Restrict`, `NoAction`, `SetDefault`) | `"cascade"`, `"setNull"`, `"restrict"`; without one, Prisma's defaults (`SetNull` for optional relations, `Restrict` for required ones) |
 
 Give every foreign key of a lazy model an index (`@@index([todoId])`): lazy reads load by foreign key, and Postgres doesn't index them on its own.
+
+## Prisma versions
+
+Prisma 5, 6 and 7 work the same way: the same generator, the same `fromPrisma`, and the same `npx clientdb` commands. `@clientdb/prisma` depends on none of Prisma's packages, so installing it adds nothing next to the Prisma your app already has.
+
+What differs between versions is handled for you:
+
+- **Native types.** Prisma 5 doesn't tell generators about `@db.*` attributes, so the generator reads them from `schema.prisma` itself, and `@db.Uuid`, `@db.VarChar(…)` and the others map as they do on Prisma 7. With a multi-file schema (`prismaSchemaFolder`), it reads every `.prisma` file in the schema's folder.
+- **Defaults.** Prisma 5 names `@default(uuid())` as `uuid(4)`. It reads as `uuid()`, a UUIDv7 generated on the device.
+- **Environment.** `npx clientdb setup` and `migrate` read `.env.local` and `.env` from the working directory, as the Prisma CLI does. Variables already set win.
+- **Prisma Client.** Use whichever your Prisma version has: `new PrismaClient()` from `@prisma/client` on Prisma 5 and 6, or the generated client with a driver adapter such as `@prisma/adapter-pg` on Prisma 7. Its writes sync through the capture triggers either way.
+
+The generator stops with an error that says what to do when the datasource isn't PostgreSQL, or when the project has a Prisma older than 5.
+
+Without the generator, pass Prisma's DMMF to `datamodelSubset`. On Prisma 5, also pass the schema's source, because Prisma 5's DMMF has no native types:
+
+```ts
+import { readFileSync } from "node:fs";
+import { getDMMF } from "@prisma/internals";
+import { datamodelSubset, fromPrisma } from "@clientdb/prisma";
+
+const source = readFileSync("prisma/schema.prisma", "utf8");
+const dmmf = await getDMMF({ datamodel: source });
+export const schema = fromPrisma(datamodelSubset(dmmf.datamodel, { schema: source }), { /* options */ });
+```
+
+Leaving out `schema` with a Prisma 5 DMMF is an error that says so, rather than a guess. The generator is still the simpler path: its output is typed, so `fromPrisma`'s options are checked against your models.
 
 ## clientdb's own tables
 
