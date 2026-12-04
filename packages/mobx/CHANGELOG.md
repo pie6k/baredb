@@ -1,5 +1,13 @@
 # @clientdb/mobx
 
+## 0.6.2
+
+### Patch Changes
+
+- Updated dependencies [f747ea0]
+- Updated dependencies [b26cb30]
+  - @clientdb/client@0.6.2
+
 ## 0.6.1
 
 ### Patch Changes
