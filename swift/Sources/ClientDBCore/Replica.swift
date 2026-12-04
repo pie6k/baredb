@@ -136,8 +136,8 @@ public final class LocalTransaction {
   public let mode: TransactionMode
   public internal(set) var undoable = true
   public internal(set) var sealed = false
-  /// The sync id when it was first sent (`WireTransaction.base`); nil until then.
-  public internal(set) var base: String?
+  /// The sync id when it was first sent (`WireTransaction.baseSyncId`); nil until then.
+  public internal(set) var baseSyncId: String?
 
   init(id: String, clientId: String, mode: TransactionMode) {
     self.id = id
@@ -879,7 +879,7 @@ public final class Replica {
 
   /// Sealed transactions not yet confirmed or rejected, in commit order.
   public func outbox() -> [WireTransaction] {
-    unsettled.map { WireTransaction(clientId: $0.clientId, clientTransactionId: $0.id, operations: $0.operations, base: $0.base) }
+    unsettled.map { WireTransaction(clientId: $0.clientId, clientTransactionId: $0.id, operations: $0.operations, baseSyncId: $0.baseSyncId) }
   }
 
   /// About to send the outbox: every transaction not sent before takes the current sync id as its `base`. Returns
@@ -887,8 +887,8 @@ public final class Replica {
   public func stampBases() -> [String] {
     guard let syncId else { return [] }
     var stamped: [String] = []
-    for transaction in unsettled where transaction.base == nil {
-      transaction.base = syncId
+    for transaction in unsettled where transaction.baseSyncId == nil {
+      transaction.baseSyncId = syncId
       stamped.append(transaction.id)
     }
     return stamped
@@ -897,7 +897,7 @@ public final class Replica {
   /// The server refused, unapplied, the request that first sent these transactions: they count as never sent.
   public func unstampBases(_ transactionIds: [String]) {
     let ids = Set(transactionIds)
-    for transaction in unsettled where ids.contains(transaction.id) { transaction.base = nil }
+    for transaction in unsettled where ids.contains(transaction.id) { transaction.baseSyncId = nil }
   }
 
   public var pendingCount: Int { unsettled.count }
@@ -1393,7 +1393,7 @@ public final class Replica {
     row.hidden = nil
     persist(row)
     if accessLost {
-      for transaction in row.transactions ?? [] where transaction.sealed && transaction.base == nil && transaction.mode != .preview {
+      for transaction in row.transactions ?? [] where transaction.sealed && transaction.baseSyncId == nil && transaction.mode != .preview {
         settle(transaction.id, TransactionRejection(clientTransactionId: transaction.id, code: "AccessLost", message: "Lost access to \(row.model) \(row.id)"))
       }
     }
@@ -2019,7 +2019,7 @@ public final class Replica {
     nextReplayId += 1
     replays[id] = ReplayRecord(keys: lazyKeys, rows: lazyRows)
     for address in addresses { interestAdded.insert(address) }
-    replaysOut.append(Replay(id: id, addresses: addresses.elements, since: stamp, tokens: tokens))
+    replaysOut.append(Replay(id: id, addresses: addresses.elements, sinceStamp: stamp, tokens: tokens))
   }
 
   /// The answer to a replay: what its addresses received after the answer was read.
@@ -2173,7 +2173,7 @@ public final class Replica {
         }
         transaction = try? seal()
       }
-      transaction?.base = wire.base
+      transaction?.baseSyncId = wire.baseSyncId
     }
   }
 

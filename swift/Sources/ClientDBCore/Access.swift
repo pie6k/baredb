@@ -63,7 +63,7 @@ public enum TokenRef: Sendable {
   case claim(name: String)
 
   init?(json: JSONValue) {
-    switch json["t"]?.stringValue {
+    switch json["type"]?.stringValue {
     case "token": self = .token(kind: json["kind"]?.stringValue ?? "", column: json["column"]?.stringValue ?? "")
     case "id": self = .id(kind: json["kind"]?.stringValue ?? "")
     case "fkToken": self = .fkToken(kind: json["kind"]?.stringValue ?? "", column: json["column"]?.stringValue ?? "")
@@ -101,12 +101,12 @@ public indirect enum Condition: Sendable {
   case any([Condition])
 
   init(json: JSONValue) throws {
-    switch json["t"]?.stringValue {
+    switch json["type"]?.stringValue {
     case "eq", "ne":
       let value = json["value"] ?? .null
       let compared: ConditionValue = value["viewerId"]?.boolValue == true ? .viewerId : .value(value)
-      self = .equals(field: json["field"]?.stringValue ?? "", value: compared, negated: json["t"]?.stringValue == "ne")
-    case "in", "nin": self = .member(field: json["field"]?.stringValue ?? "", values: json["values"]?.arrayValue ?? [], negated: json["t"]?.stringValue == "nin")
+      self = .equals(field: json["field"]?.stringValue ?? "", value: compared, negated: json["type"]?.stringValue == "ne")
+    case "in", "nin": self = .member(field: json["field"]?.stringValue ?? "", values: json["values"]?.arrayValue ?? [], negated: json["type"]?.stringValue == "nin")
     case "and": self = .all(try (json["items"]?.arrayValue ?? []).map(Condition.init(json:)))
     case "or": self = .any(try (json["items"]?.arrayValue ?? []).map(Condition.init(json:)))
     default: throw ProtocolError("Bad condition \(json.serialized())")
@@ -160,7 +160,7 @@ public enum Atom: Sendable {
   case parent(relation: String, column: String, model: String, condition: Condition)
 
   init(json: JSONValue) throws {
-    switch json["t"]?.stringValue {
+    switch json["type"]?.stringValue {
     case "public": self = .public
     case "authenticated": self = .authenticated
     case "deny":

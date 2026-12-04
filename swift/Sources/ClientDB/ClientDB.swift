@@ -999,7 +999,7 @@ public struct ModelCollection<T: Entity> {
     return db.entity(T.self, db.replica.tableIfExists(T.modelName)!.rows[id]!)
   }
 
-  /// `forceSync()` for up to 100 rows of this model by id, whether they are on the device or not.
+  /// `forceSync()` for rows of this model by id, whether they are on the device or not.
   @discardableResult
   public func forceSync(_ ids: [String]) async throws -> ForceSyncOutcome { try await db.forceSync(T.modelName, ids: ids) }
 

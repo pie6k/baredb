@@ -27,7 +27,7 @@ public struct SchemaState: Sendable, Hashable {
 }
 
 /// A manifest's schema id: the first 32 hex digits of the SHA-256 of its canonical JSON (keys sorted, no spaces), as
-/// `spec/schema-ids.json` lists.
+/// `spec/hashes.json` lists.
 public func schemaId(of manifest: [String: String]) -> String {
   let canonical = JSONValue.object(JSONObject(manifest.keys.sorted { $0.jsLess($1) }.map { ($0, .string(manifest[$0]!)) })).serialized()
   return String(sha256Hex(Array(canonical.utf8)).prefix(32))

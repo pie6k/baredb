@@ -640,7 +640,7 @@ struct SyncTests {
     await eventually(on: server) { $0.field("team", "t1", 1) == "Olga's name" }
     #expect(rename.isPending)
     let stored = await storage.load()?.snapshot.outbox.first { $0.clientTransactionId == rename.transactionId }
-    #expect(stored?.base != nil, "stored with its base before it was sent")
+    #expect(stored?.baseSyncId != nil, "stored with its baseSyncId before it was sent")
     await server.setLosesAnswers(false)
 
     try await max.teams["t1"]!.update { $0.name = "Max's name" }.confirmed()
@@ -952,7 +952,7 @@ struct SyncTests {
     let db = try await open(server)
     try await db.ready()
     try await db.action(optimistic: { db in try db.teams["t1"]!.update { $0.name = "Renaming…" } }) {
-      await server.setPullFailure(.unauthorized)
+      await server.setPullFailure(SyncError.unauthorized)
     }
     await eventually { db.teams["t1"]?.name == "Core" }
     #expect(db.teams["t1"]?.name == "Core", "no later sync would remove the preview")
@@ -976,6 +976,53 @@ struct SyncTests {
       Testing.Issue.record("expected outdated, got \(db.syncStatus)")
       return
     }
+  }
+
+  @Test func messagesOfAnotherProtocolVersionStopSyncAsOutdated() async throws {
+    let server = FakeServer(schema: .generated)
+    let db = try await open(server)
+    try await db.ready()
+    await server.setPullFailure(ProtocolError("Unknown stream message {\"type\":\"bogus\"}", mismatch: true))
+    await #expect(throws: (any Error).self) { try await db.sync() }
+    await eventually { if case .outdated = db.syncStatus { true } else { false } }
+    guard case .outdated = db.syncStatus else {
+      Testing.Issue.record("expected outdated, got \(db.syncStatus)")
+      return
+    }
+  }
+
+  @Test func actionsOfUnknownTypesAreDroppedAndEverythingHeldRevalidated() async throws {
+    let server = FakeServer(schema: .generated)
+    await server.seed("team", ["id": "t1", "name": "Core"])
+    let db = try await open(server)
+    try await db.ready()
+    let revalidations = await server.revalidations.count
+    await server.setExtraPullLines([.actions([], droppedUnknownActions: true)])
+    try await db.sync()
+    await eventually(on: server) { $0.revalidations.count > revalidations }
+    #expect(await server.revalidations.count > revalidations)
+    #expect(db.teams["t1"]?.name == "Core")
+    await db.close()
+  }
+
+  @Test func loadsAndForceSyncsAreSplitByTheServersLimits() async throws {
+    let server = FakeServer(schema: .generated)
+    await server.setLimits(Limits(loads: 2, forceSyncIds: 1, bodyBytes: 1024))
+    await server.seed("team", ["id": "t1", "name": "Core"])
+    for index in 1...3 {
+      await seedIssue(server, "i\(index)", updatedAt: Double(index))
+      await server.seed("comment", ["id": .string("c\(index)"), "issueId": .string("i\(index)"), "body": "hello"])
+    }
+    let db = try await open(server)
+    try await db.ready()
+    _ = db.issues.all.rows.map { $0.comments.count }
+    await eventually { db.issues.all.rows.allSatisfy { $0.comments.status == .complete } }
+    #expect(db.issues.all.rows.map { $0.comments.count } == [1, 1, 1])
+    #expect(await server.partialRequests.sorted { $0.count > $1.count } == [["comment.issueId=i1", "comment.issueId=i2"], ["comment.issueId=i3"]])
+    let outcome = try await db.issues.forceSync(["i1", "i2", "missing"])
+    #expect(outcome.missing == ["missing"])
+    #expect(await server.forceSyncs.map(\.ids).sorted { $0[0] < $1[0] } == [["i1"], ["i2"], ["missing"]])
+    await db.close()
   }
 
   @Test func newerServerWithUnchangedModelsKeepsSyncing() async throws {

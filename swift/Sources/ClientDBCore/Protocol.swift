@@ -1,11 +1,61 @@
 import Foundation
 
-/// Wire protocol v3 (`spec/protocol.md`, `spec/protocol.schema.json`). Rows travel as arrays in schema
+/// Wire protocol v4 (`spec/protocol.md`, `spec/protocol.schema.json`). Rows travel as arrays in schema
 /// field order; operations are keyed by field name.
 public let protocolVersion = 4
 
-/// The header every HTTP request names its schema id in (`Schema.id`); the WebSocket `hello` carries it as `schema`.
+/// HTTP request headers describing the client, named after the WebSocket `hello`'s fields: the protocol version (every
+/// request), the schema id (`Schema.id`) and the client id (every request but `/token` and `/schema`), and the hash of
+/// the access plan the client holds (answers carry the plan unless it names theirs).
+public let protocolHeader = "ClientDB-Protocol"
 public let schemaHeader = "ClientDB-Schema"
+public let clientIdHeader = "ClientDB-Client-Id"
+public let planHashHeader = "ClientDB-Plan-Hash"
+
+/// Error codes of `{ type: "error" }` answers in this protocol version; a client treats any other as `ProtocolMismatch`.
+public let errorCodes: Set<String> = [
+  "BadRequest", "Unauthorized", "Forbidden", "NotAllowed", "NotFound", "ProtocolMismatch", "SchemaUnknown", "Internal", "Unavailable", "NotMigrated",
+]
+
+/// WebSocket close codes: the HTTP status of the error that closed the socket plus 4000, and four of their own.
+public enum CloseCode {
+  /// The server is going away: reconnect.
+  public static let goingAway = 1001
+  /// The server failed (`Internal`, `Unavailable`): reconnect with backoff.
+  public static let serverError = 1011
+  /// After `revalidate` or `reset`: start over as the message said, then reconnect.
+  public static let startOver = 4205
+  /// The client's requests resolve another session than the socket's: reconnect.
+  public static let sessionChanged = 4300
+  public static let unauthorized = 4401
+  public static let notAllowed = 4403
+  public static let protocolMismatch = 4409
+  public static let schemaUnknown = 4412
+}
+
+/// The server's request limits (`meta`, the WebSocket `hello`): clients split larger requests.
+public struct Limits: Sendable, Hashable {
+  /// The most load keys per `POST …/partial`.
+  public var loads: Int
+  /// The most ids per `POST …/force-sync`.
+  public var forceSyncIds: Int
+  /// The largest request body or WebSocket message, in bytes.
+  public var bodyBytes: Int
+
+  public init(loads: Int, forceSyncIds: Int, bodyBytes: Int) {
+    self.loads = loads
+    self.forceSyncIds = forceSyncIds
+    self.bodyBytes = bodyBytes
+  }
+
+  /// What a client assumes before the server named its limits.
+  public static let defaults = Limits(loads: 1000, forceSyncIds: 100, bodyBytes: 16 * 1024 * 1024)
+
+  init?(json: JSONValue?) {
+    guard let json, let loads = json["loads"]?.intValue, let forceSyncIds = json["forceSyncIds"]?.intValue else { return nil }
+    self.init(loads: max(1, loads), forceSyncIds: max(1, forceSyncIds), bodyBytes: json["bodyBytes"]?.intValue ?? Self.defaults.bodyBytes)
+  }
+}
 
 public typealias RowData = JSONObject
 /// A row as stored and bootstrapped: `[...fields, stamp]`, followed by the names of its hidden restricted fields when
@@ -14,7 +64,12 @@ public typealias WireRow = [JSONValue]
 
 public struct ProtocolError: Error, CustomStringConvertible {
   public let description: String
-  public init(_ description: String) { self.description = description }
+  /// The peer speaks another protocol version (a message or error code this one doesn't know): the app must update.
+  public let mismatch: Bool
+  public init(_ description: String, mismatch: Bool = false) {
+    self.description = description
+    self.mismatch = mismatch
+  }
 }
 
 private func string(_ json: JSONValue, _ key: String) throws -> String {
@@ -106,25 +161,25 @@ public struct WireTransaction: Sendable, Hashable {
   /// The sync id the client had when it first sent the transaction (nil until then). The server applied it, if ever,
   /// at that position or later, so once it no longer keeps the transaction's id it can tell a resend it may have
   /// applied (refused as `Stale`) from one it never saw.
-  public let base: String?
+  public let baseSyncId: String?
 
-  public init(clientId: String, clientTransactionId: String, operations: [WriteOperation], base: String? = nil) {
+  public init(clientId: String, clientTransactionId: String, operations: [WriteOperation], baseSyncId: String? = nil) {
     self.clientId = clientId
     self.clientTransactionId = clientTransactionId
     self.operations = operations
-    self.base = base
+    self.baseSyncId = baseSyncId
   }
 
   public init(json: JSONValue) throws {
     clientId = try string(json, "clientId")
     clientTransactionId = try string(json, "clientTransactionId")
     operations = try (json["operations"]?.arrayValue ?? []).map(WriteOperation.init(json:))
-    base = json["base"]?.stringValue
+    baseSyncId = json["baseSyncId"]?.stringValue
   }
 
   public var json: JSONValue {
     var object: JSONObject = ["clientId": .string(clientId), "clientTransactionId": .string(clientTransactionId), "operations": .array(operations.map(\.json))]
-    if let base { object["base"] = .string(base) }
+    if let baseSyncId { object["baseSyncId"] = .string(baseSyncId) }
     return .object(object)
   }
 }
@@ -153,6 +208,17 @@ public enum SyncAction: Sendable, Hashable {
     case "plan": self = .plan(hash: try string(json, "hash"))
     default: throw ProtocolError("Unknown action \(json.serialized())")
     }
+  }
+
+  /// The action types of this protocol version.
+  static let types: Set<String> = ["upsert", "delete", "tokens", "invalidate", "plan"]
+
+  /// A list of actions without those of a type this client doesn't know (a newer server); `droppedUnknown` says
+  /// whether there were any, so the client can revalidate what they may have changed.
+  public static func known(_ json: JSONValue?) throws -> (actions: [SyncAction], droppedUnknown: Bool) {
+    let list = json?.arrayValue ?? []
+    let known = list.filter { $0["type"]?.stringValue.map(types.contains) == true }
+    return (try known.map(SyncAction.init(json:)), known.count != list.count)
   }
 
   public var json: JSONValue {
@@ -247,11 +313,21 @@ public struct LoadResult: Sendable, Hashable {
   }
 
   public init(json: JSONValue) throws {
-    actions = try (json["actions"]?.arrayValue ?? []).map(SyncAction.init(json:))
+    actions = try SyncAction.known(json["actions"]).actions
     covered = try loadKeys(json["covered"])
     stamp = json["stamp"]?.intValue ?? 0
     tokens = strings(json["tokens"])
     planHash = json["planHash"]?.stringValue ?? ""
+  }
+
+  /// Answers of one request split by the server's limits, as one: read at the earliest of their stamps, which keeps the
+  /// client asking for the stream up to the newest.
+  public static func merged(_ results: [LoadResult]) -> LoadResult {
+    guard var merged = results.min(by: { $0.stamp < $1.stamp }) else { return LoadResult(actions: [], covered: [], stamp: 0, tokens: [], planHash: "") }
+    if results.count == 1 { return merged }
+    merged.actions = results.flatMap(\.actions)
+    merged.covered = results.flatMap(\.covered)
+    return merged
   }
 }
 
@@ -263,6 +339,8 @@ public struct SyncPacket: Sendable, Hashable {
   public var rejected: [TransactionRejection]
   /// The access plan, when a `plan` action announced one the client doesn't have.
   public var plan: AccessPlan?
+  /// Actions of a type this client doesn't know were dropped: everything held must be revalidated.
+  public var droppedUnknownActions = false
 
   public init(syncId: String?, actions: [SyncAction] = [], confirmed: [String] = [], rejected: [TransactionRejection] = [], plan: AccessPlan? = nil) {
     self.syncId = syncId
@@ -274,54 +352,64 @@ public struct SyncPacket: Sendable, Hashable {
 
   public init(json: JSONValue) throws {
     syncId = json["syncId"]?.stringValue
-    actions = try (json["actions"]?.arrayValue ?? []).map(SyncAction.init(json:))
+    (actions, droppedUnknownActions) = try SyncAction.known(json["actions"])
     confirmed = strings(json["confirmed"])
     rejected = try (json["rejected"]?.arrayValue ?? []).map(TransactionRejection.init(json:))
     plan = try ClientDBCore.plan(json["plan"])
   }
 }
 
-/// Changes of `addresses` the stream filtered out after `since` (a lazy answer read behind the stream).
+/// Changes of `addresses` the stream filtered out after `sinceStamp` (a lazy answer read behind the stream).
 public struct Replay: Sendable, Hashable {
   public let id: String
   public let addresses: [String]
-  public let since: Int
+  public let sinceStamp: Int
   public let tokens: [String]
 
-  public init(id: String, addresses: [String], since: Int, tokens: [String]) {
+  public init(id: String, addresses: [String], sinceStamp: Int, tokens: [String]) {
     self.id = id
     self.addresses = addresses
-    self.since = since
+    self.sinceStamp = sinceStamp
     self.tokens = tokens
   }
 
   public init(json: JSONValue) throws {
     id = try string(json, "id")
     addresses = strings(json["addresses"])
-    since = json["since"]?.intValue ?? 0
+    sinceStamp = json["sinceStamp"]?.intValue ?? 0
     tokens = strings(json["tokens"])
   }
 
-  public var json: JSONValue { ["id": .string(id), "addresses": stringList(addresses), "since": .number(Double(since)), "tokens": stringList(tokens)] }
+  public var json: JSONValue {
+    ["id": .string(id), "addresses": stringList(addresses), "sinceStamp": .number(Double(sinceStamp)), "tokens": stringList(tokens)]
+  }
 }
 
-/// A replay's answer through the stream position `through`; `actions` nil: the log was pruned past `since`.
+/// A replay's answer, read through the stream position `stamp`; `actions` nil: the log was pruned past `sinceStamp`.
 public struct ReplayResult: Sendable, Hashable {
   public let id: String
-  public let through: Int
+  public let stamp: Int
   public let actions: [SyncAction]?
+  /// Actions of a type this client doesn't know were dropped: everything held must be revalidated.
+  public var droppedUnknownActions = false
 
-  public init(id: String, through: Int, actions: [SyncAction]?) {
+  public init(id: String, stamp: Int, actions: [SyncAction]?) {
     self.id = id
-    self.through = through
+    self.stamp = stamp
     self.actions = actions
   }
 
   public init(json: JSONValue) throws {
     id = try string(json, "id")
-    through = json["through"]?.intValue ?? 0
+    stamp = json["stamp"]?.intValue ?? 0
     let list = json["actions"]
-    actions = list == nil || list!.isNull ? nil : try (list!.arrayValue ?? []).map(SyncAction.init(json:))
+    if let list, !list.isNull {
+      let known = try SyncAction.known(list)
+      actions = known.actions
+      droppedUnknownActions = known.droppedUnknown
+    } else {
+      actions = nil
+    }
   }
 }
 
@@ -358,20 +446,17 @@ public enum RevalidateItem: Sendable, Hashable {
 public struct RevalidateRequest: Sendable, Hashable {
   public let items: [RevalidateItem]
   public let digests: [String: String]
+  /// The plan the client evaluates with, sent as `ClientDB-Plan-Hash`: the answer carries the plan when it differs.
   public let planHash: String?
-  /// The asking client: a server with its socket open closes that socket when this request's session differs.
-  public var clientId: String?
 
-  public init(items: [RevalidateItem], digests: [String: String], planHash: String?, clientId: String? = nil) {
+  public init(items: [RevalidateItem], digests: [String: String], planHash: String?) {
     self.items = items
     self.digests = digests
     self.planHash = planHash
-    self.clientId = clientId
   }
 
   public var json: JSONValue {
-    var object: JSONObject = ["items": .array(items.map(\.json)), "planHash": planHash.map(JSONValue.string) ?? .null]
-    if let clientId { object["clientId"] = .string(clientId) }
+    var object: JSONObject = ["items": .array(items.map(\.json))]
     if !digests.isEmpty { object["digests"] = .object(JSONObject(digests.keys.sorted { $0.jsLess($1) }.map { ($0, .string(digests[$0]!)) })) }
     return .object(object)
   }
@@ -437,12 +522,12 @@ public enum SessionPermission: String, Sendable, Hashable {
   case load, forceSync
 }
 
-/// Resume point sent by `POST …/pull` and the WebSocket `hello`.
+/// The WebSocket `hello`: the client (sent as headers on HTTP) and where its stream starts (the body of `POST …/pull`).
 public struct Hello: Sendable, Hashable {
   public var clientId: String
   /// Last applied sync id; nil for a client that needs a bootstrap.
-  public var since: String?
-  /// The viewer's tokens as of `since`.
+  public var sinceSyncId: String?
+  /// The viewer's tokens as of `sinceSyncId`.
   public var knownTokens: [String]
   /// The access plan the client evaluates with.
   public var planHash: String?
@@ -453,9 +538,11 @@ public struct Hello: Sendable, Hashable {
   /// The addresses whose row changes the client wants (lazy models); nil: every change the viewer may read.
   public var interest: [String]?
 
-  public init(clientId: String, since: String?, knownTokens: [String], planHash: String?, clientIds: [String] = [], load: LoadMode = .schema, interest: [String]? = nil) {
+  public init(
+    clientId: String, sinceSyncId: String?, knownTokens: [String], planHash: String?, clientIds: [String] = [], load: LoadMode = .schema, interest: [String]? = nil
+  ) {
     self.clientId = clientId
-    self.since = since
+    self.sinceSyncId = sinceSyncId
     self.knownTokens = knownTokens
     self.planHash = planHash
     self.clientIds = clientIds
@@ -463,11 +550,9 @@ public struct Hello: Sendable, Hashable {
     self.interest = interest
   }
 
-  public var json: JSONObject {
-    var object: JSONObject = [
-      "protocol": .number(Double(protocolVersion)), "clientId": .string(clientId), "since": since.map(JSONValue.string) ?? .null,
-      "knownTokens": stringList(knownTokens), "planHash": planHash.map(JSONValue.string) ?? .null,
-    ]
+  /// Where the stream starts: the body of a pull, and the rest of the WebSocket `hello`.
+  public var streamStart: JSONObject {
+    var object: JSONObject = ["sinceSyncId": sinceSyncId.map(JSONValue.string) ?? .null, "knownTokens": stringList(knownTokens)]
     if !clientIds.isEmpty { object["clientIds"] = stringList(clientIds) }
     if load != .schema { object["load"] = .string(load.rawValue) }
     if let interest { object["interest"] = stringList(interest) }
@@ -475,19 +560,19 @@ public struct Hello: Sendable, Hashable {
   }
 }
 
-/// An interest set as a change of the set whose hash is `base`.
+/// An interest set as a change of the set whose hash is `baseHash`.
 public struct InterestChange: Sendable, Hashable {
-  public let base: String
+  public let baseHash: String
   public let add: [String]
   public let remove: [String]
 
-  public init(base: String, add: [String], remove: [String]) {
-    self.base = base
+  public init(baseHash: String, add: [String], remove: [String]) {
+    self.baseHash = baseHash
     self.add = add
     self.remove = remove
   }
 
-  public var json: JSONValue { ["base": .string(base), "add": stringList(add), "remove": stringList(remove)] }
+  public var json: JSONValue { ["baseHash": .string(baseHash), "add": stringList(add), "remove": stringList(remove)] }
 }
 
 public struct PullRequest: Sendable, Hashable {
@@ -511,28 +596,15 @@ public struct PullRequest: Sendable, Hashable {
     self.pending = pending
   }
 
+  /// The body; the client goes in the request's headers.
   public var json: JSONValue {
-    var object = hello.json
+    var object = hello.streamStart
     if let interestHash { object["interestHash"] = .string(interestHash) }
     if let interestChange { object["interestChange"] = interestChange.json }
     if !replays.isEmpty { object["replays"] = .array(replays.map(\.json)) }
     if !transactions.isEmpty { object["transactions"] = .array(transactions.map(\.json)) }
     if !pending.isEmpty { object["pending"] = stringList(pending) }
     return .object(object)
-  }
-}
-
-public struct PushResult: Sendable, Hashable {
-  public let clientTransactionId: String
-  public let ok: Bool
-  public let duplicate: Bool
-  public let rejection: TransactionRejection?
-
-  public init(json: JSONValue) throws {
-    clientTransactionId = try string(json, "clientTransactionId")
-    ok = json["ok"]?.boolValue ?? false
-    duplicate = json["duplicate"]?.boolValue ?? false
-    rejection = try json["rejection"].flatMap { $0.isNull ? nil : try TransactionRejection(json: $0) }
   }
 }
 
@@ -768,27 +840,18 @@ public struct QueryResult: Sendable, Hashable {
 
 // MARK: - Force sync
 
-/// At most this many ids per `POST …/force-sync`.
-public let forceSyncMaxIds = 100
-
-/// Body of `POST …/force-sync`: rows of one model for the server to check against its database.
+/// Body of `POST …/force-sync`: rows of one model for the server to check against its database (at most the
+/// server's `Limits.forceSyncIds` ids).
 public struct ForceSyncRequest: Sendable, Hashable {
   public var model: String
   public var ids: [String]
-  /// The asking client (see `RevalidateRequest.clientId`).
-  public var clientId: String?
 
-  public init(model: String, ids: [String], clientId: String? = nil) {
+  public init(model: String, ids: [String]) {
     self.model = model
     self.ids = ids
-    self.clientId = clientId
   }
 
-  public var json: JSONValue {
-    var object: JSONObject = ["model": .string(model), "ids": stringList(ids)]
-    if let clientId { object["clientId"] = .string(clientId) }
-    return .object(object)
-  }
+  public var json: JSONValue { ["model": .string(model), "ids": stringList(ids)] }
 }
 
 /// Answer to `POST …/force-sync`: the requested rows (and their eager-relation cascade) as the viewer reads them now,
@@ -812,18 +875,19 @@ public struct ForceSyncResult: Sendable, Hashable {
 
 /// NDJSON lines of `GET …/bootstrap` and `POST …/pull`.
 public enum StreamMessage: Sendable, Hashable {
-  /// `schema`: the server's schema id and how the client's compares.
-  case meta(protocol: Int, syncId: String, tokens: [String], planHash: String, plan: AccessPlan?, schema: SchemaState, session: SessionState)
+  /// `schema`: the server's schema id and how the client's compares; `limits`: the server's request limits.
+  case meta(syncId: String, tokens: [String], planHash: String, plan: AccessPlan?, schema: SchemaState, session: SessionState, limits: Limits?)
   case rows(model: String, rows: [WireRow])
   case done(model: String)
   /// Load keys the bootstrap's eager-relation cascade delivered completely.
   case covered([LoadKey])
-  case actions([SyncAction])
+  /// `droppedUnknownActions`: actions of a type this client doesn't know were dropped (revalidate everything).
+  case actions([SyncAction], droppedUnknownActions: Bool)
   case replay(ReplayResult)
   case end(syncId: String?, confirmed: [String], rejected: [TransactionRejection])
-  /// The server can't catch the client up from `since` (pruned past it): revalidate everything, then pull from the answer.
+  /// The server can't catch the client up from `sinceSyncId` (pruned past it): revalidate everything, then pull from the answer.
   case revalidate(reason: String)
-  /// The server never issued `since` (restored from a backup): load afresh.
+  /// The server never issued `sinceSyncId` (restored from a backup): load afresh.
   case reset(reason: String)
   /// The pull named its interest by a hash the server doesn't have: nothing was applied; pull again with the whole set.
   case interestUnknown
@@ -831,16 +895,17 @@ public enum StreamMessage: Sendable, Hashable {
   case error(code: String, message: String, permission: SessionPermission?)
 
   public init(json: JSONValue) throws {
-    switch json["t"]?.stringValue {
+    switch json["type"]?.stringValue {
     case "meta":
       self = .meta(
-        protocol: json["protocol"]?.intValue ?? 0, syncId: json["syncId"]?.stringValue ?? "0", tokens: strings(json["tokens"]),
-        planHash: json["planHash"]?.stringValue ?? "", plan: try plan(json["plan"]), schema: SchemaState(json: json),
-        session: SessionState(json: json))
+        syncId: json["syncId"]?.stringValue ?? "0", tokens: strings(json["tokens"]), planHash: json["planHash"]?.stringValue ?? "",
+        plan: try plan(json["plan"]), schema: SchemaState(json: json), session: SessionState(json: json), limits: Limits(json: json["limits"]))
     case "rows": self = .rows(model: try string(json, "model"), rows: (json["rows"]?.arrayValue ?? []).map { $0.arrayValue ?? [] })
     case "done": self = .done(model: try string(json, "model"))
     case "covered": self = .covered(try loadKeys(json["covered"]))
-    case "actions": self = .actions(try (json["actions"]?.arrayValue ?? []).map(SyncAction.init(json:)))
+    case "actions":
+      let known = try SyncAction.known(json["actions"])
+      self = .actions(known.actions, droppedUnknownActions: known.droppedUnknown)
     case "replay": self = .replay(try ReplayResult(json: json))
     case "end":
       self = .end(
@@ -849,42 +914,55 @@ public enum StreamMessage: Sendable, Hashable {
     case "revalidate": self = .revalidate(reason: json["reason"]?.stringValue ?? "")
     case "reset": self = .reset(reason: json["reason"]?.stringValue ?? "")
     case "interestUnknown": self = .interestUnknown
-    case "error": self = .error(code: json["code"]?.stringValue ?? "Error", message: json["message"]?.stringValue ?? "", permission: errorPermission(json))
-    default: throw ProtocolError("Unknown stream message \(json.serialized())")
+    case "error":
+      let (code, message) = try knownError(json)
+      self = .error(code: code, message: message, permission: errorPermission(json))
+    default: throw ProtocolError("Unknown stream message \(json.serialized())", mismatch: true)
     }
   }
 }
 
 /// WebSocket messages from the server.
 public enum ServerMessage: Sendable, Hashable {
-  /// First message on a connection: the schema the server serves and the session it verified the connection as.
-  case hello(SchemaState, SessionState)
+  /// First message on a connection: the schema the server serves, the session it verified the connection as, and its
+  /// request limits.
+  case hello(SchemaState, SessionState, Limits?)
   /// The session changed on a periodic check or a token renewal (claims, read-only).
   case session(SessionState)
   case packet(SyncPacket)
   case replay(ReplayResult)
   /// Answers the client's `sync` barrier: every packet it needed came before this message; the stream is at `syncId`.
   case synced(id: String, syncId: String?)
-  /// Answers a `hello` the server can't catch up from `since`: revalidate, then reconnect from the answer.
+  /// Answers a `hello` the server can't catch up from `sinceSyncId`: revalidate, then reconnect from the answer.
   case revalidate(reason: String)
-  /// Answers a `hello` whose `since` the server never issued, then closes the socket: load afresh.
+  /// Answers a `hello` whose `sinceSyncId` the server never issued, then closes the socket: load afresh.
   case reset(reason: String)
   /// `permission` names what a `NotAllowed` error refused (the server then closes the socket with 4403).
   case error(code: String, message: String, permission: SessionPermission?)
 
   public init(json: JSONValue) throws {
-    switch json["t"]?.stringValue {
-    case "hello": self = .hello(SchemaState(json: json), SessionState(json: json))
+    switch json["type"]?.stringValue {
+    case "hello": self = .hello(SchemaState(json: json), SessionState(json: json), Limits(json: json["limits"]))
     case "session": self = .session(SessionState(json: json))
     case "packet": self = .packet(try SyncPacket(json: json["packet"] ?? [:]))
     case "replay": self = .replay(try ReplayResult(json: json))
     case "synced": self = .synced(id: try string(json, "id"), syncId: json["syncId"]?.stringValue)
     case "revalidate": self = .revalidate(reason: json["reason"]?.stringValue ?? "")
     case "reset": self = .reset(reason: json["reason"]?.stringValue ?? "")
-    case "error": self = .error(code: json["code"]?.stringValue ?? "Error", message: json["message"]?.stringValue ?? "", permission: errorPermission(json))
-    default: throw ProtocolError("Unknown server message \(json.serialized())")
+    case "error":
+      let (code, message) = try knownError(json)
+      self = .error(code: code, message: message, permission: errorPermission(json))
+    default: throw ProtocolError("Unknown server message \(json.serialized())", mismatch: true)
     }
   }
+}
+
+/// An error's code and message; a code this protocol version doesn't have means the server speaks another.
+private func knownError(_ json: JSONValue) throws -> (code: String, message: String) {
+  let code = json["code"]?.stringValue ?? ""
+  let message = json["message"]?.stringValue ?? ""
+  guard errorCodes.contains(code) else { throw ProtocolError("Unknown error code \(code): \(message)", mismatch: true) }
+  return (code, message)
 }
 
 private func errorPermission(_ json: JSONValue) -> SessionPermission? { json["permission"]?.stringValue.flatMap(SessionPermission.init(rawValue:)) }
@@ -904,15 +982,17 @@ public enum ClientMessage: Sendable, Hashable {
   public var json: JSONValue {
     switch self {
     case .hello(let hello, let schema):
-      var object: JSONObject = ["t": "hello"]
-      for (key, value) in hello.json { object[key] = value }
-      object["schema"] = .string(schema)
+      var object: JSONObject = [
+        "type": "hello", "protocol": .number(Double(protocolVersion)), "schema": .string(schema), "clientId": .string(hello.clientId),
+        "planHash": hello.planHash.map(JSONValue.string) ?? .null,
+      ]
+      for (key, value) in hello.streamStart { object[key] = value }
       return .object(object)
-    case .transactions(let transactions): return ["t": "transactions", "transactions": .array(transactions.map(\.json))]
-    case .token(let token): return ["t": "token", "token": .string(token)]
-    case .sync(let id): return ["t": "sync", "id": .string(id)]
+    case .transactions(let transactions): return ["type": "transactions", "transactions": .array(transactions.map(\.json))]
+    case .token(let token): return ["type": "token", "token": .string(token)]
+    case .sync(let id): return ["type": "sync", "id": .string(id)]
     case .interest(let add, let replay):
-      var object: JSONObject = ["t": "interest", "add": stringList(add)]
+      var object: JSONObject = ["type": "interest", "add": stringList(add)]
       if let replay { object["replay"] = replay.json }
       return .object(object)
     }

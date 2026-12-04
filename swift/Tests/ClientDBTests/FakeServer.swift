@@ -39,13 +39,19 @@ actor FakeServer: SyncTransport {
   var partialRequests: [[String]] = []
   var queries: [QueryRequest] = []
   var revalidations: [RevalidateRequest] = []
+  /// The limits `meta` and the socket's `hello` name.
+  var limits = Limits.defaults
+  func setLimits(_ limits: Limits) { self.limits = limits }
+  /// Lines a pull streams after `meta` (another protocol version's messages, say).
+  var extraPullLines: [StreamMessage] = []
+  func setExtraPullLines(_ lines: [StreamMessage]) { extraPullLines = lines }
   /// What `meta` and the socket's `hello` tell the client about its schema.
   var compatibility = SchemaCompatibility.current
   var session = SessionState(viewer: SessionViewer(model: "user", id: "u-alice"), claims: ["staff": .granted, "currentTeam": .value("t1")])
 
   init(schema: Schema) {
     self.schema = schema
-    let models = JSONObject(schema.models.map { ($0.name, ["read": [["atoms": [["t": "public"]]]], "fields": [:]] as JSONValue) })
+    let models = JSONObject(schema.models.map { ($0.name, ["read": [["atoms": [["type": "public"]]]], "fields": [:]] as JSONValue) })
     plan = try! AccessPlan(json: ["hash": "fakeplan", "models": .object(models)])
   }
 
@@ -160,7 +166,7 @@ actor FakeServer: SyncTransport {
   }
 
   private var meta: StreamMessage {
-    .meta(protocol: protocolVersion, syncId: String(syncId), tokens: tokens, planHash: plan.hash, plan: plan, schema: schemaState, session: session)
+    .meta(syncId: String(syncId), tokens: tokens, planHash: plan.hash, plan: plan, schema: schemaState, session: session, limits: limits)
   }
 
   nonisolated func bootstrap(models: [String]?, load: LoadMode) async throws -> AsyncThrowingStream<StreamMessage, Error> {
@@ -182,8 +188,8 @@ actor FakeServer: SyncTransport {
   }
 
   /// Pulls fail with this (e.g. `.unauthorized`: the server refuses the session).
-  var pullFailure: SyncError?
-  func setPullFailure(_ failure: SyncError?) { pullFailure = failure }
+  var pullFailure: (any Error)?
+  func setPullFailure(_ failure: (any Error)?) { pullFailure = failure }
 
   /// Pulls wait here while held.
   private var heldPulls: [CheckedContinuation<Void, Never>]?
@@ -217,7 +223,7 @@ actor FakeServer: SyncTransport {
         confirmed.append(transaction.clientTransactionId)
         continue
       }
-      if transactionsHorizon > 0, (transaction.base.flatMap { Int($0) } ?? 0) < transactionsHorizon {
+      if transactionsHorizon > 0, (transaction.baseSyncId.flatMap { Int($0) } ?? 0) < transactionsHorizon {
         rejected.append(TransactionRejection(clientTransactionId: transaction.clientTransactionId, code: "Stale", message: "may have been applied already"))
         continue
       }
@@ -229,20 +235,18 @@ actor FakeServer: SyncTransport {
 
   private func pullMessages(_ request: PullRequest) -> AsyncThrowingStream<StreamMessage, Error> {
     pulls.append(request)
-    let since = positionStamp(request.hello.since)
+    let since = positionStamp(request.hello.sinceSyncId)
     if since < restoredBefore { return stream([meta, .reset(reason: "restored from a backup")]) }
     if since < prunedBefore { return stream([meta, .revalidate(reason: "pruned")]) }
     let (confirmed, rejected) = settle(request.transactions)
     let actions = log.filter { $0.syncId > since }.map(\.action)
     let replays = request.replays.map { StreamMessage.replay(replayResult($0)) }
-    return stream([meta, .actions(actions)] + replays + [.end(syncId: String(syncId), confirmed: confirmed, rejected: rejected)])
+    return stream([meta] + extraPullLines + [.actions(actions, droppedUnknownActions: false)] + replays + [.end(syncId: String(syncId), confirmed: confirmed, rejected: rejected)])
   }
 
   private func replayResult(_ replay: Replay) -> ReplayResult {
-    ReplayResult(id: replay.id, through: syncId, actions: log.filter { $0.syncId > replay.since }.map(\.action))
+    ReplayResult(id: replay.id, stamp: syncId, actions: log.filter { $0.syncId > replay.sinceStamp }.map(\.action))
   }
-
-  nonisolated func push(clientId: String, transactions: [WireTransaction]) async throws -> [PushResult] { [] }
 
   /// Partial and query requests wait here while answers are held.
   private var heldRequests: [CheckedContinuation<Void, Never>]?
@@ -265,7 +269,7 @@ actor FakeServer: SyncTransport {
   }
 
   /// Answers are read when asked (at the current position), then held.
-  nonisolated func partial(_ loads: [LoadKey]) async throws -> LoadResult {
+  nonisolated func partial(_ loads: [LoadKey], planHash: String?) async throws -> LoadResult {
     let result = await partialResult(loads)
     await waitWhileHeld()
     return result
@@ -304,7 +308,7 @@ actor FakeServer: SyncTransport {
     return RevalidateResult(stamp: syncId, syncId: String(syncId), tokens: tokens, planHash: plan.hash, items: items)
   }
 
-  nonisolated func forceSync(_ request: ForceSyncRequest) async throws -> ForceSyncResult {
+  nonisolated func forceSync(_ request: ForceSyncRequest, planHash: String?) async throws -> ForceSyncResult {
     try await forceSyncResult(request)
   }
 
@@ -320,7 +324,7 @@ actor FakeServer: SyncTransport {
     return ForceSyncResult(load: LoadResult(actions: actions, covered: [], stamp: syncId, tokens: tokens, planHash: plan.hash), missing: request.ids.filter { !held.contains($0) })
   }
 
-  nonisolated func query(_ request: QueryRequest) async throws -> QueryResult {
+  nonisolated func query(_ request: QueryRequest, planHash: String?) async throws -> QueryResult {
     let result = await queryResult(request)
     await waitWhileHeld()
     return result
@@ -368,7 +372,7 @@ actor FakeServer: SyncTransport {
     guard liveEnabled else { throw NSError(domain: NSURLErrorDomain, code: NSURLErrorUnsupportedURL) }
     let live = FakeLive(server: self)
     connects += 1
-    let since = positionStamp(hello.since)
+    let since = positionStamp(hello.sinceSyncId)
     if since < restoredBefore {
       live.resetting = true
       live.continuation.yield(.reset(reason: "restored from a backup"))
@@ -379,7 +383,7 @@ actor FakeServer: SyncTransport {
       live.continuation.yield(.revalidate(reason: "pruned"))
       return live
     }
-    live.continuation.yield(.hello(schemaState, session))
+    live.continuation.yield(.hello(schemaState, session, limits))
     lives.append((live, since))
     broadcast()
     return live

@@ -9,7 +9,7 @@ public enum SyncError: Error, Sendable, Equatable, CustomStringConvertible {
   case notConnected
   case unauthorized
   case http(status: Int, body: String)
-  /// The server answered with a protocol `error` (e.g. `ProtocolMismatch`).
+  /// The server answered with a protocol `error` (e.g. `ProtocolMismatch`: it speaks another protocol version).
   case server(code: String, message: String)
   /// The server runs another schema version; the app must update.
   case schemaOutdated(server: String, client: String)
@@ -44,32 +44,32 @@ public protocol LiveConnection: Sendable {
   func close()
 }
 
-/// The sync endpoints (`spec/protocol.md`). `HTTPTransport` talks to a real server; tests inject fakes.
+/// The sync endpoints (`spec/protocol.md`). `HTTPTransport` talks to a real server; tests inject fakes. Writes go up
+/// in a pull's `transactions` or on the live connection. `planHash` is the access plan the client holds
+/// (`ClientDB-Plan-Hash`): answers carry the plan when it differs.
 public protocol SyncTransport: Sendable {
   /// `models`: only these of the models `load` holds whole (`.lazy`: no rows at all, the session's meta only).
   func bootstrap(models: [String]?, load: LoadMode) async throws -> AsyncThrowingStream<StreamMessage, Error>
   func pull(_ request: PullRequest) async throws -> AsyncThrowingStream<StreamMessage, Error>
-  func push(clientId: String, transactions: [WireTransaction]) async throws -> [PushResult]
-  /// Rows of lazy models for every load key in `loads` (with their eager relations), in one request.
-  func partial(_ loads: [LoadKey]) async throws -> LoadResult
-  /// The same, naming the asking client (see `RevalidateRequest.clientId`).
-  func partial(_ loads: [LoadKey], clientId: String?) async throws -> LoadResult
+  /// Rows of lazy models for every load key in `loads` (with their eager relations), in one request (at most the
+  /// server's `Limits.loads`).
+  func partial(_ loads: [LoadKey], planHash: String?) async throws -> LoadResult
   /// One page of a server query.
-  func query(_ request: QueryRequest) async throws -> QueryResult
+  func query(_ request: QueryRequest, planHash: String?) async throws -> QueryResult
   /// Reads held rows again (`POST …/revalidate`).
   func revalidate(_ request: RevalidateRequest) async throws -> RevalidateResult
-  /// Reads rows again from the database (`POST …/force-sync`).
-  func forceSync(_ request: ForceSyncRequest) async throws -> ForceSyncResult
+  /// Reads rows again from the database (`POST …/force-sync`, at most the server's `Limits.forceSyncIds` ids).
+  func forceSync(_ request: ForceSyncRequest, planHash: String?) async throws -> ForceSyncResult
   func connect(_ hello: Hello) async throws -> any LiveConnection
-  /// This transport naming `schema` on every request (`ClientDB-Schema`, the WebSocket `hello`'s `schema`).
-  func forSchema(_ schema: Schema) -> any SyncTransport
+  /// This transport naming `schema` and `clientId` on every request (`ClientDB-Schema` and `ClientDB-Client-Id`, the
+  /// WebSocket `hello`'s `schema` and `clientId`).
+  func forClient(_ schema: Schema, clientId: String) -> any SyncTransport
   /// Records the client's manifest on the server (`POST …/schema`) after it answered `SchemaUnknown`.
   func registerSchema() async throws
 }
 
 extension SyncTransport {
-  public func partial(_ loads: [LoadKey], clientId: String?) async throws -> LoadResult { try await partial(loads) }
-  public func forSchema(_ schema: Schema) -> any SyncTransport { self }
+  public func forClient(_ schema: Schema, clientId: String) -> any SyncTransport { self }
   public func registerSchema() async throws {}
 }
 
@@ -78,8 +78,10 @@ public struct HTTPTransport: SyncTransport {
   public let baseURL: URL
   public let token: @Sendable () async throws -> String?
   public let session: URLSession
-  /// The client's schema id and manifest (`forSchema`): every request names the id, and `registerSchema` sends the manifest.
+  /// The client's schema id and manifest (`forClient`): every request names the id, and `registerSchema` sends the manifest.
   public private(set) var schemaId: String?
+  /// The client's id (`forClient`), named by every request.
+  public private(set) var clientId: String?
   private var manifest: [String: String]?
 
   /// `baseURL` is the sync mount point, e.g. `https://app.example.com/api/sync`.
@@ -89,14 +91,19 @@ public struct HTTPTransport: SyncTransport {
     self.token = token
   }
 
-  private func request(_ path: String, query: [URLQueryItem] = [], method: String = "GET", body: JSONValue? = nil) async throws -> URLRequest {
+  private func request(
+    _ path: String, query: [URLQueryItem] = [], method: String = "GET", body: JSONValue? = nil, planHash: String? = nil
+  ) async throws -> URLRequest {
     var components = URLComponents(url: baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
     if !query.isEmpty { components.queryItems = query }
     var request = URLRequest(url: components.url!)
     request.httpMethod = method
     request.cachePolicy = .reloadIgnoringLocalCacheData
     if let token = try await token() { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+    request.setValue(String(protocolVersion), forHTTPHeaderField: protocolHeader)
     if let schemaId { request.setValue(schemaId, forHTTPHeaderField: schemaHeader) }
+    if let clientId { request.setValue(clientId, forHTTPHeaderField: clientIdHeader) }
+    if let planHash { request.setValue(planHash, forHTTPHeaderField: planHashHeader) }
     if let body {
       request.httpBody = body.data
       request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -109,21 +116,26 @@ public struct HTTPTransport: SyncTransport {
     if http.statusCode == 401 { throw SyncError.unauthorized }
     guard (200..<300).contains(http.statusCode) else {
       let data = try await body()
+      // Another protocol version: whatever the body says (an older server may answer in its own shape).
+      if http.statusCode == 409 { throw SyncError.server(code: "ProtocolMismatch", message: String(decoding: data, as: UTF8.self)) }
       // A 403 is the session's refusal, unless it names what was forbidden (a server query outside its rules).
-      if let json = try? JSONValue.parse(data), json["t"]?.stringValue == "error" {
-        throw SyncError.server(
-          code: json["code"]?.stringValue ?? "Error", message: json["message"]?.stringValue ?? "",
-          permission: json["permission"]?.stringValue.flatMap(SessionPermission.init(rawValue:)))
+      if let json = try? JSONValue.parse(data), json["type"]?.stringValue == "error" {
+        let code = json["code"]?.stringValue ?? ""
+        let message = json["message"]?.stringValue ?? ""
+        // An error code this version doesn't have: the server speaks another.
+        guard errorCodes.contains(code) else { throw SyncError.server(code: "ProtocolMismatch", message: "\(code): \(message)") }
+        throw SyncError.server(code: code, message: message, permission: json["permission"]?.stringValue.flatMap(SessionPermission.init(rawValue:)))
       }
       if http.statusCode == 403 { throw SyncError.unauthorized }
       throw SyncError.http(status: http.statusCode, body: String(decoding: data, as: UTF8.self))
     }
   }
 
-  public func forSchema(_ schema: Schema) -> any SyncTransport {
+  public func forClient(_ schema: Schema, clientId: String) -> any SyncTransport {
     var copy = self
     copy.schemaId = schema.id
     copy.manifest = schema.manifest
+    copy.clientId = clientId
     return copy
   }
 
@@ -197,40 +209,29 @@ public struct HTTPTransport: SyncTransport {
   }
 
   public func pull(_ pull: PullRequest) async throws -> AsyncThrowingStream<StreamMessage, Error> {
-    try await ndjson(request("pull", method: "POST", body: pull.json))
+    try await ndjson(request("pull", method: "POST", body: pull.json, planHash: pull.hello.planHash))
   }
 
-  public func push(clientId: String, transactions: [WireTransaction]) async throws -> [PushResult] {
-    let body: JSONValue = ["clientId": .string(clientId), "transactions": .array(transactions.map(\.json))]
-    let response = try await json(request("push", method: "POST", body: body))
-    return try (response["results"]?.arrayValue ?? []).map(PushResult.init(json:))
-  }
-
-  public func partial(_ loads: [LoadKey]) async throws -> LoadResult {
-    try await partial(loads, clientId: nil)
-  }
-
-  public func partial(_ loads: [LoadKey], clientId: String?) async throws -> LoadResult {
-    var body: JSONObject = [
+  public func partial(_ loads: [LoadKey], planHash: String?) async throws -> LoadResult {
+    let body: JSONValue = [
       "loads": .array(
         loads.map { load in
           ["model": .string(load.model), "field": load.field.map(JSONValue.string) ?? .null, "key": load.field == nil ? .null : .string(load.key.jsString)]
         })
     ]
-    if let clientId { body["clientId"] = .string(clientId) }
-    return try LoadResult(json: await json(request("partial", method: "POST", body: .object(body))))
+    return try LoadResult(json: await json(request("partial", method: "POST", body: body, planHash: planHash)))
   }
 
-  public func query(_ query: QueryRequest) async throws -> QueryResult {
-    try QueryResult(json: await json(request("query", method: "POST", body: query.json)))
+  public func query(_ query: QueryRequest, planHash: String?) async throws -> QueryResult {
+    try QueryResult(json: await json(request("query", method: "POST", body: query.json, planHash: planHash)))
   }
 
   public func revalidate(_ request: RevalidateRequest) async throws -> RevalidateResult {
-    try RevalidateResult(json: await json(self.request("revalidate", method: "POST", body: request.json)))
+    try RevalidateResult(json: await json(self.request("revalidate", method: "POST", body: request.json, planHash: request.planHash)))
   }
 
-  public func forceSync(_ request: ForceSyncRequest) async throws -> ForceSyncResult {
-    try ForceSyncResult(json: await json(self.request("force-sync", method: "POST", body: request.json)))
+  public func forceSync(_ request: ForceSyncRequest, planHash: String?) async throws -> ForceSyncResult {
+    try ForceSyncResult(json: await json(self.request("force-sync", method: "POST", body: request.json, planHash: planHash)))
   }
 
   public func connect(_ hello: Hello) async throws -> any LiveConnection {

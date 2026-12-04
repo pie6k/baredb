@@ -88,7 +88,7 @@ final class SyncClient {
   /// The interest set the server has from this client's last answered pull: later pulls name it by hash or change it.
   private var sentInterest: (hash: String, addresses: Set<String>)?
   private var sentTransactionIds = Set<String>()
-  /// Transactions first sent on the current socket (their `base` is dropped if the server answers `reset`).
+  /// Transactions first sent on the current socket (their `baseSyncId` is dropped if the server answers `reset`).
   private var firstSentOnSocket: [String] = []
   private var attempt = 0
   private var realtimeUnavailable = false
@@ -102,11 +102,13 @@ final class SyncClient {
   private var syncWaiters: [(after: Int, continuation: CheckedContinuation<Void, Never>)] = []
   /// A fresh load after the server answered `reset`.
   private var startingOver: Task<Void, Error>?
+  /// The server's request limits, from its last `meta` or `hello`.
+  private(set) var limits = Limits.defaults
 
   init(db: ClientDB, options: SyncOptions) {
     self.db = db
     self.options = options
-    transport = options.transport.forSchema(db.schema)
+    transport = options.transport.forClient(db.schema, clientId: db.clientId)
   }
 
   private func setStatus(_ status: SyncStatus) {
@@ -182,6 +184,12 @@ final class SyncClient {
   func failed(_ error: Error) -> Bool {
     guard running else { return false }
     db?.report(error)
+    if let error = error as? ProtocolError, error.mismatch {
+      setStatus(.outdated(error.description))
+      running = false
+      stopSyncing(error)
+      return false
+    }
     if let error = error as? SyncError {
       switch error {
       case .schemaOutdated, .server(code: "ProtocolMismatch", _), .server(code: "SchemaOutdated", _):
@@ -229,13 +237,8 @@ final class SyncClient {
     var others = OrderedSet<String>()
     for transaction in transactions where transaction.clientId != own { others.insert(transaction.clientId) }
     return Hello(
-      clientId: own, since: db?.replica.syncId, knownTokens: db?.replica.tokens.elements ?? [], planHash: db?.replica.planHash, clientIds: others.elements,
+      clientId: own, sinceSyncId: db?.replica.syncId, knownTokens: db?.replica.tokens.elements ?? [], planHash: db?.replica.planHash, clientIds: others.elements,
       load: load, interest: interest ? db?.replica.interest() : nil)
-  }
-
-  private func checkMeta(protocol version: Int, schema: SchemaState) throws {
-    if version != protocolVersion { throw SyncError.server(code: "ProtocolMismatch", message: "server speaks protocol \(version)") }
-    try checkSchema(schema)
   }
 
   /// The server's verdict on this build's schema (`meta`, the WebSocket `hello`): a reload stops sync and refuses writes.
@@ -263,8 +266,9 @@ final class SyncClient {
     for try await message in try await transport.bootstrap(models: models, load: load) {
       try checkRunning()
       switch message {
-      case .meta(let version, let metaSyncId, let tokens, let planHash, let plan, let schema, let session):
-        try checkMeta(protocol: version, schema: schema)
+      case .meta(let metaSyncId, let tokens, let planHash, let plan, let schema, let session, let limits):
+        try checkSchema(schema)
+        if let limits { self.limits = limits }
         db.verified(session)
         if models != nil { continue }
         syncId = metaSyncId
@@ -360,7 +364,7 @@ final class SyncClient {
     let add = list.filter { !last.addresses.contains($0) }
     let remove = last.addresses.filter { !addresses.contains($0) }.sorted { $0.jsLess($1) }
     if add.count + remove.count >= addresses.count { return (list, sent.hash, nil, sent) }
-    return (nil, sent.hash, InterestChange(base: last.hash, add: add, remove: remove), sent)
+    return (nil, sent.hash, InterestChange(baseHash: last.hash, add: add, remove: remove), sent)
   }
 
   private func pullOnce() async throws {
@@ -370,7 +374,7 @@ final class SyncClient {
     if live == nil { setStatus(.syncing) }
     let (outbox, firstSent) = live == nil ? await db.outgoing() : ([], [])
     var hello = hello(outbox, interest: false)
-    hello.since = db.replica.syncId ?? "0"
+    hello.sinceSyncId = db.replica.syncId ?? "0"
     let interest = pullInterest()
     hello.interest = interest.hello
     let request = PullRequest(
@@ -385,15 +389,18 @@ final class SyncClient {
         }
         sentInterest = interest.sent
         switch message {
-        case .meta(let version, _, _, _, _, let schema, let session):
-          try checkMeta(protocol: version, schema: schema)
+        case .meta(_, _, _, _, let schema, let session, let limits):
+          try checkSchema(schema)
+          if let limits { self.limits = limits }
           if db.verified(session) { throw ViewerChanged() }
-        case .actions(let actions):
+        case .actions(let actions, let droppedUnknownActions):
           db.receive(SyncPacket(syncId: nil, actions: actions))
+          if droppedUnknownActions { revalidateAfterUnknownActions() }
         case .replay(let result):
           guard replays[result.id] != nil else { continue }
           replays[result.id] = nil
           db.applyReplay(result)
+          if result.droppedUnknownActions { revalidateAfterUnknownActions() }
         case .end(let syncId, let confirmed, let rejected):
           db.receive(SyncPacket(syncId: syncId, confirmed: confirmed, rejected: rejected))
         case .revalidate:
@@ -420,6 +427,12 @@ final class SyncClient {
       sentInterest = nil
       try await bootstrap(models: nil)
     }
+  }
+
+  /// Actions of a type this client doesn't know (a newer server) were dropped: everything held is read again, so the
+  /// client never keeps rows those actions changed.
+  private func revalidateAfterUnknownActions() {
+    Task { await self.db?.revalidateAll() }
   }
 
   /// The replica wants changes of more addresses, or replays of what they received behind the stream: over the live
@@ -538,20 +551,23 @@ final class SyncClient {
     for try await message in connection.messages {
       try checkRunning()
       switch message {
-      case .hello(let schema, let session):
+      case .hello(let schema, let session, let limits):
         try checkSchema(schema)
+        if let limits { self.limits = limits }
         if db.verified(session) { throw ViewerChanged() }
       case .session(let session):
         // Another viewer than the stored data's: start over (the next connection resumes from scratch).
         if db.verified(session) { throw ViewerChanged() }
       case .packet(let packet):
         db.receive(packet)
+        if packet.droppedUnknownActions { revalidateAfterUnknownActions() }
       case .synced(let id, let syncId):
         barriers.removeValue(forKey: id)?.resume(returning: .some(syncId))
       case .replay(let result):
         guard replays[result.id] != nil else { continue }
         replays[result.id] = nil
         db.applyReplay(result)
+        if result.droppedUnknownActions { revalidateAfterUnknownActions() }
       case .revalidate:
         await db.unsend(firstSentOnSocket)
         // Everything held is read again; the next connection resumes from the answer's position.
@@ -577,37 +593,61 @@ final class SyncClient {
 
   // MARK: Lazy loads and server queries
 
+  /// Rows for every load key: one request per `limits.loads` keys, merged.
   func partial(_ loads: [LoadKey]) async throws -> LoadResult {
-    let result = try await transport.partial(loads, clientId: db?.clientId)
+    let planHash = db?.replica.planHash
+    let transport = transport
+    let results = try await inChunks(loads, of: limits.loads) { try await transport.partial($0, planHash: planHash) }
     try checkRunning()
-    return result
+    return LoadResult.merged(results)
   }
 
   func query(_ request: QueryRequest) async throws -> QueryResult {
-    let result = try await transport.query(request)
+    let result = try await transport.query(request, planHash: db?.replica.planHash)
     try checkRunning()
     return result
   }
 
   func revalidate(_ request: RevalidateRequest) async throws -> RevalidateResult {
-    var request = request
-    request.clientId = db?.clientId
     let result = try await transport.revalidate(request)
     try checkRunning()
     return result
   }
 
+  /// Rows read again from the database: one request per `limits.forceSyncIds` ids, merged.
   func forceSync(_ request: ForceSyncRequest) async throws -> ForceSyncResult {
-    var request = request
-    request.clientId = db?.clientId
-    let result = try await transport.forceSync(request)
+    let planHash = db?.replica.planHash
+    let transport = transport
+    let results = try await inChunks(request.ids, of: limits.forceSyncIds) {
+      try await transport.forceSync(ForceSyncRequest(model: request.model, ids: $0), planHash: planHash)
+    }
     try checkRunning()
-    return result
+    return ForceSyncResult(load: LoadResult.merged(results.map(\.load)), missing: results.flatMap(\.missing))
   }
 
   /// An answer that arrives after `stop()` is dropped: the database may be closed or cleared, or another
   /// database may already use its storage.
   private func checkRunning() throws {
     if !running { throw CancellationError() }
+  }
+}
+
+/// `request` for each run of at most `size` items, all at once; the answers in the runs' order.
+private func inChunks<Item: Sendable, Answer: Sendable>(
+  _ items: [Item], of size: Int, _ request: @escaping @Sendable ([Item]) async throws -> Answer
+) async throws -> [Answer] {
+  try await withThrowingTaskGroup(of: (Int, Answer).self) { group in
+    for (index, chunk) in items.chunked(size).enumerated() { group.addTask { (index, try await request(chunk)) } }
+    var answers: [(Int, Answer)] = []
+    for try await answer in group { answers.append(answer) }
+    return answers.sorted { $0.0 < $1.0 }.map(\.1)
+  }
+}
+
+extension Array {
+  /// The elements in runs of at most `size` (one empty run for an empty array, so a request still goes out).
+  func chunked(_ size: Int) -> [[Element]] {
+    guard count > size else { return [self] }
+    return stride(from: 0, to: count, by: size).map { Array(self[$0..<Swift.min($0 + size, count)]) }
   }
 }

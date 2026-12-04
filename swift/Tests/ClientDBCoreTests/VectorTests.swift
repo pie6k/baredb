@@ -150,7 +150,7 @@ struct RestrictedFieldTests {
 struct AccessTests {
   @Test func rowsATokenNoLongerGrantsGoAndUnsentTransactionsOnThemAreRejected() throws {
     let replica = Replica(schema: try schemaCache.schema("issues.json"), clientId: "client")
-    let plan = try AccessPlan(json: ["hash": "p1", "models": ["team": ["read": [["atoms": [["t": "id", "kind": "team.member"]]]], "fields": [:]]]])
+    let plan = try AccessPlan(json: ["hash": "p1", "models": ["team": ["read": [["atoms": [["type": "id", "kind": "team.member"]]]], "fields": [:]]]])
     replica.setAccess(tokens: ["team.member|t1", "team.member|t2"], planHash: "p1", plan: plan)
     replica.ingest("team", [["t1", "one", 1], ["t2", "two", 1]])
     replica.receive(SyncPacket(syncId: "1"))
@@ -165,20 +165,39 @@ struct AccessTests {
     #expect(replica.outbox().map(\.clientTransactionId) == ["sent"])
     #expect(replica.get("team", "t2")?.data == ["t2", "kept"])
   }
-
-  @Test func digestsAndInterestHashesMatchTheTypeScriptImplementation() {
-    var digest = Digest()
-    digest.add(model: "issue", id: "i1", encoded: canonicalRow(["id", "title", "meta"], ["i1", "Héllo \"q\"", ["b": 1, "a": [true, .null]]], hidden: nil))
-    #expect(digest.description == "2b6ada8e3017ad5f")
-    #expect(interestHash(["a:1", "b.x=2", "c:*"]) == interestHash(["c:*", "a:1", "b.x=2"]))
-    #expect(interestHash(["issue:i1", "comment.issueId=i1"]) == "2.cad486673741ac8f")
-  }
 }
 
-@Suite("Schema ids (spec/schema-ids.json)")
-struct SchemaIdTests {
-  @Test func computesEveryVectorsId() throws {
-    let vectors = try JSONValue.parse(Data(contentsOf: specURL.appendingPathComponent("schema-ids.json"))).arrayValue ?? []
+/// `spec/hashes.json`: what every implementation computes alike.
+let hashes = try! JSONValue.parse(Data(contentsOf: specURL.appendingPathComponent("hashes.json")))
+
+@Suite("Hashes (spec/hashes.json)")
+struct HashTests {
+  @Test func interestHashes() {
+    let vectors = hashes["interestHashes"]?.arrayValue ?? []
+    #expect(vectors.count > 3)
+    for vector in vectors {
+      #expect(interestHash((vector["addresses"]?.arrayValue ?? []).compactMap(\.stringValue)) == vector["hash"]?.stringValue, "\(vector["name"]?.stringValue ?? "")")
+    }
+  }
+
+  @Test func rowEncodingsAndDigests() {
+    let vectors = hashes["rowDigests"]?.arrayValue ?? []
+    #expect(vectors.count > 3)
+    for vector in vectors {
+      let name = vector["name"]?.stringValue ?? ""
+      var digest = Digest()
+      for row in vector["rows"]?.arrayValue ?? [] {
+        let encoded = canonicalRow(
+          (row["fields"]?.arrayValue ?? []).compactMap(\.stringValue), row["values"]?.arrayValue ?? [], hidden: row["hidden"]?.arrayValue?.compactMap(\.stringValue))
+        #expect(encoded == row["encoded"]?.stringValue, "\(name)")
+        digest.add(model: row["model"]?.stringValue ?? "", id: row["id"]?.stringValue ?? "", encoded: encoded)
+      }
+      #expect(digest.description == vector["digest"]?.stringValue, "\(name)")
+    }
+  }
+
+  @Test func schemaIds() throws {
+    let vectors = hashes["schemaIds"]?.arrayValue ?? []
     #expect(vectors.count > 4)
     for vector in vectors {
       let manifest = (vector["manifest"]?.objectValue ?? [:]).reduce(into: [String: String]()) { $0[$1.key] = $1.value.stringValue }
@@ -187,7 +206,7 @@ struct SchemaIdTests {
   }
 
   @Test func namesASchemaByItsSyncedModels() throws {
-    let vectors = try JSONValue.parse(Data(contentsOf: specURL.appendingPathComponent("schema-ids.json"))).arrayValue ?? []
+    let vectors = hashes["schemaIds"]?.arrayValue ?? []
     let issues = try schemaCache.schema("issues.json")
     #expect(issues.id == vectors.first { $0["name"]?.stringValue == "issues.json" }?["id"]?.stringValue)
     #expect(issues.manifest.count == issues.models.filter { !$0.serverOnly }.count)
