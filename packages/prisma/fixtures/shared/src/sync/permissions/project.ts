@@ -1,4 +1,5 @@
 import { defineModelRules, defineRule } from "@clientdb/server";
+import { supportClaim } from "@/sync/claims";
 import { schema } from "@/sync/schema";
 
 export const isMember = defineRule(schema, "project", (project, $) => {
@@ -8,7 +9,7 @@ export const isMember = defineRule(schema, "project", (project, $) => {
 });
 
 export const projectRules = defineModelRules(schema, "project", {
-  read: (project) => {
-    return isMember(project);
+  read: (project, $) => {
+    return $.anyOf({ member: isMember(project), support: $.claim(supportClaim) });
   },
 });

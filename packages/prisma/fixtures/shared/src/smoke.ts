@@ -6,6 +6,7 @@ import { createDatabaseClient } from "@clientdb/client";
 import { createSession, createSyncServer } from "@clientdb/server";
 import { generateId } from "@clientdb/schema";
 import { prisma } from "@/lib/prisma";
+import { currentProjectClaim, supportClaim } from "@/sync/claims";
 import { engine } from "@/sync/engine";
 import { schema } from "@/sync/schema";
 import { committedTodos, transactionEngine } from "@/sync/transactionEngine";
@@ -25,7 +26,14 @@ const project = await prisma.project.create({ data: { name: "Launch", budget: "1
 await prisma.member.create({ data: { projectId: project.id, userId: alice.id, role: "admin" } });
 const fromPrisma = await prisma.todo.create({ data: { projectId: project.id, authorId: alice.id, title: "Written by Prisma" } });
 
-const sync = createSyncServer(engine, { session: (request) => ({ viewer: request.headers.authorization?.slice("Bearer ".length) ?? null }) });
+// A token is the viewer's id; `<id>:support:<projectId>` is a support agent looking at that project.
+const sync = createSyncServer(engine, {
+  session: (request) => {
+    const [viewer, support, currentProject] = (request.headers.authorization?.slice("Bearer ".length) ?? "").split(":");
+    if (!viewer) return null;
+    return { viewer, claims: [supportClaim(support === "support"), currentProjectClaim(currentProject ?? null)] };
+  },
+});
 const server = createServer();
 sync.attach(server);
 await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -72,6 +80,18 @@ try {
   const duplicate = await transaction("Planned").result;
   check(!duplicate.ok && duplicate.rejection.message === "This project already has a todo with this title.", `a duplicate is worded by its @@unique key (${JSON.stringify(duplicate)})`);
   check(committedTodos.length === 1, "afterCommit never ran for a rolled-back change");
+
+  // Claims: Bob is in no project, but a support session reads every project, and the todos of the one it looks at.
+  const support = createDatabaseClient({ schema, url, token: () => `${bob.id}:support:${project.id}` });
+  try {
+    await support.$ready();
+    await support.$sync();
+    check(support.$session.claim(supportClaim) === true && support.$session.claim(currentProjectClaim) === project.id, "the client reads the session's claims");
+    check(support.project.get(project.id)?.name === "Launch (Planned)", "the support claim reads a project Bob isn't in");
+    check(support.todo.get(created.id)?.title === "Done in Prisma", "the currentProject claim reads that project's todos");
+  } finally {
+    await support.$close();
+  }
   console.log("smoke: ok");
 } finally {
   await db.$close();

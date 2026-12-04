@@ -1,4 +1,5 @@
 import { defineModelRules, definePermissions } from "@clientdb/server";
+import { currentProjectClaim } from "../claims";
 import { schema } from "../schema";
 import { isMember, projectRules } from "./project";
 
@@ -20,8 +21,8 @@ const memberRules = defineModelRules(schema, "member", {
 });
 
 const todoRules = defineModelRules(schema, "todo", {
-  read: (todo) => {
-    return isMember(todo.project);
+  read: (todo, $) => {
+    return $.anyOf({ member: isMember(todo.project), currentProject: todo.projectId.is($.claim(currentProjectClaim)) });
   },
   create: {
     when: (todo) => {
