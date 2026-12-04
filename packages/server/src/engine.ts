@@ -1686,91 +1686,112 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     const batchSize = options.batchSize ?? 2000;
     const wholeModels = this.wholeModels(load);
     const models = wholeModels.filter((model) => !options.models || options.models.includes(model));
-    const client = await this.pool.connect();
-    let committed = false;
-    try {
-      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
-      await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [this.tenantScope(session.tenant)]);
-      const { head, position } = await this.readStart(client);
-      const tokens = await this.sessionTokens(session, client, head);
-      yield this.meta(session, position, tokens, options.planHash);
-      const reader = this.reader(client, session, tokens, head, new Set(wholeModels));
-      const counts = new Map<string, number>();
-      const roots: { model: string; ids: string[] }[] = [];
-      const parents = new Map<string, Set<string>>();
-      for (const model of models) {
-        const meta = this.schema.meta[model]!;
-        const sql = this.tables.sql(model);
-        const ids: string[] = [];
-        const wantParents = (target: unknown, relation: { readonly target: string }) => {
-          if (target == null || wholeModels.includes(relation.target) || !this.syncs(relation.target)) return;
-          let wanted = parents.get(relation.target);
-          if (!wanted) parents.set(relation.target, (wanted = new Set()));
-          wanted.add(String(target));
-        };
-        const store = this.options.snapshotStore;
-        if (store && this.chunkKindsOf(model)) {
-          const sent = new Set<string>();
-          const out: WireRow[] = [];
-          for (const chunk of await this.snapshotChunks(client, store, reader, session.tenant, model, tokens, head)) {
-            for (const values of chunk.rows) {
-              const id = String(values[meta.fieldIndex.id!]);
-              if (sent.has(id)) continue;
-              sent.add(id);
-              ids.push(id);
-              for (const relation of Object.values(meta.forward)) wantParents(values[meta.fieldIndex[relation.fk]!], relation);
-              out.push([...values, head]);
-              if (out.length >= batchSize) yield { t: "rows", model, rows: out.splice(0) };
-            }
+    // Each page is read in a short transaction of its own, and the connection goes back to the pool before the page is
+    // sent: a device that reads slowly, or vanishes without closing, holds no connection and no open transaction.
+    // Rows are stamped with the head read first; changes after it reach the device through the log, so a page read
+    // later that already shows one of them converges to the same rows.
+    let current: PoolClient | null = null;
+    const sql: Queryable = {
+      query: (text, params) => {
+        if (!current) throw new Error("clientdb: bootstrap read outside its transaction");
+        return current.query(text, params as unknown[] | undefined);
+      },
+    };
+    const read = async <T>(work: () => Promise<T>): Promise<T> => {
+      const client = await this.pool.connect();
+      try {
+        await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+        await client.query(`SELECT set_config('clientdb.tenant', $1, true)`, [this.tenantScope(session.tenant)]);
+        current = client;
+        const result = await work();
+        await client.query("COMMIT");
+        return result;
+      } catch (error) {
+        await client.query("ROLLBACK").catch(() => {});
+        throw error;
+      } finally {
+        current = null;
+        client.release();
+      }
+    };
+    const { head, position, tokens } = await read(async () => {
+      const start = await this.readStart(sql);
+      return { ...start, tokens: await this.sessionTokens(session, sql, start.head) };
+    });
+    yield this.meta(session, position, tokens, options.planHash);
+    const reader = this.reader(sql, session, tokens, head, new Set(wholeModels));
+    const counts = new Map<string, number>();
+    const roots: { model: string; ids: string[] }[] = [];
+    const parents = new Map<string, Set<string>>();
+    for (const model of models) {
+      const meta = this.schema.meta[model]!;
+      const table = this.tables.sql(model);
+      const ids: string[] = [];
+      const wantParents = (target: unknown, relation: { readonly target: string }) => {
+        if (target == null || wholeModels.includes(relation.target) || !this.syncs(relation.target)) return;
+        let wanted = parents.get(relation.target);
+        if (!wanted) parents.set(relation.target, (wanted = new Set()));
+        wanted.add(String(target));
+      };
+      const store = this.options.snapshotStore;
+      if (store && this.chunkKindsOf(model)) {
+        const sent = new Set<string>();
+        const out: WireRow[] = [];
+        const chunks = await read(() => this.snapshotChunks(sql, store, reader, session.tenant, model, tokens, head));
+        for (const chunk of chunks) {
+          for (const values of chunk.rows) {
+            const id = String(values[meta.fieldIndex.id!]);
+            if (sent.has(id)) continue;
+            sent.add(id);
+            ids.push(id);
+            for (const relation of Object.values(meta.forward)) wantParents(values[meta.fieldIndex[relation.fk]!], relation);
+            out.push([...values, head]);
+            if (out.length >= batchSize) yield { t: "rows", model, rows: out.splice(0) };
           }
-          if (out.length) yield { t: "rows", model, rows: out };
-          counts.set(model, ids.length);
-          roots.push({ model, ids });
-          yield { t: "done", model };
-          continue;
         }
-        let after: string | null = null;
-        for (;;) {
-          const from: string | null = after;
-          const page: ReadRow[] = await reader.select(model, from === null ? null : (alias, params) => `${sql.id(alias)} > $${params.push(from)}::text`, { orderBy: sql.id("t"), limit: batchSize });
-          if (page.length === 0) break;
-          for (const read of page) {
-            ids.push(String(read.row.id));
-            for (const relation of Object.values(meta.forward)) wantParents(read.row[relation.fk], relation);
-          }
-          yield { t: "rows", model, rows: page.map((read) => wireRow(this.schema, read, head)) };
-          after = String(page[page.length - 1]!.row.id);
-          if (page.length < batchSize) break;
-        }
+        if (out.length) yield { t: "rows", model, rows: out };
         counts.set(model, ids.length);
         roots.push({ model, ids });
         yield { t: "done", model };
+        continue;
       }
-      if (!options.models) {
-        await reader.cascade(roots);
-        for (const [model, ids] of parents) await reader.ids(model, [...ids]);
-        await reader.parents();
-        const byModel = new Map<string, WireRow[]>();
-        for (const read of reader.rows) {
-          let rows = byModel.get(read.model);
-          if (!rows) byModel.set(read.model, (rows = []));
-          rows.push(wireRow(this.schema, read, head));
+      let after: string | null = null;
+      for (;;) {
+        const from: string | null = after;
+        const page: ReadRow[] = await read(() => reader.select(model, from === null ? null : (alias, params) => `${table.id(alias)} > $${params.push(from)}::text`, { orderBy: table.id("t"), limit: batchSize }));
+        if (page.length === 0) break;
+        for (const row of page) {
+          ids.push(String(row.row.id));
+          for (const relation of Object.values(meta.forward)) wantParents(row.row[relation.fk], relation);
         }
-        for (const [model, rows] of byModel) {
-          counts.set(model, (counts.get(model) ?? 0) + rows.length);
-          for (let i = 0; i < rows.length; i += batchSize) yield { t: "rows", model, rows: rows.slice(i, i + batchSize) };
-        }
-        if (reader.covered.length) yield { t: "covered", covered: reader.covered };
+        yield { t: "rows", model, rows: page.map((row) => wireRow(this.schema, row, head)) };
+        after = String(page[page.length - 1]!.row.id);
+        if (page.length < batchSize) break;
       }
-      await client.query("COMMIT");
-      committed = true;
-      this.warnLargeBootstrap(session, counts, load);
-      yield { t: "end" };
-    } finally {
-      // Also when the consumer stops reading: a closed response ends the generator at a `yield`, mid-transaction.
-      if (!committed) await client.query("ROLLBACK").catch(() => {});
-      client.release();
+      counts.set(model, ids.length);
+      roots.push({ model, ids });
+      yield { t: "done", model };
     }
+    if (!options.models) {
+      await read(async () => {
+        await reader.cascade(roots);
+        for (const [model, wanted] of parents) await reader.ids(model, [...wanted]);
+        await reader.parents();
+      });
+      const byModel = new Map<string, WireRow[]>();
+      for (const row of reader.rows) {
+        let rows = byModel.get(row.model);
+        if (!rows) byModel.set(row.model, (rows = []));
+        rows.push(wireRow(this.schema, row, head));
+      }
+      for (const [model, rows] of byModel) {
+        counts.set(model, (counts.get(model) ?? 0) + rows.length);
+        for (let index = 0; index < rows.length; index += batchSize) yield { t: "rows", model, rows: rows.slice(index, index + batchSize) };
+      }
+      if (reader.covered.length) yield { t: "covered", covered: reader.covered };
+    }
+    this.warnLargeBootstrap(session, counts, load);
+    yield { t: "end" };
   }
 
   /**
@@ -2060,8 +2081,9 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         return;
       }
       const tokens = await this.sessionTokens(input.session, client, head);
-      // Without tokens: the client gets changes to its own (`knownTokens`) as actions.
-      yield this.meta(input.session, position, null, input.planHash);
+      // Without tokens: the client gets changes to its own (`knownTokens`) as actions. Sent after the commit, like the
+      // rest: a client that stops reading never holds the transaction.
+      const meta = this.meta(input.session, position, null, input.planHash);
       const state: StreamState = {
         tenantId: input.session.tenant,
         viewerId: input.session.viewer,
@@ -2099,6 +2121,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       }
       await client.query("COMMIT");
       committed = true;
+      yield meta;
       const size = input.chunkSize ?? 1000;
       for (let i = 0; i < actions.length; i += size) yield { t: "actions", actions: actions.slice(i, i + size) };
       for (const replay of replays) yield { t: "replay", ...replay };

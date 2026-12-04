@@ -58,6 +58,7 @@ The device learns the outcome: `db.$viewerId`, `db.$session.claims`, `db.$sessio
 | `inlineSequencing` | `true` | order writes inside requests. Set `false` only when a background `engine.start()` runs elsewhere |
 | `cors` | off | `{ origin, credentials? }`: answer browser pages on other origins. See [Node.js servers](/docs/transports/node#clients-on-another-origin) |
 | `bodyLimit` | 16 MiB | larger request bodies get 413. A pull carries every write a device made offline, so keep it well above your largest backlog |
+| `downloadIdleTimeoutMs` | 60,000 | a first download or a pull whose device takes nothing for this long is ended. Downloads are read page by page in short transactions, so a slow or vanished device never holds a database connection; this frees what remains |
 | `onError` | `console.error` | `(error, request) => void`: called with every request that failed on the server's side (an unexpected error answered 500, a transient database error answered 503) and with every bootstrap or pull stream that failed after it started. Refusals and invalid requests aren't reported. Send these to your error tracker: `onError: (error, request) => Sentry.captureException(error, { extra: { path: new URL(request.url).pathname } })` |
 
 `createFetchHandler` takes the same options. For a long-running Node.js server (node:http, Express, Fastify, Hono), see [Node.js servers](/docs/transports/node).

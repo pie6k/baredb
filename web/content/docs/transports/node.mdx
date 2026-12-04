@@ -136,7 +136,7 @@ syncServer.attachWebSocket(server);
 | `start` | `true` | start the engine's sequencer now and stop it in `close()`; `false` if you do both yourself |
 | `onError` | `console.error` | `(error, { method, url }) => void`: failed requests and streams, as on the [handler](/docs/transports/http#options), and failed WebSocket upgrades, live connections and session checks |
 
-`cors`, `bodyLimit` and `onError` work the same on `createFetchHandler` and the Next.js handler.
+`cors`, `bodyLimit`, `onError` and `downloadIdleTimeoutMs` work the same on `createFetchHandler` and the Next.js handler.
 
 ## Clients on another origin
 

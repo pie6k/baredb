@@ -48,6 +48,11 @@ export type FetchHandlerOptions = SessionOptions<Request> & {
    * requests aren't reported. Without it, failures are logged with `console.error`.
    */
   readonly onError?: (error: unknown, request: Request) => void;
+  /**
+   * How long a streamed response (a first download, a pull) waits for the device to take its next chunk before it is
+   * ended, in ms (default 60,000). Downloads hold no database connection while they wait; this frees the rest.
+   */
+  readonly downloadIdleTimeoutMs?: number;
 };
 
 export interface CorsOptions {
@@ -151,20 +156,32 @@ function loadParameter(value: unknown): LoadMode | null {
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
 
-function ndjson(iterator: AsyncIterator<unknown> | Iterator<unknown>, failed: (error: unknown) => void = () => {}): Response {
+/** How long a streamed response may wait for the device to take its next chunk before it is ended (see `downloadIdleTimeoutMs`). */
+export const DEFAULT_DOWNLOAD_IDLE_TIMEOUT_MS = 60_000;
+
+function ndjson(iterator: AsyncIterator<unknown> | Iterator<unknown>, failed: (error: unknown) => void = () => {}, idleTimeoutMs = DEFAULT_DOWNLOAD_IDLE_TIMEOUT_MS): Response {
   const encoder = new TextEncoder();
+  let idle: ReturnType<typeof setTimeout> | undefined;
   const stream = new ReadableStream<Uint8Array>({
     async pull(controller) {
+      clearTimeout(idle);
       try {
         const { value, done } = await iterator.next();
-        if (done) controller.close();
-        else controller.enqueue(encoder.encode(`${JSON.stringify(value)}\n`));
+        if (done) return controller.close();
+        controller.enqueue(encoder.encode(`${JSON.stringify(value)}\n`));
+        // A device that takes nothing more for this long is gone (or stuck): end the stream, so what it holds is freed.
+        idle = setTimeout(() => {
+          controller.error(new Error(`the device took nothing for ${idleTimeoutMs} ms`));
+          void iterator.return?.();
+        }, idleTimeoutMs);
+        (idle as { unref?: () => void }).unref?.();
       } catch (error) {
         failed(error);
         controller.error(error);
       }
     },
     async cancel() {
+      clearTimeout(idle);
       await iterator.return?.();
     },
   });
@@ -249,7 +266,7 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
         planHash: url.searchParams.get("planHash"),
         sequenceInline: inline,
       });
-      return ndjson(bootstrap[Symbol.asyncIterator](), (error) => report(error, request, "clientdb: bootstrap stream failed"));
+      return ndjson(bootstrap[Symbol.asyncIterator](), (error) => report(error, request, "clientdb: bootstrap stream failed"), options.downloadIdleTimeoutMs);
     }
     if (route === "pull" && request.method === "POST") {
       const body = (await readJson(request, bodyLimit)) as PullRequestBody;
@@ -279,6 +296,7 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
           })
           [Symbol.asyncIterator](),
         (error) => report(error, request, "clientdb: pull stream failed"),
+        options.downloadIdleTimeoutMs,
       );
     }
     if (route === "push" && request.method === "POST") {

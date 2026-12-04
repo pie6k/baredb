@@ -48,6 +48,8 @@ export type SyncServerOptions = SessionOptions<AuthRequest> & {
    * WebSocket upgrades and live connections that failed. Without it, failures are logged with `console.error`.
    */
   readonly onError?: (error: unknown, request: { readonly method: string; readonly url: string }) => void;
+  /** See `FetchHandlerOptions.downloadIdleTimeoutMs` (default 60,000). */
+  readonly downloadIdleTimeoutMs?: number;
 };
 
 /** A live socket's session, and when the sync token it came from expires (null: from `session()`). */
@@ -172,9 +174,15 @@ async function sendFetchResponse(res: ServerResponse, response: Response) {
     const { done, value } = await reader.read();
     if (done || res.destroyed) break;
     if (!res.write(value)) {
-      await new Promise((resolve) => {
-        res.once("drain", resolve);
-        res.once("close", resolve);
+      // Both listeners go once either fires: a slow socket waits many times, and listeners must not pile up.
+      await new Promise<void>((resolve) => {
+        const resume = () => {
+          res.off("drain", resume);
+          res.off("close", resume);
+          resolve();
+        };
+        res.on("drain", resume);
+        res.on("close", resume);
       });
     }
   }
@@ -244,6 +252,7 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
       cors: options.cors,
       bodyLimit,
       onError: options.onError,
+      downloadIdleTimeoutMs: options.downloadIdleTimeoutMs,
     },
     {
       requestSession: (clientId, session) => {
