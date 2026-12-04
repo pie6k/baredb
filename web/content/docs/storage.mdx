@@ -31,6 +31,14 @@ On sign-out, call `await db.$clear()`. It deletes the local data and pending wri
 
 **After a schema change:** if a model's shape changed, only that model's rows are dropped and refetched (`GET …/bootstrap?models=…`) before the client resumes syncing. `db.$ready()` doesn't wait for the refetch. Until it succeeds, the model is marked stale on disk and the client retries with backoff, so a refetch that fails offline isn't lost.
 
+**When the browser's database misbehaves:** storage never leaves the app on an endless spinner, and one tab never blocks another.
+
+- Opening the database, loading it and each write time out after 10 seconds (`indexedDb({ timeoutMs })`).
+- A load that times out or can't read what is stored (a corrupted database, data a broken build wrote) deletes the local database. The client then downloads its data again, as on a first run, and reports a `LocalStorageError` through `onError`. Changes that were waiting in that database are lost with it.
+- A write that times out fails and is reported, and the next write opens a new connection.
+- When another tab upgrades or deletes the database (signing out with `$clear()`), this tab closes its connection at once, and opens a new one on its next write. When the browser closes the connection itself, the next operation reopens it.
+- If the database can't even be deleted, the client runs without local storage until the page reloads.
+
 **Layout:** fixed, independent of your schema. The Swift client uses the same logical layout in SQLite. A clientdb release that changes the layout drops the stored rows and loads them again, but keeps the unsent changes.
 
 ## Multi-tab

@@ -48,6 +48,8 @@ export interface StorageOptions {
    * model whose treatment changed (lazy or whole) are dropped and reported stale.
    */
   readonly load: LoadMode;
+  /** Reports what storage recovered from on its own (a reset after it hung or couldn't be read): the client's `onError`. */
+  readonly report?: (error: unknown) => void;
 }
 
 /** Storage for a schema: what `storage: indexedDb()` passes to `createDatabaseClient`. */

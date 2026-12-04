@@ -1478,7 +1478,7 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
         view,
         http,
         get storage() {
-          storage ??= options.storage ? options.storage(options.schema, { load: options.load ?? "schema" }) : null;
+          storage ??= options.storage ? options.storage(options.schema, { load: options.load ?? "schema", report: (error) => host?.report(error) }) : null;
           return storage;
         },
         options: options as unknown as DatabaseClientOptions<AnySchema, {}>,
@@ -1591,7 +1591,7 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
     $clear: async () => {
       const previous = driver;
       driver = null;
-      const store = storage ?? (options.storage ? options.storage(options.schema, { load: options.load ?? "schema" }) : null);
+      const store = storage ?? (options.storage ? options.storage(options.schema, { load: options.load ?? "schema", report: (error) => host?.report(error) }) : null);
       storage = null;
       const tabs = host ? tabsOf(host.options, store) : null;
       await previous?.close({ discard: true });

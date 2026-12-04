@@ -64,5 +64,5 @@ export type {
   Where,
 } from "./types";
 export type { ClientStorage, StorageFactory, StorageOptions, StoredState } from "./storage";
-export { indexedDb, type IndexedDbOptions, type IndexedDbStorage } from "./indexeddb";
+export { indexedDb, LocalStorageError, type IndexedDbOptions, type IndexedDbStorage } from "./indexeddb";
 export type { PersistDelta, PersistRow } from "@clientdb/core";
