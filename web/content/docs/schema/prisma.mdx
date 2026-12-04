@@ -56,9 +56,14 @@ Everything is typed against your Prisma models: a misspelled model (in `models`,
 | `omit` | columns that never leave the server, per model. When clients create a row, omitted columns take their database defaults; a required omitted column without a default (`User.passwordHash`) means clients can read the model but not create it. A `/// @clientdb.omit` comment above a field in `schema.prisma` does the same |
 | `notSecret` | columns whose names look secret but are fine to send (see [secret-looking columns](#secret-looking-columns)) |
 | `serverOnly` | models that stay on the server: rules can read them, your backend writes them, clients get no API for them. They need no rules |
-| `exclude` | models left out entirely. Relations into them are dropped, and their foreign keys stay plain fields |
-| `include` | auth models to sync anyway. `Session`, `Account`, `Verification` and `VerificationToken` are excluded by default |
+| `sync` | the models that sync, and no others: `sync: ["User", "Project", "Member", "Todo"]`. Every other model is left out, except `serverOnly` ones. Can't be combined with `exclude` |
+| `exclude` | without `sync`: models left out, while every other model syncs. Relations into a model that doesn't sync are dropped, and their foreign keys stay plain fields |
+| `syncAuthModels` | without `sync`: auth models to sync anyway. `Session`, `Account`, `Verification` and `VerificationToken` are left out by default; with `sync`, list them there instead |
 | `viewer` | the model whose rows are the signed-in users (default `User`); it types `db.$viewer` and `$.viewer` |
+
+Which models sync is decided one way or the other. With `sync`, you list them, and a model added to `schema.prisma` later stays on the server until you add it. Without it, every model syncs but `exclude` and the auth models, and a new model syncs at once. Contradictory settings fail when the schema is built, in your editor and at startup: `sync` together with `exclude` or `syncAuthModels`, an empty `sync`, a model in both `sync` and `serverOnly`, and options (`models`, `omit`, `notSecret`) for a model that doesn't sync.
+
+Models of clientdb's own tables are never app models. That covers names starting with `Clientdb` and tables named `clientdb_*`, including the ones earlier versions kept in `schema.prisma`. They never sync, whatever their ids, and naming them in an option is an error. You can delete such leftover models from `schema.prisma`.
 
 ### Per-model options: `models`
 

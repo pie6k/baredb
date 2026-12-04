@@ -64,7 +64,7 @@ export type Schema = typeof schema;
 - **Lazy, the default**: the rest load when something reads them. Comments arrive per todo, the first time `todo.comments` is read.
 - **Relations and `onDelete` come from `schema.prisma`**: `Comment.todo` says `onDelete: Cascade` there, so deleting a todo deletes its comments on every device too, and undo brings them back.
 
-Everything is typed against your Prisma models: a misspelled field or relation is a compile error. `schema` also remembers which table and columns each model uses, so it's the only thing the rest of your code passes around. Auth models such as `Session` and `Account` never sync. A column whose name looks secret (token, secret, hash, password, salt, key) must be listed in `omit` (stays on the server) or `notSecret` (fine to send) before the schema builds, so a new `apiToken` column never reaches browsers by accident. See [Prisma](/docs/schema/prisma) for the mapping.
+Everything is typed against your Prisma models: a misspelled field or relation is a compile error. `schema` also remembers which table and columns each model uses, so it's the only thing the rest of your code passes around. Auth models such as `Session` and `Account` never sync. To sync only some models, list them in `sync: [...]` instead. A column whose name looks secret (token, secret, hash, password, salt, key) must be listed in `omit` (stays on the server) or `notSecret` (fine to send) before the schema builds, so a new `apiToken` column never reaches browsers by accident. See [Prisma](/docs/schema/prisma) for the mapping.
 
 ## 3. Permissions, server only
 

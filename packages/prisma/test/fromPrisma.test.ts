@@ -108,7 +108,7 @@ describe("fromPrisma (ShareKit schema)", () => {
     expect("objectKey" in schema.meta.uploadFile.fields).toBe(true);
     // Auth models come back only when included, and then their secrets need a decision too.
     // @ts-expect-error Account.password and the tokens are undecided
-    expect(() => fromPrisma(datamodel, { include: ["Account"], omit: { TeamInvite: ["tokenHash"], Upload: ["uploadTokenHash", "ipHash"] }, notSecret: NOT_SECRET })).toThrow(/Account\.accessToken/);
+    expect(() => fromPrisma(datamodel, { syncAuthModels: ["Account"], omit: { TeamInvite: ["tokenHash"], Upload: ["uploadTokenHash", "ipHash"] }, notSecret: NOT_SECRET })).toThrow(/Account\.accessToken/);
   });
 
   it("keeps serverOnly models for rules, skips their secret check, and hides them from clients", () => {
@@ -257,7 +257,7 @@ describe("fromPrisma models", () => {
     // @ts-expect-error "Nope" is not a Prisma model
     expect(() => fromPrisma(datamodel, { ...base, models: { Nope: { load: "eager" } } })).toThrow('models: "Nope" is not a Prisma model');
     // @ts-expect-error Session is excluded, so it takes no options
-    expect(() => fromPrisma(datamodel, { ...base, models: { Session: { load: "eager" } } })).toThrow("models: Session is excluded, so it takes no options");
+    expect(() => fromPrisma(datamodel, { ...base, models: { Session: { load: "eager" } } })).toThrow("models: Session doesn't sync (it's excluded), so it takes no options");
     // @ts-expect-error unknown option "lod"
     expect(() => fromPrisma(datamodel, { ...base, models: { Team: { lod: "eager" } } })).toThrow('models.Team: unknown option "lod"');
     // @ts-expect-error unknown option "load" at the top level: it moved into models

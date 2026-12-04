@@ -9,10 +9,14 @@ import { prismaMapping } from "./mapping";
 
 type ModelsOf<D extends PrismaDatamodel> = D["models"][number];
 type ModelNamed<D extends PrismaDatamodel, N> = Extract<ModelsOf<D>, { readonly name: N }>;
-type EngineTable = `clientdb_${string}`;
+/**
+ * clientdb's own tables, and the ones earlier versions kept in schema.prisma (`model ClientdbChange`,
+ * `@@map("clientdb_changes")`): never app models, so no option can name them and nothing syncs them.
+ */
+type ClientdbModel = { readonly dbName: `clientdb_${string}` } | { readonly name: `Clientdb${string}` };
 
-/** App models (the engine's own Prisma models are never synced). */
-export type PrismaModelName<D extends PrismaDatamodel> = Exclude<ModelsOf<D>, { readonly dbName: EngineTable }>["name"];
+/** App models: every Prisma model but clientdb's own. */
+export type PrismaModelName<D extends PrismaDatamodel> = Exclude<ModelsOf<D>, ClientdbModel>["name"];
 
 type ScalarFields<M extends PrismaModel> = Extract<M["fields"][number], { readonly kind: "scalar" | "enum" }>;
 type ScalarFieldName<D extends PrismaDatamodel, N> = ScalarFields<ModelNamed<D, N>>["name"];
@@ -64,15 +68,23 @@ export interface PrismaModelOptions<Fields extends string = string, Relations ex
 type ModelOptionsFor<D extends PrismaDatamodel, N> = PrismaModelOptions<ScalarFieldName<D, N>, ForeignKeyRelations<ModelNamed<D, N>>["name"]>;
 
 export interface FromPrismaOptions<D extends PrismaDatamodel> {
-  /** Models left out of the clientdb schema entirely (auth sessions, secrets, server-side queues). */
+  /**
+   * The models that sync, and no others: every other model is left out of the clientdb schema, except `serverOnly`
+   * ones. Without it, every model syncs but those in `exclude` and the auth models. Can't be combined with `exclude`.
+   */
+  readonly sync?: readonly PrismaModelName<D>[];
+  /** Models left out of the clientdb schema entirely (auth sessions, secrets, server-side queues); every other model syncs. */
   readonly exclude?: readonly PrismaModelName<D>[];
   /**
    * Models that stay in the schema, so rules can read them, but never sync: no rules needed, no client API.
    * For example a membership table that decides access but that devices never see.
    */
   readonly serverOnly?: readonly PrismaModelName<D>[];
-  /** Auth models excluded by default (`Session`, `Account`, `Verification`, `VerificationToken`) to sync anyway. */
-  readonly include?: readonly PrismaModelName<D>[];
+  /**
+   * Auth-library models (`Session`, `Account`, `Verification`, `VerificationToken`) to sync anyway: without `sync`,
+   * they are left out. With `sync`, list them there instead.
+   */
+  readonly syncAuthModels?: readonly Extract<PrismaModelName<D>, AuthModel>[];
   /**
    * Columns whose names look secret (token, secret, hash, password, salt, key) that are fine to sync. Every such
    * column must be in `omit`, `restricted` or here, so a new `apiToken` column never reaches browsers by accident.
@@ -89,12 +101,15 @@ export interface FromPrismaOptions<D extends PrismaDatamodel> {
   readonly models?: { readonly [N in PrismaModelName<D>]?: ModelOptionsFor<D, N> };
 }
 
-/** Auth-library models that never sync unless `include` names them. */
+/** Auth-library models: left out unless `sync` or `syncAuthModels` names them. */
 export const AUTH_MODELS = ["Session", "Account", "Verification", "VerificationToken"] as const;
-type IncludedOf<O> = O extends { readonly include: readonly (infer X)[] } ? X : never;
-type ExcludedOf<O> = (O extends { readonly exclude: readonly (infer X)[] } ? X : never) | Exclude<(typeof AUTH_MODELS)[number], IncludedOf<O>>;
-type ServerOnlyOf<O> = O extends { readonly serverOnly: readonly (infer X)[] } ? X : never;
-type Kept<D extends PrismaDatamodel, O> = Exclude<PrismaModelName<D>, ExcludedOf<O>>;
+type AuthModel = (typeof AUTH_MODELS)[number];
+type ListOf<O, Key extends string> = O extends { readonly [K in Key]: readonly (infer X)[] } ? X : never;
+type ServerOnlyOf<O> = ListOf<O, "serverOnly">;
+/** The models in the clientdb schema: `sync` and `serverOnly` ones, or every model but `exclude` and auth ones. */
+type Kept<D extends PrismaDatamodel, O> = O extends { readonly sync: readonly unknown[] }
+  ? Extract<PrismaModelName<D>, ListOf<O, "sync"> | ServerOnlyOf<O>>
+  : Exclude<PrismaModelName<D>, ListOf<O, "exclude"> | Exclude<AuthModel, ListOf<O, "syncAuthModels">>>;
 type ListedOf<O, Key extends string, N> = O extends { readonly [K in Key]: infer Listed } ? (N extends keyof Listed ? (Listed[N] extends readonly (infer F)[] | undefined ? F : never) : never) : never;
 type ModelOptionsOf<O, N> = O extends { readonly models: infer Models } ? (N extends keyof Models ? Models[N] : {}) : {};
 type RestrictedOf<O, N> = ModelOptionsOf<O, N> extends { readonly restricted: readonly (infer F)[] } ? F : never;
@@ -186,7 +201,7 @@ type ModelsCheck<D extends PrismaDatamodel, O, Models> = {
   readonly [N in keyof Models]: N extends Kept<D, O>
     ? ModelOptionsCheck<D, O, N, Models[N]>
     : N extends PrismaModelName<D>
-      ? `${N} is excluded, so it takes no options`
+      ? `${N} doesn't sync (not in sync, or excluded), so it takes no options`
       : `"${N & string}" is not a Prisma model`;
 };
 
@@ -201,10 +216,16 @@ type OptionsCheck<D extends PrismaDatamodel, O> = {
     ? ModelsCheck<D, O, O[K]>
     : K extends "omit" | "notSecret"
       ? ListingCheck<D, O[K]>
-      : K extends keyof FromPrismaOptions<D>
-        ? O[K]
-        : `unknown option "${K & string}" (fromPrisma takes exclude, include, serverOnly, omit, notSecret, viewer and models)`;
+      : K extends "exclude" | "syncAuthModels"
+        ? O extends { readonly sync: readonly unknown[] }
+          ? `${K & string} can't be combined with sync: sync lists every model that syncs (auth models included), so list only those`
+          : O[K]
+        : K extends keyof FromPrismaOptions<D>
+          ? O[K]
+          : `unknown option "${K & string}" (${OPTION_LIST})`;
 };
+
+type OPTION_LIST = "fromPrisma takes sync, exclude, syncAuthModels, serverOnly, omit, notSecret, viewer and models";
 
 export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 
@@ -284,7 +305,13 @@ type PrismaDefault = { readonly kind: "now" } | { readonly kind: "uuid" } | { re
 const GENERATED_DEFAULTS: readonly string[] = ["autoincrement", "sequence", "dbgenerated"] satisfies readonly GeneratedDefault[];
 /** Every option of each level, checked against its type (a missing or unknown key is a type error). */
 const optionKeys = <T>(keys: Record<keyof T, true>) => new Set(Object.keys(keys));
-const TOP_LEVEL_OPTIONS = optionKeys<FromPrismaOptions<PrismaDatamodel>>({ exclude: true, include: true, serverOnly: true, omit: true, notSecret: true, viewer: true, models: true });
+const TOP_LEVEL_OPTIONS = optionKeys<FromPrismaOptions<PrismaDatamodel>>({ sync: true, exclude: true, syncAuthModels: true, serverOnly: true, omit: true, notSecret: true, viewer: true, models: true });
+const OPTION_LIST: OPTION_LIST = "fromPrisma takes sync, exclude, syncAuthModels, serverOnly, omit, notSecret, viewer and models";
+
+/** See `ClientdbModel`. */
+export function isClientdbModel(prismaModel: Pick<PrismaModel, "name" | "dbName">): boolean {
+  return prismaModel.dbName?.startsWith("clientdb_") === true || prismaModel.name.startsWith("Clientdb");
+}
 const MODEL_OPTIONS = optionKeys<PrismaModelOptions>({ load: true, id: true, restricted: true, relations: true, archivable: true });
 const ARCHIVE_COLUMNS = [
   ["archivedAt", "DateTime"],
@@ -401,28 +428,57 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
   options?: O & SecretCheck<D, O> & OptionsCheck<D, O>,
 ): PrismaSchema<D, O> {
   for (const key of Object.keys(options ?? {})) {
-    if (!TOP_LEVEL_OPTIONS.has(key)) throw new Error(`fromPrisma: unknown option "${key}" (fromPrisma takes exclude, include, serverOnly, omit, notSecret, viewer and models)`);
+    if (key === "include") throw new Error(`fromPrisma: there is no "include" option. To sync only some models, list them in \`sync\`; to sync auth models such as Session, list them in \`syncAuthModels\``);
+    if (!TOP_LEVEL_OPTIONS.has(key)) throw new Error(`fromPrisma: unknown option "${key}" (${OPTION_LIST})`);
   }
-  const known = (name: string) => datamodel.models.some((candidate) => candidate.name === name);
-  const included = new Set<string>(options?.include ?? []);
-  for (const name of included) if (!known(name)) throw new Error(`include: unknown model "${name}"`);
-  const excluded = new Set<string>([...(options?.exclude ?? []), ...AUTH_MODELS.filter((name) => !included.has(name) && known(name))]);
-  for (const name of excluded) if (!known(name)) throw new Error(`exclude: unknown model "${name}"`);
+  const appModels = datamodel.models.filter((candidate) => !isClientdbModel(candidate));
+  const internal = new Set(datamodel.models.filter(isClientdbModel).map((candidate) => candidate.name));
+  const known = (name: string) => appModels.some((candidate) => candidate.name === name);
+  /** A model name an option lists: an app model, or a clear error. */
+  const check = (option: string, name: string) => {
+    if (internal.has(name)) throw new Error(`${option}: ${name} is clientdb's own table (or an earlier version's), never an app model; leave it out of the options`);
+    if (!known(name)) throw new Error(`${option}: unknown model "${name}"`);
+  };
+  if (options?.sync && options.exclude) throw new Error("fromPrisma: pick sync or exclude: sync lists the models that sync, exclude the ones that don't");
+  if (options?.sync && options.syncAuthModels) throw new Error("fromPrisma: syncAuthModels can't be combined with sync: list the auth models in sync");
   const serverOnly = new Set<string>(options?.serverOnly ?? []);
-  for (const name of serverOnly) {
-    if (!known(name)) throw new Error(`serverOnly: unknown model "${name}"`);
-    if (excluded.has(name)) throw new Error(`serverOnly: "${name}" is also excluded; pick one (exclude removes it, serverOnly keeps it for rules)`);
+  for (const name of serverOnly) check("serverOnly", name);
+  for (const name of options?.syncAuthModels ?? []) {
+    check("syncAuthModels", name);
+    if (!(AUTH_MODELS as readonly string[]).includes(name)) throw new Error(`syncAuthModels: ${name} isn't an auth model (${AUTH_MODELS.join(", ")}); it syncs without being listed`);
   }
+  const excluded = new Set<string>(appModels.map((candidate) => candidate.name));
+  if (options?.sync) {
+    if (options.sync.length === 0) throw new Error("sync: list at least one model (an empty list would sync nothing)");
+    for (const name of options.sync) {
+      check("sync", name);
+      if (serverOnly.has(name)) throw new Error(`sync: "${name}" is also serverOnly; pick one (sync sends it to devices, serverOnly keeps it on the server for rules)`);
+      excluded.delete(name);
+    }
+    for (const name of serverOnly) excluded.delete(name);
+  } else {
+    for (const name of excluded) if (!(AUTH_MODELS as readonly string[]).includes(name) || options?.syncAuthModels?.includes(name as never)) excluded.delete(name);
+    for (const name of options?.exclude ?? []) {
+      check("exclude", name);
+      if (serverOnly.has(name)) throw new Error(`serverOnly: "${name}" is also excluded; pick one (exclude removes it, serverOnly keeps it for rules)`);
+      excluded.add(name);
+    }
+  }
+  for (const name of internal) excluded.add(name);
   if (options?.viewer && (excluded.has(options.viewer) || !known(options.viewer))) throw new Error(`viewer: "${options.viewer}" is not a synced model`);
   const omit = (options?.omit ?? {}) as Listing;
   const notSecret = (options?.notSecret ?? {}) as Listing;
   for (const [option, listing] of [["omit", omit], ["notSecret", notSecret]] as const) {
-    for (const name of Object.keys(listing)) if (!known(name)) throw new Error(`${option}: unknown model "${name}"`);
+    for (const name of Object.keys(listing)) {
+      check(option, name);
+      if (excluded.has(name)) throw new Error(`${option}: ${name} doesn't sync, so it takes no ${option}`);
+    }
   }
   const modelOptions = (options?.models ?? {}) as Readonly<Record<string, PrismaModelOptions | undefined>>;
   for (const name of Object.keys(modelOptions)) {
+    if (internal.has(name)) check("models", name);
     if (!known(name)) throw new Error(`models: "${name}" is not a Prisma model`);
-    if (excluded.has(name)) throw new Error(`models: ${name} is excluded, so it takes no options`);
+    if (excluded.has(name)) throw new Error(`models: ${name} doesn't sync (${options?.sync ? "it isn't in sync" : "it's excluded"}), so it takes no options`);
     for (const key of Object.keys(modelOptions[name] ?? {})) {
       if (!MODEL_OPTIONS.has(key)) throw new Error(`models.${name}: unknown option "${key}" (models take load, id, restricted, archivable and relations)`);
     }

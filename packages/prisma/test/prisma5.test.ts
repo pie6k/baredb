@@ -30,7 +30,7 @@ describe("Prisma 5's generator input", () => {
   });
 
   it("builds the same schema and table mapping as Prisma 7's", () => {
-    const options = { include: ["Account"], omit: { Account: ["token" as const] }, models: { Account: { load: "eager" as const } } };
+    const options = { syncAuthModels: ["Account"], omit: { Account: ["token" as const] }, models: { Account: { load: "eager" as const } } };
     const schema5 = fromPrisma(datamodelSubset(prisma5.dmmf.datamodel, { schema: prisma5.datamodel }), options as never);
     const schema7 = fromPrisma(datamodelSubset(prisma7.dmmf.datamodel), options as never);
     expect(Object.keys(schema5.meta)).toEqual(Object.keys(schema7.meta));
