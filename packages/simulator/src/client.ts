@@ -196,9 +196,9 @@ export class Client {
       const appeared = this.applyRows(pending.result, true);
       appeared.push(...this.replaySince(pending.result, pending.key ? [pending.key] : []));
       if (pending.key && this.flag("tokensOnlyAtCursor")) this.refreshIfTokensGrew(pending.result, [pending.key]);
-      // As a revalidation's: a load that isn't stale names the tokens the server holds at its stamp.
-      const gained = this.flag("tokensOnlyAtCursor") ? [] : [...pending.result.tokens].filter((token) => !this.tokens.has(token));
-      if (!this.flag("tokensOnlyAtCursor")) this.takeTokens(pending.result.tokens);
+      // As a revalidation's: tokens a load that isn't stale lacks are gone.
+      if (!this.flag("tokensOnlyAtCursor")) this.dropTokensNotIn(pending.result.tokens);
+      const gained: string[] = [];
       const request = pending.request;
       if (request.t === "ids") {
         for (const id of request.ids) {
@@ -458,6 +458,14 @@ export class Client {
     if (changed) this.tokensAsked = this.asked + 1;
   }
 
+  /** Tokens the client holds that an answer lacks are gone; a change makes the answers to earlier requests stale. */
+  private dropTokensNotIn(tokens: ReadonlySet<string>) {
+    const lost = [...this.tokens].filter((token) => !tokens.has(token));
+    if (!lost.length) return;
+    for (const token of lost) this.tokens.delete(token);
+    this.tokensAsked = this.asked + 1;
+  }
+
   /** A lazy answer computed before the client gained a token misses what that token grants: ask again. */
   private refreshIfTokensGrew(result: LoadResult, keys: readonly string[]) {
     if (this.mode !== "lazy" || !keys.length || this.flag("noLazyRevalidateOnGain")) return;
@@ -681,11 +689,15 @@ export class Client {
       const [model, field, value] = key.split("|") as [ModelName, string, string];
       for (const row of [...this.data[model].values()]) if (String(row[field]) === value) remove(model, row.id);
     }
-    // Tokens: the answer's set is the truth at `stamp`. No tokens action came between `stamp` and the cursor (the answer
-    // would be stale), so a difference is the session's (a claim it gained or lost): the client takes it.
-    const adopt = !this.flag("tokensOnlyAtCursor") || stamp >= this.cursor;
+    // Tokens: an answer that isn't stale names the session's at `stamp` (no tokens action came between `stamp` and the
+    // cursor, or it would be stale). Tokens it lacks are gone (a claim the session lost; the log doesn't carry it).
+    // Tokens it adds come with the stream instead, unless a full revalidation at the cursor repositions it: rows only
+    // they grant would be held without the stream routing their changes (a socket's session can lag the requests').
+    const repositions = pending.full && stamp >= this.cursor;
+    const adopt = this.flag("tokensOnlyAtCursor") ? stamp >= this.cursor : repositions;
     const gained = adopt ? [...result.tokens].filter((token) => !this.tokens.has(token)) : [];
     if (adopt) this.takeTokens(result.tokens);
+    else if (!this.flag("tokensOnlyAtCursor")) this.dropTokensNotIn(result.tokens);
     if (pending.full) {
       this.baseline = Math.max(this.baseline, stamp);
       this.fullAsked = Math.max(this.fullAsked, pending.asked);

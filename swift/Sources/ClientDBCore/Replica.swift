@@ -1212,7 +1212,7 @@ public final class Replica {
     let keys = result.covered.map(\.coverageKey)
     replaySince(result.stamp, result.tokens, keys, rows)
     var events = AccessEvents(appeared: appeared)
-    (events.gained, events.lost) = adoptTokens(result.tokens)
+    (events.gained, events.lost) = adoptTokens(result.tokens, repositions: false)
     settleAccess(events)
     var tracked: Int?
     if let record {
@@ -1908,7 +1908,7 @@ public final class Replica {
     // stream brought newer copies of (the answer didn't replace those, and they were evaluated against older parents).
     let above = record.full ? aboveNewer(stamp) : nil
     var events = AccessEvents(appeared: above.map { above in appeared.filter { above.contains($0) } } ?? appeared)
-    (events.gained, events.lost) = adoptTokens(result.tokens)
+    (events.gained, events.lost) = adoptTokens(result.tokens, repositions: record.full && stamp >= cursor)
     if record.full {
       baseline = max(baseline, stamp)
       requestGeneration += 1
@@ -2048,17 +2048,23 @@ public final class Replica {
     settleAccess(AccessEvents(appeared: appeared))
   }
 
-  /// An answer that isn't stale names the viewer's tokens at its stamp. No tokens action came between its stamp and
-  /// the cursor (it would be stale), so a difference is the session's own (a claim gained or lost, which the log
-  /// doesn't carry): the answer's tokens are taken, whatever the cursor.
-  private func adoptTokens(_ read: [String]) -> (gained: [String], lost: [String]) {
+  /// An answer that isn't stale names the viewer's tokens at its stamp: no tokens action came between its stamp and
+  /// the cursor (it would be stale), so a difference is the session's own (a claim it gained or lost, which the log
+  /// doesn't carry). Tokens it lacks are gone. Tokens it adds come with the stream instead, unless a full revalidation
+  /// at the cursor repositions it (`repositions`): rows only they grant would be held without the stream routing
+  /// their changes (a socket's session can lag the requests').
+  private func adoptTokens(_ read: [String], repositions: Bool) -> (gained: [String], lost: [String]) {
     let next = Set(read)
     let current = Set(tokens.elements)
-    let gained = read.filter { !current.contains($0) }
+    let gained = repositions ? read.filter { !current.contains($0) } : []
     let lost = tokens.elements.filter { !next.contains($0) }
     if !gained.isEmpty || !lost.isEmpty {
-      tokens = OrderedSet()
-      for token in read { tokens.insert(token) }
+      if repositions {
+        tokens = OrderedSet()
+        for token in read { tokens.insert(token) }
+      } else {
+        for token in lost { tokens.remove(token) }
+      }
       tokensChanged = true
       persistMeta = true
       accessStale = true
@@ -2066,6 +2072,7 @@ public final class Replica {
     }
     return (gained, lost)
   }
+
 
 
   /// A coverage key's interest addresses: the key itself and, for a collection under a parent, the parent row.

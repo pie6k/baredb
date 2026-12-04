@@ -1279,7 +1279,7 @@ export class Replica {
     }
     const keys = result.covered.map((load) => coverageKey(load.model, load.field, load.key));
     this.replaySince(result.stamp, result.tokens, keys, rows);
-    const { gained, lost } = this.adoptTokens(result.tokens);
+    const { gained, lost } = this.adoptTokens(result.tokens, false);
     this.settleAccess({ ...NO_EVENTS, appeared, gained, lost });
     const tracked = record && (record.keys.size || record.rows.size) ? record : null;
     if (record && !tracked) this.loads.delete(record.id);
@@ -2083,7 +2083,7 @@ export class Replica {
         for (const id of item.ids.ids) if (!returned.has(rowKey(item.ids.model, id))) this.removeHeld(item.ids.model, id, stamp, true);
       }
     }
-    const { gained, lost } = this.adoptTokens(result.tokens);
+    const { gained, lost } = this.adoptTokens(result.tokens, record.full && stamp >= this.cursor);
     if (record.full) {
       this.baseline = Math.max(this.baseline, stamp);
       this.requestGeneration++;
@@ -2230,22 +2230,25 @@ export class Replica {
 
   /** Lazy: an answer computed before the viewer gained a token misses what that token grants: its keys are read again. */
   /**
-   * An answer that isn't stale names the viewer's tokens at its stamp. No tokens action came between its stamp and the
-   * cursor (it would be stale), so a difference is the session's own (a claim gained or lost, which the log doesn't
-   * carry): the answer's tokens are taken, whatever the cursor.
+   * An answer that isn't stale names the viewer's tokens at its stamp: no tokens action came between its stamp and the
+   * cursor (it would be stale), so a difference is the session's own (a claim it gained or lost, which the log doesn't
+   * carry). Tokens it lacks are gone. Tokens it adds come with the stream instead, unless a full revalidation at the
+   * cursor repositions it (`repositions`): rows only they grant would be held without the stream routing their
+   * changes (a socket's session can lag the requests').
    */
-  private adoptTokens(tokens: readonly string[]): { gained: string[]; lost: string[] } {
+  private adoptTokens(tokens: readonly string[], repositions: boolean): { gained: string[]; lost: string[] } {
     const next = new Set(tokens);
-    const gained = tokens.filter((token) => !this.tokens.has(token));
+    const gained = repositions ? tokens.filter((token) => !this.tokens.has(token)) : [];
     const lost = [...this.tokens].filter((token) => !next.has(token));
     if (gained.length || lost.length) {
-      this.tokens = next;
+      this.tokens = repositions ? next : new Set([...this.tokens].filter((token) => next.has(token)));
       this.tokensChanged = true;
       this.persistMeta = true;
       this.tokensMoved(gained, lost);
     }
     return { gained, lost };
   }
+
 
 
   /** A coverage key's interest addresses: the key itself and, for a collection under a parent, the parent row. */
