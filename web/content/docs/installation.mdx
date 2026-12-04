@@ -27,6 +27,8 @@ npm install @clientdb/schema @clientdb/client @clientdb/server @clientdb/prisma 
 | `@clientdb/react` | `live()`, `useLive()` and `DatabaseProvider` |
 | `@clientdb/mobx` | instead of, or next to, `@clientdb/react`: makes the data MobX-observable (`mobx` is a peer dependency) |
 
+In a monorepo, add `@clientdb/prisma` to the workspace that runs `prisma generate` too: Prisma runs its `clientdb-prisma` command from there (see [The generator](/docs/schema/prisma#the-generator)).
+
 Without Prisma, leave out `@clientdb/prisma` and write the [schema in TypeScript](/docs/schema). The packages ship compiled JavaScript with types, so there's nothing to add to `next.config.ts`.
 
 The server package uses `pg` over TCP. Next.js route handlers run on Node.js by default, so no route segment config is needed; don't add `runtime` or `dynamic` exports (Next 16 rejects them with `cacheComponents`).

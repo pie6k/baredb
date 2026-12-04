@@ -25,3 +25,14 @@ it("loads an app module with the path aliases of its nearest tsconfig.json and e
   const output = execFileSync(process.execPath, ["--import", tsx, "--input-type=module", "-e", script], { cwd: root, encoding: "utf8" });
   expect(output.trim()).toBe("42");
 });
+
+it("says how to get the clientdb generator's output when the app module imports it before `prisma generate` wrote it", () => {
+  const root = mkdtempSync(join(tmpdir(), "clientdb-app-"));
+  directories.push(root);
+  mkdirSync(join(root, "web/src/sync"), { recursive: true });
+  writeFileSync(join(root, "web/src/sync/engine.ts"), 'import { prismaModels } from "../generated/clientdb";\nexport const value = prismaModels;\n');
+  const script = `const { loadAppModule } = await import(${JSON.stringify(appModule)}); await loadAppModule("web/src/sync/engine.ts").catch((error) => console.log(error.message));`;
+  const output = execFileSync(process.execPath, ["--import", tsx, "--input-type=module", "-e", script], { cwd: root, encoding: "utf8" });
+  expect(output).toContain("generated/clientdb");
+  expect(output).toContain("In a monorepo, install @clientdb/prisma in the workspace that runs `prisma generate`");
+});

@@ -21,6 +21,10 @@ generator clientdb {
 
 The generator runs under Prisma 5, 6 and 7, and nothing else goes into `schema.prisma` (see [Prisma versions](#prisma-versions)).
 
+<Callout type="warning">
+In a monorepo, install `@clientdb/prisma` in the workspace that runs `prisma generate` (often a `db` or `database` package), not only in the app that imports `fromPrisma`. Prisma runs the `clientdb-prisma` command, and Yarn and pnpm put only a workspace's own dependencies' commands on its path. Otherwise `prisma generate` fails with `clientdb-prisma: command not found`. `npx clientdb setup` reports the missing generated module with the same advice.
+</Callout>
+
 ## `fromPrisma(prismaModels, options)`
 
 ```ts title="src/sync/schema.ts"

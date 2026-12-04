@@ -12,7 +12,26 @@ import { SyncEngine } from "./engine";
 export async function loadAppModule(path: string): Promise<Record<string, unknown>> {
   const file = resolve(path);
   const tsconfig = nearestTsconfig(dirname(file));
-  return (await tsImport(pathToFileURL(file).href, { parentURL: import.meta.url, ...(tsconfig ? { tsconfig } : {}) })) as Record<string, unknown>;
+  try {
+    return (await tsImport(pathToFileURL(file).href, { parentURL: import.meta.url, ...(tsconfig ? { tsconfig } : {}) })) as Record<string, unknown>;
+  } catch (error) {
+    throw missingGeneratedModule(error) ?? error;
+  }
+}
+
+/**
+ * The module imports the clientdb generator's output, which `prisma generate` never wrote: usually the generator
+ * didn't run, or (in a monorepo) `@clientdb/prisma` is installed in another workspace than the one that runs
+ * `prisma generate`, whose bins Yarn and pnpm don't expose there.
+ */
+function missingGeneratedModule(error: unknown): Error | null {
+  const { code, message } = error as { code?: string; message?: string };
+  if ((code !== "ERR_MODULE_NOT_FOUND" && code !== "MODULE_NOT_FOUND") || !/generated[\\/]clientdb/.test(message ?? "")) return null;
+  return new Error(
+    `${message}\n\nThat is the clientdb generator's output. Run \`prisma generate\` with \`generator clientdb { provider = "clientdb-prisma" }\` in schema.prisma. ` +
+      "In a monorepo, install @clientdb/prisma in the workspace that runs `prisma generate` (its `clientdb-prisma` command is only on that workspace's path).",
+    { cause: error },
+  );
 }
 
 function nearestTsconfig(directory: string): string | null {
