@@ -54,6 +54,7 @@ await prisma.member.update({ where: { id }, data: { role: "admin" } }); // syncs
 - A statement that changes more than `bulkRows` rows of one table (default 1,000) is captured as one bulk marker: the log gets one `invalidate` of the model, and clients revalidate what they hold of it instead of receiving every row. A `TRUNCATE` is one too.
 - A membership change (a `member` row, a role) recomputes the affected viewer's tokens in the same drain step, so rows arrive on or leave that viewer's devices.
 - `serverOnly` models are captured too, because rules read them.
+- An update that changes only columns the schema doesn't sync (columns `fromPrisma` omits, such as upload progress or a last-seen time) records nothing, row by row or in bulk, so busy server-only columns cost the engine nothing. A column the schema syncs counts, so `@updatedAt` on the same model makes every Prisma update sync: omit `updatedAt` too when only server columns change often.
 - `engine.systemWrite(operations)` writes through the engine instead, with validation, `updatedAt` stamping and archive handling, for code that has no Prisma client.
 
 Writes the triggers can't see (a session that disables triggers with `session_replication_role = replica`, a restore of a table dump) don't sync. For a few known rows, a client with the `forceSync` session permission can read them again ([Force sync](/docs/guides/force-sync)); for anything larger, run a bulk update through Postgres (which logs an invalidation), or let the client revalidate.

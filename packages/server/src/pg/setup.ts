@@ -40,16 +40,17 @@ export function storageDDL(): string[] {
 
 /**
  * A table's capture function, from its trigger arguments (see `triggerArguments`): model, the row id over `__row__`, its
- * routing values as jsonb, its tokens as text[] (empty: bulk markers are model-wide), the bulk threshold, the tenant.
+ * routing values as jsonb, its tokens as text[] (empty: bulk markers are model-wide), the bulk threshold, the tenant,
+ * and its synced columns as a jsonb array.
  * The SQL is static, so Postgres plans each statement once per session. A statement over the threshold writes one bulk
  * marker per tenant; others one entry per changed row, old and new routing values joined on the key (a key change is a
- * delete plus an insert; rows an UPDATE left as they were write nothing). The sequencer is notified only when the
+ * delete plus an insert; rows an UPDATE left as they were, or changed only in columns the schema doesn't sync, write nothing). The sequencer is notified only when the
  * queue was empty: a busy drain keeps draining. Empty means every id the queue handed out was drained, read from the
  * sequence without visibility checks (counting committed entries meant checking every concurrent writer's entries); a
  * writer whose entries roll back may leave a wake-up to the follow-up checks or the timer.
  */
 function captureFunction(name: string, fingerprint: string, args: readonly string[]): string {
-  const [model, key, routing, tokens, bulkRows, tenant] = args as [string, string, string, string, string, string];
+  const [model, key, routing, tokens, bulkRows, tenant, synced] = args as [string, string, string, string, string, string, string];
   const as = (sql: string, alias: string) => sql.replaceAll(ALIAS, alias);
   const modelLiteral = literal(model);
   const bulk = (source: string) =>
@@ -57,11 +58,15 @@ function captureFunction(name: string, fingerprint: string, args: readonly strin
       ? `INSERT INTO clientdb.changes (tenant_id, model, row_id, bulk) SELECT DISTINCT ${tenant}, ${modelLiteral}, '*', '{"tokens": null}'::jsonb FROM ${source} ${ALIAS};`
       : `INSERT INTO clientdb.changes (tenant_id, model, row_id, bulk) SELECT tenant, ${modelLiteral}, '*', jsonb_build_object('tokens', CASE WHEN count(DISTINCT token) > ${BULK_TOKEN_LIMIT} THEN NULL ELSE coalesce(jsonb_agg(DISTINCT token) FILTER (WHERE token IS NOT NULL), '[]'::jsonb) END) FROM (SELECT ${tenant} AS tenant, unnest(${tokens}) AS token FROM ${source} ${ALIAS}) tokens GROUP BY tenant;`;
   const rows = (column: "old" | "new", source: string) => `INSERT INTO clientdb.changes (tenant_id, model, row_id, ${column}) SELECT ${tenant}, ${modelLiteral}, ${key}, ${routing} FROM ${source} ${ALIAS};`;
+  // A key change, or a change to a column the schema syncs: writes to other columns (upload progress, last-seen times)
+  // cost the engine nothing.
+  const joined = `clientdb_old o FULL OUTER JOIN clientdb_new n ON (${as(tenant, "o")}, ${as(key, "o")}) = (${as(tenant, "n")}, ${as(key, "n")})`;
+  const changedRow = `${as(key, "o")} IS NULL OR ${as(key, "n")} IS NULL OR ${as(synced, "o")} IS DISTINCT FROM ${as(synced, "n")}`;
   const updated =
     `INSERT INTO clientdb.changes (tenant_id, model, row_id, old, new) SELECT coalesce(${as(tenant, "n")}, ${as(tenant, "o")}), ${modelLiteral}, coalesce(${as(key, "n")}, ${as(key, "o")}), ` +
     `CASE WHEN ${as(key, "o")} IS NULL THEN NULL ELSE ${as(routing, "o")} END, CASE WHEN ${as(key, "n")} IS NULL THEN NULL ELSE ${as(routing, "n")} END ` +
-    `FROM clientdb_old o FULL OUTER JOIN clientdb_new n ON (${as(tenant, "o")}, ${as(key, "o")}) = (${as(tenant, "n")}, ${as(key, "n")}) ` +
-    `WHERE ${as(key, "o")} IS NULL OR ${as(key, "n")} IS NULL OR to_jsonb(o) IS DISTINCT FROM to_jsonb(n);`;
+    `FROM ${joined} ` +
+    `WHERE ${changedRow}`;
   return `CREATE OR REPLACE FUNCTION ${name}() RETURNS trigger LANGUAGE plpgsql AS $capture$
 -- clientdb capture ${fingerprint}
 DECLARE
@@ -81,7 +86,15 @@ BEGIN
   ELSE
     SELECT count(*) INTO affected FROM clientdb_new;
     IF affected = 0 THEN RETURN NULL; END IF;
-    IF affected > ${Number(bulkRows)} THEN ${bulk("(SELECT * FROM clientdb_old UNION ALL SELECT * FROM clientdb_new)")} ELSE ${updated} END IF;
+    IF affected > ${Number(bulkRows)} THEN
+      SELECT count(*) INTO affected FROM ${joined} WHERE ${changedRow};
+      IF affected = 0 THEN RETURN NULL; END IF;
+      ${bulk("(SELECT * FROM clientdb_old UNION ALL SELECT * FROM clientdb_new)")}
+    ELSE
+      ${updated};
+      GET DIAGNOSTICS affected = ROW_COUNT;
+      IF affected = 0 THEN RETURN NULL; END IF;
+    END IF;
   END IF;
   IF was_empty THEN
     PERFORM pg_notify('clientdb_changes', '');
@@ -108,6 +121,8 @@ export interface CaptureSpec {
   readonly signature: readonly string[];
   /** Whether bulk markers name the rows' tokens (false: model-wide, the model has edge terms or no plan). */
   readonly tokens: boolean;
+  /** Every field the schema syncs: an UPDATE that changes none of them (nor the key) records nothing. */
+  readonly synced: readonly string[];
 }
 
 function condFields(condition: Cond, into: Set<string>) {
@@ -174,6 +189,7 @@ export function captureSpecs(schema: AnySchema, compiled: CompiledAccess, permis
       routing: fields,
       signature: meta.fieldNames.filter((field) => signature.get(meta.name)!.has(field)),
       tokens: terms.length > 0 && !terms.some((term) => term.atoms.some((atom) => atom.t === "edge")),
+      synced: meta.fieldNames,
     });
   }
   return out;
@@ -192,6 +208,10 @@ export function triggerArguments(sql: ModelSql, spec: CaptureSpec, plan: AccessP
     .map((field) => sql.storedColumn(field))
     .filter((stored): stored is string => stored !== null)
     .map((stored) => `${literal(stored)}, ${ALIAS}.${quote(stored)}`);
+  const synced = spec.synced
+    .map((field) => sql.storedColumn(field))
+    .filter((stored): stored is string => stored !== null)
+    .map((stored) => `${ALIAS}.${quote(stored)}`);
   const tokens: string[] = [];
   if (spec.tokens) {
     for (const term of allTerms(plan, spec.model)) {
@@ -227,6 +247,7 @@ export function triggerArguments(sql: ModelSql, spec: CaptureSpec, plan: AccessP
     spec.tokens ? `ARRAY[${[...new Set(tokens)].join(", ")}]::text[]` : "",
     String(bulkRows),
     sql.tenanted ? `${ALIAS}.tenant_id` : "'default'",
+    `jsonb_build_array(${synced.join(", ")})`,
   ];
 }
 
