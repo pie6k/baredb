@@ -9,7 +9,7 @@
  */
 import { createServer } from "node:http";
 import pg from "pg";
-import { issuesSchema } from "@clientdb/fixtures";
+import { currentTeamClaim, issuesSchema, staffClaim } from "@clientdb/fixtures";
 import { createEngine, createSyncServer, defineModelRules, definePermissions, requestToken, type Condition } from "@clientdb/server";
 import { issueRules, teamMemberRules, teamRules, userRules } from "../../packages/server/test/issuesRules";
 
@@ -43,7 +43,7 @@ const sharedIssueRead = issueRules.permissions.read as unknown as (issue: unknow
 /** The shared issue rules, narrowed to the team the session claims. */
 const currentTeamIssueRules = defineModelRules(issuesSchema, "issue", {
   ...(issueRules.permissions as object),
-  read: (issue, $) => $.and(sharedIssueRead(issue, $), issue.teamId.is($.claims.currentTeam)),
+  read: (issue, $) => $.and(sharedIssueRead(issue, $), issue.teamId.is($.claim(currentTeamClaim))),
 });
 const permissions = definePermissions(issuesSchema, [userRules, teamRules, teamMemberRules, currentTeamIssueRules, commentRules]);
 const engine = createEngine({ schema: issuesSchema, permissions, database: pool });
@@ -73,7 +73,7 @@ const sync = createSyncServer(engine, {
     if (viewer !== ids.alice && viewer !== ids.bob) return null;
     const staff = role === "staff";
     const currentTeam = role === "away" ? ids.otherTeam : ids.team;
-    return { viewer, tenant, readOnly: role !== "user", load: staff ? "lazy" : "all", forceSync: staff, claims: { staff, currentTeam } };
+    return { viewer, tenant, readOnly: role !== "user", load: staff ? "lazy" : "all", forceSync: staff, claims: [staffClaim(staff), currentTeamClaim(currentTeam)] };
   },
 });
 const server = createServer();

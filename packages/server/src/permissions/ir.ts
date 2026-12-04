@@ -1,8 +1,11 @@
 import { operatorsFor, type WhereOperator } from "@clientdb/core";
 import {
   hashString,
+  isClaim,
   stableStringify,
   type AnySchema,
+  type Claim,
+  type ClaimKind,
   type ClientModelNames,
   type FieldIsRestricted,
   type FieldsOf,
@@ -26,8 +29,8 @@ export interface PathRef {
   readonly field: string;
 }
 
-/** A literal, the viewer's id, or the values of a session claim (`$.claims.currentTeam`). */
-export type Value = { readonly t: "lit"; readonly v: unknown } | { readonly t: "viewerId" } | { readonly t: "claim"; readonly name: string };
+/** A literal, the viewer's id, or the value of a session claim (`$.claim(currentTeamClaim)`). */
+export type Value = { readonly t: "lit"; readonly v: unknown } | { readonly t: "viewerId" } | { readonly t: "claim"; readonly name: string; readonly kind: ClaimKind };
 
 export type Expr =
   | { readonly t: "true" }
@@ -52,8 +55,8 @@ export type Expr =
   | { readonly t: "label"; readonly name: string; readonly item: Expr }
   /** Membership in an explicitly defined group (escape hatch), anchored at `ref` (or global when null). */
   | { readonly t: "explicit"; readonly name: string; readonly ref: PathRef | null }
-  /** The session's yes-or-no claim is set (`$.claims.staff`). */
-  | { readonly t: "claim"; readonly name: string };
+  /** The session's yes-or-no claim is set (`$.claim(staffClaim)`). */
+  | { readonly t: "claim"; readonly name: string; readonly kind: ClaimKind };
 
 const EXPR = Symbol.for("clientdb.expr");
 
@@ -63,9 +66,10 @@ export interface ExprNode {
 
 export function toExpr(value: ExprNode | Expr | boolean): Expr {
   if (typeof value === "boolean") return { t: value ? "true" : "false" };
+  if (isClaim(value)) throw new Error(`the claim "${value.name}" is read through $: $.claim(${value.name}Claim)`);
   if (CLAIM_REF in (value as object)) {
-    const name = (value as unknown as Record<typeof CLAIM_REF, string>)[CLAIM_REF];
-    throw new Error(`$.claims.${name} holds values, so it isn't a condition by itself; compare a column with it: row.teamId.is($.claims.${name})`);
+    const { name } = (value as unknown as Record<typeof CLAIM_REF, Claim>)[CLAIM_REF];
+    throw new Error(`the claim "${name}" holds a value, so $.claim(…) of it isn't a condition by itself; compare a column with it: row.teamId.is($.claim(…))`);
   }
   if (EXPR in (value as object)) return (value as ExprNode)[EXPR];
   return value as Expr;
@@ -86,29 +90,19 @@ export interface ViewerIdRef {
   readonly [viewerIdBrand]: true;
 }
 
-/**
- * The values of a session claim in a rule: compare a column with it, `tag.teamId.is($.claims.currentTeam)` (the
- * column equals one of the claim's values). `Model` is the model whose ids it holds, or null for strings.
- */
-export interface ClaimRef<Model extends string | null = string | null> {
-  readonly [claimRefBrand]: { readonly model: Model };
+/** A session claim's value in a rule (`$.claim(currentTeamClaim)`): compare a text field with it. */
+export interface ClaimRef {
+  readonly [claimRefBrand]: true;
 }
 
-/** The claims a field may be compared with: string claims on any text field, `claim.idOf(model)` ones on ids of that model. */
-type ClaimFor<T, IdOf extends string> = [Exclude<T, null>] extends [string] ? ClaimRef<null | IdOf> : never;
+/** What a field compares with: `T`, and on text fields the viewer's id or a claim's value. */
+type Comparable<T> = T | (T extends string ? ViewerIdRef | ClaimRef : never);
 
-/** `Value` of a field: `T`, the viewer's id on text fields, or a claim. */
-type Comparable<T, IdOf extends string> = T | (T extends string ? ViewerIdRef : never) | ClaimFor<T, IdOf>;
+export type FieldRef<T> = FieldOps<T> & ExprNodeIfBoolean<T>;
 
-/**
- * A field of a row in a rule. `IdOf` is the model whose ids it holds: its own model for `id`, the target for a
- * foreign key, never for other fields.
- */
-export type FieldRef<T, IdOf extends string = never> = FieldOps<T, IdOf> & ExprNodeIfBoolean<T>;
-
-export interface FieldOps<T, IdOf extends string = never> {
-  is(value: Comparable<T, IdOf>): ExprNode;
-  isNot(value: Comparable<T, IdOf>): ExprNode;
+export interface FieldOps<T> {
+  is(value: Comparable<T>): ExprNode;
+  isNot(value: Comparable<T>): ExprNode;
   in(values: readonly Exclude<T, null>[]): ExprNode;
   notIn(values: readonly Exclude<T, null>[]): ExprNode;
   isNull(): ExprNode;
@@ -122,15 +116,8 @@ export interface CollectionRef<S extends AnySchema, N extends string> {
   some(where: (row: RowRef<S, N>) => ExprNode | boolean): ExprNode;
 }
 
-/** The model whose ids field `F` of model `N` holds: `N` for `id`, the target for a foreign key, else never. */
-export type IdModelOf<S extends AnySchema, N extends string, F> = F extends "id"
-  ? N
-  : string extends S["edges"][number]["child"]
-    ? string
-    : Extract<S["edges"][number], { readonly child: N; readonly fk: F }>["parent"];
-
 export type RowRef<S extends AnySchema, N extends string> = {
-  readonly [F in keyof Row<S, N & ModelNames<S>>]-?: FieldRef<Row<S, N & ModelNames<S>>[F], IdModelOf<S, N, F>>;
+  readonly [F in keyof Row<S, N & ModelNames<S>>]-?: FieldRef<Row<S, N & ModelNames<S>>[F]>;
 } & {
   readonly [R in keyof ForwardRelations<S, N>]: ForwardRelations<S, N>[R] extends { target: infer T extends string } ? RowRef<S, T> : never;
 } & {
@@ -150,15 +137,20 @@ export interface Viewer<S extends AnySchema, V extends string> {
 
 const VIEWER_ID: Value = { t: "viewerId" };
 const viewerIdToken = { __viewerId: true } as unknown as ViewerIdRef;
+
 const CLAIM_REF = Symbol.for("clientdb.claimRef");
 
 function toValue(value: unknown): Value {
   if (value === viewerIdToken) return VIEWER_ID;
-  if (typeof value === "object" && value !== null && CLAIM_REF in value) return { t: "claim", name: (value as Record<typeof CLAIM_REF, string>)[CLAIM_REF] };
+  if (typeof value === "object" && value !== null && CLAIM_REF in value) {
+    const declared = (value as Record<typeof CLAIM_REF, Claim>)[CLAIM_REF];
+    return { t: "claim", name: declared.name, kind: declared.kind };
+  }
   if (typeof value === "object" && value !== null && EXPR in value && (value as ExprNode)[EXPR].t === "claim") {
     const name = ((value as ExprNode)[EXPR] as { name: string }).name;
-    throw new Error(`$.claims.${name} is a yes-or-no claim: use it as a condition ($.and($.claims.${name}, …)), not as a value`);
+    throw new Error(`the claim "${name}" is yes or no: use $.claim(…) of it as a condition, not as a value`);
   }
+  if (isClaim(value)) throw new Error(`the claim "${value.name}" is read through $: row.teamId.is($.claim(${value.name}Claim))`);
   return { t: "lit", v: value };
 }
 
@@ -231,7 +223,7 @@ export type Rule<S extends AnySchema, N extends string> = (row: RowRef<S, N>, $:
  */
 type LiteralHint<S> = keyof (S extends AnySchema ? unknown : never);
 
-type Enforced<S extends AnySchema, N extends ModelNames<S>> = { [F in keyof Row<S, N>]?: Row<S, N>[F] | ViewerIdRef | ClaimFor<Row<S, N>[F], IdModelOf<S, N, F>> | LiteralHint<S> };
+type Enforced<S extends AnySchema, N extends ModelNames<S>> = { [F in keyof Row<S, N>]?: Row<S, N>[F] | ViewerIdRef | ClaimRef | LiteralHint<S> };
 
 export interface ModelPermissions<S extends AnySchema, N extends ModelNames<S>> {
   /**
@@ -240,9 +232,9 @@ export interface ModelPermissions<S extends AnySchema, N extends ModelNames<S>> 
    */
   readonly read?: Rule<S, N> | ([RestrictedField<S, N>] extends [never] ? never : ReadRule<S, N>);
   /**
-   * `enforce`: fields that must equal the given value (`$.viewer.id`, a claim or a literal) on every row the viewer
-   * creates, and on updates that change them: `enforce: ($) => ({ authorId: $.viewer.id, teamId: $.claims.currentTeam })`.
-   * A write with another value is rejected (for a claim: a value the session's claim doesn't hold); nothing is filled in.
+   * `enforce`: fields that must equal the given value (`$.viewer.id`, a claim's value or a literal) on every row the viewer
+   * creates, and on updates that change them: `enforce: ($) => ({ authorId: $.viewer.id })`. A write with
+   * another value is rejected; nothing is filled in.
    */
   readonly create?: { readonly when: Rule<S, N>; readonly enforce?: Enforced<S, N> | (($: PermissionHelpers<S>) => Enforced<S, N>) };
   /**
@@ -339,27 +331,23 @@ export interface ExplicitGroup {
   readonly affects?: Readonly<Record<string, (row: Record<string, unknown>) => string | readonly string[] | null | "*">>;
 }
 
-/** A condition, or (in `$.anyOf`) a list of conditions that must all hold. A yes-or-no claim (`$.claims.staff`) is a condition on the session. */
+/** A condition, or (in `$.anyOf`) a list of conditions that must all hold. A yes-or-no claim (`$.claim(staffClaim)`) is a condition on the session. */
 export type Condition = ExprNode | boolean;
-export type Branch = Condition | readonly Condition[];
 
-/**
- * The session's claims in rules: a yes-or-no claim is a condition (`$.claims.staff`), others are values to compare a
- * column with (`tag.teamId.is($.claims.currentTeam)`).
- */
-export type ClaimHelpers<S extends AnySchema> = {
-  readonly [K in keyof S["claims"] & string]: S["claims"][K]["kind"] extends "boolean" ? ExprNode : ClaimRef<S["claims"][K]["model"]>;
-};
+/** What `$.claim(…)` gives: a condition for a yes-or-no claim, a value to compare a text field with for the others. */
+export type ClaimRead<C extends Claim> = C["kind"] extends "boolean" ? ExprNode : ClaimRef;
+export type Branch = Condition | readonly Condition[];
 
 /** The permission helpers, passed to every rule as `$`. `$.viewer` is the schema's viewer model. */
 export interface PermissionHelpers<S extends AnySchema, V extends string = ViewerOf<S>> {
   readonly viewer: Viewer<S, V>;
   /**
-   * The claims the session callback set, declared in the schema (`claims`). A claim is whatever the callback sets: it
-   * grants exactly what the rules using it say, so the callback checks it, or the rule also checks membership:
-   * `$.and(isMember(tag.team), tag.teamId.is($.claims.currentTeam))`.
+   * A claim the session callback set (`declareClaim`): a yes-or-no claim is a condition, `$.claim(staffClaim)`; the
+   * others are values to compare a field with, `tag.teamId.is($.claim(currentTeamClaim))`. A claim is whatever the
+   * callback sets: it grants exactly what the rules using it say, so the callback checks it, or the rule also checks
+   * membership: `$.and(isMember(tag.team), tag.teamId.is($.claim(currentTeamClaim)))`.
    */
-  readonly claims: ClaimHelpers<S>;
+  readonly claim: <C extends Claim>(claim: C) => ClaimRead<C>;
   /** Every condition holds. */
   readonly and: (...items: Condition[]) => ExprNode;
   /** At least one condition holds. */
@@ -424,17 +412,13 @@ function helpersFor<S extends AnySchema>(schema: S, caller: string): PermissionH
   const cached = helpersCache.get(schema);
   if (cached) return cached as unknown as PermissionHelpers<S>;
   const viewer = viewerModel(schema, caller);
-  const claims = Object.fromEntries(
-    Object.entries(schema.claims ?? {}).map(([name, type]) => [name, type.kind === "boolean" ? node({ t: "claim", name }) : Object.freeze({ [CLAIM_REF]: name })]),
-  );
   const $: PermissionHelpers<AnySchema, string> = {
     viewer: { id: viewerIdToken, row: rowRef(schema, viewer, "viewer") as RowRef<AnySchema, string> },
-    claims: new Proxy(claims, {
-      get(target, prop) {
-        if (typeof prop !== "string" || Object.hasOwn(target, prop) || prop === "then" || prop === "toJSON" || prop === "constructor") return Reflect.get(target, prop);
-        throw new Error(`$.claims.${prop}: the schema declares no claim "${prop}"; declare it in the schema's claims: { ${prop}: claim.boolean() }`);
-      },
-    }) as unknown as ClaimHelpers<AnySchema>,
+    claim: (declared: Claim) => {
+      if (!isClaim(declared)) throw new Error("$.claim takes a claim from declareClaim(name)");
+      if (declared.kind === "boolean") return node({ t: "claim", name: declared.name, kind: declared.kind }) as never;
+      return Object.freeze({ [CLAIM_REF]: declared }) as never;
+    },
     and: (...items) => node({ t: "and", items: items.map(toExpr) }),
     or: (...items) => node({ t: "or", items: items.map(toExpr) }),
     not: (item) => node({ t: "not", item: toExpr(item) }),
@@ -520,6 +504,41 @@ export function defineRule<S extends AnySchema, N extends ModelNames<S>>(
   };
 }
 
+/** Adds a claim the rules read; two claims of one name must be of one kind. */
+function addClaim(out: Map<string, ClaimKind>, name: string, kind: ClaimKind) {
+  const known = out.get(name);
+  if (known && known !== kind) {
+    throw new Error(`definePermissions: two claims are named "${name}", of kinds ${known} and ${kind}; a claim's name is its id on the wire, so declare it once and import it`);
+  }
+  out.set(name, kind);
+}
+
+/** Adds the claims an expression reads. */
+function collectClaims(expr: Expr, out: Map<string, ClaimKind>) {
+  switch (expr.t) {
+    case "claim":
+      addClaim(out, expr.name, expr.kind);
+      break;
+    case "cmp": {
+      const value = expr.value as Value;
+      if (!Array.isArray(expr.value) && value.t === "claim") addClaim(out, value.name, value.kind);
+      break;
+    }
+    case "and":
+    case "or":
+      for (const item of expr.items) collectClaims(item, out);
+      break;
+    case "not":
+    case "named":
+    case "label":
+      collectClaims(expr.item, out);
+      break;
+    case "some":
+      collectClaims(expr.where, out);
+      break;
+  }
+}
+
 function explicitGroups(expr: Expr, out: Set<string>): Set<string> {
   switch (expr.t) {
     case "explicit":
@@ -548,6 +567,8 @@ export interface Permissions<S extends AnySchema = AnySchema> {
   /** Field read rules per model and restricted field; a viewer reads the field when the row's and the field's rule hold. */
   readonly fieldRead: Readonly<Record<string, Readonly<Record<string, Expr>>>>;
   readonly groups: Readonly<Record<string, ExplicitGroup>>;
+  /** The claims the rules read, by name: a session's claim of one of these names must be of this kind. */
+  readonly claims: ReadonlyMap<string, ClaimKind>;
   validator(model: string): ModelPermissions<AnySchema, string>["validate"] | undefined;
   rule(model: string, kind: WriteKind): Expr | null;
   /** The model's update groups; none when its rows can't be updated. */
@@ -646,6 +667,12 @@ export function definePermissions<S extends AnySchema>(
     }
   }
 
+  const claims = new Map<string, ClaimKind>();
+  for (const expr of [...Object.values(read), ...Object.values(fieldRead).flatMap((fields) => Object.values(fields)), ...Object.values(writes).flatMap((rules) => Object.values(rules)), ...Object.values(updates).flatMap((groups) => groups.map((group) => group.when))]) {
+    collectClaims(expr, claims);
+  }
+  for (const values of Object.values(enforced)) for (const value of Object.values(values)) if (value.t === "claim") addClaim(claims, value.name, value.kind);
+
   const production = typeof process !== "undefined" && process.env?.NODE_ENV === "production";
   if (options.strict ?? !production) {
     const missing = Object.values(schema.meta).filter((meta) => !meta.serverOnly && !read[meta.name]).map((meta) => meta.name);
@@ -695,6 +722,7 @@ export function definePermissions<S extends AnySchema>(
     read,
     fieldRead,
     groups,
+    claims,
     validator: (model) => byModel[model]?.validate as ModelPermissions<AnySchema, string>["validate"] | undefined,
     rule: (model, kind) => writes[model]?.[kind] ?? null,
     updateGroups: (model) => updates[model] ?? [],

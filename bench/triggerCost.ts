@@ -1,7 +1,7 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import pg from "pg";
-import { claim } from "@clientdb/schema";
+import { declareClaim } from "@clientdb/schema";
 import { createEngine, defineModelRules, definePermissions, type SyncEngine } from "@clientdb/server";
 import { fromPrisma } from "@clientdb/prisma";
 
@@ -58,10 +58,11 @@ const datamodel = {
   enums: [],
 } as const;
 
-const schema = fromPrisma(datamodel as any, { notSecret: { LicenseKey: ["key"], ActiveDevice: ["licenseKeyId"] }, claims: { staff: claim.boolean() } } as any);
+const staffClaim = declareClaim("staff");
+const schema = fromPrisma(datamodel as any, { notSecret: { LicenseKey: ["key"], ActiveDevice: ["licenseKeyId"] } } as any);
 const permissions = definePermissions(schema as any, [
-  defineModelRules(schema as any, "user", { read: (row: any, $: any) => $.or(row.id.is($.viewer.id), $.claims.staff) }),
-  defineModelRules(schema as any, "licenseKey", { read: (row: any, $: any) => $.or(row.userId.is($.viewer.id), $.claims.staff) }),
+  defineModelRules(schema as any, "user", { read: (row: any, $: any) => $.or(row.id.is($.viewer.id), $.claim(staffClaim)) }),
+  defineModelRules(schema as any, "licenseKey", { read: (row: any, $: any) => $.or(row.userId.is($.viewer.id), $.claim(staffClaim)) }),
   defineModelRules(schema as any, "activeDevice", { read: (row: any, $: any) => $.canRead(row.licenseKey) }),
 ] as any);
 

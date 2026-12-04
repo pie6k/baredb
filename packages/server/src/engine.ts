@@ -494,9 +494,8 @@ class TxWriter {
       if (!value) continue;
       if (value.t === "claim") {
         const held = this.viewer.claims[value.name];
-        const values = held === undefined || held === true ? [] : typeof held === "string" ? [held] : held;
-        if (row[field] == null || !values.includes(String(row[field]))) {
-          throw new Rejection("Forbidden", `${model}.${field} must equal ${values.length > 1 ? "one of the values" : "the value"} of the session's claim "${value.name}" (got ${JSON.stringify(row[field] ?? null)})`);
+        if (typeof held !== "string" || row[field] == null || String(row[field]) !== held) {
+          throw new Rejection("Forbidden", `${model}.${field} must equal the session's claim "${value.name}" (got ${JSON.stringify(row[field] ?? null)})`);
         }
         continue;
       }

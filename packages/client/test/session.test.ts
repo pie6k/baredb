@@ -1,7 +1,7 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
 import { createDatabaseClient, ReadOnlyError, type ReadOnlyClientDb, type SyncPacket } from "@clientdb/client";
 import { LoopbackServer } from "@clientdb/client/testing";
-import { issuesSchema, type IssuesSchema } from "@clientdb/fixtures";
+import { currentTeamClaim, issuesSchema, staffClaim, type IssuesSchema } from "@clientdb/fixtures";
 import { ids, seedIssues, setup, testReactivity, tick } from "./helpers";
 
 const readOnlyClient = () => {
@@ -21,21 +21,21 @@ describe("db.$session", () => {
     const { db } = setup();
     expect(db.$viewerId).toBe(ids.alice);
     expect(db.$session.readOnly).toBe(false);
-    expect(db.$session.claims).toEqual({ staff: false, currentTeam: null });
+    expect(db.$session.claim(currentTeamClaim)).toBeNull();
     const isStaff = db.$computed(() => {
-      return db.$session.claims.staff;
+      return db.$session.claim(staffClaim);
     });
     expect(isStaff.get()).toBe(false);
 
     db.$view.setSession({ viewer: { model: "user", id: ids.alice }, claims: { staff: true }, readOnly: false });
     expect(isStaff.get()).toBe(true);
-    expect(db.$session.claims).toEqual({ staff: true, currentTeam: null });
-    expectTypeOf(db.$session.claims.staff).toEqualTypeOf<boolean>();
-    expectTypeOf(db.$session.claims.currentTeam).toEqualTypeOf<string | null>();
+    expect(db.$session.claim(staffClaim)).toBe(true);
+    expectTypeOf(db.$session.claim(staffClaim)).toEqualTypeOf<boolean>();
+    expectTypeOf(db.$session.claim(currentTeamClaim)).toEqualTypeOf<string | null>();
 
-    db.$view.setSession({ viewer: { model: "user", id: ids.alice }, claims: { currentTeam: "t1" }, readOnly: false });
+    db.$view.setSession({ viewer: { model: "user", id: ids.alice }, claims: { currentTeam: ids.teamA }, readOnly: false });
     expect(isStaff.get()).toBe(false);
-    expect(db.$session.claims).toEqual({ staff: false, currentTeam: "t1" });
+    expect(db.$session.claim(currentTeamClaim)).toBe(ids.teamA);
 
     db.$view.setSession({ viewer: { model: "user", id: ids.bob }, claims: {}, readOnly: true });
     expect(isStaff.get()).toBe(false);

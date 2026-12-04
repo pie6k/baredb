@@ -22,9 +22,9 @@
     "Claims": {
       "type": "object",
       "additionalProperties": {
-        "oneOf": [{ "const": true }, { "type": "string" }, { "type": "array", "items": { "type": "string" } }]
+        "oneOf": [{ "const": true }, { "type": "string" }]
       },
-      "description": "The session's claims by name, as the server's session callback set them: true for a yes-or-no claim, a string for a claim with one value, a sorted list for a claim with several. Unset claims are absent."
+      "description": "The session's claims by name, as the server's session callback set them: true for a yes-or-no claim, or the claim's value. Unset claims are absent."
     },
     "ReadOnly": {
       "type": "boolean",

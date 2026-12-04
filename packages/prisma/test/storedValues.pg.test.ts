@@ -1,6 +1,6 @@
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { claim, generateId, storageOf } from "@clientdb/schema";
+import { declareClaim, generateId, storageOf } from "@clientdb/schema";
 import { ExternalTables, createEngine, createSession, defineModelRules, definePermissions, type ExternalMapping, type SyncEngine } from "@clientdb/server";
 import { fromPrisma } from "@clientdb/prisma";
 import { invoices, invoicesSql } from "./invoices";
@@ -8,8 +8,9 @@ import { invoices, invoicesSql } from "./invoices";
 const PG_URL = process.env.CLIENTDB_TEST_PG;
 const describePg = PG_URL ? describe : describe.skip;
 
+const accountingClaim = declareClaim("accounting");
 const invoice = invoices.models[0];
-const schema = fromPrisma({ ...invoices, models: [invoice, { ...invoice, name: "User", fields: [invoice.fields[0]] }] }, { claims: { accounting: claim.boolean() } });
+const schema = fromPrisma({ ...invoices, models: [invoice, { ...invoice, name: "User", fields: [invoice.fields[0]] }] });
 const permissions = definePermissions(schema, [
   defineModelRules(schema, "user", {
     read: (user, $) => {
@@ -18,7 +19,7 @@ const permissions = definePermissions(schema, [
   }),
   defineModelRules(schema, "invoice", {
     read: (_row, $) => {
-      return $.claims.accounting;
+      return $.claim(accountingClaim);
     },
   }),
 ]);

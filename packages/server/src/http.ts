@@ -4,7 +4,6 @@ import { Readable, type Duplex } from "node:stream";
 import { WebSocketServer, type WebSocket } from "ws";
 import { PROTOCOL_VERSION, type ClientMessage, type ServerMessage, type SyncPacket } from "@clientdb/core";
 import { loadRefusal, NotAllowedError, ResetRequired, RevalidateRequired, type Connection, type ConnectOptions, type SyncEngine } from "./engine";
-import type { AnySchema } from "@clientdb/schema";
 import { assertSecret, DEFAULT_TOKEN_TTL_SECONDS, isLoadMode, requestToken, resolveSession, sameClaims, verifySyncToken, type Session } from "./auth";
 import { createFetchHandler, DEFAULT_BODY_LIMIT, originAllowed, type CorsOptions, type SessionOptions } from "./fetch";
 
@@ -23,7 +22,7 @@ export interface AuthRequest {
  * there; `requestToken(request)` reads both, and `verifyJwt` does it for you). With `tokens` alone, clients
  * connect with sync tokens minted by your app's handler (same `tokens.secret`), which carry the whole session.
  */
-export type SyncServerOptions<S extends AnySchema = AnySchema> = SessionOptions<AuthRequest, S> & {
+export type SyncServerOptions = SessionOptions<AuthRequest> & {
   /** Serve requests without a session as anonymous, read-only sessions (default: 401). */
   readonly anonymous?: boolean;
   /** Every session on this server is read-only: it reads, and its writes are refused (`ReadOnly`). */
@@ -198,7 +197,7 @@ async function sendFetchResponse(res: ServerResponse, response: Response) {
  * Plug it in with `attach(server)` (node:http), `middleware` (Express, Connect), `fastify` (a Fastify
  * plugin) or `fetch` (Hono, Bun); `attachWebSocket(server)` adds the socket to a server you created.
  */
-export function createSyncServer<S extends AnySchema>(engine: SyncEngine<S>, options: SyncServerOptions<NoInfer<S>>) {
+export function createSyncServer(engine: SyncEngine, options: SyncServerOptions) {
   if (options.tokens) assertSecret(options.tokens.secret, "createSyncServer({ tokens })");
   const base = (options.basePath ?? "/api/sync").replace(/\/$/, "");
   const bodyLimit = options.bodyLimit ?? DEFAULT_BODY_LIMIT;
@@ -222,7 +221,7 @@ export function createSyncServer<S extends AnySchema>(engine: SyncEngine<S>, opt
   }
 
   async function callbackSession(request: AuthRequest): Promise<Session | null> {
-    return resolveSession(options.session ? await options.session(request) : null, { anonymous, readOnly, claims: engine.schema.claims });
+    return resolveSession(options.session ? await options.session(request) : null, { anonymous, readOnly, claims: engine.permissions.claims });
   }
 
   async function authenticate(request: AuthRequest): Promise<LiveSession | null> {
@@ -233,7 +232,7 @@ export function createSyncServer<S extends AnySchema>(engine: SyncEngine<S>, opt
     return session ? { session, expiresAt: null, fromToken: false } : null;
   }
 
-  const sessionOptions: SessionOptions<Request, S> = options.session
+  const sessionOptions: SessionOptions<Request> = options.session
     ? {
         session: (request) => {
           return options.session!({ headers: Object.fromEntries(request.headers) as IncomingMessage["headers"], url: new URL(request.url), raw: rawRequests.get(request) });

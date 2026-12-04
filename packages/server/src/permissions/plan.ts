@@ -9,7 +9,7 @@ import type { Expr, PathRef, Permissions, Value } from "./ir";
  * groups, conditions on the viewer's row) whose tokens the server computes per viewer with `viewerTokens`.
  */
 /**
- * A membership row's field compared with a session claim (`membership.teamId.is($.claims.currentTeam)`): the token
+ * A membership row's field compared with a session claim (`membership.teamId.is($.claim(currentTeamClaim))`): the token
  * the row gives holds only in sessions whose claim has the field's value.
  */
 export interface ClaimFilter {
@@ -108,7 +108,7 @@ function isViewerId(value: Value | readonly unknown[]): boolean {
   return !Array.isArray(value) && (value as Value).t === "viewerId";
 }
 
-/** The claim a comparison's value names (`$.claims.currentTeam`), or null. */
+/** The claim a comparison's value names (`$.claim(currentTeamClaim)`), or null. */
 function claimOf(value: Value | readonly unknown[]): string | null {
   return !Array.isArray(value) && (value as Value).t === "claim" ? (value as Extract<Value, { t: "claim" }>).name : null;
 }
@@ -316,7 +316,7 @@ class PlanCompiler {
               );
             }
             this.checkUnrestricted(model, ref.field, label, expr);
-            const named: TokenRef = { t: "token", kind: this.valuedClaim(claim, label, expr), column: ref.field };
+            const named: TokenRef = { t: "token", kind: claimKind(claim), column: ref.field };
             if (expr.op === "eq") {
               atoms.push(named);
               positive = true;
@@ -395,23 +395,14 @@ class PlanCompiler {
     return name ? { atoms: unique, name } : { atoms: unique };
   }
 
-  /** The token kind of a claim with values; a yes-or-no claim is a condition, not a value. */
-  private valuedClaim(name: string, label: string, expr: Expr): string {
-    const declared = this.schema.claims?.[name];
-    if (!declared) throw new AccessCompileError(`${label}: ${describe(expr)} names the claim "${name}", which the schema doesn't declare`);
-    if (declared.kind === "boolean") throw new AccessCompileError(`${label}: ${describe(expr)} compares with the yes-or-no claim "${name}"; use it as a condition ($.claims.${name})`);
-    return claimKind(name);
-  }
-
   /**
-   * A membership row's field compared with a claim (`membership.teamId.is($.claims.currentTeam)`, or
+   * A membership row's field compared with a claim (`membership.teamId.is($.claim(currentTeamClaim))`, or
    * `membership.team.id.is(…)`), or null for other conditions.
    */
   private claimFilter(source: string, item: Expr, label: string, nested: boolean): ClaimFilter | null {
     if (item.t !== "cmp" || item.ref.root !== "row") return null;
     const claim = claimOf(item.value);
     if (claim === null) return null;
-    this.valuedClaim(claim, label, item);
     if (nested) throw new AccessCompileError(`${label}: ${describe(item)} compares a claim inside a membership nested in another; compare it on the outer membership's row`);
     if (item.op !== "eq") throw new AccessCompileError(`${label}: a membership row can only be required to equal a claim (${describe(item)}); $.not and isNot of a claim apply to the row's own columns`);
     const ref = this.ownRef(source, item.ref);

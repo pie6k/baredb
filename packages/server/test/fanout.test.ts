@@ -1,20 +1,22 @@
 import { afterEach, expect, it } from "vitest";
 import type { SyncAction, SyncPacket } from "@clientdb/core";
-import { claim, createSchema, model, t } from "@clientdb/schema";
+import { createSchema, declareClaim, model, t } from "@clientdb/schema";
 import { createSession, defineModelRules, definePermissions, defineRule, type Connection, type SyncEngine } from "@clientdb/server";
 import { describePg, freshEngine } from "./pg";
+
+const staffClaim = declareClaim("staff");
 
 const user = model({ name: t.string() }, { load: "eager" });
 const team = model({ name: t.string() }, { load: "eager" });
 const membership = model({ team: t.belongsTo("team", { inverse: "memberships" }), user: t.belongsTo("user", { inverse: "memberships" }) }, { load: "eager" });
 const task = model({ team: t.belongsTo("team", { inverse: "tasks" }), title: t.string() }, { load: "eager" });
-const schema = createSchema({ user, team, membership, task }, { viewer: "user", claims: { staff: claim.boolean() } });
+const schema = createSchema({ user, team, membership, task }, { viewer: "user" });
 
 const isMember = defineRule(schema, "team", (row, $) => row.memberships.some((member) => member.userId.is($.viewer.id)));
 
 const permissions = definePermissions(schema, [
   defineModelRules(schema, "user", { read: (_row, $) => $.authenticated }),
-  defineModelRules(schema, "team", { read: (row, $) => $.anyOf({ member: isMember(row), staff: $.claims.staff }) }),
+  defineModelRules(schema, "team", { read: (row, $) => $.anyOf({ member: isMember(row), staff: $.claim(staffClaim) }) }),
   defineModelRules(schema, "membership", { read: (row, $) => isMember(row.team) }),
   defineModelRules(schema, "task", { read: (row, $) => $.canRead(row.team), create: { when: (row) => isMember(row.team) } }),
 ]);
@@ -42,9 +44,9 @@ async function world(onDeliver?: (connection: Connection, packet: SyncPacket) =>
   return engine;
 }
 
-async function connect(engine: SyncEngine, viewer: string, options: { claims?: { readonly staff?: boolean }; clientId?: string } = {}) {
+async function connect(engine: SyncEngine, viewer: string, options: { claims?: ReturnType<typeof staffClaim>[]; clientId?: string } = {}) {
   const packets: SyncPacket[] = [];
-  const connection = await engine.connect({ session: createSession(viewer, { claims: options.claims }), clientId: options.clientId ?? viewer, send: (packet) => packets.push(packet) });
+  const connection = await engine.connect({ session: createSession(viewer, { claims: options.claims ?? [] }), clientId: options.clientId ?? viewer, send: (packet) => packets.push(packet) });
   cleanups.push(() => connection.close());
   return { connection, packets };
 }
@@ -143,7 +145,7 @@ describePg("fanout", () => {
     const engine = await world();
     const cat = await connect(engine, "cat");
     const release = blockDeliveries(cat.connection);
-    const updated = engine.updateSession(cat.connection, createSession("cat", { claims: { staff: true } }));
+    const updated = engine.updateSession(cat.connection, createSession("cat", { claims: [staffClaim(true)] }));
     await engine.systemWrite([{ type: "update", model: "team", id: "red", data: { name: "Red 2" } }]);
     await engine.sequenceNow();
     release();

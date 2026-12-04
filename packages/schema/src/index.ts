@@ -7,7 +7,6 @@ export {
   schemaSnapshot,
   snapshotShapeHash,
   type AnySchema,
-  type ClaimsOf,
   type ClientModelNames,
   type ClientRow,
   type FieldsOf,
@@ -23,24 +22,12 @@ export {
   type Row,
   type Schema,
   type SchemaChange,
-  type SchemaClaims,
   type SchemaOptions,
   type SchemaSnapshot,
   type ViewerModel,
   type Update,
 } from "./schema";
-export {
-  claim,
-  checkedClaims,
-  type AnyClaimType,
-  type ClaimInput,
-  type ClaimInputs,
-  type ClaimKind,
-  type ClaimType,
-  type ClaimTypes,
-  type ClaimValue,
-  type ClaimValues,
-} from "./claims";
+export { declareClaim, isClaim, isClaimSetting, isUuid, type Claim, type ClaimKind, type ClaimSetting, type ClaimValue } from "./claims";
 export { generateId } from "./id";
 export { hashString, stableStringify } from "./hash";
 export { exportSchema, schemaFromIR, type DefaultIR, type FieldIR, type ModelIR, type RelationIR, type SchemaIR } from "./ir";

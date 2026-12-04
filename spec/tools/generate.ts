@@ -60,7 +60,7 @@ const issuesPlan = accessPlan({
 });
 /** The same, except hidden issues are readable by team members too. */
 const openPlan = accessPlan({ ...issuesPlan.models, issue: { read: [{ atoms: [{ t: "fkToken", kind: "team.member", column: "teamId" }] }], fields: {} } });
-/** Members read the issues of the team the session's `currentTeam` claim names (`issue.teamId.is($.claims.currentTeam)`). */
+/** Members read the issues of the team the session's `currentTeam` claim names (`issue.teamId.is($.claim(currentTeamClaim))`). */
 const currentTeamPlan = accessPlan({
   ...issuesPlan.models,
   issue: { read: [{ atoms: [{ t: "fkToken", kind: "team.member", column: "teamId" }, { t: "token", kind: "claim:currentTeam", column: "teamId" }] }], fields: {} },

@@ -563,20 +563,17 @@ public struct SessionViewer: Sendable, Hashable {
   public var json: JSONValue { ["model": .string(model), "id": .string(id)] }
 }
 
-/// A session claim as the server's session callback set it: a set yes-or-no claim, one value, or several.
+/// A session claim as the server's session callback set it: a set yes-or-no claim, or its value.
 public enum ClaimValue: Sendable, Hashable {
   case granted
   case value(String)
-  case values([String])
 
-  /// `true`, a string or a list of strings; nil for anything else (an unset claim is absent from the map).
+  /// `true` or a string; nil for anything else (an unset claim is absent from the map).
   init?(json: JSONValue) {
     if json.boolValue == true {
       self = .granted
     } else if let value = json.stringValue {
       self = .value(value)
-    } else if let values = json.arrayValue {
-      self = .values(values.compactMap(\.stringValue))
     } else {
       return nil
     }
@@ -586,9 +583,35 @@ public enum ClaimValue: Sendable, Hashable {
     switch self {
     case .granted: .bool(true)
     case .value(let value): .string(value)
-    case .values(let values): stringList(values)
     }
   }
+}
+
+/// A claim the server's session callback sets, declared once with the name the server's `declareClaim` uses:
+/// `let staff = Claim("staff")` (yes or no), `let currentTeam = Claim("currentTeam").uuid()`. Read it with
+/// `db.session.claim(currentTeam)`.
+public struct Claim<Value: Sendable>: Sendable {
+  /// The claim's name on the wire.
+  public let name: String
+  let read: @Sendable (ClaimValue?) -> Value
+
+  /// The claim's value among a session's claims (`SessionState.claims`): `false` or nil when it isn't set.
+  public func value(in claims: [String: ClaimValue]) -> Value { read(claims[name]) }
+}
+
+extension Claim where Value == Bool {
+  /// A yes-or-no claim.
+  public init(_ name: String) {
+    self.init(name: name) { $0 == .granted }
+  }
+
+  /// The claim holds one string, or none.
+  public func string() -> Claim<String?> {
+    Claim<String?>(name: name) { if case .value(let value) = $0 { value } else { nil } }
+  }
+
+  /// The claim holds one UUID, or none.
+  public func uuid() -> Claim<String?> { string() }
 }
 
 /// The session the server verified (`meta`, the WebSocket `hello` and `session`).

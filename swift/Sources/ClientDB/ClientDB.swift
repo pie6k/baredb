@@ -16,23 +16,9 @@ public struct ClientSession: Sendable, Hashable {
   /// The signed-in viewer's id (nil when anonymous or not known yet).
   public var viewerId: String? { viewer?.id }
 
-  /// Whether the yes-or-no claim is set: `session.isGranted("staff")`.
-  public func isGranted(_ claim: String) -> Bool { claims[claim] == .granted }
-
-  /// The value of a claim holding one (`session.value(of: "currentTeam")`), or nil when it isn't set.
-  public func value(of claim: String) -> String? {
-    if case .value(let value) = claims[claim] { return value }
-    return nil
-  }
-
-  /// The values of a claim holding a list, or of one holding a single value; empty when it isn't set.
-  public func values(of claim: String) -> [String] {
-    switch claims[claim] {
-    case .values(let values): values
-    case .value(let value): [value]
-    default: []
-    }
-  }
+  /// A claim as the server's session callback set it: `session.claim(currentTeam)`. An unset claim reads `false` or
+  /// nil (also before the server answered).
+  public func claim<Value>(_ claim: Claim<Value>) -> Value { claim.value(in: claims) }
 }
 
 /// The local database: a replica of the viewer's rows, typed entities and live queries over it, local

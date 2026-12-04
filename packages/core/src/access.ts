@@ -109,19 +109,14 @@ export function claimToken(name: string, value = "*"): string {
 }
 
 /**
- * A session's claims as the server verified them: `true` for a yes-or-no claim, a value, or a list of values. Claims
- * the session callback didn't set (false, null, an empty list) are absent.
+ * A session's claims as the server verified them, by name: `true` for a yes-or-no claim, or the claim's value. Claims
+ * the session callback didn't set (false, null) are absent.
  */
-export type SessionClaims = Readonly<Record<string, true | string | readonly string[]>>;
+export type SessionClaims = Readonly<Record<string, true | string>>;
 
 /** The tokens a session's claims give: `claim:<name>|*` per yes-or-no claim, `claim:<name>|<value>` per value. */
 export function claimTokens(claims: SessionClaims): string[] {
-  const out: string[] = [];
-  for (const [name, value] of Object.entries(claims)) {
-    if (value === true) out.push(claimToken(name));
-    else for (const each of typeof value === "string" ? [value] : value) out.push(claimToken(name, each));
-  }
-  return out;
+  return Object.entries(claims).map(([name, value]) => (value === true ? claimToken(name) : claimToken(name, value)));
 }
 
 /** The tokens every viewer holds from its session alone; the server adds the viewer-side kinds. */

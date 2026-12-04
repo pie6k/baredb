@@ -4,7 +4,7 @@ import { observer } from "mobx-react-lite";
 import { afterEach, describe, expect, it } from "vitest";
 import { createDatabaseClient, type QueryRequest, type QueryResult, type SyncAction } from "@clientdb/client";
 import { PROTOCOL_VERSION, type StreamMessage } from "@clientdb/core";
-import { issuesSchema } from "@clientdb/fixtures";
+import { issuesSchema, staffClaim } from "@clientdb/fixtures";
 import { computed, mobxReactivity } from "@clientdb/mobx";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -90,7 +90,7 @@ describe("observer() with mobxReactivity", () => {
   it("re-renders when the session the server verified changes", () => {
     const db = localDb();
     const Badge = observer(function Badge() {
-      return <span>{`${db.$viewerId ?? "anonymous"} ${db.$session.claims.staff ? "staff" : "customer"} ${db.$session.readOnly ? "read-only" : "writable"}`}</span>;
+      return <span>{`${db.$viewerId ?? "anonymous"} ${db.$session.claim(staffClaim) ? "staff" : "customer"} ${db.$session.readOnly ? "read-only" : "writable"}`}</span>;
     });
     const view = render(<Badge />);
     expect(view.container.textContent).toBe("anonymous customer writable");

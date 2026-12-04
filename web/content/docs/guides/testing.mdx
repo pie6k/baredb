@@ -79,8 +79,8 @@ test("admins see private todos", async () => {
 The session can carry everything a real `session()` callback returns:
 
 - `testing.connect("bob", { readOnly: true })`: a read-only session; its writes are refused with `ReadOnly`.
-- `testing.connect("bob", { claims: { staff: true, currentTeam: teamId } })`: a session with [claims](/docs/guides/permission-recipes#staff-and-other-facts-about-the-session).
-- `await bob.setSession({ claims: {} })`: changes the claims or the read-only flag of a connected client, as a live server does when it checks the session again. Rows the session can no longer read leave `bob.db`.
+- `testing.connect("bob", { claims: [staffClaim(true), currentTeamClaim(teamId)] })`: a session with [claims](/docs/guides/permission-recipes#staff-and-other-facts-about-the-session).
+- `await bob.setSession({ claims: [] })`: changes the claims or the read-only flag of a connected client, as a live server does when it checks the session again. Rows the session can no longer read leave `bob.db`.
 - `testing.connect(null)`: an anonymous visitor.
 
 `connectClient(engine, { viewer, tenant, claims, readOnly, load, eviction })` from `@clientdb/server/testing` (also exported by `@clientdb/server`) is the lower-level piece `testEngine` uses: a client on an engine you set up yourself. `load: "lazy"` and `eviction` test a client that loads every model when read, as an admin panel would.

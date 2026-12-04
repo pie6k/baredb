@@ -14,11 +14,9 @@ Rules are written in TypeScript and typed against your models and relations, so 
 
 ```ts title="src/sync/schema.ts"
 import { fromPrisma } from "@clientdb/prisma";
-import { claim } from "@clientdb/schema";
 import { prismaModels } from "../generated/clientdb";
 
 export const schema = fromPrisma(prismaModels, {
-  claims: { support: claim.boolean() },
   omit: { User: ["passwordHash"] },
   models: {
     User: { load: "eager" },
@@ -38,6 +36,7 @@ Conditions you reuse across models are defined once with `defineRule`, next to t
 
 ```ts title="src/sync/permissions/project.ts"
 import { defineModelRules, defineRule } from "@clientdb/server";
+import { supportClaim } from "../claims";
 import { schema } from "../schema";
 
 export const isMember = defineRule(schema, "project", (project, $) => {
@@ -60,7 +59,7 @@ export const isAdmin = defineRule(
 export const projectRules = defineModelRules(schema, "project", {
   read: {
     when: (project, $) => {
-      return $.anyOf({ member: isMember(project), support: $.claims.support });
+      return $.anyOf({ member: isMember(project), support: $.claim(supportClaim) });
     },
     fields: {
       inviteCode: (project) => {
@@ -256,33 +255,29 @@ When someone becomes an admin, the invite codes arrive on their devices; when th
 
 ## Claims: values the session callback sets
 
-A claim is a value your [session callback](/docs/transports/http#the-session) sets on each session, that rules then read: "has an active support login", "the team this host shows". Declare each claim in the schema, with its type:
+A claim is a value your [session callback](/docs/transports/http#the-session) sets on each session, that rules then read: "has an active support login", "the team this host shows". Declare each claim once, in a file the server and the client both import:
 
-```ts title="src/sync/schema.ts"
-import { claim } from "@clientdb/schema";
+```ts title="src/sync/claims.ts"
+import { declareClaim } from "@clientdb/schema";
 
-export const schema = fromPrisma(prismaModels, {
-  claims: {
-    support: claim.boolean(), // yes or no
-    currentTeam: claim.idOf("team"), // the id of one team, or none
-  },
-  // …
-});
+export const supportClaim = declareClaim("support"); // yes or no
+export const currentTeamClaim = declareClaim("currentTeam").uuid(); // one UUID, or none
 ```
 
 | Declaration | The session callback sets | Rules use it as | The client reads |
 |---|---|---|---|
-| `claim.boolean()` | `true` or `false` | a condition: `$.claims.support` | `boolean` |
-| `claim.idOf("team")` | a team id, or `null` | a value: `tag.teamId.is($.claims.currentTeam)` | `string \| null` |
-| `claim.idsOf("team")` | a list of team ids | a value: the column equals one of them | `readonly string[]` |
-| `claim.string()`, `claim.strings()` | a string or a list of strings | a value, on text fields | `string \| null`, `readonly string[]` |
+| `declareClaim(name)` | `supportClaim(true)` or `(false)` | a condition: `$.claim(supportClaim)` | `boolean` |
+| `.uuid()` | `currentTeamClaim(teamId)`, a UUID or `null` | a value: `tag.teamId.is($.claim(currentTeamClaim))` | `string \| null` |
+| `.string()` | `regionClaim("eu")`, a string or `null` | a value, on text fields | `string \| null` |
 
-- **The session callback sets it:** `claims: { support: isOnShift, currentTeam: teamId }`. A claim left out is `false`, `null` or `[]`.
-- **Rules read it explicitly, where you write it.** Nothing applies a claim on its own: a rule that doesn't mention `$.claims.currentTeam` ignores it. `.is()` and `.isNot()` compare a column of the row (or its foreign key, `tag.team.id`) with it, and a membership row inside `some()` too.
-- **Typed:** `$.claims.currentTeam` compares only with team ids (`team.id`, `tag.teamId`), so `tag.name.is($.claims.currentTeam)` and a misspelled claim are compile errors. The session callback's `claims` and `db.$session.claims` are typed from the same declarations.
+- **The name is its id.** `"currentTeam"` names the claim on the wire and in its tokens (`claim:currentTeam|<teamId>`), so keep it stable. Declare a claim once and import it: two claims of one name with different kinds are refused at startup.
+- **The session callback sets it:** `claims: [supportClaim(isOnShift), currentTeamClaim(teamId)]`. Each call is typed by the claim's kind, and a UUID claim refuses a value that isn't one. A claim left out is `false` or `null`.
+- **Rules read it explicitly, where you write it,** with `$.claim(…)`. Nothing applies a claim on its own: a rule that doesn't mention it ignores it. `.is()` and `.isNot()` compare a column of the row (or its foreign key, `tag.team.id`) with it, and a membership row inside `some()` too. A yes-or-no claim is a condition and can't be compared with; the others are values and aren't conditions.
+- **The client reads it** with `db.$session.claim(currentTeamClaim)`, typed by its kind.
+- Nothing registers claims: the engine learns the ones your rules read from the rules.
 
 <Callout type="warning">
-A claim is whatever your session callback sets. It grants exactly what the rules using it say, nothing checks it for you. So either the callback checks it (that the viewer belongs to the team before setting `currentTeam`), or every rule using it also checks membership: `$.and(isMember(tag.team), tag.teamId.is($.claims.currentTeam))`. A rule such as `tag.teamId.is($.claims.currentTeam)` alone gives every session claiming a team all of that team's tags.
+A claim is whatever your session callback sets. It grants exactly what the rules using it say, nothing checks it for you. So either the callback checks it (that the viewer belongs to the team before setting `currentTeam`), or every rule using it also checks membership: `$.and(isMember(tag.team), tag.teamId.is($.claim(currentTeamClaim)))`. A rule such as `tag.teamId.is($.claim(currentTeamClaim))` alone gives every session claiming a team all of that team's tags.
 </Callout>
 
 clientdb checks the session again on every request, and on a live connection every few minutes. When a claim changes, the rows readable only through its old value leave the device and those its new value grants arrive. See [Permission recipes](/docs/guides/permission-recipes#staff-and-other-facts-about-the-session).
@@ -294,6 +289,7 @@ On `acme.example.com` the app shows Acme only, even to someone who is also in Be
 ```ts title="app/api/sync/[teamId]/[...path]/route.ts"
 import { createFetchHandler } from "@clientdb/server";
 import { getSignedInUser, isTeamMember } from "@/auth";
+import { currentTeamClaim } from "@/sync/claims";
 import { engine } from "@/sync/engine";
 
 async function handleSyncRequest(request: Request, { params }: { params: Promise<{ teamId: string }> }) {
@@ -303,7 +299,7 @@ async function handleSyncRequest(request: Request, { params }: { params: Promise
       const user = await getSignedInUser(incoming.headers);
       if (!user) return null;
       // The claim grants what the rules say, so set it only for the user's own teams.
-      return { viewer: user.id, claims: { currentTeam: (await isTeamMember(user.id, teamId)) ? teamId : null } };
+      return { viewer: user.id, claims: [currentTeamClaim((await isTeamMember(user.id, teamId)) ? teamId : null)] };
     },
   });
   return handler(request);
@@ -316,6 +312,7 @@ The membership rules read the claim, so every model that uses them is narrowed t
 
 ```ts title="src/sync/permissions/team.ts"
 import { defineModelRules, defineRule } from "@clientdb/server";
+import { currentTeamClaim } from "../claims";
 import { schema } from "../schema";
 
 // Any of the viewer's teams: the team switcher.
@@ -325,12 +322,12 @@ export const memberOfAnyTeam = defineRule(schema, "team", (team, $) => {
 
 // A member of the team, and it's the team this session is about.
 export const memberOf = defineRule(schema, "team", (team, $) => {
-  return $.and(memberOfAnyTeam(team), team.id.is($.claims.currentTeam));
+  return $.and(memberOfAnyTeam(team), team.id.is($.claim(currentTeamClaim)));
 });
 
 export const adminOf = defineRule(schema, "team", (team, $) => {
   const isAdmin = team.memberships.some((membership) => $.and(membership.userId.is($.viewer.id), membership.role.is("admin")));
-  return $.and(isAdmin, team.id.is($.claims.currentTeam));
+  return $.and(isAdmin, team.id.is($.claim(currentTeamClaim)));
 });
 
 export const teamRules = defineModelRules(schema, "team", {
@@ -340,13 +337,14 @@ export const teamRules = defineModelRules(schema, "team", {
 
 ```ts title="src/sync/permissions/tag.ts"
 import { defineModelRules } from "@clientdb/server";
+import { currentTeamClaim } from "../claims";
 import { schema } from "../schema";
 import { memberOf } from "./team";
 
 export const tagRules = defineModelRules(schema, "tag", {
   read: (tag) => memberOf(tag.team),
   // New tags belong to the host's team.
-  create: { when: (tag) => memberOf(tag.team), enforce: ($) => ({ teamId: $.claims.currentTeam }) },
+  create: { when: (tag) => memberOf(tag.team), enforce: ($) => ({ teamId: $.claim(currentTeamClaim) }) },
 });
 ```
 
@@ -400,7 +398,7 @@ export const requestRules = defineModelRules(schema, "request", {
 });
 ```
 
-To show it only on one of Bob's hosts instead, the share names a team and the branch compares it: `request.shares.some((share) => $.and(share.userId.is($.viewer.id), share.teamId.is($.claims.currentTeam)))`.
+To show it only on one of Bob's hosts instead, the share names a team and the branch compares it: `request.shares.some((share) => $.and(share.userId.is($.viewer.id), share.teamId.is($.claim(currentTeamClaim))))`.
 
 ## The rule language
 
@@ -416,7 +414,7 @@ Fully typed through your relations:
 | `row.collection.some((child) => { … })` | a matching child row exists: `project.members.some(…)` |
 | `$.anyOf({ label: condition, other: [a, b] })` | "or" with labeled branches; an array means all of its conditions must hold |
 | `$.and(a, b)`, `$.or(a, b)` | unlabeled "and" and "or" |
-| `$.claims.support`, `row.teamId.is($.claims.currentTeam)` | a [claim](#claims-values-the-session-callback-sets): a yes-or-no claim is a condition, others are values to compare with |
+| `$.claim(supportClaim)`, `row.teamId.is($.claim(currentTeamClaim))` | a [claim](#claims-values-the-session-callback-sets): a yes-or-no claim is a condition, others are values to compare with |
 | `$.authenticated` | every signed-in viewer |
 | `$.public` | everyone, anonymous visitors included |
 | `$.canRead(row.relation)` | the related row's own read rule: `$.canRead(comment.todo)`. Works in read and write rules; see [below](#reading-like-the-parent) |

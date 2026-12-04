@@ -7,6 +7,9 @@ import Testing
 /// End-to-end against the real server (`swift/E2E/run.sh` starts it and sets `CLIENTDB_E2E_URL`).
 private let e2eURL = ProcessInfo.processInfo.environment["CLIENTDB_E2E_URL"].flatMap(URL.init(string:))
 
+private let staffClaim = Claim("staff")
+private let currentTeamClaim = Claim("currentTeam").uuid()
+
 private enum Seed {
   static let alice = "00000000-0000-7000-8000-00000000000a"
   static let bob = "00000000-0000-7000-8000-00000000000b"
@@ -210,15 +213,15 @@ struct E2ETests {
 
   @Test func claimsComeFromTheServerAndNarrowWhatTheSessionReads() async throws {
     let home = try await open(Seed.bob)
-    #expect(home.session.value(of: "currentTeam") == Seed.team)
-    #expect(!home.session.isGranted("staff"))
+    #expect(home.session.claim(currentTeamClaim) == Seed.team)
+    #expect(!home.session.claim(staffClaim))
     #expect(home.issues[Seed.issue1]?.title == "Seeded")
     let away = try await open("away:\(Seed.bob)")
-    #expect(away.session.value(of: "currentTeam") == Seed.otherTeam)
+    #expect(away.session.claim(currentTeamClaim) == Seed.otherTeam)
     #expect(away.issues[Seed.issue1] == nil, "issues are narrowed to the team the session claims")
     #expect(away.teams[Seed.team]?.name == "Core", "the team rule doesn't use the claim")
     let staff = try await open("staff:\(Seed.bob)", load: .lazy)
-    #expect(staff.session.isGranted("staff"))
+    #expect(staff.session.claim(staffClaim))
     #expect(staff.session.claims == ["staff": .granted, "currentTeam": .value(Seed.team)])
     await home.close()
     await away.close()

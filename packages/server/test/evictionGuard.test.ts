@@ -3,7 +3,7 @@ import { afterEach, expect, it } from "vitest";
 import { signals, type Reactivity } from "@clientdb/client";
 import { mobxReactivity } from "@clientdb/mobx";
 import { connectClient } from "@clientdb/server";
-import { framecastPermissions, framecastSchema, seedFramecast } from "./framecast";
+import { staffClaim, framecastPermissions, framecastSchema, seedFramecast } from "./framecast";
 import { describePg, freshEngine } from "./pg";
 
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -30,7 +30,7 @@ async function adminApp(reactivity: Reactivity, maxRows: number) {
   cleanups.push(env.close);
   const ids = await seedFramecast(env.engine);
   const engine = env.engine;
-  const { db } = await connectClient(env.engine, { viewer: ids.sam, claims: { staff: true }, load: "lazy", eviction: { maxRows }, reactivity });
+  const { db } = await connectClient(env.engine, { viewer: ids.sam, claims: [staffClaim(true)], load: "lazy", eviction: { maxRows }, reactivity });
   const onDevice = (model: string, id: string) => db.$view.replica.tables[model]!.rows.has(id);
   /** Unobserved reads elsewhere in the app that bring more rows than `maxRows` allows. */
   const browseOtherCustomers = async () => {

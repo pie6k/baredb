@@ -305,7 +305,7 @@ See [Archive vs delete](/docs/server/archive-delete).
 |---|---|
 | `db.$viewer` | the signed-in user's own row, as verified by the server (`db.$viewer?.name`), or `null` |
 | `db.$viewerId` | the signed-in user's id, as verified by the server, or `null`; available before their row loads, for the creator column of a new row: `authorId: db.$viewerId!` |
-| `db.$session` | the rest of what the server verified: `claims` (each claim the schema declares, typed: `db.$session.claims.staff`) and `readOnly` |
+| `db.$session` | the rest of what the server verified: `claim(someClaim)` (a claim's value, typed by its kind: `db.$session.claim(staffClaim)`) and `readOnly` |
 | `db.$status` | `"bootstrapping"`, `"online"`, `"offline"`, `"outdated"` and so on |
 | `db.$version` | `"current"`, `"updateAvailable"` (the server added models; keep working, offer an update) or `"reloadRequired"` (a model changed; writes throw until reload) |
 | `db.$pendingCount` | transactions not yet confirmed |

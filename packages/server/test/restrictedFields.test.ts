@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import Ajv2020 from "ajv/dist/2020.js";
 import { afterEach, describe, expect, expectTypeOf, it } from "vitest";
 import type { SyncAction, SyncPacket } from "@clientdb/core";
-import { claim, createSchema, exportSchema, generateId, model, t } from "@clientdb/schema";
+import { createSchema, declareClaim, exportSchema, generateId, model, t } from "@clientdb/schema";
 import {
   connectClient,
   createSession,
@@ -16,6 +16,7 @@ import {
 import { compilePlan } from "../src/permissions/plan";
 import { describePg, freshEngine } from "./pg";
 
+const staffClaim = declareClaim("staff");
 const ajv = new Ajv2020({ strict: false, allErrors: true });
 ajv.addSchema(JSON.parse(readFileSync(new URL("../../../spec/protocol.schema.json", import.meta.url), "utf8")), "protocol");
 
@@ -50,7 +51,7 @@ const receipt = model({
   total: t.number(),
   cardLast4: t.string().restricted(),
 });
-const billingSchema = createSchema({ user, team, teamMember, subscription, license, device, receipt }, { claims: { staff: claim.boolean() } });
+const billingSchema = createSchema({ user, team, teamMember, subscription, license, device, receipt });
 
 const isTeamAdmin = defineRule(billingSchema, "team", (row, $) => row.members.some((member) => $.and(member.userId.is($.viewer.id), member.role.in(["admin", "billing"]))), { name: "team.admin" });
 const isBilling = defineRule(billingSchema, "team", (row, $) => row.members.some((member) => $.and(member.userId.is($.viewer.id), member.role.is("billing"))), { name: "team.billing" });
@@ -60,12 +61,12 @@ const billingPermissions = definePermissions(billingSchema, [
   defineModelRules(billingSchema, "user", { read: (_row, $) => $.authenticated }),
   defineModelRules(billingSchema, "team", { read: (row, $) => $.or(isTeamAdmin(row), row.members.some((member) => member.userId.is($.viewer.id))) }),
   defineModelRules(billingSchema, "teamMember", { read: (row, $) => $.canRead(row.team) }),
-  defineModelRules(billingSchema, "subscription", { read: (row, $) => $.or(canManageBilling(row), $.claims.staff) }),
+  defineModelRules(billingSchema, "subscription", { read: (row, $) => $.or(canManageBilling(row), $.claim(staffClaim)) }),
   defineModelRules(billingSchema, "license", {
     read: {
       when: (row, $) => $.anyOf({ subscription: $.canRead(row.subscription), assignee: row.assigneeId.is($.viewer.id) }),
       fields: {
-        key: (row, $) => $.anyOf({ customer: row.subscription.customerId.is($.viewer.id), assignee: row.assigneeId.is($.viewer.id), billing: isBilling(row.team), staff: $.claims.staff }),
+        key: (row, $) => $.anyOf({ customer: row.subscription.customerId.is($.viewer.id), assignee: row.assigneeId.is($.viewer.id), billing: isBilling(row.team), staff: $.claim(staffClaim) }),
       },
     },
     update: { when: (row) => canManageBilling(row.subscription), fields: ["assigneeId", "key"] },
@@ -117,7 +118,7 @@ async function billing(options: { snapshotStore?: MemorySnapshotStore } = {}) {
 const keyIndex = billingSchema.meta.license.fieldIndex.key!;
 const cardIndex = billingSchema.meta.receipt.fieldIndex.cardLast4!;
 
-async function bootstrapOf(engine: SyncEngine, viewer: string, claims: { readonly staff?: boolean } = {}) {
+async function bootstrapOf(engine: SyncEngine, viewer: string, claims: readonly ReturnType<typeof staffClaim>[] = []) {
   const messages: BootstrapMessage[] = [];
   for await (const message of engine.bootstrap(createSession(viewer, { claims }))) messages.push(message);
   return (model: string) => new Map(messages.flatMap((message) => (message.t === "rows" && message.model === model ? message.rows.map((row) => [row[0] as string, row] as const) : [])));
@@ -140,7 +141,7 @@ describePg("restricted fields", () => {
     const mia = (await bootstrapOf(engine, ids.mia))("license");
     expect([...mia.keys()]).toEqual([ids.miasSeat]);
     expect(mia.get(ids.miasSeat)![keyIndex]).toBe("KEY-MIA");
-    const sam = (await bootstrapOf(engine, ids.sam, { staff: true }))("license");
+    const sam = (await bootstrapOf(engine, ids.sam, [staffClaim(true)]))("license");
     expect(sam.get(ids.seat)![keyIndex]).toBe("KEY-SEAT");
     // Rows whose fields the viewer all reads end with their stamp.
     expect((await bootstrapOf(engine, ids.adam))("subscription").get(ids.subscription)).toHaveLength(billingSchema.meta.subscription.fieldNames.length + 1);
@@ -212,10 +213,10 @@ describePg("restricted fields", () => {
     expect(seat().key).toBeUndefined();
     expect(seat().maxDevices).toBe(2);
 
-    await adam.setSession({ claims: { staff: true } });
+    await adam.setSession({ claims: [staffClaim(true)] });
     await engine.idle();
     expect(seat().key).toBe("KEY-SEAT");
-    await adam.setSession({ claims: {} });
+    await adam.setSession({ claims: [] });
     await engine.idle();
     expect(seat().key).toBeUndefined();
 

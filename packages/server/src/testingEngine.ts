@@ -1,5 +1,5 @@
 import type { Pool } from "pg";
-import type { AnySchema, ClaimInputs, Insert, ModelNames, Row, Update } from "@clientdb/schema";
+import type { AnySchema, ClaimSetting, Insert, ModelNames, Row, Update } from "@clientdb/schema";
 import { generateId } from "@clientdb/schema";
 import type { LoadMode, Operation } from "@clientdb/core";
 import { createEngine, type EngineOptions, type SyncEngine } from "./engine";
@@ -24,7 +24,7 @@ export interface TestEngine<S extends AnySchema> {
   connect(
     viewer: string | null,
     session?: {
-      readonly claims?: ClaimInputs<S["claims"]>;
+      readonly claims?: readonly ClaimSetting[];
       readonly readOnly?: boolean;
       readonly forceSync?: boolean;
       /** The session's `load` (default `"all"`). */

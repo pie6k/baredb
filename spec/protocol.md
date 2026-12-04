@@ -17,7 +17,7 @@ The design behind it (local routing, tokens, the access plan, revalidation) is `
 
 A session reads a row when one of the row's read **terms** holds. The server compiles every read rule and restricted-field rule into an **access plan** (`AccessPlan`: per model, terms of atoms; `plan.hash` names it) and sends it to clients, which evaluate it over the rows they hold:
 
-- A viewer holds **tokens** (`kind|value`): `public|*` (every session), `authenticated|*` (signed in), `user|<id>` (its own id), `claim:<name>|*` (each yes-or-no claim), `claim:<name>|<value>` (each value of other claims), and viewer-side kinds the server computes from data (memberships, `defineRule` groups, explicit groups), anchored at a row id or `*`.
+- A viewer holds **tokens** (`kind|value`): `public|*` (every session), `authenticated|*` (signed in), `user|<id>` (its own id), `claim:<name>|*` (each yes-or-no claim), `claim:<name>|<value>` (each claim holding a value), and viewer-side kinds the server computes from data (memberships, `defineRule` groups, explicit groups), anchored at a row id or `*`.
 - Atoms: `token` (the row's column names the token `kind|row[column]`, e.g. `user|<ownerId>`, or `claim:currentTeam|<teamId>` for a rule comparing the column with a claim), `id` (`kind|row.id`, granted viewer-side), `fkToken` (`kind|row[column]`, granted viewer-side through the row's foreign key), `global`, `claim`, `public`, `authenticated`; `deny` (the viewer must not hold the token); `local` (a condition on the row's columns, possibly comparing with the viewer's id); `edge` (`$.canRead(row.relation)`: the parent is readable); `parent` (a condition on the parent's columns).
 - Visibility is the least fixpoint of the terms: rows passing a term without edges are roots; rows passing through edges must be reachable from a root (`replica.md` §7.3).
 
@@ -59,7 +59,7 @@ A client that must observe everything the server committed before some moment (`
 **Auth:** HTTP requests send `Authorization: Bearer <token>`. Browsers send `?token=` on the WebSocket because they can't set WebSocket headers; native clients send the header there too. The server reads `?token=` on WebSocket upgrades only, never on plain HTTP requests. POST bodies are `Content-Type: application/json`; others are refused with 415. Cookies work for same-origin HTTP and same-origin WebSockets; a WebSocket from another origin needs a sync token or an origin that `cors` allows (403 otherwise). The server derives the session from these credentials only, and reports it back in every `meta` (and in the WebSocket `hello`) as three fields:
 
 - `viewer`: `{ model, id }` for a row of the viewer model, or `null` for anonymous sessions.
-- `claims`: the session's claims by name, as the app's session callback set them: `true` for a yes-or-no claim, a string for a claim holding one value, a sorted list for a claim holding several (`{ "staff": true, "currentTeam": "t1" }`). Unset claims are absent.
+- `claims`: the session's claims by name, as the app's session callback set them: `true` for a yes-or-no claim, or the claim's value (`{ "staff": true, "currentTeam": "t1" }`). Unset claims are absent.
 - `readOnly`: the server refuses the session's writes. Anonymous sessions are always read-only.
 
 Two more facts about the session stay on the server: the most it may load at once (`load`, see [Load modes](#load-modes)) and whether it may force sync rows (`forceSync`).
@@ -89,7 +89,7 @@ So each transaction is applied at most once. A client that resends within `reten
 
 ## Sessions
 
-Each request runs as one session: the viewer, its claims, whether it is read-only, and the tenant. The session's tokens are the session tokens (`public|*`, `authenticated|*`, `user|<id>`, `claim:<name>|*` per yes-or-no claim, `claim:<name>|<value>` per value of other claims) plus the viewer-side tokens the server computes from data, kept in `clientdb.viewer_tokens` and updated when the rows that define them change. A viewer-side token whose membership row was compared with a claim (`membership.teamId.is($.claims.currentTeam)`) is stored with the claim tokens it needs, and a session holds it only while it holds them.
+Each request runs as one session: the viewer, its claims, whether it is read-only, and the tenant. The session's tokens are the session tokens (`public|*`, `authenticated|*`, `user|<id>`, `claim:<name>|*` per yes-or-no claim, `claim:<name>|<value>` per claim holding a value) plus the viewer-side tokens the server computes from data, kept in `clientdb.viewer_tokens` and updated when the rows that define them change. A viewer-side token whose membership row was compared with a claim (`membership.teamId.is($.claim(currentTeamClaim))`) is stored with the claim tokens it needs, and a session holds it only while it holds them.
 
 A **sync token** (`GET /token`) is an HS256 JWT with audience `clientdb-sync` carrying the whole session: `sub` (the viewer id, absent for anonymous sessions), `tenant`, `claims` (as in `meta`), `readOnly`, `load`, `forceSync`, `iat` and `exp`. A server that shares the token secret serves it without asking the app who is signed in.
 

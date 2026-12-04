@@ -1,22 +1,4 @@
-import {
-  createSchema,
-  model,
-  t,
-  withStorage,
-  type UniqueKeyName,
-  type AnyField,
-  type BelongsTo,
-  type ClaimKind,
-  type ClaimType,
-  type ClaimsOf,
-  type Edge,
-  type Field,
-  type LoadMode,
-  type Model,
-  type ModelDef,
-  type OnDelete,
-  type Schema,
-} from "@clientdb/schema";
+import { createSchema, model, t, withStorage, type UniqueKeyName, type AnyField, type BelongsTo, type Edge, type Field, type LoadMode, type Model, type ModelDef, type OnDelete, type Schema } from "@clientdb/schema";
 import type { PrismaDatamodel, PrismaField, PrismaModel } from "./dmmf";
 import { idFromOf, modelKey } from "./keys";
 import { prismaMapping } from "./mapping";
@@ -117,13 +99,6 @@ export interface FromPrismaOptions<D extends PrismaDatamodel> {
   readonly omit?: { readonly [N in PrismaModelName<D>]?: readonly (ScalarFieldName<D, N> | ManyToManyName<D, N>)[] };
   /** The model whose rows are the signed-in users (`db.$viewer`, `$.viewer`). Default: `User`, when there is one. */
   readonly viewer?: PrismaModelName<D>;
-  /**
-   * Values the session callback sets on each session, which rules read as `$.claims.<name>`:
-   * `claims: { staff: claim.boolean(), currentTeam: claim.idOf("team") }` (models by their schema name, `team` for
-   * `Team`). A claim is whatever the callback sets: the callback checks it, or the rules that use it also check
-   * membership.
-   */
-  readonly claims?: Readonly<Record<string, ClaimType<ClaimKind, Uncapitalize<PrismaModelName<D>> | null>>>;
   /**
    * Per-model options, keyed by Prisma model name: load mode, id prefix, restricted fields, archiving and relation options.
    * A model not listed syncs lazily, with no extra options.
@@ -386,7 +361,7 @@ type OptionsCheck<D extends PrismaDatamodel, O> = {
               : `unknown option "${K & string}" (${OPTION_LIST})`;
 };
 
-type OPTION_LIST = "fromPrisma takes sync, exclude, syncAuthModels, serverOnly, omit, notSecret, viewer, claims and models";
+type OPTION_LIST = "fromPrisma takes sync, exclude, syncAuthModels, serverOnly, omit, notSecret, viewer and models";
 
 export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 
@@ -462,7 +437,7 @@ type EdgesFor<D extends PrismaDatamodel, O> = { [N in Kept<D, O>]: EdgeFor<D, O,
 
 type ViewerFor<D extends PrismaDatamodel, O> = O extends { readonly viewer: infer V extends string } ? Uncapitalize<V> : "user" extends keyof ModelsFor<D, O> ? "user" : never;
 
-export type PrismaSchema<D extends PrismaDatamodel, O = {}> = Schema<ModelsFor<D, O>, readonly EdgesFor<D, O>[], ViewerFor<D, O>, ClaimsOf<O>>;
+export type PrismaSchema<D extends PrismaDatamodel, O = {}> = Schema<ModelsFor<D, O>, readonly EdgesFor<D, O>[], ViewerFor<D, O>>;
 
 /* ------------------------------------------------------------------------------------------------
  * Runtime
@@ -473,8 +448,8 @@ type PrismaDefault = { readonly kind: "now" } | { readonly kind: "uuid" } | { re
 const GENERATED_DEFAULTS: readonly string[] = ["autoincrement", "sequence", "dbgenerated"] satisfies readonly GeneratedDefault[];
 /** Every option of each level, checked against its type (a missing or unknown key is a type error). */
 const optionKeys = <T>(keys: Record<keyof T, true>) => new Set(Object.keys(keys));
-const TOP_LEVEL_OPTIONS = optionKeys<FromPrismaOptions<PrismaDatamodel>>({ sync: true, exclude: true, syncAuthModels: true, serverOnly: true, omit: true, notSecret: true, viewer: true, claims: true, models: true });
-const OPTION_LIST: OPTION_LIST = "fromPrisma takes sync, exclude, syncAuthModels, serverOnly, omit, notSecret, viewer, claims and models";
+const TOP_LEVEL_OPTIONS = optionKeys<FromPrismaOptions<PrismaDatamodel>>({ sync: true, exclude: true, syncAuthModels: true, serverOnly: true, omit: true, notSecret: true, viewer: true, models: true });
+const OPTION_LIST: OPTION_LIST = "fromPrisma takes sync, exclude, syncAuthModels, serverOnly, omit, notSecret, viewer and models";
 
 /** See `ClientdbModel`. */
 export function isClientdbModel(prismaModel: Pick<PrismaModel, "name" | "dbName">): boolean {
@@ -722,7 +697,7 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
   );
   checkSecrets(kept.filter((prismaModel) => !serverOnly.has(prismaModel.name)), omit, notSecret, modelOptions);
 
-  const built = createSchema(models as never, { ...(options?.viewer ? { viewer: modelKey(options.viewer) } : {}), ...(options?.claims ? { claims: options.claims } : {}) } as never);
+  const built = createSchema(models as never, (options?.viewer ? { viewer: modelKey(options.viewer) } : {}) as never);
   // Rows live in Prisma's tables: the engine reads this mapping from the schema its permissions were made from.
   return withStorage(built, prismaMapping(datamodel, built)) as never;
 }

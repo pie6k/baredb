@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { evaluateRows, sessionTokens, type AccessRowSource, type SessionClaims } from "@clientdb/core";
-import { issuesSchema } from "@clientdb/fixtures";
+import { currentTeamClaim, issuesSchema, staffClaim } from "@clientdb/fixtures";
 import { type ClientModelNames } from "@clientdb/schema";
 import {
   AccessCompileError,
@@ -72,7 +72,7 @@ type Piece = (issue: RowRef<IssuesSchema, "issue">, $: PermissionHelpers<IssuesS
 const pieces: Record<string, Piece> = {
   public: (_issue, $) => $.public,
   authenticated: (_issue, $) => $.authenticated,
-  staff: (_issue, $) => $.claims.staff,
+  staff: (_issue, $) => $.claim(staffClaim),
   assignee: (issue, $) => issue.assigneeId.is($.viewer.id),
   member: (issue, $) => issue.team.members.some((member) => member.userId.is($.viewer.id)),
   admin: (issue, $) => issue.team.members.some((member) => $.and(member.userId.is($.viewer.id), member.role.is("admin"))),
@@ -81,13 +81,13 @@ const pieces: Record<string, Piece> = {
   titled: (issue) => issue.title.is("a"),
   ann: (_issue, $) => $.viewer.row.name.is("Ann"),
   pinnedForSignedIn: (issue, $) => issue.comments.some((comment) => $.and($.authenticated, comment.body.is("pin"))),
-  pinnedForStaff: (issue, $) => issue.comments.some((comment) => $.and($.claims.staff, comment.body.is("pin"))),
+  pinnedForStaff: (issue, $) => issue.comments.some((comment) => $.and($.claim(staffClaim), comment.body.is("pin"))),
   pinnedForAnn: (issue, $) => issue.comments.some((comment) => $.and($.viewer.row.name.is("Ann"), comment.body.is("pin"))),
   pinnedPublic: (issue, $) => $.and($.public, issue.comments.some((comment) => comment.body.is("pin"))),
-  currentTeam: (issue, $) => issue.teamId.is($.claims.currentTeam),
-  otherTeam: (issue, $) => issue.teamId.isNot($.claims.currentTeam),
-  memberOfCurrentTeam: (issue, $) => issue.team.members.some((member) => $.and(member.userId.is($.viewer.id), member.teamId.is($.claims.currentTeam))),
-  adminOfCurrentTeam: (issue, $) => issue.team.members.some((member) => $.and(member.userId.is($.viewer.id), member.team.id.is($.claims.currentTeam), member.role.is("admin"))),
+  currentTeam: (issue, $) => issue.teamId.is($.claim(currentTeamClaim)),
+  otherTeam: (issue, $) => issue.teamId.isNot($.claim(currentTeamClaim)),
+  memberOfCurrentTeam: (issue, $) => issue.team.members.some((member) => $.and(member.userId.is($.viewer.id), member.teamId.is($.claim(currentTeamClaim)))),
+  adminOfCurrentTeam: (issue, $) => issue.team.members.some((member) => $.and(member.userId.is($.viewer.id), member.team.id.is($.claim(currentTeamClaim)), member.role.is("admin"))),
 };
 
 type Shape = { readonly t: "piece"; readonly name: string } | { readonly t: "and" | "or"; readonly items: readonly Shape[] } | { readonly t: "not"; readonly item: Shape };

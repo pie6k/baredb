@@ -1,8 +1,10 @@
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import type { EntitiesOf } from "@clientdb/client";
-import { claim, createSchema, model, t } from "@clientdb/schema";
+import { createSchema, declareClaim, model, t } from "@clientdb/schema";
 import { compilePlan, createEngine, defineModelRules, definePermissions, defineRule } from "@clientdb/server";
 import { unprovenRelations } from "../src/permissions/readability";
+
+const staffClaim = declareClaim("staff");
 
 const schema = createSchema({
   user: model({ name: t.string() }),
@@ -10,7 +12,7 @@ const schema = createSchema({
   member: model({ team: t.belongsTo("team", { inverse: "members" }), user: t.belongsTo("user", { inverse: "memberships" }) }),
   issue: model({ title: t.string(), team: t.belongsTo("team", { inverse: "issues" }) }),
   note: model({ body: t.string(), issue: t.belongsTo("issue", { inverse: "notes" }) }),
-}, { claims: { staff: claim.boolean() } });
+});
 
 const isMember = defineRule(schema, "team", (team, $) => team.members.some((member) => member.userId.is($.viewer.id)), { name: "team.member" });
 
@@ -21,7 +23,7 @@ function unproven(rules: Parameters<typeof definePermissions<typeof schema>>[1])
 
 describe("required relations readable wherever their row is", () => {
   const base = [
-    defineModelRules(schema, "user", { read: (user, $) => $.or(user.id.is($.viewer.id), $.claims.staff) }),
+    defineModelRules(schema, "user", { read: (user, $) => $.or(user.id.is($.viewer.id), $.claim(staffClaim)) }),
     defineModelRules(schema, "member", { read: (member) => isMember(member.team) }),
   ];
 
@@ -51,8 +53,8 @@ describe("required relations readable wherever their row is", () => {
     expect(
       unproven([
         ...base,
-        defineModelRules(schema, "team", { read: (team, $) => $.or(isMember(team), $.claims.staff) }),
-        defineModelRules(schema, "issue", { read: (issue, $) => $.or(isMember(issue.team), $.claims.staff) }),
+        defineModelRules(schema, "team", { read: (team, $) => $.or(isMember(team), $.claim(staffClaim)) }),
+        defineModelRules(schema, "issue", { read: (issue, $) => $.or(isMember(issue.team), $.claim(staffClaim)) }),
         defineModelRules(schema, "note", { read: (note, $) => $.canRead(note.issue) }),
       ]),
     ).toEqual(["team.owner", "member.user"]);
@@ -62,8 +64,8 @@ describe("required relations readable wherever their row is", () => {
     expect(
       unproven([
         ...base,
-        defineModelRules(schema, "team", { read: (team, $) => $.or(team.ownerId.is($.viewer.id), $.claims.staff) }),
-        defineModelRules(schema, "issue", { read: (_issue, $) => $.claims.staff }),
+        defineModelRules(schema, "team", { read: (team, $) => $.or(team.ownerId.is($.viewer.id), $.claim(staffClaim)) }),
+        defineModelRules(schema, "issue", { read: (_issue, $) => $.claim(staffClaim) }),
         defineModelRules(schema, "note", { read: (note, $) => $.canRead(note.issue) }),
       ]),
     ).toEqual(["member.team", "member.user"]);
@@ -71,7 +73,7 @@ describe("required relations readable wherever their row is", () => {
 
   it("reports a parent the row's readers may not read: the team's owner for its members", () => {
     expect(unproven([...base, defineModelRules(schema, "team", { read: (team) => isMember(team) }), defineModelRules(schema, "issue", { read: (issue) => isMember(issue.team) }), defineModelRules(schema, "note", { read: (note, $) => $.canRead(note.issue) })])).toContain("team.owner");
-    expect(unproven([...base, defineModelRules(schema, "team", { read: (team) => isMember(team) }), defineModelRules(schema, "issue", { read: (_issue, $) => $.claims.staff }), defineModelRules(schema, "note", { read: (note, $) => $.canRead(note.issue) })])).toContain("issue.team");
+    expect(unproven([...base, defineModelRules(schema, "team", { read: (team) => isMember(team) }), defineModelRules(schema, "issue", { read: (_issue, $) => $.claim(staffClaim) }), defineModelRules(schema, "note", { read: (note, $) => $.canRead(note.issue) })])).toContain("issue.team");
   });
 
   it("warns once per plan at engine creation, naming the relations and the fixes", () => {

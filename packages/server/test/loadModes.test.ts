@@ -4,7 +4,7 @@ import { afterEach, expect, it } from "vitest";
 import { createDatabaseClient, NotAllowedError, type LoadMode } from "@clientdb/client";
 import type { BootstrapMessage } from "@clientdb/server";
 import { connectClient, createSession, createSyncServer, mintSyncToken, NotAllowedError as ServerNotAllowedError, requestToken, verifySyncToken } from "@clientdb/server";
-import { framecastPermissions, framecastSchema, seedFramecast } from "./framecast";
+import { staffClaim, framecastPermissions, framecastSchema, seedFramecast } from "./framecast";
 import { describePg, freshEngine } from "./pg";
 
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -44,7 +44,7 @@ describePg("load modes guarded by the session", () => {
 
   it('a "lazy" session gets no bootstrap rows, can\'t read whole models, and loads by key', async () => {
     const { engine, ids } = await framecast();
-    const staff = createSession(ids.sam, { claims: { staff: true }, load: "lazy" });
+    const staff = createSession(ids.sam, { claims: [staffClaim(true)], load: "lazy" });
     await expect(engine.bootstrap(staff, {}).next()).rejects.toThrow(/at most load: "lazy"/);
     expect(await collect(engine.bootstrap(staff, { load: "lazy" }))).toEqual({});
     await expect(engine.partialMany(staff, [{ model: "user", field: null, key: null }])).rejects.toMatchObject({ permission: "load" });
@@ -99,7 +99,7 @@ describePg("load modes over HTTP and WebSockets", () => {
       session: (request) => {
         const token = requestToken(request) ?? "";
         const isStaff = token.startsWith("staff:");
-        return { viewer: token.replace("staff:", ""), claims: { staff: isStaff }, load: isStaff ? "lazy" : "all", forceSync: isStaff };
+        return { viewer: token.replace("staff:", ""), claims: [staffClaim(isStaff)], load: isStaff ? "lazy" : "all", forceSync: isStaff };
       },
     });
     const server: Server = createServer();

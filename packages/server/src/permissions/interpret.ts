@@ -14,7 +14,7 @@ export interface DataAccess {
 
 export interface Viewer {
   readonly id: string | null;
-  /** The session's claims (`$.claims`); none when absent. */
+  /** The session's claims by name (`$.claim(…)`); none when absent. */
   readonly claims?: SessionClaims;
 }
 
@@ -118,8 +118,7 @@ export class RuleInterpreter {
         }
         if ((expr.value as Value).t === "claim") {
           const held = viewer.claims?.[(expr.value as Extract<Value, { t: "claim" }>).name];
-          const values = held === undefined || held === true ? [] : typeof held === "string" ? [held] : held;
-          const hit = resolved.value !== null && values.includes(String(resolved.value));
+          const hit = typeof held === "string" && resolved.value !== null && String(resolved.value) === held;
           return expr.op === "eq" ? hit : !hit;
         }
         const target = this.value(expr.value as Value, viewer);

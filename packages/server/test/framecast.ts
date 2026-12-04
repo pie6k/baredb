@@ -1,8 +1,10 @@
 import type { Operation } from "@clientdb/core";
-import { claim, createSchema, generateId, model, t } from "@clientdb/schema";
+import { createSchema, declareClaim, generateId, model, t } from "@clientdb/schema";
 import { defineModelRules, definePermissions, defineRule, type SyncEngine } from "@clientdb/server";
 
-/** The docs' example app (`web/content/docs/public-api-overview.mdx`): accounts, billing and the `staff` claim. */
+/** The docs' example app (`web/content/docs/public-api-overview.mdx`): accounts, billing and the `$.claim(staffClaim)` claim. */
+export const staffClaim = declareClaim("staff");
+
 const user = model({ email: t.string().unique(), name: t.string() }, { load: "eager" });
 const team = model({ name: t.string(), slug: t.string().unique() }, { load: "eager" });
 const teamMember = model(
@@ -50,7 +52,7 @@ const refund = model({
   amount: t.decimal(),
 });
 
-export const framecastSchema = createSchema({ user, team, teamMember, subscription, license, device, payment, refund }, { claims: { staff: claim.boolean() } });
+export const framecastSchema = createSchema({ user, team, teamMember, subscription, license, device, payment, refund });
 
 const isTeamMember = defineRule(framecastSchema, "team", (row, $) => {
   return row.members.some((member) => {
@@ -81,14 +83,14 @@ export const framecastPermissions = definePermissions(framecastSchema, [
         teammate: row.memberships.some((membership) => {
           return isTeamMember(membership.team);
         }),
-        staff: $.claims.staff,
+        staff: $.claim(staffClaim),
       });
     },
     query: { fields: { email: ["is", "contains", "endsWith"], name: ["contains"] }, maxLimit: 100 },
   }),
   defineModelRules(framecastSchema, "team", {
     read: (row, $) => {
-      return $.or(isTeamMember(row), $.claims.staff);
+      return $.or(isTeamMember(row), $.claim(staffClaim));
     },
     update: {
       when: (row) => {
@@ -110,7 +112,7 @@ export const framecastPermissions = definePermissions(framecastSchema, [
   }),
   defineModelRules(framecastSchema, "subscription", {
     read: (row, $) => {
-      return $.or(canManageBilling(row), $.claims.staff);
+      return $.or(canManageBilling(row), $.claim(staffClaim));
     },
     update: {
       when: (row) => {
@@ -126,7 +128,7 @@ export const framecastPermissions = definePermissions(framecastSchema, [
       },
       fields: {
         key: (row, $) => {
-          return $.anyOf({ customer: row.subscription.customerId.is($.viewer.id), assignee: row.assigneeId.is($.viewer.id), staff: $.claims.staff });
+          return $.anyOf({ customer: row.subscription.customerId.is($.viewer.id), assignee: row.assigneeId.is($.viewer.id), staff: $.claim(staffClaim) });
         },
       },
     },

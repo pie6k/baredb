@@ -1,6 +1,6 @@
 import pg from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { claim } from "@clientdb/schema";
+import { declareClaim } from "@clientdb/schema";
 import { createEngine, defineModelRules, definePermissions, type SyncEngine } from "@clientdb/server";
 import { fromPrisma } from "@clientdb/prisma";
 import { scalar } from "./invoices";
@@ -23,7 +23,8 @@ const datamodel = {
   enums: [],
 } as const;
 
-const schema = fromPrisma(datamodel, { claims: { sales: claim.boolean() } });
+const salesClaim = declareClaim("sales");
+const schema = fromPrisma(datamodel);
 const permissions = definePermissions(schema, [
   defineModelRules(schema, "user", {
     read: (user, $) => {
@@ -32,12 +33,12 @@ const permissions = definePermissions(schema, [
   }),
   defineModelRules(schema, "order", {
     read: (_row, $) => {
-      return $.claims.sales;
+      return $.claim(salesClaim);
     },
   }),
   defineModelRules(schema, "line", {
     read: (_row, $) => {
-      return $.claims.sales;
+      return $.claim(salesClaim);
     },
   }),
 ]);

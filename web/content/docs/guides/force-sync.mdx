@@ -18,6 +18,7 @@ Force sync is off for every session until your session callback allows it:
 import type { SyncSession } from "@clientdb/server";
 import { auth } from "@/lib/auth";
 import { getStaffLogin } from "@/lib/staff";
+import { staffClaim } from "./claims";
 
 export async function getSyncSession(request: Request, options: { asStaff: boolean }): Promise<SyncSession | null> {
   const session = await auth.api.getSession({ headers: request.headers });
@@ -28,7 +29,7 @@ export async function getSyncSession(request: Request, options: { asStaff: boole
   const isStaff = staffLogin !== null;
   return {
     viewer: session.user.id,
-    claims: { staff: isStaff },
+    claims: [staffClaim(isStaff)],
     load: isStaff ? "lazy" : "all", // see Load modes
     forceSync: isStaff,
   };
