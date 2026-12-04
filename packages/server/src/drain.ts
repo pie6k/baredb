@@ -103,12 +103,17 @@ interface Change {
 
 /** Every row and parent a drain read, per tenant, as the source of `readers` and `effectiveTokens`. */
 class DrainSource implements AccessRowSource {
-  constructor(private readonly access: PgAccess) {}
+  constructor(
+    private readonly access: PgAccess,
+    private readonly before?: ReadonlyMap<string, RowObject>,
+  ) {}
   rows(): Iterable<RowObject> {
     return [];
   }
   get(model: string, id: string) {
-    return this.access.cached(model, id) ?? undefined;
+    const current = this.access.cached(model, id) ?? undefined;
+    const old = this.before?.get(`${model}\u0000${id}`);
+    return old ? { ...current, ...old } : current;
   }
 }
 
@@ -151,6 +156,47 @@ async function prefetchAncestors(context: DrainContext, access: PgAccess, rows: 
     for (const [model, ids] of wanted) for (const row of await access.prefetch(model, [...ids])) next.push({ model, row, all: false });
     level = next;
   }
+}
+
+/**
+ * The routing parents of these changes had before committed changes not logged yet: this batch's (from `queue`) and
+ * those still queued, as each row's oldest old routing (a deleted row too), keyed `model\0id`. Edge keys read parents
+ * as of this state too, so a child's action reaches whoever read it through its parent before a change of the parent
+ * logged after it (`World.asBefore` of the simulator).
+ */
+async function statesBefore(context: DrainContext, client: PoolClient, tenantId: string, list: readonly Change[], queue: readonly QueueEntry[]) {
+  const wanted = new Set<string>();
+  for (const change of list) {
+    const meta = context.schema.meta[change.model];
+    if (!meta || !context.compiled.plan.models[change.model]) continue;
+    for (const routing of [change.old, ...change.oldExtra, change.next]) {
+      if (!routing) continue;
+      for (const relation of Object.values(meta.forward)) {
+        const value = routing[relation.fk];
+        if (value != null && context.compiled.plan.models[relation.target]) wanted.add(`${relation.target}\u0000${String(value)}`);
+      }
+    }
+  }
+  const out = new Map<string, RowObject>();
+  if (!wanted.size) return out;
+  for (const entry of queue) {
+    if (entry.tenantId !== tenantId || entry.model === null || entry.bulk || !entry.old) continue;
+    const k = `${entry.model}\u0000${entry.id}`;
+    if (wanted.has(k) && !out.has(k)) out.set(k, entry.old);
+  }
+  const rest = [...wanted].filter((k) => !out.has(k)).map((k) => k.split("\u0000"));
+  if (!rest.length) return out;
+  const queued = await client.query(
+    `SELECT DISTINCT ON (model, row_id) model, row_id, old FROM clientdb.changes
+      WHERE tenant_id = $1 AND old IS NOT NULL AND (model, row_id) IN (SELECT * FROM unnest($2::text[], $3::text[]))
+      ORDER BY model, row_id, id`,
+    [tenantId, rest.map(([model]) => model), rest.map(([, id]) => id)],
+  );
+  for (const row of queued.rows) {
+    const sql = context.tables.sql(row.model);
+    if (sql) out.set(`${row.model}\u0000${row.row_id}`, sql.fromJson(row.old));
+  }
+  return out;
 }
 
 function signature(spec: CaptureSpec, routing: RowObject | null): string {
@@ -235,6 +281,7 @@ export async function drain(context: DrainContext, client: PoolClient, batchSize
     if (!access) accesses.set(tenantId, (access = new PgAccess(client, context.schema, tenantId, false, context.tables)));
     return access;
   };
+  const befores = new Map<string, Map<string, RowObject>>();
   const byTenant = new Map<string, Change[]>();
   for (const change of changes) {
     if (!("oldExtra" in change)) continue;
@@ -258,6 +305,9 @@ export async function drain(context: DrainContext, client: PoolClient, batchSize
       if (current) walked.push({ model: change.model, row: current });
       for (const routing of [change.old, ...change.oldExtra, change.next]) if (routing) walked.push({ model: change.model, row: routing });
     }
+    const before = await statesBefore(context, client, tenantId, list, queue);
+    if (before.size) befores.set(tenantId, before);
+    for (const [k, row] of before) walked.push({ model: k.slice(0, k.indexOf("\u0000")), row });
     await prefetchAncestors(context, access, walked);
   }
 
@@ -287,6 +337,7 @@ export async function drain(context: DrainContext, client: PoolClient, batchSize
     const spec = context.specs.get(change.model)!;
     const access = accessFor(change.tenantId);
     const source = new DrainSource(access);
+    const sourceBefore = befores.has(change.tenantId) ? new DrainSource(access, befores.get(change.tenantId)) : null;
     const olds = [change.old, ...change.oldExtra].filter((routing): routing is RowObject => routing !== null);
     affectedViewers(context, change, olds, addViewer, (tenantId) => recomputeAll.add(tenantId), composedHolders);
     if (!plan.models[change.model]) continue;
@@ -309,8 +360,11 @@ export async function drain(context: DrainContext, client: PoolClient, batchSize
         const value = routing[relation.fk];
         if (value == null) continue;
         addresses.add(`${relation.target}:${String(value)}`);
-        const parent = source.get(relation.target, String(value));
-        if (parent && plan.models[relation.target]) for (const named of effectiveTokens(plan, source, relation.target, parent)) edgeKeys.add(named);
+        if (!plan.models[relation.target]) continue;
+        for (const from of sourceBefore ? [source, sourceBefore] : [source]) {
+          const parent = from.get(relation.target, String(value));
+          if (parent) for (const named of effectiveTokens(plan, from, relation.target, parent)) edgeKeys.add(named);
+        }
       }
     }
     const modelAccess = plan.models[change.model]!;

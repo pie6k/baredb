@@ -61,6 +61,8 @@ export type Variant =
   | "noSessionDelta"
   /** A token load leaves out what the server's other tokens grant, not what the client's did (a session's claim it doesn't know of yet). */
   | "tokensFromServerOnly"
+  /** A child deleted together with its parent gets no edge keys (the parent is gone when the drain reads it). */
+  | "edgeKeysFromCurrent"
   /** Not broken: decides visibility by a full evaluation at send time instead of the drain's exact readers. */
   | "sendTimeVisibility";
 

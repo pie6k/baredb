@@ -8,7 +8,7 @@ import { SCENARIOS, runHistory, runScenario, type Variant } from "../src";
  */
 
 /** Seeds of histories that once broke the design (each fixed by a rule of the spec): they must keep passing. */
-const REGRESSIONS = [77, 174, 502, 737, 1043, 1562, 1868, 1904, 1996, 3169, 3645, 7760, 9251, 15203, 23228, 33642, 45453, 46839, 121022, 142676, 524912, 710377, 1399151, 1459927, 1781479, 2300598, 4132302, 5219326, 6433944, 6955133, 595, 61656, 2123469, 2554001, 2627431, 2771822, 3172844, 4494790, 5737023, 6650198, 7719972, 7953034, 9212133, 120232818, 123586321, 125001756, 169298683, 1363, 105, 210311250, 220037695];
+const REGRESSIONS = [77, 174, 502, 737, 1043, 1562, 1868, 1904, 1996, 3169, 3645, 7760, 9251, 15203, 23228, 33642, 45453, 46839, 121022, 142676, 524912, 710377, 1399151, 1459927, 1781479, 2300598, 4132302, 5219326, 6433944, 6955133, 595, 61656, 2123469, 2554001, 2627431, 2771822, 3172844, 4494790, 5737023, 6650198, 7719972, 7953034, 9212133, 120232818, 123586321, 125001756, 169298683, 1363, 105, 210311250, 220037695, 241906526, 246119414, 248990110];
 
 function firstViolation(variant: Variant, seeds: number | readonly number[]): string | null {
   for (const name of Object.keys(SCENARIOS)) {
@@ -49,11 +49,11 @@ describe("sync simulator", () => {
     ["noRoutingRefresh", [286224]],
     ["noReplaySince", 0],
     ["noLazyRevalidateOnGain", 1_000],
-    ["greatestFixpoint", 2_000],
+    ["greatestFixpoint", [3942]],
     ["applyStalePlanAnswers", 4_000],
     ["noLazyAccessInvalidation", 4_000],
-    ["sendTimeOnly+noRoutingRefresh+sendTimeVisibility", 0],
-    ["newFromCurrent+noRoutingRefresh+sendTimeVisibility", 0],
+    ["sendTimeOnly+noRoutingRefresh+sendTimeVisibility", [7760]],
+    ["newFromCurrent+noRoutingRefresh+sendTimeVisibility", [7760]],
     ["noConditionRefresh+noRoutingRefresh", 0],
     ["noKeyParentInterest+noLazyAccessInvalidation", 0],
     ["firstOldOnly", 0],
@@ -64,6 +64,7 @@ describe("sync simulator", () => {
     ["tokensOnlyAtCursor", [1363]],
     ["noSessionDelta", [37]],
     ["tokensFromServerOnly", [210000029]],
+    ["edgeKeysFromCurrent", [246119414]],
   ])("catches the broken variant %s", (variant, seeds) => {
     expect(firstViolation(variant, seeds)).not.toBeNull();
   });

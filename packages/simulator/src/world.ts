@@ -379,6 +379,7 @@ export class World {
       changes.push(change);
     }
 
+    const edgeData = this.flag("edgeKeysFromCurrent") ? null : this.asBefore(changes);
     const recompute = new Set<string>();
     let allViewers = false;
     for (const change of changes) {
@@ -407,8 +408,10 @@ export class World {
           addresses.add(`${c.model}.${column.name}=${value}`);
           if (column.kind !== "fk") continue;
           addresses.add(`${column.target}:${value}`);
-          const parent = this.data[column.target!].get(String(value));
-          if (parent) for (const token of effectiveTokens(this.plan, this.data, column.target!, parent)) edgeKeys.add(token);
+          for (const data of edgeData ? [this.data, edgeData] : [this.data]) {
+            const parent = data[column.target!].get(String(value));
+            if (parent) for (const token of effectiveTokens(this.plan, data, column.target!, parent)) edgeKeys.add(token);
+          }
         }
       }
       // Merged old values: deliver as if the oldest, but every old token set is a recipient (union).
@@ -451,6 +454,30 @@ export class World {
 
   prune(through: number) {
     this.prunedThrough = Math.max(this.prunedThrough, Math.min(through, this.head));
+  }
+
+  /**
+   * The data as committed changes not logged yet (this batch's, and those still queued) found it: their rows put back
+   * as their oldest old routing values (a deleted row too). Edge keys read parents in it as well as now, so a child's
+   * action reaches whoever read it through its parent's state before a change of the parent logged after it.
+   */
+  private asBefore(changes: readonly unknown[]): Data | null {
+    let out: Data | null = null;
+    const pending = [
+      ...(changes as { model?: ModelName; id?: string; old?: Routing | null; bulk?: unknown }[]).map((change) => ({ model: change.model, id: change.id, old: change.old, bulk: change.bulk })),
+      ...this.queue.filter((entry) => entry.committed).map((entry) => ({ model: entry.model, id: entry.rowId, old: entry.old, bulk: entry.bulk })),
+    ];
+    const seen = new Set<string>();
+    for (const change of pending) {
+      if (change.bulk || !change.model || !change.old) continue;
+      const k = key(change.model, change.id!);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out ??= Object.fromEntries(MODELS.map((model) => [model, new Map(this.data[model])])) as unknown as Data;
+      const current = this.data[change.model].get(change.id!);
+      out[change.model].set(change.id!, { ...(current ?? {}), ...change.old } as Row);
+    }
+    return out;
   }
 
   /* ----------------------------------------------------------------------------------------------

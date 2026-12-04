@@ -121,4 +121,40 @@ describePg("drain and delivery", () => {
     const actions = packets.flatMap((packet) => packet.actions);
     expect(rowActions(actions, "issue").map((action) => [action.type, action.id])).toEqual([["upsert", ids.issue]]);
   });
+
+  // A child's action logged before a committed change of its parent goes to whoever read it through the parent then,
+  // in one batch or another: a client that later reads the parent another way would keep the deleted child.
+  it.each([
+    ["moved", 1],
+    ["moved", 500],
+    ["deleted", 1],
+    ["deleted", 500],
+  ] as const)("routes a child's delete by its parent's state before a later committed change (parent %s, batch %i)", async (parentChange, batchSize) => {
+    const env = await freshEngine(issuesSchema, issuesPermissions, { batchSize });
+    cleanups.push(env.close);
+    const { engine, pool } = env;
+    const ids = { team: generateId(), other: generateId(), issue: generateId(), comment: generateId() };
+    await engine.systemWrite([
+      { type: "create", model: "team", id: ids.team, data: { id: ids.team, name: "T" } },
+      { type: "create", model: "team", id: ids.other, data: { id: ids.other, name: "U" } },
+      { type: "create", model: "issue", id: ids.issue, data: { id: ids.issue, teamId: ids.team, title: "I", hidden: false, assigneeId: null, updatedAt: 0, archivedAt: null, archivedBy: null } },
+      { type: "create", model: "comment", id: ids.comment, data: { id: ids.comment, issueId: ids.issue, body: "C" } },
+    ]);
+    await engine.idle();
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(`DELETE FROM "m_comment" WHERE "id" = $1`, [ids.comment]);
+      if (parentChange === "moved") await client.query(`UPDATE "m_issue" SET "teamId" = $2 WHERE "id" = $1`, [ids.issue, ids.other]);
+      else await client.query(`DELETE FROM "m_issue" WHERE "id" = $1`, [ids.issue]);
+      await client.query("COMMIT");
+    } finally {
+      client.release();
+    }
+    await engine.sequenceNow();
+    await engine.idle();
+    const logged = await pool.query(`SELECT action FROM clientdb.log WHERE action->>'kind' = 'row' AND action->>'model' = 'comment' AND action->>'id' = $1 AND action->'next' = 'null'::jsonb`, [ids.comment]);
+    expect(logged.rows).toHaveLength(1);
+    expect(logged.rows[0].action.edgeKeys).toContain(`team.member|${ids.team}`);
+  });
 });
