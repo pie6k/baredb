@@ -1,3 +1,4 @@
+import type { SessionClaims } from "@clientdb/core";
 import type { AnySchema } from "@clientdb/schema";
 import type { Expr, PathRef, Permissions, Value } from "./ir";
 
@@ -13,8 +14,8 @@ export interface DataAccess {
 
 export interface Viewer {
   readonly id: string | null;
-  /** Claims granted to the session (`declareClaim`); none when absent. */
-  readonly claims?: ReadonlySet<string>;
+  /** The session's claims (`$.claims`); none when absent. */
+  readonly claims?: SessionClaims;
 }
 
 interface Ctx {
@@ -83,6 +84,7 @@ export class RuleInterpreter {
 
   private value(value: Value, viewer: Viewer): { ok: boolean; v: unknown } {
     if (value.t === "lit") return { ok: true, v: value.v };
+    if (value.t === "claim") return { ok: false, v: undefined };
     return viewer.id === null ? { ok: false, v: undefined } : { ok: true, v: viewer.id };
   }
 
@@ -114,6 +116,12 @@ export class RuleInterpreter {
           const hit = (expr.value as readonly unknown[]).includes(resolved.value);
           return expr.op === "in" ? hit : !hit;
         }
+        if ((expr.value as Value).t === "claim") {
+          const held = viewer.claims?.[(expr.value as Extract<Value, { t: "claim" }>).name];
+          const values = held === undefined || held === true ? [] : typeof held === "string" ? [held] : held;
+          const hit = resolved.value !== null && values.includes(String(resolved.value));
+          return expr.op === "eq" ? hit : !hit;
+        }
         const target = this.value(expr.value as Value, viewer);
         if (!target.ok) return false;
         const equal = Object.is(resolved.value, target.v);
@@ -141,7 +149,7 @@ export class RuleInterpreter {
         return members.includes(anchor);
       }
       case "claim":
-        return viewer.claims?.has(expr.name) ?? false;
+        return viewer.claims?.[expr.name] === true;
       case "canRead": {
         if (ctx.depth > 16) throw new Error(`canRead() on ${ctx.model} follows more than 16 canRead() rules in a row; the read rules refer to each other in a cycle`);
         const target = await this.walk(ctx.model, ctx.row, expr.rels);

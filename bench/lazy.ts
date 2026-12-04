@@ -1,6 +1,6 @@
 import pg from "pg";
 import { createDatabaseClient } from "@clientdb/client";
-import { createSchema, declareClaim, generateId, model, t } from "@clientdb/schema";
+import { claim, createSchema, generateId, model, t } from "@clientdb/schema";
 import { createEngine, createFetchHandler, defineModelRules, definePermissions } from "@clientdb/server";
 
 /**
@@ -17,7 +17,6 @@ const CUSTOMERS = Number(process.env.CUSTOMERS ?? 2_000);
 /** `INTEREST=0`: the client's pulls carry no interest, as before interest-scoped delivery (0.5.0). */
 const INTEREST = process.env.INTEREST !== "0";
 
-const $staff = declareClaim("staff");
 const user = model({ email: t.string().unique(), name: t.string() });
 const subscription = model({
   customer: t.belongsTo("user", { inverse: "subscriptions", eager: true }),
@@ -29,10 +28,10 @@ const payment = model({
   amount: t.decimal(),
   note: t.string(),
 });
-const schema = createSchema({ user, subscription, payment });
+const schema = createSchema({ user, subscription, payment }, { claims: { staff: claim.boolean() } });
 const permissions = definePermissions(schema, [
-  defineModelRules(schema, "user", { read: (row, $) => $.or(row.id.is($.viewer.id), $staff) }),
-  defineModelRules(schema, "subscription", { read: (row, $) => $.or(row.customerId.is($.viewer.id), $staff) }),
+  defineModelRules(schema, "user", { read: (row, $) => $.or(row.id.is($.viewer.id), $.claims.staff) }),
+  defineModelRules(schema, "subscription", { read: (row, $) => $.or(row.customerId.is($.viewer.id), $.claims.staff) }),
   defineModelRules(schema, "payment", { read: (row, $) => $.canRead(row.subscription) }),
 ]);
 
@@ -69,7 +68,7 @@ async function main() {
     }
     await engine.systemWrite([{ type: "create", model: "user", id: staffId, data: { id: staffId, email: "staff@example.com", name: "Staff" } }]);
 
-    const handler = createFetchHandler(engine, { session: async () => ({ viewer: staffId, claims: [$staff()] }), readOnly: true });
+    const handler = createFetchHandler(engine, { session: async () => ({ viewer: staffId, claims: { staff: true } }), readOnly: true });
     const traffic = { requests: 0, sent: 0, received: 0 };
     const fetch: typeof globalThis.fetch = async (input, init) => {
       let body = typeof init?.body === "string" ? init.body : "";

@@ -79,14 +79,14 @@ A client sends each transaction until it is confirmed or rejected, so the server
 **Auth:** HTTP requests send `Authorization: Bearer <token>`. Browsers send `?token=` on the WebSocket, because they can't set WebSocket headers; native clients send the header there too. The server reads `?token=` on WebSocket upgrades only. POST bodies are `Content-Type: application/json` (415 otherwise). Cookies work for same-origin HTTP and same-origin WebSockets; a WebSocket from another origin needs a sync token or an origin that `cors` allows (403 otherwise). The server derives the session from these credentials only, and reports it in every `meta` and in the WebSocket `hello`:
 
 - `viewer`: `{ model, id }` for a row of the viewer model, or `null` for anonymous sessions;
-- `claims`: the names of the claims granted to the session, sorted;
+- `claims`: the session's claims by name: `true` for a yes-or-no claim, a string for one value, a sorted list for several (`{ "staff": true, "currentTeam": "t1" }`); unset claims are absent;
 - `readOnly`: the server refuses the session's writes. Anonymous sessions are always read-only.
 
 Two more facts stay on the server: `load`, the most the session's client may download at once (`"lazy"` < `"schema"` < `"all"`), which the client's own `load` (sent as `?load=` on bootstraps and as `load` in pulls and the `hello`) may not exceed; and `forceSync`, whether it may force sync rows. See [Load modes](/docs/guides/load-modes).
 
 Clients never send their viewer. Stored local data belongs to the viewer it was stored for, and a client that sees another viewer deletes it. A client refuses writes locally while its session is read-only.
 
-A session's tokens are its session tokens (one per claim among them) plus the viewer-side tokens the server computes from data. A **sync token** (`GET /token`) is an HS256 JWT with audience `clientdb-sync` carrying the whole session: `sub` (absent for anonymous sessions), `tenant`, `claims`, `readOnly`, `load`, `forceSync`, `iat` and `exp`. A live WebSocket checks its session again while open; when the claims or the read-only flag changed, the server sends `{ t: "session", … }`, then a `packet` with a `tokens` action.
+A session's tokens are its session tokens (`claim:<name>|*` per yes-or-no claim and `claim:<name>|<value>` per claim value among them) plus the viewer-side tokens the server computes from data. A **sync token** (`GET /token`) is an HS256 JWT with audience `clientdb-sync` carrying the whole session: `sub` (absent for anonymous sessions), `tenant`, `claims`, `readOnly`, `load`, `forceSync`, `iat` and `exp`. A live WebSocket checks its session again while open; when the claims or the read-only flag changed, the server sends `{ t: "session", … }`, then a `packet` with a `tokens` action.
 
 ### Rejections
 

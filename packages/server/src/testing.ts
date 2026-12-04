@@ -1,6 +1,6 @@
 import { createDatabaseClient, type ClientDb, type ModelsOption, type Reactivity, type SyncPacket } from "@clientdb/client";
 import type { LoadMode, Replay, ReplayResult } from "@clientdb/core";
-import type { AnySchema, ClaimGrant } from "@clientdb/schema";
+import type { AnySchema, ClaimInputs } from "@clientdb/schema";
 import { createSession } from "./auth";
 import type { Connection, SyncEngine } from "./engine";
 
@@ -15,12 +15,12 @@ export interface ConnectedClient<S extends AnySchema> {
    */
   reconnect(to?: SyncEngine<any>): Promise<void>;
   /** Changes the session, as a live server does when it checks the session again. */
-  setSession(changes: SessionChanges): Promise<void>;
+  setSession(changes: SessionChanges<S>): Promise<void>;
 }
 
-interface SessionChanges {
-  /** Claims the session grants: `[$staff()]`. */
-  readonly claims?: readonly ClaimGrant[];
+interface SessionChanges<S extends AnySchema = AnySchema> {
+  /** The session's claims: `{ staff: true, currentTeam: teamId }`. */
+  readonly claims?: ClaimInputs<S["claims"]>;
   /** A read-only session: the server refuses its writes. */
   readonly readOnly?: boolean;
   /** The most the session lets its client download (`SyncSession.load`; default `"all"`, so any client `load` connects). */
@@ -35,7 +35,7 @@ interface SessionChanges {
  * `engine.forceSync`, revalidations call `engine.revalidate`, packets from the fanout go to `db.$receive`, interest
  * goes to `connection.addInterest`, and answers wait for the stream through `connection.barrier`.
  */
-interface ConnectOptions<S extends AnySchema> extends SessionChanges {
+interface ConnectOptions<S extends AnySchema> extends SessionChanges<S> {
   readonly viewer: string | null;
   /** Default `"default"`. */
   readonly tenant?: string;
@@ -52,8 +52,9 @@ export function connectClient<S extends AnySchema>(engine: SyncEngine<S>, option
 export function connectClient<S extends AnySchema>(engine: SyncEngine<any>, options: ConnectOptions<S> & { readonly schema: S }): Promise<ConnectedClient<S>>;
 export async function connectClient<S extends AnySchema>(engine: SyncEngine<any>, options: ConnectOptions<S> & { readonly schema?: S }): Promise<ConnectedClient<S>> {
   const schema = (options.schema ?? engine.schema) as S;
-  const sessionOf = (changes: SessionChanges) => {
-    return createSession(options.viewer, {
+  const sessionOf = (changes: SessionChanges<S>) => {
+    return createSession<AnySchema>(options.viewer, {
+      schema: engine.schema,
       tenant: options.tenant,
       claims: changes.claims ?? options.claims,
       readOnly: changes.readOnly ?? options.readOnly,

@@ -260,7 +260,7 @@ export class ClientView implements EntityHost, QueryHost, ServerQueryHost {
   /** Records the session the server verified (viewer, claims, read-only). */
   setSession(session: SessionState) {
     if (this.verifiedSession && sameSession(this.verifiedSession, session)) return;
-    this.verifiedSession = { viewer: session.viewer, claims: [...session.claims], readOnly: session.readOnly };
+    this.verifiedSession = { viewer: session.viewer, claims: session.claims, readOnly: session.readOnly };
     this.sessionAtom?.changed();
   }
 
@@ -1239,7 +1239,7 @@ function sameViewer(a: SessionViewer | undefined, b: SessionViewer | undefined):
 }
 
 function sameSession(a: SessionState, b: SessionState): boolean {
-  return sameViewer(a.viewer, b.viewer) && a.readOnly === b.readOnly && a.claims.length === b.claims.length && a.claims.every((claim, index) => claim === b.claims[index]);
+  return sameViewer(a.viewer, b.viewer) && a.readOnly === b.readOnly && JSON.stringify(a.claims) === JSON.stringify(b.claims);
 }
 
 function warnReactivityMismatch(name: string) {

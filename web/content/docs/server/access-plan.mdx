@@ -22,11 +22,12 @@ A viewer holds **tokens**, strings of the form `kind|value`:
 | `public\|*` | every session, signed-out ones too |
 | `authenticated\|*` | every signed-in session |
 | `user\|<id>` | the viewer itself |
-| `claim:<name>\|*` | sessions your session callback grants the claim |
+| `claim:<name>\|*` | sessions whose yes-or-no claim your session callback sets |
+| `claim:<name>\|<value>` | sessions whose claim holds that value: a rule comparing a column with `$.claims.<name>` names `claim:<name>\|row[column]` |
 | `<kind>\|<id>` | viewers a membership row puts there: `project.members\|<projectId>` |
 | `<kind>\|*` | viewers whose own row passes a condition, or an explicit group without an anchor |
 
-Session tokens come from the session alone. The others are **viewer-side tokens**: the engine computes them from your data (for example, a `member` row with `userId = X` gives X the token `project.members|<projectId>`) and keeps them in `clientdb.viewer_tokens`, updating them in the same drain step as the change that grants or revokes them.
+Session tokens come from the session alone. The others are **viewer-side tokens**: the engine computes them from your data (for example, a `member` row with `userId = X` gives X the token `project.members|<projectId>`) and keeps them in `clientdb.viewer_tokens`, updating them in the same drain step as the change that grants or revokes them. When a membership row is compared with a claim (`membership.teamId.is($.claims.currentTeam)`), its token is stored with the claim value it needs, and each session holds it only while its claim has that value.
 
 ## How rules become atoms
 

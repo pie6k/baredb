@@ -40,7 +40,7 @@ actor FakeServer: SyncTransport {
   var queries: [QueryRequest] = []
   var revalidations: [RevalidateRequest] = []
   var schemaHash: String
-  var session = SessionState(viewer: SessionViewer(model: "user", id: "u-alice"), claims: ["staff"])
+  var session = SessionState(viewer: SessionViewer(model: "user", id: "u-alice"), claims: ["staff": .granted, "currentTeam": .value("t1")])
 
   init(schema: Schema) {
     self.schema = schema

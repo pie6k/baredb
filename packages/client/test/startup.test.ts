@@ -22,7 +22,7 @@ function fakeServer() {
     const status = state.failures.shift();
     if (status !== undefined) return new Response("unavailable", { status });
     if (requested.endsWith("/partial")) return Response.json(state.partial);
-    const meta: StreamMessage = { t: "meta", protocol: PROTOCOL_VERSION, syncId: String(state.syncId), tokens: ["user:alice"], planHash: "", schemaHash: issuesSchema.hash, viewer: { model: "user", id: "alice" }, claims: [], readOnly: false };
+    const meta: StreamMessage = { t: "meta", protocol: PROTOCOL_VERSION, syncId: String(state.syncId), tokens: ["user:alice"], planHash: "", schemaHash: issuesSchema.hash, viewer: { model: "user", id: "alice" }, claims: {}, readOnly: false };
     const lines: StreamMessage[] = requested.includes("/bootstrap")
       ? [meta, ...(requested.includes("load=lazy") ? [] : [{ t: "rows" as const, model: "user", rows: [["alice", "Alice", 1]] }]), { t: "end", syncId: String(state.syncId) }]
       : [meta, { t: "actions", actions: state.pullActions.splice(0) }, { t: "end", syncId: String(++state.syncId), confirmed: [], rejected: [] }];

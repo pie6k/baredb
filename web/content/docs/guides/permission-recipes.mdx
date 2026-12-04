@@ -219,20 +219,22 @@ Anonymous sessions (your `session(request)` callback returns `null` and the hand
 
 ## Staff and other facts about the session
 
-Some access depends on the login, not on rows: an active staff session, a verified email, a paid plan your auth provider knows about. Declare each such fact once as a claim, in a file both server and client import:
+Some access depends on the login, not on rows: an active staff session, a verified email, a paid plan your auth provider knows about, the team a host is about. Declare each such fact once as a [claim](/docs/server/permissions#claims-values-the-session-callback-sets), in the schema:
 
-```ts title="src/sync/claims.ts"
-import { declareClaim } from "@clientdb/schema";
+```ts title="src/sync/schema.ts"
+import { claim } from "@clientdb/schema";
 
-export const $staff = declareClaim("staff");
+export const schema = fromPrisma(prismaModels, {
+  claims: { staff: claim.boolean() },
+  // …
+});
 ```
 
-Your `session()` callback grants it, per request:
+Your `session()` callback sets it, per request. A claim is whatever it sets, so decide it from something you trust, such as your auth provider's session:
 
 ```ts title="src/app/api/sync/[...path]/route.ts"
 import { clientdbHandler } from "@clientdb/server/next";
 import { getSession } from "@/lib/auth";
-import { $staff } from "@/sync/claims";
 import { engine } from "@/sync/engine";
 
 export const { GET, POST } = clientdbHandler(engine, {
@@ -241,7 +243,7 @@ export const { GET, POST } = clientdbHandler(engine, {
     if (!session) {
       return null;
     }
-    return { viewer: session.userId, claims: [$staff(session.isStaff)] };
+    return { viewer: session.userId, claims: { staff: session.isStaff } };
   },
 });
 ```
@@ -250,7 +252,6 @@ Rules use it like any other condition:
 
 ```ts title="src/sync/permissions/ticket.ts"
 import { defineModelRules } from "@clientdb/server";
-import { $staff } from "../claims";
 import { schema } from "../schema";
 import { isMember } from "./team";
 
@@ -258,13 +259,13 @@ export const ticketRules = defineModelRules(schema, "ticket", {
   read: (ticket, $) => {
     return $.anyOf({
       team: isMember(ticket.team),
-      staff: $staff,
+      staff: $.claims.staff,
     });
   },
 });
 ```
 
-On the client, `db.$session.hasClaim($staff)` tells the UI whether to show the staff tools. A claim can't be negated or combined with viewer conditions in one branch; give it its own branch, as above. When a session loses a claim, the rows it granted leave the device on the next sync.
+On the client, `db.$session.claims.staff` tells the UI whether to show the staff tools. When a session loses a claim, the rows it granted leave the device on the next sync. Claims can also hold ids, such as the team a host shows: see [one team per host](/docs/server/permissions#one-team-per-host).
 
 A fact that is a column of the user's own row works too: `$.viewer.row.role.in(["support"])` compares the viewer's row with fixed values, and changing the column updates what they see.
 
@@ -274,7 +275,6 @@ Mark the field `.restricted()` in the schema (or list it under `restricted` in `
 
 ```ts title="src/sync/permissions/user.ts"
 import { defineModelRules } from "@clientdb/server";
-import { $staff } from "../claims";
 import { schema } from "../schema";
 import { isMember } from "./team";
 
@@ -293,7 +293,7 @@ export const userRules = defineModelRules(schema, "user", {
       email: (user, $) => {
         return $.anyOf({
           self: user.id.is($.viewer.id),
-          staff: $staff,
+          staff: $.claims.staff,
         });
       },
     },

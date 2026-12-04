@@ -23,7 +23,7 @@ function fakeServer(state: { viewer: string | null } = { viewer: "alice" }) {
     // Every request names the client's model hashes; these tests are about the rest of the address.
     urls.push(url.replace(/[?&]modelHashes=[^&]*/, (match) => (match.startsWith("?") ? "?" : "")).replace(/\?$/, "").replace("?&", "?"));
     const viewer = state.viewer === null ? null : { model: "user", id: state.viewer };
-    const meta: StreamMessage = { t: "meta", protocol: PROTOCOL_VERSION, syncId: "1", tokens: state.viewer ? [`user:${state.viewer}`] : [], planHash: "", schemaHash: issuesSchema.hash, viewer, claims: [], readOnly: viewer === null };
+    const meta: StreamMessage = { t: "meta", protocol: PROTOCOL_VERSION, syncId: "1", tokens: state.viewer ? [`user:${state.viewer}`] : [], planHash: "", schemaHash: issuesSchema.hash, viewer, claims: {}, readOnly: viewer === null };
     const lines: StreamMessage[] = url.includes("/bootstrap")
       ? [meta, ...(state.viewer ? [{ t: "rows" as const, model: "user", rows: [[state.viewer, state.viewer.toUpperCase(), 1, [`user|${state.viewer}`]]] }] : []), { t: "end", syncId: "1" }]
       : [meta, { t: "end", syncId: "1", confirmed: [], rejected: [] }];

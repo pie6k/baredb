@@ -1,4 +1,5 @@
 import { PROTOCOL_VERSION, type ForceSyncRequest, type LoadMode, type PullRequest, type QueryRequest, type RevalidateRequest, type WireTransaction } from "@clientdb/core";
+import type { AnySchema } from "@clientdb/schema";
 import { assertSecret, isLoadMode, mintSyncToken, requestToken, resolveSession, verifySyncToken, type Session, type SessionFn, type SyncTokenOptions } from "./auth";
 import { assertLoadAllowed, NotAllowedError, RequestError, Unavailable, type SyncEngine } from "./engine";
 import { InterestCache } from "./interestCache";
@@ -8,13 +9,14 @@ import { InterestCache } from "./interestCache";
  * token, never the request body), or returns null. With `tokens` alone, requests must carry a sync token minted
  * by another handler with the same secret.
  */
-export type SessionOptions<R> =
+export type SessionOptions<R, S extends AnySchema = AnySchema> =
   | {
       /**
        * The signed-in session: `{ viewer, claims?, readOnly?, tenant?, load?, forceSync? }` with the id of the viewer's row, or
-       * null when nobody is signed in. Called on every request (and periodically on live WebSockets).
+       * null when nobody is signed in. Called on every request (and periodically on live WebSockets). `claims` are the
+       * schema's: whatever this sets, the rules using them grant, so check them here (or in the rules).
        */
-      readonly session: SessionFn<R>;
+      readonly session: SessionFn<R, S>;
       /**
        * Short-lived sync tokens carrying the session (viewer, claims, read-only, tenant): adds `GET …/token`,
        * which answers the signed-in session's token, and accepts those tokens as `Authorization: Bearer …`.
@@ -24,7 +26,7 @@ export type SessionOptions<R> =
     }
   | { readonly session?: undefined; readonly tokens: SyncTokenOptions };
 
-export type FetchHandlerOptions = SessionOptions<Request> & {
+export type FetchHandlerOptions<S extends AnySchema = AnySchema> = SessionOptions<Request, S> & {
   /** Serve requests without a session as anonymous, read-only sessions that see only `public` rows (default: 401). */
   readonly anonymous?: boolean;
   /** Every session on this route is read-only: it bootstraps, pulls, loads and queries, and its writes are refused (`ReadOnly`). */
@@ -214,7 +216,7 @@ export interface FetchHandlerHooks {
   requestSession?(clientId: string, session: Session): void;
 }
 
-export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOptions, hooks: FetchHandlerHooks = {}): (request: Request) => Promise<Response> {
+export function createFetchHandler<S extends AnySchema>(engine: SyncEngine<S>, options: FetchHandlerOptions<NoInfer<S>>, hooks: FetchHandlerHooks = {}): (request: Request) => Promise<Response> {
   if (options.tokens) assertSecret(options.tokens.secret, "createFetchHandler({ tokens })");
   const inline = options.inlineSequencing !== false;
   const anonymous = options.anonymous === true;
@@ -228,7 +230,7 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
       const verified = await verifySyncToken(token, options.tokens.secret);
       if (verified && (verified.session.viewer !== null || anonymous)) return readOnly ? { ...verified.session, readOnly } : verified.session;
     }
-    return resolveSession(options.session ? await options.session(request) : null, { anonymous, readOnly });
+    return resolveSession(options.session ? await options.session(request) : null, { anonymous, readOnly, claims: engine.schema.claims });
   };
   const bodyLimit = options.bodyLimit ?? DEFAULT_BODY_LIMIT;
   if (options.cors?.origin === "*" && options.cors.credentials) throw new Error('clientdb: cors.credentials needs explicit origins, not origin: "*"');

@@ -37,9 +37,9 @@ Alice makes Bob a plain member again
 
 The engine's `onAccessRemoved` hook is called with the session and the tokens it lost (`reason: "rules"`), for audit logs. It receives token names, never row data.
 
-## A claim is granted or withdrawn
+## A claim changes
 
-[Claims](/docs/server/permissions#claims-facts-about-the-session) come from your session callback, which the server asks again on every request and, on a live WebSocket, every few minutes. When the answer changes, the device gets the same `tokens` action for the claim's token (`claim:support|*`): support staff who go off shift lose the projects they could read only as support. `onAccessRemoved` is called with `reason: "claim"`.
+[Claims](/docs/server/permissions#claims-values-the-session-callback-sets) come from your session callback, which the server asks again on every request and, on a live WebSocket, every few minutes. When the answer changes, the device gets the same `tokens` action for the claim's tokens (`claim:support|*`, or `claim:currentTeam|<teamId>` per value): support staff who go off shift lose the projects they could read only as support, and a session whose `currentTeam` changes loses the old team's rows and receives the new team's. Viewer-side tokens that depend on the claim (a membership compared with `$.claims.currentTeam`) move with it in the same action. `onAccessRemoved` is called with `reason: "claim"`.
 
 ## A row moves
 

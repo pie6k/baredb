@@ -46,7 +46,7 @@ export function setup(options: { loopback?: LoopbackOptions; reactivity?: Reacti
     let receive: (packet: SyncPacket) => void = () => {};
     const transport = server.connect((packet) => receive(packet));
     const db = createDatabaseClient({ schema: issuesSchema, transport, reactivity: options.reactivity ?? testReactivity, ...options.client });
-    db.$view.setSession({ viewer: { model: "user", id: viewerId }, claims: [], readOnly: false });
+    db.$view.setSession({ viewer: { model: "user", id: viewerId }, claims: {}, readOnly: false });
     receive = (packet) => db.$receive(packet);
     for (const model of ["user", "team", "teamMember", "issue", "comment"] as const) db.$ingest(model, server.snapshot(model));
     return db;

@@ -56,7 +56,7 @@ export function createTestClient<S extends AnySchema, const M extends ModelsOpti
       },
     },
   } as DatabaseClientOptions<S, M> & { readonly readOnly?: false } & RegisterCheck<S, M>);
-  if (viewer !== undefined) db.$view.setSession({ viewer, claims: [], readOnly: viewer === null });
+  if (viewer !== undefined) db.$view.setSession({ viewer, claims: {}, readOnly: viewer === null });
   const receive = (packet: SyncPacket) => {
     if (!online) return void waitingDown.push(packet);
     db.$receive(packet);

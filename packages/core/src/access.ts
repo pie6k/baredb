@@ -11,7 +11,8 @@ import { hashString, stableStringify } from "@clientdb/schema";
  * - `<kind>|<value>`: a viewer-side kind (membership, `defineRule` group, explicit group) anchored at a row id or a
  *   foreign key value;
  * - `<kind>|*`: a global viewer-side kind (an unanchored explicit group, a condition on the viewer's own row);
- * - `claim:<name>|*`: a session claim;
+ * - `claim:<name>|*`: a yes-or-no session claim; `claim:<name>|<value>`: each value of a session claim (`$.claims.x`
+ *   compared with a column names `claim:<name>|row[column]`, a `token` atom);
  * - `public|*`: every session, anonymous ones included;
  * - `authenticated|*`: every signed-in session.
  *
@@ -97,15 +98,37 @@ export function userToken(viewerId: string): string {
   return token("user", viewerId);
 }
 
-export function claimToken(name: string): string {
-  return token(`claim:${name}`, "*");
+/** The token kind of a claim's values: rules comparing a column with `$.claims.<name>` name it. */
+export function claimKind(name: string): string {
+  return `claim:${name}`;
+}
+
+/** A yes-or-no claim's token (`claim:<name>|*`), or the token of one value of a claim (`claim:<name>|<value>`). */
+export function claimToken(name: string, value = "*"): string {
+  return token(claimKind(name), value);
+}
+
+/**
+ * A session's claims as the server verified them: `true` for a yes-or-no claim, a value, or a list of values. Claims
+ * the session callback didn't set (false, null, an empty list) are absent.
+ */
+export type SessionClaims = Readonly<Record<string, true | string | readonly string[]>>;
+
+/** The tokens a session's claims give: `claim:<name>|*` per yes-or-no claim, `claim:<name>|<value>` per value. */
+export function claimTokens(claims: SessionClaims): string[] {
+  const out: string[] = [];
+  for (const [name, value] of Object.entries(claims)) {
+    if (value === true) out.push(claimToken(name));
+    else for (const each of typeof value === "string" ? [value] : value) out.push(claimToken(name, each));
+  }
+  return out;
 }
 
 /** The tokens every viewer holds from its session alone; the server adds the viewer-side kinds. */
-export function sessionTokens(viewerId: string | null, claims: Iterable<string> = []): string[] {
+export function sessionTokens(viewerId: string | null, claims: SessionClaims = {}): string[] {
   const out = [PUBLIC_TOKEN];
   if (viewerId !== null) out.push(AUTHENTICATED_TOKEN, userToken(viewerId));
-  for (const claim of claims) out.push(claimToken(claim));
+  out.push(...claimTokens(claims));
   return out;
 }
 

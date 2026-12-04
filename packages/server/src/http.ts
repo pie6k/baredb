@@ -4,7 +4,8 @@ import { Readable, type Duplex } from "node:stream";
 import { WebSocketServer, type WebSocket } from "ws";
 import { PROTOCOL_VERSION, type ClientMessage, type ServerMessage, type SyncPacket } from "@clientdb/core";
 import { loadRefusal, NotAllowedError, ResetRequired, RevalidateRequired, type Connection, type ConnectOptions, type SyncEngine } from "./engine";
-import { assertSecret, DEFAULT_TOKEN_TTL_SECONDS, isLoadMode, requestToken, resolveSession, verifySyncToken, type Session } from "./auth";
+import type { AnySchema } from "@clientdb/schema";
+import { assertSecret, DEFAULT_TOKEN_TTL_SECONDS, isLoadMode, requestToken, resolveSession, sameClaims, verifySyncToken, type Session } from "./auth";
 import { createFetchHandler, DEFAULT_BODY_LIMIT, originAllowed, type CorsOptions, type SessionOptions } from "./fetch";
 
 export interface AuthRequest {
@@ -22,7 +23,7 @@ export interface AuthRequest {
  * there; `requestToken(request)` reads both, and `verifyJwt` does it for you). With `tokens` alone, clients
  * connect with sync tokens minted by your app's handler (same `tokens.secret`), which carry the whole session.
  */
-export type SyncServerOptions = SessionOptions<AuthRequest> & {
+export type SyncServerOptions<S extends AnySchema = AnySchema> = SessionOptions<AuthRequest, S> & {
   /** Serve requests without a session as anonymous, read-only sessions (default: 401). */
   readonly anonymous?: boolean;
   /** Every session on this server is read-only: it reads, and its writes are refused (`ReadOnly`). */
@@ -93,7 +94,7 @@ function packetFrame(packet: SyncPacket): Buffer {
 /** Whether a WebSocket upgrade's `Origin` names the host it was sent to (an opaque `null` origin never does). */
 /** Whether two sessions give the same access: one viewer and tenant, the same claims and read-only flag. */
 function sameSession(a: Session, b: Session): boolean {
-  return a.viewer === b.viewer && a.tenant === b.tenant && a.readOnly === b.readOnly && a.claims.join("\n") === b.claims.join("\n");
+  return a.viewer === b.viewer && a.tenant === b.tenant && a.readOnly === b.readOnly && sameClaims(a.claims, b.claims);
 }
 
 function sameOrigin(origin: string, host: string | undefined): boolean {
@@ -197,7 +198,7 @@ async function sendFetchResponse(res: ServerResponse, response: Response) {
  * Plug it in with `attach(server)` (node:http), `middleware` (Express, Connect), `fastify` (a Fastify
  * plugin) or `fetch` (Hono, Bun); `attachWebSocket(server)` adds the socket to a server you created.
  */
-export function createSyncServer(engine: SyncEngine, options: SyncServerOptions) {
+export function createSyncServer<S extends AnySchema>(engine: SyncEngine<S>, options: SyncServerOptions<NoInfer<S>>) {
   if (options.tokens) assertSecret(options.tokens.secret, "createSyncServer({ tokens })");
   const base = (options.basePath ?? "/api/sync").replace(/\/$/, "");
   const bodyLimit = options.bodyLimit ?? DEFAULT_BODY_LIMIT;
@@ -221,7 +222,7 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
   }
 
   async function callbackSession(request: AuthRequest): Promise<Session | null> {
-    return resolveSession(options.session ? await options.session(request) : null, { anonymous, readOnly });
+    return resolveSession(options.session ? await options.session(request) : null, { anonymous, readOnly, claims: engine.schema.claims });
   }
 
   async function authenticate(request: AuthRequest): Promise<LiveSession | null> {
@@ -232,7 +233,7 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
     return session ? { session, expiresAt: null, fromToken: false } : null;
   }
 
-  const sessionOptions: SessionOptions<Request> = options.session
+  const sessionOptions: SessionOptions<Request, S> = options.session
     ? {
         session: (request) => {
           return options.session!({ headers: Object.fromEntries(request.headers) as IncomingMessage["headers"], url: new URL(request.url), raw: rawRequests.get(request) });
@@ -433,7 +434,7 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
       if (next.viewer !== current.viewer || next.tenant !== current.tenant) return end("the session now belongs to another viewer");
       const refusal = connection ? loadRefusal(next, connection.load) : null;
       if (refusal) return refuse(refusal);
-      const changed = next.readOnly !== current.readOnly || next.claims.join("\n") !== current.claims.join("\n");
+      const changed = next.readOnly !== current.readOnly || !sameClaims(next.claims, current.claims);
       current = next;
       if (!changed) return;
       send({ t: "session", ...engine.sessionState(next) });

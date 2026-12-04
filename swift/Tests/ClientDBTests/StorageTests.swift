@@ -84,7 +84,7 @@ struct StorageTests {
     let row = PersistRow(model: "license", id: "l1", row: ["l1", "t1", "pro", .null], stamp: 3, hidden: ["key"])
     let plan = try AccessPlan(json: ["hash": "p1", "models": ["license": ["read": [["atoms": [["t": "public"]]]], "fields": [:]]]])
     try await storage.write(PersistDelta(rows: [row], syncId: "5", tokens: ["public|*"], plan: plan))
-    let session = SessionState(viewer: SessionViewer(model: "user", id: "u1"), claims: ["staff"], readOnly: true)
+    let session = SessionState(viewer: SessionViewer(model: "user", id: "u1"), claims: ["staff": .granted, "currentTeam": .value("t1")], readOnly: true)
     try await storage.writeSession(session)
 
     let stored = try #require(try await SQLiteStorage(path: path).load())

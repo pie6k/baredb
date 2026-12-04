@@ -28,7 +28,7 @@ import {
   schemaVersion,
   type SchemaVersion,
 } from "@clientdb/core";
-import { isClaim, type AnySchema, type Claim, type ModelNames, type ViewerModel } from "@clientdb/schema";
+import type { AnySchema, ClaimValues, ModelNames, ViewerModel } from "@clientdb/schema";
 import { ClientView, sameSession, sameViewer, type ClientOptions } from "./client";
 import type { ReactiveAtom, ReactiveComputed, Reactivity } from "./reactivity";
 import type { ClientStorage, StorageFactory } from "./storage";
@@ -108,13 +108,14 @@ export interface DatabaseClientOptions<S extends AnySchema, M extends ModelsOpti
 }
 
 /** The session the server verified (`db.$session`). Reactive. */
-export interface ClientSession {
+export interface ClientSession<S extends AnySchema = AnySchema> {
   /** Writes throw: the client was created with `readOnly: true`, or the server reports a read-only session. */
   readonly readOnly: boolean;
-  /** Names of the claims the server granted, sorted. */
-  readonly claims: readonly string[];
-  /** Whether the server granted the claim: `hasClaim($staff)`. */
-  hasClaim(claim: Claim | string): boolean;
+  /**
+   * The schema's claims as the server's session callback set them: `db.$session.claims.currentTeam`. Unset ones read
+   * `false`, `null` or `[]` (also before the server answered).
+   */
+  readonly claims: ClaimValues<S["claims"]>;
 }
 
 type ViewerEntity<S extends AnySchema> = [ViewerModel<S>] extends [never] ? EntityOf<S, ModelNames<S>> : EntityOf<S, ViewerModel<S>>;
@@ -141,7 +142,7 @@ export interface DatabaseApi<S extends AnySchema, M = {}> {
    */
   readonly $viewerId: string | null;
   /** The rest of the session the server verified: claims and read-only. Reactive. */
-  readonly $session: ClientSession;
+  readonly $session: ClientSession<S>;
   readonly $clientId: string;
   readonly $canUndo: boolean;
   readonly $canRedo: boolean;
@@ -395,6 +396,18 @@ const PARTIAL_LOADS_PER_REQUEST = 1000;
 
 /** The server reported another viewer than the stored data's: start over. */
 class ViewerChanged extends Error {}
+
+/** Every claim the schema declares, as the session holds it: unset ones are `false`, `null` or `[]`. */
+function claimValues<S extends AnySchema>(schema: S, held: SessionState["claims"]): ClaimValues<S["claims"]> {
+  const out: Record<string, boolean | string | null | readonly string[]> = {};
+  for (const [name, type] of Object.entries(schema.claims ?? {})) {
+    const value = Object.hasOwn(held, name) ? held[name] : undefined;
+    if (type.kind === "boolean") out[name] = value === true;
+    else if (type.kind === "string" || type.kind === "id") out[name] = typeof value === "string" ? value : null;
+    else out[name] = Object.freeze(Array.isArray(value) ? [...value] : typeof value === "string" ? [value] : []);
+  }
+  return Object.freeze(out) as ClaimValues<S["claims"]>;
+}
 
 function sessionOf(message: SessionState): SessionState {
   return { viewer: message.viewer, claims: message.claims, readOnly: message.readOnly };
@@ -1565,16 +1578,17 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
     if (autoStart) current()?.start();
   };
 
-  const session: ClientSession = {
+  const claimsOf = new WeakMap<object, ClaimValues<S["claims"]>>();
+  const unset = {};
+  const session: ClientSession<S> = {
     get readOnly() {
       return options.readOnly === true || view.session?.readOnly === true;
     },
     get claims() {
-      return view.session?.claims ?? [];
-    },
-    hasClaim(claim) {
-      const name = isClaim(claim) ? claim.claim : claim;
-      return (view.session?.claims ?? []).includes(name);
+      const held = view.session?.claims ?? unset;
+      let values = claimsOf.get(held);
+      if (!values) claimsOf.set(held, (values = claimValues(options.schema, held)));
+      return values;
     },
   };
 

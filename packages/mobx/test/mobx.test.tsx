@@ -90,12 +90,12 @@ describe("observer() with mobxReactivity", () => {
   it("re-renders when the session the server verified changes", () => {
     const db = localDb();
     const Badge = observer(function Badge() {
-      return <span>{`${db.$viewerId ?? "anonymous"} ${db.$session.hasClaim("staff") ? "staff" : "customer"} ${db.$session.readOnly ? "read-only" : "writable"}`}</span>;
+      return <span>{`${db.$viewerId ?? "anonymous"} ${db.$session.claims.staff ? "staff" : "customer"} ${db.$session.readOnly ? "read-only" : "writable"}`}</span>;
     });
     const view = render(<Badge />);
     expect(view.container.textContent).toBe("anonymous customer writable");
     act(() => {
-      db.$view.setSession({ viewer: { model: "user", id: "u1" }, claims: ["staff"], readOnly: true });
+      db.$view.setSession({ viewer: { model: "user", id: "u1" }, claims: { staff: true }, readOnly: true });
     });
     expect(view.container.textContent).toBe("u1 staff read-only");
   });
@@ -103,7 +103,7 @@ describe("observer() with mobxReactivity", () => {
   it("re-renders on $status changes", async () => {
     const fetch: typeof globalThis.fetch = async () => {
       const lines: StreamMessage[] = [
-        { t: "meta", protocol: PROTOCOL_VERSION, syncId: "1", tokens: [], planHash: "", schemaHash: issuesSchema.hash, viewer: null, claims: [], readOnly: true },
+        { t: "meta", protocol: PROTOCOL_VERSION, syncId: "1", tokens: [], planHash: "", schemaHash: issuesSchema.hash, viewer: null, claims: {}, readOnly: true },
         { t: "end", syncId: "1" },
       ];
       return new Response(lines.map((line) => `${JSON.stringify(line)}\n`).join(""));

@@ -1,4 +1,4 @@
-import { accessPlan, sessionTokens, token, type AccessPlan, type Atom, type Cond, type ModelAccess, type Scalar, type Term, type TokenRef } from "@clientdb/core";
+import { accessPlan, claimKind, claimToken, sessionTokens, token, type AccessPlan, type Atom, type Cond, type ModelAccess, type Scalar, type SessionClaims, type Term, type TokenRef } from "@clientdb/core";
 import { stableStringify, type AnySchema } from "@clientdb/schema";
 import { RuleInterpreter, type DataAccess, type RowObject } from "./interpret";
 import type { Expr, PathRef, Permissions, Value } from "./ir";
@@ -8,19 +8,32 @@ import type { Expr, PathRef, Permissions, Value } from "./ir";
  * with `$.canRead` kept as an edge to the parent, and viewer-side kinds (memberships, `defineRule` groups, explicit
  * groups, conditions on the viewer's row) whose tokens the server computes per viewer with `viewerTokens`.
  */
+/**
+ * A membership row's field compared with a session claim (`membership.teamId.is($.claims.currentTeam)`): the token
+ * the row gives holds only in sessions whose claim has the field's value.
+ */
+export interface ClaimFilter {
+  readonly field: string;
+  readonly claim: string;
+}
+
 /** Where a viewer-side kind's tokens come from. */
 export type ViewerKindAnchor =
   /** `${kind}|*` when the viewer's own row passes `viewerFilter`. */
   | { readonly t: "viewer" }
   /** The anchors `definePermissions(…, { groups })[name].members(viewer)` returns. */
   | { readonly t: "explicit"; readonly name: string }
-  /** `${kind}|${row[fk]}` for every `source` row whose `viewerField` is the viewer and that passes `filter`. */
-  | { readonly t: "members"; readonly source: string; readonly fk: string; readonly viewerField: string; readonly filter: Expr | null }
+  /**
+   * `${kind}|${row[fk]}` for every `source` row whose `viewerField` is the viewer and that passes `filter`; with
+   * `claims`, only in sessions holding the claims' values of the row.
+   */
+  | { readonly t: "members"; readonly source: string; readonly fk: string; readonly viewerField: string; readonly filter: Expr | null; readonly claims?: readonly ClaimFilter[] }
   /**
    * `${kind}|${row[fk]}` for every `source` row passing `filter` whose `via` column (or id) names a token of kind
-   * `inner` the viewer holds: the viewer reaches the anchor through a membership it shares (teammates).
+   * `inner` the viewer holds: the viewer reaches the anchor through a membership it shares (teammates). With
+   * `claims`, only in sessions holding the claims' values of the source row.
    */
-  | { readonly t: "composed"; readonly source: string; readonly fk: string; readonly via: string; readonly inner: string; readonly filter: Expr | null };
+  | { readonly t: "composed"; readonly source: string; readonly fk: string; readonly via: string; readonly inner: string; readonly filter: Expr | null; readonly claims?: readonly ClaimFilter[] };
 
 export interface ViewerKind {
   readonly id: string;
@@ -93,6 +106,11 @@ function hasViewer(expr: Expr): boolean {
 
 function isViewerId(value: Value | readonly unknown[]): boolean {
   return !Array.isArray(value) && (value as Value).t === "viewerId";
+}
+
+/** The claim a comparison's value names (`$.claims.currentTeam`), or null. */
+function claimOf(value: Value | readonly unknown[]): string | null {
+  return !Array.isArray(value) && (value as Value).t === "claim" ? (value as Extract<Value, { t: "claim" }>).name : null;
 }
 
 function namedWrap(literal: Literal): Expr {
@@ -284,12 +302,30 @@ class PlanCompiler {
         case "cmp": {
           if (expr.ref.root === "viewer") {
             if (expr.ref.rels.length) throw new AccessCompileError(`${label}: conditions on the viewer must use the viewer's own fields (${describe(expr)})`);
-            if (isViewerId(expr.value)) throw new AccessCompileError(`${label}: compare viewer fields to literals only (${describe(expr)})`);
+            if (isViewerId(expr.value) || claimOf(expr.value) !== null) throw new AccessCompileError(`${label}: compare viewer fields to literals only (${describe(expr)})`);
             viewerFilters.push(expr);
             this.viewerFields.add(expr.ref.field);
             break;
           }
           const ref = this.ownRef(model, expr.ref);
+          const claim = claimOf(expr.value);
+          if (claim !== null) {
+            if (ref.rels.length) {
+              throw new AccessCompileError(
+                `${label}: ${describe(expr)} compares a related row's field with a claim; compare the claim with a column of the row itself, such as its foreign key (row.${this.schema.meta[model]!.forward[ref.rels[0]!]?.fk ?? "parentId"}), or put the comparison in "${this.targetOf(model, ref.rels.slice(0, 1))}"'s rule and use $.canRead(row.${ref.rels[0]})`,
+              );
+            }
+            this.checkUnrestricted(model, ref.field, label, expr);
+            const named: TokenRef = { t: "token", kind: this.valuedClaim(claim, label, expr), column: ref.field };
+            if (expr.op === "eq") {
+              atoms.push(named);
+              positive = true;
+            } else {
+              atoms.push({ t: "deny", token: named });
+              denies = true;
+            }
+            break;
+          }
           if (ref.rels.length > 1) {
             throw new AccessCompileError(
               `${label}: row.${[...ref.rels, ref.field].join(".")} reads past the row's parent; a condition may read the row's own columns or its parent's (row.${ref.rels[0]}.field with $.canRead(row.${ref.rels[0]}) in the same branch). Give "${this.targetOf(model, ref.rels.slice(0, 1))}" a rule for the rest and use $.canRead(row.${ref.rels[0]})`,
@@ -359,6 +395,31 @@ class PlanCompiler {
     return name ? { atoms: unique, name } : { atoms: unique };
   }
 
+  /** The token kind of a claim with values; a yes-or-no claim is a condition, not a value. */
+  private valuedClaim(name: string, label: string, expr: Expr): string {
+    const declared = this.schema.claims?.[name];
+    if (!declared) throw new AccessCompileError(`${label}: ${describe(expr)} names the claim "${name}", which the schema doesn't declare`);
+    if (declared.kind === "boolean") throw new AccessCompileError(`${label}: ${describe(expr)} compares with the yes-or-no claim "${name}"; use it as a condition ($.claims.${name})`);
+    return claimKind(name);
+  }
+
+  /**
+   * A membership row's field compared with a claim (`membership.teamId.is($.claims.currentTeam)`, or
+   * `membership.team.id.is(…)`), or null for other conditions.
+   */
+  private claimFilter(source: string, item: Expr, label: string, nested: boolean): ClaimFilter | null {
+    if (item.t !== "cmp" || item.ref.root !== "row") return null;
+    const claim = claimOf(item.value);
+    if (claim === null) return null;
+    this.valuedClaim(claim, label, item);
+    if (nested) throw new AccessCompileError(`${label}: ${describe(item)} compares a claim inside a membership nested in another; compare it on the outer membership's row`);
+    if (item.op !== "eq") throw new AccessCompileError(`${label}: a membership row can only be required to equal a claim (${describe(item)}); $.not and isNot of a claim apply to the row's own columns`);
+    const ref = this.ownRef(source, item.ref);
+    if (ref.rels.length) throw new AccessCompileError(`${label}: ${describe(item)} compares a related row's field with a claim; compare the membership row's own column (its foreign key)`);
+    this.checkUnrestricted(source, ref.field, label, item);
+    return { field: ref.field, claim };
+  }
+
   /** `row.parent.id` is the row's own foreign key column. */
   private ownRef(model: string, ref: PathRef): PathRef {
     if (ref.rels.length !== 1 || ref.field !== "id") return ref;
@@ -376,6 +437,7 @@ class PlanCompiler {
   private condition(expr: Extract<Expr, { t: "cmp" }>, field: string, label: string): Cond {
     if (expr.op === "in" || expr.op === "nin") return { t: expr.op, field, values: (expr.value as readonly unknown[]).map((value) => scalar(value, label, expr)) };
     const value = expr.value as Value;
+    if (value.t === "claim") throw new AccessCompileError(`${label}: ${describe(expr)} compares a claim here; compare claims with the row's own columns`);
     return { t: expr.op, field, value: value.t === "viewerId" ? { viewerId: true } : scalar(value.v, label, expr) };
   }
 
@@ -423,9 +485,15 @@ class PlanCompiler {
       );
     }
     const filters: Expr[] = [];
+    const claims: ClaimFilter[] = [];
     for (const literal of literals) {
       if (literal === direct) continue;
       const item = literal.expr;
+      const claimed = this.claimFilter(inverse.source, item, label, nested);
+      if (claimed) {
+        claims.push(claimed);
+        continue;
+      }
       if (item.t === "cmp" && item.ref.root === "viewer") {
         if (item.ref.rels.length || isViewerId(item.value)) throw new AccessCompileError(`${label}: conditions on the viewer must compare the viewer's own fields to literals (${describe(item)})`);
         viewerFilters.push(item);
@@ -438,11 +506,18 @@ class PlanCompiler {
       filters.push(item);
     }
     const viewerField = (direct.expr as Extract<Expr, { t: "cmp" }>).ref.field;
-    const anchor: Extract<ViewerKindAnchor, { t: "members" }> = { t: "members", source: inverse.source, fk: inverse.fk, viewerField, filter: filters.length ? and(filters) : null };
+    const anchor: Extract<ViewerKindAnchor, { t: "members" }> = {
+      t: "members",
+      source: inverse.source,
+      fk: inverse.fk,
+      viewerField,
+      filter: filters.length ? and(filters) : null,
+      ...(claims.length ? { claims: sortedClaims(claims) } : {}),
+    };
     this.addMembershipSource(anchor);
     const allNames = [...names, ...direct.names];
     const name = allNames.length ? allNames[allNames.length - 1]! : null;
-    const description = `${parentModel}.${expr.inverse}${anchor.filter ? `{${describe(anchor.filter)}}` : ""}`;
+    const description = `${parentModel}.${expr.inverse}${anchor.filter ? `{${describe(anchor.filter)}}` : ""}${describeClaims(anchor.claims)}`;
     const kind = this.registerKind({ id: description, anchor, viewerFilter: null }, stableStringify(anchor), name);
     if (!expr.rels.length) return { t: "id", kind };
     return { t: "fkToken", kind, column: this.schema.meta[model]!.forward[expr.rels[0]!]!.fk };
@@ -469,9 +544,15 @@ class PlanCompiler {
     if (!inner) return null;
     if (inner.t !== "id" && inner.t !== "fkToken") throw new AccessCompileError(`${label}: ${describe(expr)} can't be computed for the viewer`);
     const filters: Expr[] = [];
+    const claims: ClaimFilter[] = [];
     for (const literal of literals) {
       if (literal === innerLiteral) continue;
       const item = literal.expr;
+      const claimed = this.claimFilter(inverse.source, item, label, false);
+      if (claimed) {
+        claims.push(claimed);
+        continue;
+      }
       if (item.t === "cmp" && item.ref.root === "viewer") {
         if (item.ref.rels.length || isViewerId(item.value)) throw new AccessCompileError(`${label}: conditions on the viewer must compare the viewer's own fields to literals (${describe(item)})`);
         viewerFilters.push(item);
@@ -488,9 +569,10 @@ class PlanCompiler {
       via: inner.t === "id" ? "id" : inner.column,
       inner: inner.kind,
       filter: filters.length ? and(filters) : null,
+      ...(claims.length ? { claims: sortedClaims(claims) } : {}),
     };
     const name = names.length ? names[names.length - 1]! : null;
-    const description = `${parentModel}.${expr.inverse}(${inner.kind})${anchor.filter ? `{${describe(anchor.filter)}}` : ""}`;
+    const description = `${parentModel}.${expr.inverse}(${inner.kind})${anchor.filter ? `{${describe(anchor.filter)}}` : ""}${describeClaims(anchor.claims)}`;
     const kind = this.registerKind({ id: description, anchor, viewerFilter: null }, stableStringify(anchor), name);
     if (!expr.rels.length) return { t: "id", kind };
     return { t: "fkToken", kind, column: this.schema.meta[model]!.forward[expr.rels[0]!]!.fk };
@@ -513,6 +595,7 @@ class PlanCompiler {
     fields.add(anchor.viewerField);
     fields.add(anchor.fk);
     if (anchor.filter) collectFields(anchor.filter, fields);
+    for (const filter of anchor.claims ?? []) fields.add(filter.field);
     this.membership.set(key, source);
   }
 
@@ -567,6 +650,58 @@ function scalar(value: unknown, label: string, expr: Expr): Scalar {
   throw new AccessCompileError(`${label}: ${describe(expr)} compares with a value that isn't a string, number, boolean or null`);
 }
 
+function sortedClaims(claims: readonly ClaimFilter[]): ClaimFilter[] {
+  const unique = new Map(claims.map((filter) => [`${filter.field}\u0000${filter.claim}`, filter]));
+  return [...unique.values()].sort((a, b) => (a.field === b.field ? a.claim.localeCompare(b.claim) : a.field.localeCompare(b.field)));
+}
+
+function describeClaims(claims: readonly ClaimFilter[] | undefined): string {
+  return claims?.length ? `[${claims.map((filter) => `${filter.field}=claim(${filter.claim})`).join(",")}]` : "";
+}
+
+/**
+ * Stored viewer tokens of kinds with claim filters carry the claim tokens they need after this separator
+ * (`kind|anchor␟claim:currentTeam|<teamId>`): a session holds the token before it when it holds every one of them.
+ */
+const QUALIFIER = "\u001f";
+
+/** A stored token that holds only in sessions holding every one of `required` (claim tokens). */
+export function qualifiedToken(held: string, required: readonly string[]): string {
+  return required.length ? [held, ...required].join(QUALIFIER) : held;
+}
+
+/** Whether a stored token is held only in some sessions (a kind with claim filters). */
+export function isQualified(stored: string): boolean {
+  return stored.includes(QUALIFIER);
+}
+
+/** The token a stored one gives the sessions it holds in. */
+export function heldToken(stored: string): string {
+  const end = stored.indexOf(QUALIFIER);
+  return end < 0 ? stored : stored.slice(0, end);
+}
+
+/** Whether a session holding `tokens` holds the stored token. */
+export function holdsQualified(stored: string, tokens: ReadonlySet<string>): boolean {
+  const parts = stored.split(QUALIFIER);
+  for (let index = 1; index < parts.length; index++) if (!tokens.has(parts[index]!)) return false;
+  return true;
+}
+
+/**
+ * The tokens a session holds: its own (`sessionTokens`) and the viewer's stored ones, each stored token of a kind with
+ * claim filters only when the session holds the claims it needs.
+ */
+export function heldTokens(own: readonly string[], stored: Iterable<string>): string[] {
+  const session = new Set(own);
+  const out = new Set(own);
+  for (const each of stored) {
+    if (!isQualified(each)) out.add(each);
+    else if (holdsQualified(each, session)) out.add(heldToken(each));
+  }
+  return [...out].sort();
+}
+
 function collectFields(expr: Expr, into: Set<string>) {
   if (expr.t === "cmp") into.add(expr.ref.field);
   else if (expr.t === "and" || expr.t === "or") expr.items.forEach((item) => collectFields(item, into));
@@ -607,7 +742,7 @@ export async function viewerTokens(
   compiled: CompiledAccess,
   permissions: Permissions<any>,
   db: DataAccess,
-  viewer: { readonly id: string | null; readonly claims?: Iterable<string> },
+  viewer: { readonly id: string | null; readonly claims?: SessionClaims },
 ): Promise<string[]> {
   const out = new Set(sessionTokens(viewer.id, viewer.claims));
   db = memoized(db);
@@ -616,10 +751,20 @@ export async function viewerTokens(
   const interpreter = new RuleInterpreter(permissions, db);
   const session = { id: viewer.id };
   const counts = new Map<string, number>();
-  const add = (kind: string, anchor: unknown) => {
+  const add = (kind: string, anchor: unknown, required: readonly string[] = []) => {
     const before = out.size;
-    out.add(token(kind, anchor));
+    out.add(qualifiedToken(token(kind, anchor), required));
     if (out.size !== before) counts.set(kind, (counts.get(kind) ?? 0) + 1);
+  };
+  /** The claim tokens a membership row's token needs, or null when a claim's field is null (no session holds it). */
+  const requiredClaims = (claims: readonly ClaimFilter[] | undefined, row: RowObject): string[] | null => {
+    const required: string[] = [];
+    for (const filter of claims ?? []) {
+      const value = row[filter.field];
+      if (value == null) return null;
+      required.push(claimToken(filter.claim, String(value)));
+    }
+    return required;
   };
   // Composed kinds read the tokens of their inner kind, so they come last.
   const ordered = [...compiled.kinds.values()].sort((a, b) => Number(a.anchor.t === "composed") - Number(b.anchor.t === "composed"));
@@ -637,7 +782,8 @@ export async function viewerTokens(
         for (const row of await db.find(anchor.source, anchor.viewerField, viewer.id)) {
           if (anchor.filter && !(await interpreter.check(anchor.filter, anchor.source, row, session))) continue;
           const id = row[anchor.fk];
-          if (id != null) add(kind.id, id);
+          const required = requiredClaims(anchor.claims, row);
+          if (id != null && required) add(kind.id, id, required);
         }
         break;
       }
@@ -650,7 +796,8 @@ export async function viewerTokens(
           for (const row of rows) {
             if (anchor.filter && !(await interpreter.check(anchor.filter, anchor.source, row, session))) continue;
             const id = row[anchor.fk];
-            if (id != null) add(kind.id, id);
+            const required = requiredClaims(anchor.claims, row);
+            if (id != null && required) add(kind.id, id, required);
           }
         }
         break;
@@ -691,7 +838,13 @@ export function describe(expr: Expr | null): string {
     case "cmp": {
       const path = [expr.ref.root === "viewer" ? "viewer" : "", ...expr.ref.rels, expr.ref.field].filter(Boolean).join(".");
       const op = { eq: "=", ne: "≠", in: "∈", nin: "∉" }[expr.op];
-      const value = Array.isArray(expr.value) ? JSON.stringify(expr.value) : (expr.value as Value).t === "viewerId" ? "viewer.id" : JSON.stringify((expr.value as { v: unknown }).v);
+      const value = Array.isArray(expr.value)
+        ? JSON.stringify(expr.value)
+        : (expr.value as Value).t === "viewerId"
+          ? "viewer.id"
+          : (expr.value as Value).t === "claim"
+            ? `claim(${(expr.value as { name: string }).name})`
+            : JSON.stringify((expr.value as { v: unknown }).v);
       return `${path}${op}${value}`;
     }
     case "some":

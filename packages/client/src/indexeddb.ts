@@ -336,7 +336,7 @@ function indexedDbStorage(schema: AnySchema, options: IndexedDbOptions, load: Lo
     },
 
     setSession(next) {
-      session = { viewer: next.viewer, claims: [...next.claims], readOnly: next.readOnly };
+      session = { viewer: next.viewer, claims: next.claims, readOnly: next.readOnly };
       return queue(async (database) => {
         const tx = database.transaction(META, "readwrite");
         const store = tx.objectStore(META);

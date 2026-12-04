@@ -752,9 +752,12 @@ struct SyncTests {
     #expect(db.teams["t1"]?.name == "Core")
     #expect(db.session.viewer == SessionViewer(model: "user", id: "u-alice"))
     #expect(db.session.viewerId == "u-alice")
-    #expect(db.session.claims == ["staff"])
-    #expect(db.session.hasClaim("staff"))
-    #expect(!db.session.hasClaim("admin"))
+    #expect(db.session.claims == ["staff": .granted, "currentTeam": .value("t1")])
+    #expect(db.session.isGranted("staff"))
+    #expect(!db.session.isGranted("admin"))
+    #expect(db.session.value(of: "currentTeam") == "t1")
+    #expect(db.session.values(of: "currentTeam") == ["t1"])
+    #expect(db.session.value(of: "staff") == nil)
     #expect(!db.session.readOnly)
     #expect(db.viewer(User.self)?.name == "Alice")
     #expect(db.viewer(Team.self) == nil)
@@ -782,10 +785,10 @@ struct SyncTests {
     await server.seed("team", ["id": "t1", "name": "Core"])
     let db = try await ClientDB.open(schema: .generated, sync: SyncOptions(transport: server, realtime: true, pollInterval: nil), environment: testEnvironment())
     await eventually { db.isLive }
-    await server.setSession(SessionState(viewer: SessionViewer(model: "user", id: "u-alice"), claims: [], readOnly: true))
+    await server.setSession(SessionState(viewer: SessionViewer(model: "user", id: "u-alice"), claims: [:], readOnly: true))
     await server.sendSession()
     await eventually { db.session.readOnly }
-    #expect(db.session.claims == [])
+    #expect(db.session.claims == [:])
     #expect(throws: CoreError.self) { try db.teams["t1"]!.update { $0.name = "Nope" } }
     await db.close()
   }

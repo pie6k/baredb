@@ -1,4 +1,4 @@
-import type { AccessPlan } from "./access";
+import type { AccessPlan, SessionClaims } from "./access";
 
 /**
  * Wire protocol v3, shared by every client implementation and the server (`spec/protocol.md`,
@@ -168,8 +168,11 @@ export type SessionViewer = { readonly model: string; readonly id: string } | nu
 /** The session the server verified, as clients see it (`meta`, WebSocket `hello` and `session`). */
 export interface SessionState {
   readonly viewer: SessionViewer;
-  /** Names of the claims granted to the session, sorted. */
-  readonly claims: readonly string[];
+  /**
+   * The session's claims, by name: `true` for a yes-or-no claim, a value, or a list of values. Claims the session
+   * callback didn't set are absent.
+   */
+  readonly claims: SessionClaims;
   /** The server refuses the session's writes (`ReadOnly`); anonymous sessions are always read-only. */
   readonly readOnly: boolean;
 }

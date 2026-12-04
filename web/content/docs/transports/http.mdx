@@ -14,7 +14,6 @@ The examples use the todo app from the [quick start](/docs/quick-start).
 import { clientdbHandler } from "@clientdb/server/next";
 import { auth } from "@/lib/auth"; // e.g. Better Auth
 import { getStaffLogin } from "@/lib/staff";
-import { $support } from "@/sync/claims";
 import { engine } from "@/sync/engine";
 
 export const { GET, POST } = clientdbHandler(engine, {
@@ -25,7 +24,7 @@ export const { GET, POST } = clientdbHandler(engine, {
     }
     return {
       viewer: session.user.id, // the id of the signed-in user's `User` row
-      claims: [$support(Boolean(await getStaffLogin(session.user.id)))],
+      claims: { support: Boolean(await getStaffLogin(session.user.id)) }, // declared in the schema: support: claim.boolean()
       readOnly: session.user.suspendedAt !== null, // suspended users still see their todos, but can't change them
     };
   },
@@ -41,11 +40,11 @@ No route segment config is needed: route handlers run on Node.js by default (Pos
 | Field | Meaning |
 |---|---|
 | `viewer` | the id of the signed-in user's row in the viewer model |
-| `claims` | [claims](/docs/server/permissions#claims-facts-about-the-session) granted to this session: `[$support(isOnShift)]`; a grant made with `false` isn't granted |
+| `claims` | the schema's [claims](/docs/server/permissions#claims-values-the-session-callback-sets) for this session, typed: `{ support: isOnShift, currentTeam: teamId }`. A claim is whatever you set here, and grants what the rules using it say, so set it only from something you checked; a claim left out is `false`, `null` or `[]` |
 | `readOnly` | the session may read but not write: its writes are refused with `ReadOnly`, and the client's write methods throw `ReadOnlyError` |
 | `tenant` | for engine-owned tables split by tenant (see [Postgres](/docs/server/postgres#tenancy)); Prisma tables have one |
 
-The device learns the outcome: `db.$viewerId`, `db.$session.claims`, `db.$session.hasClaim($support)` and `db.$session.readOnly`.
+The device learns the outcome: `db.$viewerId`, `db.$session.claims` (`db.$session.claims.support`) and `db.$session.readOnly`.
 
 ### Options
 

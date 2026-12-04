@@ -11,6 +11,7 @@ private enum Seed {
   static let alice = "00000000-0000-7000-8000-00000000000a"
   static let bob = "00000000-0000-7000-8000-00000000000b"
   static let team = "00000000-0000-7000-8000-000000000001"
+  static let otherTeam = "00000000-0000-7000-8000-000000000002"
   static let issue1 = "00000000-0000-7000-8000-000000000101"
   static let hidden = "00000000-0000-7000-8000-000000000102"
 }
@@ -205,6 +206,23 @@ struct E2ETests {
     #expect(throws: CoreError.self) { try reader.issues[Seed.issue1]!.update { $0.title = "Nope" } }
     #expect(reader.pendingCount == 0)
     await reader.close()
+  }
+
+  @Test func claimsComeFromTheServerAndNarrowWhatTheSessionReads() async throws {
+    let home = try await open(Seed.bob)
+    #expect(home.session.value(of: "currentTeam") == Seed.team)
+    #expect(!home.session.isGranted("staff"))
+    #expect(home.issues[Seed.issue1]?.title == "Seeded")
+    let away = try await open("away:\(Seed.bob)")
+    #expect(away.session.value(of: "currentTeam") == Seed.otherTeam)
+    #expect(away.issues[Seed.issue1] == nil, "issues are narrowed to the team the session claims")
+    #expect(away.teams[Seed.team]?.name == "Core", "the team rule doesn't use the claim")
+    let staff = try await open("staff:\(Seed.bob)", load: .lazy)
+    #expect(staff.session.isGranted("staff"))
+    #expect(staff.session.claims == ["staff": .granted, "currentTeam": .value(Seed.team)])
+    await home.close()
+    await away.close()
+    await staff.close()
   }
 
   @Test func wrongTokenIsUnauthorized() async throws {

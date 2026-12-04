@@ -6,6 +6,7 @@ import {
   assertFieldValue,
   canonicalRow,
   claimToken,
+  claimTokens,
   clauseConditions,
   isOrderable,
   isWritableValue,
@@ -31,6 +32,7 @@ import {
   type RevalidateItem,
   type RevalidateRequest,
   type RevalidateResult,
+  type SessionClaims,
   type SessionPermission,
   type SessionState,
   type SyncAction,
@@ -48,7 +50,7 @@ import { TransactionRejected, type EngineMessages, type RefusedOperation } from 
 import { RuleInterpreter, type RowObject } from "./permissions/interpret";
 import { branchLabels, type ModelUpdateGroup, type Permissions } from "./permissions/ir";
 import { unprovenRelations } from "./permissions/readability";
-import { compilePlan, viewerTokens, type CompiledAccess } from "./permissions/plan";
+import { compilePlan, heldToken, heldTokens, isQualified, viewerTokens, type CompiledAccess } from "./permissions/plan";
 import { isTokenAtom, PredicateCompiler } from "./permissions/sql";
 import type { SnapshotChunk, SnapshotStore } from "./snapshots";
 import { PgAccess } from "./pg/access";
@@ -57,7 +59,7 @@ import { ExternalTables, NativeTables, type Queryable, type Tables } from "./pg/
 import { isPool, looksPooled, openDatabase } from "./database";
 import { FanoutIndex } from "./fanout";
 import { RecentLog } from "./recentLog";
-import { deliver, type Delivered, type StreamState } from "./delivery";
+import { applyClaims, deliver, qualifiedByToken, type Delivered, type StreamState } from "./delivery";
 import { drain, formatPosition, notifyFollowers, parsePosition, type DrainContext, type LogAction, type LogEntry } from "./drain";
 import pg from "pg";
 import { parseRetention, pruneLog, pruneTransactions, purgeArchived, type PruneResult, type Retention, type RetentionOptions } from "./retention";
@@ -379,7 +381,7 @@ class TxWriter {
   /** Every row written, in order (what `beforeCommit` sees). */
   readonly writes: WriteRecord[] = [];
   private readonly interpreter: RuleInterpreter;
-  private readonly viewer: { readonly id: string | null; readonly claims: ReadonlySet<string> };
+  private readonly viewer: { readonly id: string | null; readonly claims: SessionClaims };
   /** The operation being applied (what a rejection names). */
   at: { readonly model: string | null; readonly operation: Operation["type"] } | null = null;
 
@@ -390,7 +392,7 @@ class TxWriter {
     private readonly system: boolean,
   ) {
     this.interpreter = new RuleInterpreter(engine.permissions, db);
-    this.viewer = { id: session.viewer, claims: new Set(session.claims) };
+    this.viewer = { id: session.viewer, claims: session.claims };
   }
 
   private get viewerId() {
@@ -490,6 +492,14 @@ class TxWriter {
     for (const field of fields) {
       const value = enforced[field];
       if (!value) continue;
+      if (value.t === "claim") {
+        const held = this.viewer.claims[value.name];
+        const values = held === undefined || held === true ? [] : typeof held === "string" ? [held] : held;
+        if (row[field] == null || !values.includes(String(row[field]))) {
+          throw new Rejection("Forbidden", `${model}.${field} must equal ${values.length > 1 ? "one of the values" : "the value"} of the session's claim "${value.name}" (got ${JSON.stringify(row[field] ?? null)})`);
+        }
+        continue;
+      }
       const expected = value.t === "viewerId" ? this.viewerId : value.v;
       if (!Object.is(row[field], expected)) {
         const described = value.t === "viewerId" ? "the viewer's id" : JSON.stringify(value.v);
@@ -788,7 +798,8 @@ export class Connection {
 
   /** A published tokens action will give the connection these tokens: entries after it must reach the connection. */
   expectTokens(add: readonly string[]) {
-    for (const token of add) {
+    for (const stored of add) {
+      const token = heldToken(stored);
       this.expected.set(token, (this.expected.get(token) ?? 0) + 1);
       this.engine.fanout.route(this, token);
     }
@@ -796,7 +807,8 @@ export class Connection {
 
   /** Forgets announced tokens whose action was delivered (or skipped). */
   unexpect(add: readonly string[]) {
-    for (const token of add) {
+    for (const stored of add) {
+      const token = heldToken(stored);
       const count = (this.expected.get(token) ?? 1) - 1;
       if (count > 0) this.expected.set(token, count);
       else this.expected.delete(token);
@@ -1452,7 +1464,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
    */
   private readonly packets = new Map<string, SyncPacket>();
   /** Viewers' tokens as read at a position (see `sessionTokens`), and where tokens actions last changed them. */
-  private readonly tokenCache = new Map<string, { readonly tokens: string[]; readonly at: number }>();
+  private readonly tokenCache = new Map<string, { readonly tokens: string[]; readonly qualified: readonly string[]; readonly at: number }>();
   private readonly tokensChangedAt = new Map<string, number>();
   private allTokensChangedAt = 0;
   private readonly positions = new WeakMap<LogEntry, string>();
@@ -1514,16 +1526,14 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   updateSession(connection: Connection, session: Session): Promise<void> {
     if (session.viewer !== connection.viewerId || session.tenant !== connection.tenantId) throw new Error("updateSession: a connection's viewer and tenant never change");
     assertLoadAllowed(session, connection.load);
-    const after = session.claims.map(claimToken);
-    connection.expectTokens(after);
+    const after = claimTokens(session.claims);
+    const expected = [...after, ...(connection.stream.qualified?.keys() ?? [])];
+    connection.expectTokens(expected);
     return connection.enqueue(async () => {
-      const before = connection.session.claims.map(claimToken);
+      const before = claimTokens(connection.session.claims);
       connection.session = session;
-      connection.unexpect(after);
-      const remove = before.filter((token) => !after.includes(token));
-      const add = after.filter((token) => !before.includes(token));
-      for (const token of remove) connection.stream.walk.delete(token);
-      for (const token of add) connection.stream.walk.add(internToken(token));
+      connection.unexpect(expected);
+      const { add, remove } = applyClaims(connection.stream, before, after);
       connection.reindex();
       if (!add.length && !remove.length) return;
       if (remove.length) this.accessRemoved(session, remove, "claim");
@@ -1611,22 +1621,30 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
    * process has published past both and no such action for the viewer came after the earlier of the two.
    */
   async sessionTokens(session: Session, client: Queryable, head = Infinity): Promise<string[]> {
+    return (await this.heldTokens(session, client, head)).tokens;
+  }
+
+  /**
+   * `sessionTokens`, with the viewer's stored tokens of kinds with claim filters (`qualified`): whether the session
+   * holds the token one gives depends on its claims, so a stream follows them (`StreamState.qualified`).
+   */
+  private async heldTokens(session: Session, client: Queryable, head = Infinity): Promise<{ readonly tokens: string[]; readonly qualified: readonly string[] }> {
     const own = sessionTokens(session.viewer, session.claims);
-    if (session.viewer === null) return own.sort();
+    if (session.viewer === null) return { tokens: own.sort(), qualified: [] };
     const viewer = `${session.tenant}\u0000${session.viewer}`;
-    const key = `${viewer}\u0000${session.claims.join("\u0000")}`;
+    const key = `${viewer}\u0000${JSON.stringify(session.claims)}`;
     const published = this.lastPublishedNonce !== null && head <= this.lastPublished;
     const cached = this.tokenCache.get(key);
     const changed = Math.max(this.tokensChangedAt.get(viewer) ?? 0, this.allTokensChangedAt);
-    if (cached && published && changed <= Math.min(cached.at, head)) return cached.tokens;
+    if (cached && published && changed <= Math.min(cached.at, head)) return cached;
     const stored = await client.query(`SELECT tokens FROM clientdb.viewer_tokens WHERE tenant_id = $1 AND viewer_id = $2`, [session.tenant, session.viewer]);
     const read = (stored.rows[0]?.tokens as string[] | undefined) ?? (await viewerTokens(this.compiled, this.permissions, new PgAccess(client, this.schema, session.tenant, false, this.tables), { id: session.viewer }));
-    const tokens = [...new Set([...read, ...own])].sort().map(internToken);
+    const held = { tokens: heldTokens(own, read).map(internToken), qualified: read.filter(isQualified) };
     if (stored.rows[0] && published) {
       if (this.tokenCache.size >= TOKEN_CACHE_SIZE) this.tokenCache.clear();
-      this.tokenCache.set(key, { tokens, at: head });
+      this.tokenCache.set(key, { ...held, at: head });
     }
-    return tokens;
+    return held;
   }
 
   /**
@@ -1967,8 +1985,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       out.actions.push({ type: "tokens", add, remove });
       state.walk.clear();
       for (const token of tokens) state.walk.add(internToken(token));
-      const claims = new Set(session.claims.map(claimToken));
-      const lostClaims = remove.filter((token) => claims.has(token) || token.startsWith("claim:"));
+      const lostClaims = remove.filter((token) => token.startsWith("claim:"));
       const lostRules = remove.filter((token) => !lostClaims.includes(token));
       if (lostClaims.length) this.accessRemoved(session, lostClaims, "claim");
       if (lostRules.length) this.accessRemoved(session, lostRules, "rules");
@@ -2008,7 +2025,8 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
           await client.query("COMMIT");
           return;
         }
-        const tokens = await this.sessionTokens(session, client, head);
+        const { tokens, qualified } = await this.heldTokens(session, client, head);
+        connection.stream.qualified = qualifiedByToken(qualified);
         if (since) for (const token of options.knownTokens ?? []) connection.stream.walk.add(internToken(token));
         const caught = await this.catchUp(client, session, connection.stream, since?.position ?? null, head, tokens);
         connection.cursor = head;
@@ -2115,7 +2133,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         yield { t: problem?.kind ?? "reset", reason: problem?.reason ?? "" };
         return;
       }
-      const tokens = await this.sessionTokens(input.session, client, head);
+      const { tokens, qualified } = await this.heldTokens(input.session, client, head);
       // Without tokens: the client gets changes to its own (`knownTokens`) as actions. Sent after the commit, like the
       // rest: a client that stops reading never holds the transaction.
       const meta = this.meta(input.session, position, null, input.planHash);
@@ -2127,6 +2145,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         interest: input.interest ? new Set(input.interest) : null,
         models: this.compatibleModels(input.modelHashes),
         planHash: input.planHash ?? null,
+        qualified: qualifiedByToken(qualified),
       };
       const { actions, confirmed } = await this.catchUp(client, input.session, state, since.position, head, tokens);
       const pending = [...(input.pending ?? []), ...(input.transactions ?? []).map((tx) => tx.clientTransactionId)];
@@ -2150,7 +2169,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
           replays.push({ id: replay.id, through: head, actions: null });
           continue;
         }
-        const replayState: StreamState = { ...state, walk: new Set(replay.tokens), interest: new Set(replay.addresses), planHash: this.plan.hash };
+        const replayState: StreamState = { ...state, walk: new Set(replay.tokens), interest: new Set(replay.addresses), planHash: this.plan.hash, qualified: qualifiedByToken(qualified) };
         const out: Delivered = { actions: [], confirmed: [] };
         deliver(this.schema, this.plan, await this.logRange(client, input.session.tenant, replay.since, head), replayState, out);
         replays.push({ id: replay.id, through: head, actions: out.actions });
@@ -2656,7 +2675,7 @@ function databaseRefusal(error: unknown): { code: RejectionCode; message: string
 
 /** The session system writes run as: no viewer, nothing checked. */
 function systemSession(tenant: string): Session {
-  return { viewer: null, tenant, claims: [], readOnly: false, load: "schema", forceSync: false };
+  return { viewer: null, tenant, claims: {}, readOnly: false, load: "schema", forceSync: false };
 }
 
 const DEV_ENGINES = Symbol.for("clientdb.devEngines");

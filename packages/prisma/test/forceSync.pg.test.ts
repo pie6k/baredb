@@ -1,7 +1,7 @@
 import pg from "pg";
 import type { ForceSyncResult } from "@clientdb/core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { declareClaim } from "@clientdb/schema";
+import { claim } from "@clientdb/schema";
 import { connectClient, createEngine, createSession, defineModelRules, definePermissions, type ConnectedClient, type SyncEngine } from "@clientdb/server";
 import { fromPrisma } from "@clientdb/prisma";
 import { scalar } from "./invoices";
@@ -45,19 +45,19 @@ const datamodel = {
   enums: [],
 } as const;
 
-const $staff = declareClaim("staff");
 const schema = fromPrisma(datamodel, {
+  claims: { staff: claim.boolean() },
   models: { User: { load: "eager" }, Subscription: { load: "eager" }, Payment: { relations: { subscription: { eager: true } } } },
 });
 const permissions = definePermissions(schema, [
   defineModelRules(schema, "user", {
     read: (user, $) => {
-      return $.anyOf({ self: user.id.is($.viewer.id), staff: $staff });
+      return $.anyOf({ self: user.id.is($.viewer.id), staff: $.claims.staff });
     },
   }),
   defineModelRules(schema, "subscription", {
     read: (subscription, $) => {
-      return $.anyOf({ customer: subscription.customerId.is($.viewer.id), staff: $staff });
+      return $.anyOf({ customer: subscription.customerId.is($.viewer.id), staff: $.claims.staff });
     },
   }),
   defineModelRules(schema, "payment", {
@@ -73,7 +73,7 @@ describePg("forceSync and revalidation on Prisma-managed tables written without 
   let engine: SyncEngine<typeof schema>;
   let olga: ConnectedClient<typeof schema>;
   let ada: ConnectedClient<typeof schema>;
-  const staff = createSession("sam", { claims: [$staff()], forceSync: true, load: "lazy" });
+  const staff = createSession("sam", { claims: { staff: true }, forceSync: true, load: "lazy" });
 
   beforeAll(async () => {
     const admin = new pg.Client({ connectionString: PG_URL });

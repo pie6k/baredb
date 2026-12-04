@@ -4,7 +4,7 @@ import { afterEach, expect, it } from "vitest";
 import { createDatabaseClient, NotAllowedError } from "@clientdb/client";
 import { generateId } from "@clientdb/schema";
 import { connectClient, createSession, createSyncServer, NotAllowedError as ServerNotAllowedError, RequestError, requestToken } from "@clientdb/server";
-import { $staff, framecastPermissions, framecastSchema, seedFramecast } from "./framecast";
+import { framecastPermissions, framecastSchema, seedFramecast } from "./framecast";
 import { describePg, freshEngine } from "./pg";
 
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -21,7 +21,7 @@ async function framecast() {
   await engine.idle();
   const olga = await connectClient(engine, { viewer: ids.olga, load: "all" });
   const ada = await connectClient(engine, { viewer: ids.ada, load: "all" });
-  const sam = await connectClient(engine, { viewer: ids.sam, claims: [$staff()], load: "lazy", sessionLoad: "lazy", forceSync: true });
+  const sam = await connectClient(engine, { viewer: ids.sam, claims: { staff: true }, load: "lazy", sessionLoad: "lazy", forceSync: true });
   cleanups.push(olga.disconnect, ada.disconnect, sam.disconnect);
   /** A backend write the capture triggers miss (`session_replication_role = replica`), so clientdb never hears of it. */
   const backendWrite = async (sql: string, params: unknown[]) => {
@@ -100,8 +100,8 @@ describePg("forceSync", () => {
 
   it("needs forceSync on the session, and takes at most 100 ids of one synced model", async () => {
     const { engine, ids } = await framecast();
-    await expect(engine.forceSync(createSession(ids.sam, { claims: [$staff()] }), { model: "subscription", ids: [ids.personal] })).rejects.toThrow(ServerNotAllowedError);
-    const staff = createSession(ids.sam, { claims: [$staff()], forceSync: true });
+    await expect(engine.forceSync(createSession(ids.sam, { claims: { staff: true } }), { model: "subscription", ids: [ids.personal] })).rejects.toThrow(ServerNotAllowedError);
+    const staff = createSession(ids.sam, { claims: { staff: true }, forceSync: true });
     const tooMany = Array.from({ length: 101 }, () => generateId());
     await expect(engine.forceSync(staff, { model: "payment", ids: tooMany })).rejects.toThrow(/at most 100 ids/);
     await expect(engine.forceSync(staff, { model: "nope", ids: [ids.personal] })).rejects.toThrow(RequestError);
@@ -117,7 +117,7 @@ describePg("forceSync", () => {
       session: (request) => {
         const token = requestToken(request) ?? "";
         const isStaff = token === ids.sam;
-        return { viewer: token, claims: [$staff(isStaff)], load: isStaff ? "lazy" : "all", forceSync: isStaff, readOnly: isStaff };
+        return { viewer: token, claims: { staff: isStaff }, load: isStaff ? "lazy" : "all", forceSync: isStaff, readOnly: isStaff };
       },
     });
     const server: Server = createServer();

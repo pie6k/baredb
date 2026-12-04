@@ -151,7 +151,7 @@ try todo.save()                          // or todo.revert()
 
 ## Session and restricted fields
 
-`db.session` is what the server verified: `viewer`, `viewerId`, `claims` (`db.session.hasClaim("staff")`) and `readOnly`. `db.viewer(User.self)` is the viewer's row. Writes in a read-only session, or on a database opened with `readOnly: true`, throw `CoreError` `.readOnly`.
+`db.session` is what the server verified: `viewer`, `viewerId`, `claims` (`db.session.isGranted("staff")` for a yes-or-no claim, `db.session.value(of: "currentTeam")` and `values(of:)` for claims holding values) and `readOnly`. `db.viewer(User.self)` is the viewer's row. Writes in a read-only session, or on a database opened with `readOnly: true`, throw `CoreError` `.readOnly`.
 
 A [restricted field](/docs/guides/permission-recipes#fields-only-some-users-may-see) the viewer may not read is `nil`; `user.isHidden(\.email)` tells it apart from a field that is empty.
 

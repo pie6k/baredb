@@ -4,7 +4,7 @@ import { WebSocket as NodeWebSocket } from "ws";
 import { afterEach, expect, it } from "vitest";
 import { PROTOCOL_VERSION, type StreamMessage, type SyncAction, type WireTransaction } from "@clientdb/core";
 import { createDatabaseClient, ReadOnlyError } from "@clientdb/client";
-import { createSchema, declareClaim, generateId, model, t } from "@clientdb/schema";
+import { claim, createSchema, generateId, model, t } from "@clientdb/schema";
 import {
   connectClient,
   createFetchHandler,
@@ -21,15 +21,13 @@ import {
 } from "@clientdb/server";
 import { describePg, freshEngine } from "./pg";
 
-const $staff = declareClaim("staff");
-
 const user = model({ name: t.string() }, { load: "eager" });
 const team = model({ name: t.string() }, { load: "eager" });
 const membership = model({ team: t.belongsTo("team", { inverse: "memberships" }), user: t.belongsTo("user", { inverse: "memberships" }) }, { load: "eager" });
 const project = model({ team: t.belongsTo("team", { inverse: "projects" }), name: t.string(), secret: t.boolean() }, { load: "eager" });
 const task = model({ project: t.belongsTo("project", { inverse: "tasks", eager: true }), title: t.string() });
 const note = model({ owner: t.belongsTo("user", { inverse: "notes" }).nullable(), title: t.string() });
-const workSchema = createSchema({ user, team, membership, project, task, note }, { viewer: "user" });
+const workSchema = createSchema({ user, team, membership, project, task, note }, { viewer: "user", claims: { staff: claim.boolean() } });
 
 const isMember = defineRule(workSchema, "team", (row, $) => row.memberships.some((member) => member.userId.is($.viewer.id)));
 
@@ -37,17 +35,17 @@ const workPermissions = definePermissions(workSchema, [
   defineModelRules(workSchema, "user", { read: (_row, $) => $.authenticated }),
   defineModelRules(workSchema, "team", {
     read: (row, $) => {
-      return $.anyOf({ member: isMember(row), staff: $staff });
+      return $.anyOf({ member: isMember(row), staff: $.claims.staff });
     },
   }),
   defineModelRules(workSchema, "membership", { read: (row, $) => isMember(row.team) }),
   defineModelRules(workSchema, "project", {
-    read: (row, $) => $.or(isMember(row.team), $.and($staff, $.not(row.secret))),
+    read: (row, $) => $.or(isMember(row.team), $.and($.claims.staff, $.not(row.secret))),
     update: { when: (row) => isMember(row.team), fields: ["name"] },
   }),
   defineModelRules(workSchema, "task", { read: (row, $) => $.canRead(row.project) }),
   defineModelRules(workSchema, "note", {
-    read: (row, $) => $.or($staff, row.ownerId.is($.viewer.id)),
+    read: (row, $) => $.or($.claims.staff, row.ownerId.is($.viewer.id)),
     query: { fields: { title: ["contains"] }, maxLimit: 10 },
   }),
 ]);
@@ -129,55 +127,55 @@ describePg("claims", () => {
     expect(member.db.project.get(ids.projectA)!.tasks.status).toBe("complete");
     expect(member.db.project.get(ids.projectA)!.tasks.count).toBe(2);
 
-    const staff = await connectClient(engine, { viewer: ids.ann, schema: workSchema, claims: [$staff()] });
+    const staff = await connectClient(engine, { viewer: ids.ann, schema: workSchema, claims: { staff: true } });
     expect(staff.db.team.all.map((row) => row.name).sort()).toEqual(["A", "B"]);
-    // `$.and($staff, $.not(secret))`: staff see other teams' projects except secret ones.
+    // `$.and($.claims.staff, $.not(secret))`: staff see other teams' projects except secret ones.
     expect(staff.db.project.get(ids.projectB)?.name).toBe("App");
     expect(staff.db.project.get(ids.secretB)).toBeUndefined();
     expect(staff.db.project.get(ids.projectB)!.tasks.status).toBe("complete");
     expect(staff.db.project.get(ids.projectB)!.tasks.all.map((row) => row.title)).toEqual(["B1"]);
     // `$.anyOf` with `except`: memberships of other teams stay hidden from staff.
     expect(staff.db.membership.get(ids.bobInB)).toBeUndefined();
-    // `$.or($staff, owner)`.
+    // `$.or($.claims.staff, owner)`.
     await staff.db.note.preload();
     expect(staff.db.note.all.map((row) => row.title).sort()).toEqual(["Ann's todo", "Onboarding", "Roadmap"]);
     await member.db.note.preload();
     expect(member.db.note.all.map((row) => row.title)).toEqual(["Ann's todo"]);
 
-    const notGranted = await connectClient(engine, { viewer: ids.ann, schema: workSchema, claims: [$staff(false)] });
+    const notGranted = await connectClient(engine, { viewer: ids.ann, schema: workSchema, claims: { staff: false } });
     expect(notGranted.db.team.count).toBe(1);
   });
 
   it("travel in meta, and the session's tokens include them on every request", async () => {
     const engine = await work();
     let staff = true;
-    const handler = createFetchHandler(engine, { session: () => ({ viewer: ids.ann, claims: [$staff(staff)] }) });
+    const handler = createFetchHandler(engine, { session: () => ({ viewer: ids.ann, claims: { staff } }) });
     const granted = await lines(await handler(new Request("http://app/api/sync/bootstrap")));
-    expect(granted[0]).toMatchObject({ t: "meta", viewer: { model: "user", id: ids.ann }, claims: ["staff"], readOnly: false });
+    expect(granted[0]).toMatchObject({ t: "meta", viewer: { model: "user", id: ids.ann }, claims: { staff: true }, readOnly: false });
     expect((granted[0] as Extract<StreamMessage, { t: "meta" }>).tokens).toContain("claim:staff|*");
     expect(granted.some((message) => message.t === "rows" && message.model === "team" && message.rows.length === 2)).toBe(true);
     staff = false;
     const plain = await lines(await handler(new Request("http://app/api/sync/bootstrap")));
-    expect(plain[0]).toMatchObject({ t: "meta", claims: [] });
+    expect(plain[0]).toMatchObject({ t: "meta", claims: {} });
     expect((plain[0] as Extract<StreamMessage, { t: "meta" }>).tokens).not.toContain("claim:staff|*");
   });
 
   it("losing one evicts the rows only it granted and tells onAccessRemoved which tokens, without row data", async () => {
     const removed: AccessRemovedEvent[] = [];
     const engine = await work({ onAccessRemoved: (event) => void removed.push(event) });
-    const client = await connectClient(engine, { viewer: ids.ann, schema: workSchema, claims: [$staff()] });
+    const client = await connectClient(engine, { viewer: ids.ann, schema: workSchema, claims: { staff: true } });
     expect(client.db.team.count).toBe(2);
-    await client.setSession({ claims: [] });
+    await client.setSession({ claims: {} });
     await until(() => client.db.team.count === 1);
     expect(client.db.project.get(ids.projectB)).toBeUndefined();
     expect(client.db.$view.replica.tables.task!.rows.has(ids.taskB)).toBe(false);
     expect(client.db.project.get(ids.projectA)?.name).toBe("Site");
     expect(removed).toHaveLength(1);
     expect(Object.keys(removed[0]!).sort()).toEqual(["reason", "session", "tokens"]);
-    expect(removed[0]).toMatchObject({ tokens: ["claim:staff|*"], reason: "claim", session: { viewer: ids.ann, claims: [] } });
+    expect(removed[0]).toMatchObject({ tokens: ["claim:staff|*"], reason: "claim", session: { viewer: ids.ann, claims: {} } });
 
     // Granted again: the rows come back with their cascade.
-    await client.setSession({ claims: [$staff()] });
+    await client.setSession({ claims: { staff: true } });
     await until(() => client.db.team.count === 2);
     expect(client.db.project.get(ids.projectB)!.tasks.status).toBe("complete");
     expect(client.db.project.get(ids.projectB)!.tasks.count).toBe(1);
@@ -227,7 +225,7 @@ describePg("tokens that change", () => {
     expect(search.all.map((row) => row.title)).toEqual(["Ann's todo"]);
 
     // Granted: the rows the new group brings arrive complete with their cascade; the query is asked again.
-    await client.setSession({ claims: [$staff()] });
+    await client.setSession({ claims: { staff: true } });
     expect(search.status).toBe("partial");
     await until(() => search.status === "complete");
     expect(search.all.map((row) => row.title).sort()).toEqual(["Ann's todo", "Onboarding", "Roadmap"]);
@@ -235,7 +233,7 @@ describePg("tokens that change", () => {
     expect(tasks.status).toBe("complete");
 
     // Removed: the query is asked again; the project's tasks never depended on the claim and stay complete.
-    await client.setSession({ claims: [] });
+    await client.setSession({ claims: {} });
     expect(search.status).toBe("partial");
     expect(tasks.status).toBe("complete");
     await until(() => search.status === "complete");
@@ -248,12 +246,12 @@ describePg("read-only sessions", () => {
   it("a readOnly route bootstraps, pulls, loads and queries, and refuses every write without applying it", async () => {
     const rejected: WriteRejectedEvent[] = [];
     const engine = await work({ onWriteRejected: (event) => void rejected.push(event) });
-    const handler = createFetchHandler(engine, { session: () => ({ viewer: ids.ann, claims: [$staff()] }), readOnly: true });
+    const handler = createFetchHandler(engine, { session: () => ({ viewer: ids.ann, claims: { staff: true } }), readOnly: true });
     const post = (path: string, body: object) => {
       return handler(new Request(`http://app/api/sync/${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ protocol: PROTOCOL_VERSION, ...body }) }));
     };
     const bootstrap = await lines(await handler(new Request("http://app/api/sync/bootstrap")));
-    expect(bootstrap[0]).toMatchObject({ t: "meta", readOnly: true, claims: ["staff"] });
+    expect(bootstrap[0]).toMatchObject({ t: "meta", readOnly: true, claims: { staff: true } });
 
     const pushed = (await (await post("push", { clientId: "c1", transactions: [update("project", ids.projectA, { name: "Pushed" })] })).json()) as { results: { status: string; rejection?: { code: string } }[] };
     expect(pushed.results[0]).toMatchObject({ status: "rejected", rejection: { code: "ReadOnly" } });
@@ -331,7 +329,7 @@ describePg("live sessions", () => {
     const app = await listen({
       session: (request) => {
         const viewer = requestToken(request);
-        return viewer ? { viewer, claims: [$staff(staff)] } : null;
+        return viewer ? { viewer, claims: { staff } } : null;
       },
       tokens: { secret, ttlSeconds: 2 },
     });
@@ -340,18 +338,18 @@ describePg("live sessions", () => {
     cleanups.push(() => db.$close());
     await db.$ready();
     await until(() => db.$status === "online" && db.team.count === 2);
-    expect(db.$session.hasClaim($staff)).toBe(true);
-    expect(db.$session.claims).toEqual(["staff"]);
+    expect(db.$session.claims.staff).toBe(true);
+    expect(db.$session.claims).toEqual({ staff: true });
     expect(db.$viewerId).toBe(ids.ann);
     const seen: boolean[] = [];
     const stop = db.$effect(() => {
-      seen.push(db.$session.hasClaim("staff"));
+      seen.push(db.$session.claims.staff);
     });
     cleanups.push(stop);
 
     staff = false;
     await until(() => db.team.count === 1);
-    expect(db.$session.hasClaim($staff)).toBe(false);
+    expect(db.$session.claims.staff).toBe(false);
     expect(db.project.get(ids.projectB)).toBeUndefined();
     expect(seen).toEqual([true, false]);
     expect(db.$status).toBe("online");
@@ -364,7 +362,7 @@ describePg("live sessions", () => {
     const url = await listen({
       session: (request) => {
         const viewer = requestToken(request);
-        return viewer && signedIn ? { viewer, claims: [$staff(staff)] } : null;
+        return viewer && signedIn ? { viewer, claims: { staff } } : null;
       },
       tokens: { secret, ttlSeconds: 1 },
     });
@@ -374,7 +372,7 @@ describePg("live sessions", () => {
     await until(() => db.team.count === 2);
     staff = false;
     await until(() => db.team.count === 1);
-    expect(db.$session.claims).toEqual([]);
+    expect(db.$session.claims).toEqual({ staff: false });
     await db.$close();
 
     const socket = new NodeWebSocket(`${url.replace("http", "ws")}/live?token=${ids.ann}`);

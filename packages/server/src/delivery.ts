@@ -2,6 +2,7 @@ import { holdsOwnFacts, isReader, type AccessPlan, type SyncAction } from "@clie
 import type { AnySchema } from "@clientdb/schema";
 import type { LogAction, LogEntry } from "./drain";
 import { wireValues } from "./loader";
+import { heldToken, holdsQualified, isQualified } from "./permissions/plan";
 
 /**
  * What one recipient's stream has reached: its tokens as of its position (`walk`), the addresses it wants (null:
@@ -17,6 +18,99 @@ export interface StreamState {
   planHash: string | null;
   /** The models the client can read, its hash matching the server's (`Hello.modelHashes`); null: every model. */
   readonly models?: ReadonlySet<string> | null;
+  /**
+   * The viewer's stored tokens of kinds with claim filters (`kind|anchor␟claim:…`), by the token they give: `walk`
+   * holds that token while the session holds the claims one of them needs.
+   */
+  qualified?: Map<string, Set<string>>;
+}
+
+/** Groups stored tokens of kinds with claim filters by the token they give (`StreamState.qualified`). */
+export function qualifiedByToken(stored: Iterable<string>): Map<string, Set<string>> {
+  const out = new Map<string, Set<string>>();
+  for (const token of stored) {
+    if (!isQualified(token)) continue;
+    const held = heldToken(token);
+    const set = out.get(held);
+    if (set) set.add(token);
+    else out.set(held, new Set([token]));
+  }
+  return out;
+}
+
+/** Whether the stream's session holds `token` through one of the stored tokens of kinds with claim filters. */
+function heldThroughClaims(state: StreamState, token: string, walk: ReadonlySet<string> = state.walk): boolean {
+  for (const stored of state.qualified?.get(token) ?? []) if (holdsQualified(stored, walk)) return true;
+  return false;
+}
+
+/**
+ * Applies a delta of the viewer's stored tokens to the stream, and returns the delta its client receives: a stored
+ * token of a kind with claim filters counts as the token it gives, held while the session holds its claims.
+ */
+export function applyTokens(state: StreamState, add: readonly string[], remove: readonly string[]): { add: string[]; remove: string[] } {
+  const qualified = (state.qualified ??= new Map());
+  const added: string[] = [];
+  const removed: string[] = [];
+  for (const token of add) {
+    if (!isQualified(token)) {
+      state.walk.add(token);
+      added.push(token);
+      continue;
+    }
+    const held = heldToken(token);
+    const set = qualified.get(held);
+    if (set) set.add(token);
+    else qualified.set(held, new Set([token]));
+    if (!state.walk.has(held) && holdsQualified(token, state.walk)) {
+      state.walk.add(held);
+      added.push(held);
+    }
+  }
+  for (const token of remove) {
+    if (!isQualified(token)) {
+      state.walk.delete(token);
+      removed.push(token);
+      continue;
+    }
+    const held = heldToken(token);
+    const set = qualified.get(held);
+    set?.delete(token);
+    if (set?.size === 0) qualified.delete(held);
+    if (state.walk.has(held) && !heldThroughClaims(state, held)) {
+      state.walk.delete(held);
+      removed.push(held);
+    }
+  }
+  return { add: added, remove: removed };
+}
+
+/**
+ * The session's claim tokens changed from `before` to `after` (`updateSession`): moves them in the stream along with
+ * the tokens of kinds with claim filters they give or take, and returns the client's delta.
+ */
+export function applyClaims(state: StreamState, before: readonly string[], after: readonly string[]): { add: string[]; remove: string[] } {
+  const next = new Set(state.walk);
+  const lost = before.filter((token) => !after.includes(token));
+  const gained = after.filter((token) => !before.includes(token));
+  for (const token of lost) next.delete(token);
+  for (const token of gained) next.add(token);
+  const add = [...gained];
+  const remove = [...lost];
+  for (const held of state.qualified?.keys() ?? []) {
+    const had = state.walk.has(held);
+    const has = heldThroughClaims(state, held, next);
+    if (had && !has) {
+      next.delete(held);
+      remove.push(held);
+    } else if (!had && has) {
+      next.add(held);
+      add.push(held);
+    }
+  }
+  state.walk.clear();
+  for (const token of next) state.walk.add(token);
+  return { add: add.sort(), remove: remove.sort() };
 }
 
 export interface Delivered {
@@ -82,9 +176,8 @@ export function deliver(schema: AnySchema, plan: AccessPlan, entries: Iterable<L
     if (state.planHash !== plan.hash) continue;
     if (action.kind === "tokens") {
       if (action.viewer !== state.viewerId) continue;
-      for (const token of action.add) state.walk.add(token);
-      for (const token of action.remove) state.walk.delete(token);
-      out.actions.push({ type: "tokens", add: action.add, remove: action.remove });
+      const delta = applyTokens(state, action.add, action.remove);
+      if (delta.add.length || delta.remove.length) out.actions.push({ type: "tokens", add: delta.add, remove: delta.remove });
       continue;
     }
     if (action.kind === "invalidate") {

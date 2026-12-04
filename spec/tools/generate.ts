@@ -60,6 +60,11 @@ const issuesPlan = accessPlan({
 });
 /** The same, except hidden issues are readable by team members too. */
 const openPlan = accessPlan({ ...issuesPlan.models, issue: { read: [{ atoms: [{ t: "fkToken", kind: "team.member", column: "teamId" }] }], fields: {} } });
+/** Members read the issues of the team the session's `currentTeam` claim names (`issue.teamId.is($.claims.currentTeam)`). */
+const currentTeamPlan = accessPlan({
+  ...issuesPlan.models,
+  issue: { read: [{ atoms: [{ t: "fkToken", kind: "team.member", column: "teamId" }, { t: "token", kind: "claim:currentTeam", column: "teamId" }] }], fields: {} },
+});
 const licensePlan = accessPlan({
   license: { read: [{ atoms: [{ t: "fkToken", kind: "team.member", column: "teamId" }] }], fields: { key: [{ atoms: [{ t: "id", kind: "license.owner" }] }] } },
 });
@@ -538,6 +543,27 @@ const scenarios: { name: string; description: string; schema?: string; load?: "l
           5,
           latestRequest(previous).request.items.map(() => ({ same: true })),
           memberTokens.filter((token) => token !== "team.member|t2"),
+        ),
+      }),
+    ],
+  },
+  {
+    name: "claim-values",
+    description:
+      "A rule comparing a column with a session claim names the token `claim:<name>|row[column]`: issues of the claimed team are visible, the others aren't. When the claim changes, the old team's issues leave and the replica asks for what the new value grants.",
+    steps: [
+      access(["team.member|t1", "team.member|t2", "claim:currentTeam|t1"], currentTeamPlan),
+      ...seed,
+      { do: "receive", packet: { syncId: "1", actions: [] } },
+      { do: "receive", packet: { syncId: "2", actions: [tokens(["claim:currentTeam|t2"], ["claim:currentTeam|t1"])] } },
+      (previous) => ({
+        do: "answer",
+        id: lastRequest(previous),
+        result: answered(
+          2,
+          latestRequest(previous).request.items.map((item) => ("token" in item && item.models.includes("issue") ? { actions: [full("issue", issue("i3", { teamId: "t2" }), 1)] } : { actions: [] })),
+          [...viewer, "team.member|t1", "team.member|t2", "claim:currentTeam|t2"],
+          currentTeamPlan,
         ),
       }),
     ],

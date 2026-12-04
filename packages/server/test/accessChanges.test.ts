@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { signals, type Reactivity } from "@clientdb/client";
 import { mobxReactivity } from "@clientdb/mobx";
 import { connectClient, type SyncEngine } from "@clientdb/server";
-import { $staff, framecastPermissions, framecastSchema, seedFramecast } from "./framecast";
+import { framecastPermissions, framecastSchema, seedFramecast } from "./framecast";
 import { describePg, freshEngine } from "./pg";
 
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -90,9 +90,9 @@ describePg.each(backends)("access changes (%s)", (_name, reactivity) => {
     expect(studioPayments.status).toBe("complete");
   });
 
-  it("an observed server query reads not complete after the $staff claim is lost, refetches, and keeps only rows still readable; a regained claim brings the rest back", async () => {
+  it("an observed server query reads not complete after the staff claim is lost, refetches, and keeps only rows still readable; a regained claim brings the rest back", async () => {
     const { engine, ids } = await framecast();
-    const client = await connectClient(engine, { viewer: ids.sam, claims: [$staff()], load: "lazy", reactivity });
+    const client = await connectClient(engine, { viewer: ids.sam, claims: { staff: true }, load: "lazy", reactivity });
     const { db } = client;
     const search = db.user.query({ where: { email: { contains: "." } }, orderBy: ["email", "asc"], limit: 10 });
     const seen: string[][] = [];
@@ -108,13 +108,13 @@ describePg.each(backends)("access changes (%s)", (_name, reactivity) => {
       statuses.push(search.status);
     });
     cleanups.push(watch);
-    await client.setSession({ claims: [] });
+    await client.setSession({ claims: {} });
     await until(() => search.status === "complete" && statuses.includes("partial"));
     // Sam is in no team: without the claim only Sam's own row is readable.
     expect(seen.at(-1)).toEqual(["Sam"]);
     expect(db.$view.replica.tables.user!.rows.has(ids.ada)).toBe(false);
 
-    await client.setSession({ claims: [$staff()] });
+    await client.setSession({ claims: { staff: true } });
     // Rows can return through the token gain's revalidation before the query's own refetch settles.
     await until(() => seen.at(-1)?.length === 4 && search.status === "complete");
     expect(seen.at(-1)).toEqual(["Ada", "Max", "Olga", "Sam"]);
@@ -122,7 +122,7 @@ describePg.each(backends)("access changes (%s)", (_name, reactivity) => {
 
   it("a query page or load in flight while the claim is lost is asked again: rows only the claim allowed never land", async () => {
     const { engine, ids } = await framecast();
-    const client = await connectClient(engine, { viewer: ids.sam, claims: [$staff()], load: "lazy", reactivity });
+    const client = await connectClient(engine, { viewer: ids.sam, claims: { staff: true }, load: "lazy", reactivity });
     const { db } = client;
     // Answers computed for the staff session are held until the claim is gone.
     let release!: () => void;
@@ -142,7 +142,7 @@ describePg.each(backends)("access changes (%s)", (_name, reactivity) => {
     const asking = search.preload();
     const opening = db.user.where({ email: "ada@lovelace.test" }).preload();
     await until(() => answered.length === 2);
-    await client.setSession({ claims: [] });
+    await client.setSession({ claims: {} });
     release();
     await Promise.all([asking, opening]);
     expect(search.status).toBe("complete");

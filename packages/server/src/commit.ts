@@ -1,3 +1,4 @@
+import type { SessionClaims } from "@clientdb/core";
 import type { AnySchema, ModelNames, Row } from "@clientdb/schema";
 import type { Session } from "./auth";
 import type { RowObject } from "./permissions/interpret";
@@ -38,8 +39,8 @@ export interface Writes<S extends AnySchema> extends Iterable<AnyWrite<S>> {
 
 /** `beforeCommit`'s second argument. */
 export interface CommitHelpers<T> {
-  /** The verified viewer: their id and claims. */
-  readonly viewer: { readonly id: string | null; readonly claims: readonly string[] };
+  /** The verified viewer: their id and the session's claims. */
+  readonly viewer: { readonly id: string | null; readonly claims: SessionClaims };
   readonly session: Session;
   /** The client and the id of its transaction (unique per client). */
   readonly clientId: string;

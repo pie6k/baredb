@@ -41,7 +41,8 @@ describe("access plan", () => {
     const access = plan({ issue: { read: [term(owner), term(teamMember), term(staff), term({ t: "public" })], fields: { note: [term({ t: "token", kind: "user", column: "assigneeId" })] } } });
     expect(rowTokens(access, "issue", { id: "i1", ownerId: "u1", teamId: "t1", assigneeId: null })).toEqual(["user|u1", "team.member|t1", "claim:staff|*", PUBLIC_TOKEN]);
     expect(rowTokens(access, "issue", { id: "i1", ownerId: "u1", teamId: "t1", assigneeId: "u2" })).toContain("user|u2");
-    expect(sessionTokens("u1", ["staff"])).toEqual([PUBLIC_TOKEN, AUTHENTICATED_TOKEN, "user|u1", claimToken("staff")]);
+    expect(sessionTokens("u1", { staff: true })).toEqual([PUBLIC_TOKEN, AUTHENTICATED_TOKEN, "user|u1", claimToken("staff")]);
+    expect(sessionTokens("u1", { currentTeam: "t1", teams: ["t1", "t2"] })).toEqual([PUBLIC_TOKEN, AUTHENTICATED_TOKEN, "user|u1", "claim:currentTeam|t1", "claim:teams|t1", "claim:teams|t2"]);
     expect(sessionTokens(null)).toEqual([PUBLIC_TOKEN]);
   });
 

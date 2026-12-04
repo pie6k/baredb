@@ -1,7 +1,8 @@
+import type { AnySchema } from "@clientdb/schema";
 import type { SyncEngine } from "./engine";
 import { createFetchHandler, type FetchHandlerOptions } from "./fetch";
 
-export type ClientdbHandlerOptions = FetchHandlerOptions;
+export type ClientdbHandlerOptions<S extends AnySchema = AnySchema> = FetchHandlerOptions<S>;
 
 /**
  * Next.js App Router plug-in. In `app/api/sync/[...path]/route.ts`:
@@ -21,7 +22,7 @@ export type ClientdbHandlerOptions = FetchHandlerOptions;
  * Serves `…/bootstrap`, `…/pull`, `…/push`, `…/partial`, `…/query`, `…/force-sync` (and `…/token` with `tokens`). Pair it with
  * `createDatabaseClient({ schema })`, whose default url is `/api/sync`.
  */
-export function clientdbHandler(engine: SyncEngine, options: ClientdbHandlerOptions) {
+export function clientdbHandler<S extends AnySchema>(engine: SyncEngine<S>, options: ClientdbHandlerOptions<NoInfer<S>>) {
   const handler = createFetchHandler(engine, options);
   const route = (request: Request, _context?: unknown) => handler(request);
   return { GET: route, POST: route };

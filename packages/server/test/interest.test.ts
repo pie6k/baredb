@@ -6,7 +6,7 @@ import { createDatabaseClient } from "@clientdb/client";
 import type { SyncAction, SyncPacket } from "@clientdb/core";
 import { generateId } from "@clientdb/schema";
 import { connectClient, createFetchHandler, createSyncServer, requestToken, type SyncEngine } from "@clientdb/server";
-import { $staff, framecastPermissions, framecastSchema, seedFramecast } from "./framecast";
+import { framecastPermissions, framecastSchema, seedFramecast } from "./framecast";
 import { describePg, freshEngine } from "./pg";
 
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -36,7 +36,7 @@ describePg("interest-scoped delivery", () => {
 
   /** A lazy, read-only staff client over HTTP; `hold` keeps the answer of a matching request until released. */
   function httpClient(engine: SyncEngine, viewer: string) {
-    const newHandler = () => createFetchHandler(engine, { session: async () => ({ viewer, claims: [$staff()] }), readOnly: true });
+    const newHandler = () => createFetchHandler(engine, { session: async () => ({ viewer, claims: { staff: true } }), readOnly: true });
     let handler = newHandler();
     const pulled: SyncAction[] = [];
     const pulls: { body: Record<string, unknown>; first: string }[] = [];
@@ -157,7 +157,7 @@ describePg("interest-scoped delivery", () => {
   it("a live connection follows the rows its client keeps: loaded rows update, others never arrive", async () => {
     const { engine, ids } = await setup();
     const packets: SyncPacket[] = [];
-    const staff = await connectClient(engine, { viewer: ids.sam, claims: [$staff()], load: "lazy", eviction: { maxRows: 1_000 } });
+    const staff = await connectClient(engine, { viewer: ids.sam, claims: { staff: true }, load: "lazy", eviction: { maxRows: 1_000 } });
     cleanups.push(() => staff.disconnect());
     const original = staff.connection.options.send;
     (staff.connection.options as { send: (packet: SyncPacket) => void }).send = (packet) => {
@@ -179,7 +179,7 @@ describePg("interest-scoped delivery", () => {
 
   it("a live connection catches up rows loaded at a stamp before what it already received", async () => {
     const { engine, ids } = await setup();
-    const staff = await connectClient(engine, { viewer: ids.sam, claims: [$staff()], load: "lazy" });
+    const staff = await connectClient(engine, { viewer: ids.sam, claims: { staff: true }, load: "lazy" });
     cleanups.push(() => staff.disconnect());
     await staff.db.subscription.where({ id: ids.personal }).preload();
     // The answer is read, then the row changes and the stream passes the change before the client sees the answer.
@@ -206,7 +206,7 @@ describePg("interest-scoped delivery", () => {
     const syncServer = createSyncServer(engine, {
       session: (request) => {
         const token = requestToken(request);
-        return token ? { viewer: token, claims: [$staff()] } : null;
+        return token ? { viewer: token, claims: { staff: true } } : null;
       },
       start: false,
     });

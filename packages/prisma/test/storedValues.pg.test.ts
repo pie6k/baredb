@@ -1,6 +1,6 @@
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { declareClaim, generateId, storageOf } from "@clientdb/schema";
+import { claim, generateId, storageOf } from "@clientdb/schema";
 import { ExternalTables, createEngine, createSession, defineModelRules, definePermissions, type ExternalMapping, type SyncEngine } from "@clientdb/server";
 import { fromPrisma } from "@clientdb/prisma";
 import { invoices, invoicesSql } from "./invoices";
@@ -8,9 +8,8 @@ import { invoices, invoicesSql } from "./invoices";
 const PG_URL = process.env.CLIENTDB_TEST_PG;
 const describePg = PG_URL ? describe : describe.skip;
 
-const $accounting = declareClaim("accounting");
 const invoice = invoices.models[0];
-const schema = fromPrisma({ ...invoices, models: [invoice, { ...invoice, name: "User", fields: [invoice.fields[0]] }] });
+const schema = fromPrisma({ ...invoices, models: [invoice, { ...invoice, name: "User", fields: [invoice.fields[0]] }] }, { claims: { accounting: claim.boolean() } });
 const permissions = definePermissions(schema, [
   defineModelRules(schema, "user", {
     read: (user, $) => {
@@ -18,8 +17,8 @@ const permissions = definePermissions(schema, [
     },
   }),
   defineModelRules(schema, "invoice", {
-    read: () => {
-      return $accounting;
+    read: (_row, $) => {
+      return $.claims.accounting;
     },
   }),
 ]);
@@ -86,7 +85,7 @@ describePg("rows written through the engine to Prisma-managed tables", () => {
   it("refuses to serve a tenant other than the default one: the mapped tables hold a single tenant's rows", async () => {
     const id = generateId();
     await engine.systemWrite([{ type: "create", model: "invoice", id, data: { id, number: null, reference: null, total: "5", code: "t-1" } }]);
-    const acme = { ...createSession("user-1", { tenant: "acme" }), claims: ["accounting"] };
+    const acme = { ...createSession("user-1", { tenant: "acme" }), claims: { accounting: true as const } };
     const refusal = /tenant "acme".*external tables hold the rows of the default tenant only/;
     await expect(engine.mutate({ session: acme, clientId: "c" }, { clientId: "c", clientTransactionId: "t", operations: [{ type: "update", model: "invoice", id, data: { total: "6" } }] })).rejects.toThrow(refusal);
     await expect(engine.systemWrite([{ type: "update", model: "invoice", id, data: { total: "6" } }], { tenant: "acme" })).rejects.toThrow(refusal);

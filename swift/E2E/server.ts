@@ -2,14 +2,15 @@
  * The real clientdb server (protocol v3) for the Swift end-to-end tests: the issues fixture schema and
  * permissions on a fresh Postgres database, plus query rules for comments. The bearer token is the
  * viewer's user id, a session that may download everything (`load: "all"`); `reader:<id>` signs that user in
- * read-only; `staff:<id>` signs them in as staff: read-only, loading lazily, and allowed to force sync.
+ * read-only; `staff:<id>` signs them in as staff: read-only, loading lazily, and allowed to force sync. Sessions claim the
+ * seeded team as `currentTeam`, which issues are narrowed to; `away:<id>` claims another team (read-only).
  * Prints `READY <port>` once listening. Run from the repo root:
  *   CLIENTDB_TEST_PG=postgres://… node --import tsx swift/E2E/server.ts
  */
 import { createServer } from "node:http";
 import pg from "pg";
 import { issuesSchema } from "@clientdb/fixtures";
-import { createEngine, createSyncServer, defineModelRules, definePermissions, requestToken } from "@clientdb/server";
+import { createEngine, createSyncServer, defineModelRules, definePermissions, requestToken, type Condition } from "@clientdb/server";
 import { issueRules, teamMemberRules, teamRules, userRules } from "../../packages/server/test/issuesRules";
 
 const PG_URL = process.env.CLIENTDB_TEST_PG;
@@ -19,6 +20,7 @@ export const ids = {
   alice: "00000000-0000-7000-8000-00000000000a",
   bob: "00000000-0000-7000-8000-00000000000b",
   team: "00000000-0000-7000-8000-000000000001",
+  otherTeam: "00000000-0000-7000-8000-000000000002",
   issue1: "00000000-0000-7000-8000-000000000101",
   hidden: "00000000-0000-7000-8000-000000000102",
 };
@@ -37,7 +39,13 @@ const commentRules = defineModelRules(issuesSchema, "comment", {
   delete: { when: (comment, $) => $.canRead(comment.issue) },
   query: { fields: { body: ["is", "contains", "startsWith"], issueId: ["is"] }, maxLimit: 50 },
 });
-const permissions = definePermissions(issuesSchema, [userRules, teamRules, teamMemberRules, issueRules, commentRules]);
+const sharedIssueRead = issueRules.permissions.read as unknown as (issue: unknown, $: unknown) => Condition;
+/** The shared issue rules, narrowed to the team the session claims. */
+const currentTeamIssueRules = defineModelRules(issuesSchema, "issue", {
+  ...(issueRules.permissions as object),
+  read: (issue, $) => $.and(sharedIssueRead(issue, $), issue.teamId.is($.claims.currentTeam)),
+});
+const permissions = definePermissions(issuesSchema, [userRules, teamRules, teamMemberRules, currentTeamIssueRules, commentRules]);
 const engine = createEngine({ schema: issuesSchema, permissions, database: pool });
 await engine.migrate();
 await engine.start();
@@ -64,7 +72,8 @@ const sync = createSyncServer(engine, {
     const viewer = id ?? "";
     if (viewer !== ids.alice && viewer !== ids.bob) return null;
     const staff = role === "staff";
-    return { viewer, tenant, readOnly: role !== "user", load: staff ? "lazy" : "all", forceSync: staff };
+    const currentTeam = role === "away" ? ids.otherTeam : ids.team;
+    return { viewer, tenant, readOnly: role !== "user", load: staff ? "lazy" : "all", forceSync: staff, claims: { staff, currentTeam } };
   },
 });
 const server = createServer();

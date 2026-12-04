@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { evaluateRows, sessionTokens, type AccessRowSource } from "@clientdb/core";
+import { evaluateRows, sessionTokens, type AccessRowSource, type SessionClaims } from "@clientdb/core";
 import { issuesSchema } from "@clientdb/fixtures";
-import { createSchema, declareClaim, model, t, type ClientModelNames } from "@clientdb/schema";
+import { claim, createSchema, model, t, type ClientModelNames } from "@clientdb/schema";
 import {
   AccessCompileError,
   compilePlan,
@@ -86,8 +86,8 @@ describe("compilePlan: the repo's permission fixtures", () => {
       u3: [],
     };
     for (const [viewer, kinds] of Object.entries(granted)) {
-      const tokens = await viewerTokens(compiled, permissions, data, { id: viewer, claims: ["staff"] });
-      const session = sessionTokens(viewer, ["staff"]);
+      const tokens = await viewerTokens(compiled, permissions, data, { id: viewer, claims: { staff: true } });
+      const session = sessionTokens(viewer, { staff: true });
       expect(tokens.filter((token) => !session.includes(token))).toEqual(kinds);
       expect(tokens).toEqual(expect.arrayContaining(session));
     }
@@ -124,7 +124,6 @@ describe("compilePlan: the repo's permission fixtures", () => {
  * A schema exercising every atom
  * ---------------------------------------------------------------------------------------------- */
 
-const $staff = declareClaim("staff");
 const user = model({ name: t.string(), role: t.enum(["admin", "member"]).default("member"), active: t.boolean().default(true) });
 const org = model({ name: t.string() });
 const team = model({
@@ -147,7 +146,7 @@ const task = model({
   status: t.enum(["open", "done", "archived"]),
   note: t.string().restricted(),
 });
-const schema = createSchema({ user, org, team, member, project, block, task });
+const schema = createSchema({ user, org, team, member, project, block, task }, { claims: { staff: claim.boolean() } });
 type Schema = typeof schema;
 
 const isMember = defineRule(schema, "team", (row, $) => row.members.some((m) => m.userId.is($.viewer.id)), { name: "team.member" });
@@ -156,8 +155,8 @@ const rules = <N extends ClientModelNames<Schema>>(name: N, permissions: ModelPe
 const orgAdmins = { members: (viewer: string) => (viewer === "u1" ? ["o1"] : viewer === "u2" ? ["o1", "o2"] : []) };
 
 const fullRules = [
-  rules("user", { read: (row, $) => $.or(row.id.is($.viewer.id), $.and($.authenticated, row.role.is("admin")), $staff) }),
-  rules("org", { read: (row, $) => $.or($.group("orgAdmins", row.id), $staff) }),
+  rules("user", { read: (row, $) => $.or(row.id.is($.viewer.id), $.and($.authenticated, row.role.is("admin")), $.claims.staff) }),
+  rules("org", { read: (row, $) => $.or($.group("orgAdmins", row.id), $.claims.staff) }),
   rules("team", {
     read: { when: (row, $) => $.or(isMember(row), row.ownerId.is($.viewer.id), $.and($.canRead(row.org), row.plan.is("pro"))), fields: { code: (row) => isAdmin(row) } },
   }),
@@ -171,8 +170,8 @@ const fullRules = [
   rules("block", { read: (row, $) => row.userId.is($.viewer.id) }),
   rules("task", {
     read: {
-      when: (row, $) => $.or($.and($.canRead(row.project), row.status.in(["open", "done"])), $.and(row.assigneeId.is($.viewer.id), $.viewer.row.active), $.and($.not($staff), row.status.is("archived"), $.canRead(row.project))),
-      fields: { note: (row, $) => $.or(row.assigneeId.is($.viewer.id), $staff, $.and($.canRead(row.project), row.project.ownerId.isNot($.viewer.id))) },
+      when: (row, $) => $.or($.and($.canRead(row.project), row.status.in(["open", "done"])), $.and(row.assigneeId.is($.viewer.id), $.viewer.row.active), $.and($.not($.claims.staff), row.status.is("archived"), $.canRead(row.project))),
+      fields: { note: (row, $) => $.or(row.assigneeId.is($.viewer.id), $.claims.staff, $.and($.canRead(row.project), row.project.ownerId.isNot($.viewer.id))) },
     },
   }),
 ];
@@ -233,10 +232,10 @@ describe("compilePlan", () => {
       const source: AccessRowSource = { rows: (name) => data.all(name), get: (name, id) => data.get(name, id) ?? undefined };
       const interpreter = new RuleInterpreter(fullPermissions, data);
       for (const viewer of users) {
-        const claims = next() < 0.3 ? ["staff"] : [];
+        const claims: SessionClaims = next() < 0.3 ? { staff: true } : {};
         const tokens = new Set(await viewerTokens(compiled, fullPermissions, data, { id: viewer, claims }));
         const evaluation = evaluateRows(compiled.plan, source, { id: viewer, tokens });
-        const session = { id: viewer, claims: new Set(claims) };
+        const session = { id: viewer, claims };
         for (const name of Object.keys(compiled.plan.models)) {
           for (const row of data.all(name)) {
             const id = row.id as string;
@@ -314,7 +313,7 @@ describe("compilePlan", () => {
       reject([rules("member", { read: (row, $) => $.and($.authenticated, $.not($.canRead(row.team))) })], /\$\.not\(canRead\(team\)\) isn't supported; \$\.not applies to a viewer-side membership/);
       reject([rules("member", { read: (row, $) => $.not($.public) })], /\$\.not\(public\) isn't supported/);
       reject([rules("project", { read: (row, $) => $.and($.authenticated, $.not(row.tasks.some((task) => task.status.is("open")))) })], /\$\.not\(∃tasks\(status="open"\)\) isn't supported/);
-      const denied = build([rules("org", { read: (row, $) => $.and($.not($.group("orgAdmins", row.id)), $.not($staff)) })]).plan.models.org!.read;
+      const denied = build([rules("org", { read: (row, $) => $.and($.not($.group("orgAdmins", row.id)), $.not($.claims.staff)) })]).plan.models.org!.read;
       expect(denied).toEqual([{ atoms: [{ t: "deny", token: { t: "id", kind: "orgAdmins" } }, { t: "deny", token: { t: "claim", name: "staff" } }, { t: "authenticated" }] }]);
     });
 

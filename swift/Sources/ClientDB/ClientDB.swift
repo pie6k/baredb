@@ -2,12 +2,13 @@ import ClientDBCore
 import Foundation
 import Observation
 
-/// The session the server verified: who is signed in, the claims granted to them, and whether writes are refused.
+/// The session the server verified: who is signed in, the claims the server's session callback set, and whether
+/// writes are refused.
 public struct ClientSession: Sendable, Hashable {
   /// The signed-in viewer (nil when anonymous or not known yet).
   public let viewer: SessionViewer?
-  /// Names of the claims the server granted, sorted.
-  public let claims: [String]
+  /// The session's claims by name, as the server's session callback set them; unset claims are absent.
+  public let claims: [String: ClaimValue]
   /// Writes throw `CoreError` `.readOnly`: the database was opened with `readOnly: true`, or the server reports a
   /// read-only session.
   public let readOnly: Bool
@@ -15,8 +16,23 @@ public struct ClientSession: Sendable, Hashable {
   /// The signed-in viewer's id (nil when anonymous or not known yet).
   public var viewerId: String? { viewer?.id }
 
-  /// Whether the server granted the claim.
-  public func hasClaim(_ claim: String) -> Bool { claims.contains(claim) }
+  /// Whether the yes-or-no claim is set: `session.isGranted("staff")`.
+  public func isGranted(_ claim: String) -> Bool { claims[claim] == .granted }
+
+  /// The value of a claim holding one (`session.value(of: "currentTeam")`), or nil when it isn't set.
+  public func value(of claim: String) -> String? {
+    if case .value(let value) = claims[claim] { return value }
+    return nil
+  }
+
+  /// The values of a claim holding a list, or of one holding a single value; empty when it isn't set.
+  public func values(of claim: String) -> [String] {
+    switch claims[claim] {
+    case .values(let values): values
+    case .value(let value): [value]
+    default: []
+    }
+  }
 }
 
 /// The local database: a replica of the viewer's rows, typed entities and live queries over it, local
@@ -224,7 +240,7 @@ public final class ClientDB {
   /// The session the server verified (viewer, claims, read-only). Observable.
   public var session: ClientSession {
     ClientSession(
-      viewer: verifiedSession?.viewer, claims: verifiedSession?.claims ?? [], readOnly: isReadOnly || verifiedSession?.readOnly == true)
+      viewer: verifiedSession?.viewer, claims: verifiedSession?.claims ?? [:], readOnly: isReadOnly || verifiedSession?.readOnly == true)
   }
 
   /// The signed-in viewer's own row (nil when anonymous, not known yet, or not a `T`).

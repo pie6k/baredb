@@ -37,7 +37,7 @@ Read rules compile into an **access plan**: per model, alternatives (terms) of c
 
 - A change is routed to the viewers whose tokens its old or new values name (an issue with `teamId = t1` names `team.member|t1`), and the server decides per recipient from the change itself, without reading other rows.
 - Viewer-side tokens come from rows: a `teamMember` row with `userId = viewer` gives the viewer `team.member|<teamId>`. The server keeps them in `clientdb.viewer_tokens` and updates them in the drain step of the change that grants or revokes them.
-- A [claim](/docs/guides/permission-recipes#staff-and-other-facts-about-the-session) is a token too (`claim:staff|*`): the session callback grants it, with no rows involved.
+- A [claim](/docs/server/permissions#claims-values-the-session-callback-sets) is a token too (`claim:staff|*`, or `claim:currentTeam|<teamId>` for a claim holding an id): the session callback sets it, with no rows involved.
 - The device receives the plan and evaluates it over what it holds. Rows readable through a parent (`$.canRead(comment.issue)`) follow that parent on the device: when the issue goes, its comments go with it.
 
 A restricted field has its own terms. A viewer who reads the row but not the field receives the row with that field left out (`undefined` on the client). Details in [Tokens and the access plan](/docs/server/access-plan).

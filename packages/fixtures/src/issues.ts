@@ -1,4 +1,4 @@
-import { createSchema, model, t } from "@clientdb/schema";
+import { claim, createSchema, model, t } from "@clientdb/schema";
 
 /** The small users/teams/issues example from the design doc (§3.1, §3.5). */
 export const user = model({ name: t.string() }, { load: "eager" });
@@ -28,6 +28,9 @@ export const comment = model({
 
 export const issuesModels = { user, team, teamMember, issue, comment };
 
-export const issuesSchema = createSchema(issuesModels);
+/** `staff`: a yes-or-no claim; `currentTeam`: the team a session is about. */
+export const issuesClaims = { staff: claim.boolean(), currentTeam: claim.idOf("team") };
+
+export const issuesSchema = createSchema(issuesModels, { claims: issuesClaims });
 
 export type IssuesSchema = typeof issuesSchema;

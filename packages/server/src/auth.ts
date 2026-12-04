@@ -1,5 +1,5 @@
-import type { LoadMode } from "@clientdb/core";
-import { isClaim, isClaimGrant, type ClaimGrant } from "@clientdb/schema";
+import type { LoadMode, SessionClaims } from "@clientdb/core";
+import type { AnySchema, ClaimInputs, ClaimTypes } from "@clientdb/schema";
 
 /**
  * Identity for the sync endpoints. The server trusts exactly one thing: what your `session(request)` callback
@@ -8,11 +8,15 @@ import { isClaim, isClaimGrant, type ClaimGrant } from "@clientdb/schema";
  */
 
 /** What your `session(request)` callback returns for a signed-in request (`null` when nobody is signed in). */
-export interface SyncSession {
+export interface SyncSession<S extends AnySchema = AnySchema> {
   /** The id of the signed-in user's row of the viewer model. */
   readonly viewer: string;
-  /** Claims granted to this session: `[$staff(isStaff)]`. A grant made with `false` isn't granted. */
-  readonly claims?: readonly ClaimGrant[];
+  /**
+   * The session's claims, declared in the schema: `{ staff: isStaff, currentTeam: teamId }`. A claim is whatever you
+   * set here, and grants exactly what the rules using it say: check it here (that the viewer belongs to the team),
+   * or write the rules to check membership too. Leaving a claim out is the same as `false`, `null` or `[]`.
+   */
+  readonly claims?: ClaimInputs<S["claims"]>;
   /** The session may read but not write: the server refuses its writes with `ReadOnly`. */
   readonly readOnly?: boolean;
   /** The tenant of engine-owned tables (default `"default"`; Prisma tables have only that one). */
@@ -37,16 +41,16 @@ export interface AnonymousSyncSession {
   readonly tenant: string;
 }
 
-export type SessionResult = SyncSession | AnonymousSyncSession | null | undefined;
+export type SessionResult<S extends AnySchema = AnySchema> = SyncSession<S> | AnonymousSyncSession | null | undefined;
 
-export type SessionFn<R> = (request: R) => SessionResult | Promise<SessionResult>;
+export type SessionFn<R, S extends AnySchema = AnySchema> = (request: R) => SessionResult<S> | Promise<SessionResult<S>>;
 
 /** What the engine runs a request as: a verified session, or an anonymous one (`viewer: null`, read-only). */
 export interface Session {
   readonly viewer: string | null;
   readonly tenant: string;
-  /** Names of the granted claims, sorted. */
-  readonly claims: readonly string[];
+  /** The claims the session callback set (`true`, a value or a list of values), by name; unset ones are absent. */
+  readonly claims: SessionClaims;
   readonly readOnly: boolean;
   /** The most the session's client may download at once (see `SyncSession.load`). */
   readonly load: LoadMode;
@@ -57,46 +61,104 @@ export interface Session {
 export const DEFAULT_TENANT = "default";
 
 /** The session of signed-out requests on routes that serve them (`anonymous: true`). */
-export const ANONYMOUS_SESSION: Session = Object.freeze({ viewer: null, tenant: DEFAULT_TENANT, claims: Object.freeze([]) as readonly string[], readOnly: true, load: "schema", forceSync: false });
+export const ANONYMOUS_SESSION: Session = Object.freeze({ viewer: null, tenant: DEFAULT_TENANT, claims: Object.freeze({}) as SessionClaims, readOnly: true, load: "schema", forceSync: false });
 
-/** A session for calling the engine directly (`engine.bootstrap(session)` in tests and jobs); `null`: anonymous. */
-export function createSession(
+/**
+ * A session for calling the engine directly (`engine.bootstrap(session)` in tests and jobs); `null`: anonymous. Pass
+ * the schema to check `claims` against its declarations.
+ */
+export function createSession<S extends AnySchema = AnySchema>(
   viewer: string | null,
-  options: { readonly claims?: readonly ClaimGrant[]; readonly readOnly?: boolean; readonly tenant?: string; readonly load?: LoadMode; readonly forceSync?: boolean } = {},
+  options: {
+    readonly claims?: ClaimInputs<S["claims"]>;
+    readonly readOnly?: boolean;
+    readonly tenant?: string;
+    readonly load?: LoadMode;
+    readonly forceSync?: boolean;
+    readonly schema?: S;
+  } = {},
 ): Session {
   if (viewer === null) return { ...ANONYMOUS_SESSION, tenant: options.tenant ?? DEFAULT_TENANT };
-  return checkedSession({ viewer, ...options }, false);
+  const { schema, ...session } = options;
+  return checkedSession({ viewer, ...session } as SyncSession, false, schema?.claims);
 }
 
 /**
  * Resolves what `session(request)` returned: null means "refuse" (401) unless signed-out requests are served
- * (`anonymous`). `readOnly` (the route's option) makes every session read-only.
+ * (`anonymous`). `readOnly` (the route's option) makes every session read-only. `claims` are the schema's
+ * declarations the session's claims are checked against.
  */
-export function resolveSession(result: SessionResult, options: { readonly anonymous: boolean; readonly readOnly: boolean }): Session | null {
+export function resolveSession(result: SessionResult, options: { readonly anonymous: boolean; readonly readOnly: boolean; readonly claims?: ClaimTypes }): Session | null {
   if (result === null || result === undefined) return options.anonymous ? ANONYMOUS_SESSION : null;
   if (result.viewer === null) return options.anonymous ? { ...ANONYMOUS_SESSION, tenant: result.tenant ?? DEFAULT_TENANT } : null;
-  return checkedSession(result, options.readOnly);
+  return checkedSession(result, options.readOnly, options.claims);
 }
 
-function checkedSession(result: SyncSession, readOnly: boolean): Session {
+function checkedSession(result: SyncSession, readOnly: boolean, declared: ClaimTypes | undefined): Session {
   if (typeof result !== "object" || typeof result.viewer !== "string" || result.viewer === "") {
     throw new Error("clientdb: session() must return { viewer, claims?, readOnly?, tenant?, load?, forceSync? } with the viewer's id, or null when nobody is signed in");
   }
   if (result.load !== undefined && !isLoadMode(result.load)) throw new Error(`clientdb: session() returned load: ${JSON.stringify(result.load)}; use "lazy", "schema" or "all"`);
-  const claims = new Set<string>();
-  for (const grant of result.claims ?? []) {
-    if (isClaim(grant)) throw new Error(`clientdb: session() returned the claim "${grant.claim}" itself; grant it by calling it: claims: [$${grant.claim}()]`);
-    if (!isClaimGrant(grant)) throw new Error("clientdb: session() claims must be grants of declared claims, like claims: [$staff(isStaff)]");
-    if (grant.granted) claims.add(grant.claim);
-  }
   return {
     viewer: result.viewer,
     tenant: result.tenant ?? DEFAULT_TENANT,
-    claims: [...claims].sort(),
+    claims: normalizeClaims(result.claims, declared, "session()"),
     readOnly: readOnly || result.readOnly === true,
     load: result.load ?? "schema",
     forceSync: result.forceSync === true,
   };
+}
+
+/**
+ * A session's claims as `Session.claims` holds them: `true` for a set yes-or-no claim, a value, or a sorted list of
+ * values; unset ones (`false`, `null`, `[]`, left out) are absent. With `declared` (the schema's `claims`), each
+ * must be declared and of its declared kind.
+ */
+export function normalizeClaims(claims: unknown, declared: ClaimTypes | undefined, where: string): SessionClaims {
+  if (claims === undefined || claims === null) return EMPTY_CLAIMS;
+  if (typeof claims !== "object" || Array.isArray(claims)) {
+    throw new Error(`clientdb: ${where} claims must be an object of the schema's claims, like claims: { staff: isStaff, currentTeam: teamId }`);
+  }
+  const out: Record<string, true | string | readonly string[]> = {};
+  for (const name of Object.keys(claims).sort()) {
+    const value = (claims as Record<string, unknown>)[name];
+    const kind = declared?.[name]?.kind;
+    if (declared && !kind) {
+      const known = Object.keys(declared);
+      throw new Error(`clientdb: ${where} set the claim "${name}", which the schema doesn't declare (${known.length ? `declared: ${known.join(", ")}` : "declare it in the schema's claims"})`);
+    }
+    const wrong = (expected: string) => new Error(`clientdb: ${where} set claims.${name} to ${JSON.stringify(value)}; it holds ${expected}`);
+    if (value === undefined || value === null || value === false) continue;
+    if (value === true) {
+      if (kind && kind !== "boolean") throw wrong(kind === "string" || kind === "id" ? "one string, or null" : "a list of strings");
+      out[name] = true;
+    } else if (typeof value === "string") {
+      if (kind && kind !== "string" && kind !== "id") throw wrong(kind === "boolean" ? "true or false" : "a list of strings");
+      out[name] = claimValue(value, name, where);
+    } else if (Array.isArray(value)) {
+      if (kind && kind !== "strings" && kind !== "ids") throw wrong(kind === "boolean" ? "true or false" : "one string, or null");
+      const values = new Set<string>();
+      for (const each of value) {
+        if (typeof each !== "string") throw wrong("a list of strings");
+        values.add(claimValue(each, name, where));
+      }
+      if (values.size) out[name] = Object.freeze([...values].sort());
+    } else throw wrong("true or false, a string, or a list of strings");
+  }
+  return Object.freeze(out);
+}
+
+const EMPTY_CLAIMS: SessionClaims = Object.freeze({});
+
+function claimValue(value: string, name: string, where: string): string {
+  if (value === "") throw new Error(`clientdb: ${where} set claims.${name} to an empty string; use null when the session has none`);
+  if (value.includes("\u001f")) throw new Error(`clientdb: ${where} set claims.${name} to a value with a control character (U+001F)`);
+  return value;
+}
+
+/** Whether two sessions' claims are the same. */
+export function sameClaims(a: SessionClaims, b: SessionClaims): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
 }
 
 export function isLoadMode(value: unknown): value is LoadMode {
@@ -229,13 +291,18 @@ export async function verifySyncToken(token: string, secret: string): Promise<Sy
   const claims = await verifyJwtToken(token, { secret, audience: SYNC_TOKEN_AUDIENCE });
   if (!claims) return null;
   const tenant = typeof claims.tenant === "string" ? claims.tenant : DEFAULT_TENANT;
-  const granted = Array.isArray(claims.claims) ? claims.claims.filter((claim): claim is string => typeof claim === "string") : [];
+  let granted: SessionClaims;
+  try {
+    granted = normalizeClaims(claims.claims ?? {}, undefined, "sync token");
+  } catch {
+    return null;
+  }
   const session: Session =
     typeof claims.sub === "string"
       ? {
           viewer: claims.sub,
           tenant,
-          claims: [...new Set(granted)].sort(),
+          claims: granted,
           readOnly: claims.readOnly === true,
           load: isLoadMode(claims.load) ? claims.load : "schema",
           forceSync: claims.forceSync === true,
@@ -351,7 +418,7 @@ export async function mintSyncToken(session: Session, options: SyncTokenOptions)
     {
       sub: session.viewer ?? undefined,
       tenant: session.tenant,
-      claims: [...session.claims],
+      claims: session.claims,
       readOnly: session.readOnly,
       load: session.load,
       forceSync: session.forceSync,

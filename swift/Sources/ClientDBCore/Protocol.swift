@@ -563,16 +563,44 @@ public struct SessionViewer: Sendable, Hashable {
   public var json: JSONValue { ["model": .string(model), "id": .string(id)] }
 }
 
+/// A session claim as the server's session callback set it: a set yes-or-no claim, one value, or several.
+public enum ClaimValue: Sendable, Hashable {
+  case granted
+  case value(String)
+  case values([String])
+
+  /// `true`, a string or a list of strings; nil for anything else (an unset claim is absent from the map).
+  init?(json: JSONValue) {
+    if json.boolValue == true {
+      self = .granted
+    } else if let value = json.stringValue {
+      self = .value(value)
+    } else if let values = json.arrayValue {
+      self = .values(values.compactMap(\.stringValue))
+    } else {
+      return nil
+    }
+  }
+
+  public var json: JSONValue {
+    switch self {
+    case .granted: .bool(true)
+    case .value(let value): .string(value)
+    case .values(let values): stringList(values)
+    }
+  }
+}
+
 /// The session the server verified (`meta`, the WebSocket `hello` and `session`).
 public struct SessionState: Sendable, Hashable {
   /// Nil for anonymous sessions.
   public var viewer: SessionViewer?
-  /// Names of the claims granted to the session, sorted.
-  public var claims: [String]
+  /// The session's claims by name, as the server's session callback set them; unset claims are absent.
+  public var claims: [String: ClaimValue]
   /// The server refuses the session's writes (`ReadOnly`); anonymous sessions are always read-only.
   public var readOnly: Bool
 
-  public init(viewer: SessionViewer?, claims: [String] = [], readOnly: Bool = false) {
+  public init(viewer: SessionViewer?, claims: [String: ClaimValue] = [:], readOnly: Bool = false) {
     self.viewer = viewer
     self.claims = claims
     self.readOnly = readOnly
@@ -580,11 +608,17 @@ public struct SessionState: Sendable, Hashable {
 
   public init(json: JSONValue) {
     viewer = SessionViewer.from(json["viewer"])
-    claims = strings(json["claims"])
+    var claims: [String: ClaimValue] = [:]
+    for (name, value) in json["claims"]?.objectValue ?? JSONObject() {
+      if let claim = ClaimValue(json: value) { claims[name] = claim }
+    }
+    self.claims = claims
     readOnly = json["readOnly"]?.boolValue ?? false
   }
 
-  public var json: JSONValue { ["viewer": viewer?.json ?? .null, "claims": stringList(claims), "readOnly": .bool(readOnly)] }
+  public var json: JSONValue {
+    ["viewer": viewer?.json ?? .null, "claims": .object(JSONObject(claims.keys.sorted().map { ($0, claims[$0]!.json) })), "readOnly": .bool(readOnly)]
+  }
 }
 
 // MARK: - Server queries

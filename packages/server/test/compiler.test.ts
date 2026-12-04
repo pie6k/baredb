@@ -2,7 +2,7 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { evaluateRows, type AccessRowSource } from "@clientdb/core";
 import { agencySchema, issuesSchema } from "@clientdb/fixtures";
-import { createSchema, declareClaim, model, t, type ClientModelNames } from "@clientdb/schema";
+import { claim, createSchema, model, t, type ClientModelNames } from "@clientdb/schema";
 import {
   compilePlan,
   defineModelRules,
@@ -266,16 +266,15 @@ describe("access compiler", () => {
   });
 
   it("compiles claims to claim atoms the session's tokens satisfy, in $.anyOf, $.or and $.and", async () => {
-    const $staff = declareClaim("staff");
     const permissions = define([
-      rules("user", { read: (user, $) => $.or(user.id.is($.viewer.id), $staff) }),
+      rules("user", { read: (user, $) => $.or(user.id.is($.viewer.id), $.claims.staff) }),
       rules("team", {
         read: (team, $) => {
-          return $.anyOf({ member: team.members.some((member) => member.userId.is($.viewer.id)), staff: $staff });
+          return $.anyOf({ member: team.members.some((member) => member.userId.is($.viewer.id)), staff: $.claims.staff });
         },
       }),
       rules("teamMember", { read: (member, $) => member.team.members.some((m) => m.userId.is($.viewer.id)) }),
-      rules("issue", { read: (issue, $) => $.or(issue.team.members.some((m) => m.userId.is($.viewer.id)), $.and($staff, $.not(issue.hidden))) }),
+      rules("issue", { read: (issue, $) => $.or(issue.team.members.some((m) => m.userId.is($.viewer.id)), $.and($.claims.staff, $.not(issue.hidden))) }),
     ]);
     const access = compilePlan(issuesSchema, permissions);
     expect(access.plan.models.issue!.read.map((term) => term.atoms)).toEqual([
@@ -295,11 +294,11 @@ describe("access compiler", () => {
     // Claim tokens come from the session, never from the viewer's stored memberships.
     expect(await viewerTokens(access, permissions, db, { id: "alice" })).not.toContain("claim:staff|*");
     const source: AccessRowSource = { rows: (model) => db.all(model), get: (model, id) => db.get(model, id) ?? undefined };
-    const staffTokens = new Set(await viewerTokens(access, permissions, db, { id: "alice", claims: ["staff"] }));
+    const staffTokens = new Set(await viewerTokens(access, permissions, db, { id: "alice", claims: { staff: true } }));
     expect([...evaluateRows(access.plan, source, { id: "alice", tokens: staffTokens }).rows.issue!]).toEqual(["i1"]);
 
     const interpreter = new RuleInterpreter(permissions, db);
-    const staff = { id: "alice", claims: new Set(["staff"]) };
+    const staff = { id: "alice", claims: { staff: true as const } };
     expect(await interpreter.canRead("issue", open, staff)).toBe(true);
     expect(await interpreter.canRead("issue", hidden, staff)).toBe(false);
     expect(await interpreter.canRead("issue", open, { id: "alice" })).toBe(false);
@@ -307,14 +306,14 @@ describe("access compiler", () => {
   });
 
   it("compiles a missing claim to a deny and a claim next to a viewer condition to both atoms", () => {
-    const $staff = declareClaim("staff");
-    expect(atoms(define([rules("issue", { read: (issue, $) => $.and($.authenticated, $.not($staff), $.not(issue.hidden)) })]), "issue")).toEqual([
+    expect(atoms(define([rules("issue", { read: (issue, $) => $.and($.authenticated, $.not($.claims.staff), $.not(issue.hidden)) })]), "issue")).toEqual([
       [{ t: "authenticated" }, { t: "deny", token: { t: "claim", name: "staff" } }, { t: "local", condition: { t: "ne", field: "hidden", value: true } }],
     ]);
-    expect(atoms(define([rules("issue", { read: (issue, $) => $.and($staff, $.viewer.row.name.is("Ann"), $.not(issue.hidden)) })]), "issue")).toEqual([
+    expect(atoms(define([rules("issue", { read: (issue, $) => $.and($.claims.staff, $.viewer.row.name.is("Ann"), $.not(issue.hidden)) })]), "issue")).toEqual([
       [{ t: "claim", name: "staff" }, { t: "local", condition: { t: "ne", field: "hidden", value: true } }, { t: "global", kind: 'viewer[viewer.name="Ann"]' }],
     ]);
-    expect(() => declareClaim("not a name")).toThrow();
+    expect(() => createSchema({ user: model({}) }, { claims: { "not a name": claim.boolean() } })).toThrow(/claim name "not a name"/);
+    expect(() => createSchema({ user: model({}) }, { claims: { team: claim.idOf("team" as "user") } })).toThrow(/not a model of this schema/);
   });
 
   it("the plan with viewer tokens agrees with the rule interpreter on random worlds (oracle)", async () => {

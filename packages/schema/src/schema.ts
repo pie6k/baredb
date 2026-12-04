@@ -2,6 +2,7 @@ import type { AnyField, FieldConfig, FieldIsGenerated, FieldIsOptionalOnInsert, 
 import { hashString, stableStringify } from "./hash";
 import type { AnyModel, AnyModelInput, Columns, LoadMode, ModelDef, ModelFields, ModelServerOnly, ModelUniqueKeys } from "./model";
 import type { AnyEdge, BelongsTo, Edge, KeyColumn, OnDelete } from "./relations";
+import { checkedClaims, type ClaimKind, type ClaimType, type ClaimTypes } from "./claims";
 
 export interface ForwardRelationMeta {
   readonly name: string;
@@ -65,6 +66,7 @@ export interface Schema<
   M extends Record<string, AnyModel> = Record<string, AnyModel>,
   E extends readonly AnyEdge[] = readonly AnyEdge[],
   V extends string = string,
+  C extends ClaimTypes = {},
 > {
   readonly models: M;
   readonly edges: E;
@@ -72,9 +74,11 @@ export interface Schema<
   readonly hash: string;
   /** The model whose rows are the signed-in users (`db.$viewer`, `$.viewer`), or null when there is none. */
   readonly viewer: V | null;
+  /** Values the session callback sets on each session (`claims` of `createSchema`), by name. */
+  readonly claims: C;
 }
 
-export type AnySchema = Schema<Record<string, AnyModel>, readonly AnyEdge[], string>;
+export type AnySchema = Schema<Record<string, AnyModel>, readonly AnyEdge[], string, ClaimTypes>;
 
 /**
  * The type of a built schema, to name it once so editor hovers stay short:
@@ -96,7 +100,19 @@ type DefaultViewer<M, O> = O extends { readonly viewer: infer V extends string }
 export interface SchemaOptions<M> {
   /** The model whose rows are the signed-in users. Default: the `user` model, when there is one. */
   readonly viewer?: keyof M & string;
+  /**
+   * Values the session callback sets on each session, which rules read as `$.claims.<name>`:
+   * `claims: { staff: claim.boolean(), currentTeam: claim.idOf("team") }`. A claim is whatever the callback sets, so
+   * the callback checks it (that the viewer belongs to the team), or the rules that use it also check membership.
+   */
+  readonly claims?: Readonly<Record<string, ClaimType<ClaimKind, (keyof M & string) | null>>>;
 }
+
+/** The `claims` option's types (none when it is left out). */
+export type ClaimsOf<O> = O extends { readonly claims: infer C extends ClaimTypes } ? C : {};
+
+/** The claims a schema declares. */
+export type SchemaClaims<S extends AnySchema> = S["claims"];
 
 /* ------------------------------------------------------------------------------------------------
  * createSchema(): names the models, derives the relations, reports cross-model mistakes on the model's key
@@ -142,7 +158,7 @@ type SchemaCheck<M extends Record<string, AnyModelInput>, E = EdgesOf<M>> = {
 export function createSchema<const M extends Record<string, AnyModelInput>, const O extends SchemaOptions<M> = {}>(
   models: M & SchemaCheck<M>,
   options?: O,
-): Schema<NamedModels<M>, readonly EdgesOf<M>[], DefaultViewer<M, O>> {
+): Schema<NamedModels<M>, readonly EdgesOf<M>[], DefaultViewer<M, O>, ClaimsOf<O>> {
   const named: Record<string, AnyModel> = {};
   const edges: AnyEdge[] = [];
   for (const [name, input] of Object.entries(models as Record<string, AnyModelInput>)) {
@@ -173,7 +189,8 @@ export function createSchema<const M extends Record<string, AnyModelInput>, cons
   const viewer = options?.viewer ?? (meta.user && !meta.user.serverOnly ? "user" : null);
   if (viewer !== null && !meta[viewer]) throw new Error(`createSchema: unknown viewer model "${viewer}"`);
   if (viewer !== null && meta[viewer]!.serverOnly) throw new Error(`createSchema: the viewer model "${viewer}" can't be serverOnly`);
-  return { models: named, edges, meta, hash, viewer } as never;
+  const claims = checkedClaims(options?.claims, meta, "createSchema");
+  return { models: named, edges, meta, hash, viewer, claims } as never;
 }
 
 /** What stored data depends on (an id prefix only changes new ids, so it is in the model hash instead). */

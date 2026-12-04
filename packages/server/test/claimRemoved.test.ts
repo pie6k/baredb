@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { WebSocket as NodeWebSocket } from "ws";
 import { createDatabaseClient } from "@clientdb/client";
 import { createSyncServer, requestToken } from "@clientdb/server";
-import { $staff, framecastPermissions, framecastSchema, seedFramecast } from "./framecast";
+import { framecastPermissions, framecastSchema, seedFramecast } from "./framecast";
 import { describePg, freshEngine } from "./pg";
 
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -21,7 +21,7 @@ describePg("a claim the session loses between requests", () => {
     // The session is resolved on every request: the staff claim follows an allowlist that can change.
     let staff = true;
     // Sessions are checked again every second on open sockets.
-    const sync = createSyncServer(env.engine, { session: (request) => ({ viewer: requestToken(request)!, claims: [$staff(staff)], load: "lazy" }), tokens: { secret: "x".repeat(32), ttlSeconds: 1 } });
+    const sync = createSyncServer(env.engine, { session: (request) => ({ viewer: requestToken(request)!, claims: { staff: staff }, load: "lazy" }), tokens: { secret: "x".repeat(32), ttlSeconds: 1 } });
     const server: Server = createServer();
     sync.attach(server);
     await new Promise<void>((resolve) => server.listen(0, resolve));
@@ -85,7 +85,7 @@ describePg("a claim the session loses between requests", () => {
     await env.engine.idle();
     // The socket's session is checked again only after the default 5 minutes; every HTTP request resolves it afresh.
     let staff = true;
-    const sync = createSyncServer(env.engine, { session: (request) => ({ viewer: requestToken(request)!, claims: [$staff(staff)], load: "lazy" }) });
+    const sync = createSyncServer(env.engine, { session: (request) => ({ viewer: requestToken(request)!, claims: { staff: staff }, load: "lazy" }) });
     const server: Server = createServer();
     sync.attach(server);
     await new Promise<void>((resolve) => server.listen(0, resolve));
@@ -143,7 +143,7 @@ describePg("a claim the session loses between requests", () => {
     const sync = createSyncServer(env.engine, {
       session: (request) => {
         const token = requestToken(request)!;
-        return { viewer: token.replace(/:admin$/, ""), claims: [$staff(token.endsWith(":admin"))], load: "lazy" };
+        return { viewer: token.replace(/:admin$/, ""), claims: { staff: token.endsWith(":admin") }, load: "lazy" };
       },
       // Open sockets check their session again every second.
       tokens: { secret: "x".repeat(32), ttlSeconds: 1 },
@@ -207,7 +207,7 @@ describePg("a claim the session loses between requests", () => {
     await env.engine.idle();
     const cookieSession = (cookie: string | undefined) => {
       const role = /role=(\w+)/.exec(cookie ?? "")?.[1];
-      return { viewer: ids.sam, claims: [$staff(role === "admin")], load: "lazy" as const };
+      return { viewer: ids.sam, claims: { staff: role === "admin" }, load: "lazy" as const };
     };
     const sync = createSyncServer(env.engine, { session: (request) => cookieSession(request.headers.cookie) });
     const server: Server = createServer();
@@ -278,7 +278,7 @@ describePg("a claim the session loses between requests", () => {
     const ids = await seedFramecast(env.engine);
     await env.engine.idle();
     const options = {
-      session: (request: { headers: Record<string, string | string[] | undefined> }) => ({ viewer: ids.sam, claims: [$staff(/role=admin/.test(String(request.headers.cookie ?? "")))], load: "lazy" as const }),
+      session: (request: { headers: Record<string, string | string[] | undefined> }) => ({ viewer: ids.sam, claims: { staff: /role=admin/.test(String(request.headers.cookie ?? "")) }, load: "lazy" as const }),
       tokens: { secret: "x".repeat(32) },
     };
     const listen = async () => {
@@ -346,7 +346,7 @@ describePg("a claim the session loses between requests", () => {
     let allowlisted = true;
     let revoked = false;
     const sync = createSyncServer(env.engine, {
-      session: (request) => (revoked || !/session=sam/.test(String(request.headers.cookie)) ? null : { viewer: ids.sam, claims: [$staff(allowlisted)], load: "lazy" }),
+      session: (request) => (revoked || !/session=sam/.test(String(request.headers.cookie)) ? null : { viewer: ids.sam, claims: { staff: allowlisted }, load: "lazy" }),
     });
     const server: Server = createServer();
     sync.attach(server);

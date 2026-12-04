@@ -137,11 +137,14 @@ export const auditEntry = model(
 ```
 
 ```ts title="src/sync/schema/index.ts"
-import { createSchema, type InferSchema } from "@clientdb/schema";
+import { claim, createSchema, type InferSchema } from "@clientdb/schema";
 import { team, teamMember, user } from "./accounts";
 import { auditEntry, device, license, payment, refund, subscription } from "./billing";
 
-const builtSchema = createSchema({ user, team, teamMember, subscription, license, device, payment, refund, auditEntry });
+const builtSchema = createSchema(
+  { user, team, teamMember, subscription, license, device, payment, refund, auditEntry },
+  { claims: { staff: claim.boolean() } }, // see Claims below
+);
 
 /** A named type, so editor hovers stay short. */
 export interface Schema extends InferSchema<typeof builtSchema> {}
@@ -177,9 +180,11 @@ Framecast's `schema.prisma` already describes every model, field and relation. `
 
 ```ts title="src/sync/schema.ts"
 import { fromPrisma } from "@clientdb/prisma";
+import { claim } from "@clientdb/schema";
 import { prismaModels } from "@/generated/clientdb";
 
 export const schema = fromPrisma(prismaModels, {
+  claims: { staff: claim.boolean() },
   serverOnly: ["AuditEntry"],
   omit: { Payment: ["stripePaymentIntentId"] }, // never leaves the server
   models: {
@@ -294,23 +299,16 @@ See [Writes from your server](/docs/server/postgres#writes-from-your-server).
 
 ## Claims
 
-A claim is a fact about the signed-in session that isn't a row, such as "this person has an active staff login". Declare each claim once, in a file both server and client import:
+A claim is a value your session callback sets on each session, such as "this person has an active staff login" (`staff: claim.boolean()` in the schema above) or "the team this host shows" (`currentTeam: claim.idOf("team")`). The session callback sets it, rules read it as `$.claims.staff`, and the client reads `db.$session.claims.staff`. All three are typed from the schema's declaration, so a misspelled claim is a compile error.
 
-```ts title="src/sync/claims.ts"
-import { declareClaim } from "@clientdb/schema";
-
-export const $staff = declareClaim("staff");
-```
-
-Your session callback grants it, rules check it, and the client can ask for it. All three use the same typed value, so a misspelled claim is a compile error. Claims are yes-or-no.
+A claim grants exactly what the rules using it say, and nothing checks it for you: your session callback decides it from something it trusts. See [Claims](/docs/server/permissions#claims-values-the-session-callback-sets) for claims holding ids, such as one team per host.
 
 ## Permissions
 
-One file per area. A rule receives the row and `$`, the permission helpers. A claim works anywhere a condition does: in `$.anyOf`, `$.and` and `$.or`.
+One file per area. A rule receives the row and `$`, the permission helpers. A yes-or-no claim (`$.claims.staff`) works anywhere a condition does: in `$.anyOf`, `$.and` and `$.or`.
 
 ```ts title="src/sync/permissions/accounts.ts"
 import { defineModelRules, defineRule } from "@clientdb/server";
-import { $staff } from "../claims";
 import { schema } from "../schema";
 
 export const isTeamMember = defineRule(schema, "team", (team, $) => {
@@ -337,7 +335,7 @@ export const userRules = defineModelRules(schema, "user", {
       teammate: user.memberships.some((membership) => {
         return isTeamMember(membership.team);
       }),
-      staff: $staff,
+      staff: $.claims.staff,
     });
   },
   update: {
@@ -355,7 +353,7 @@ export const userRules = defineModelRules(schema, "user", {
 
 export const teamRules = defineModelRules(schema, "team", {
   read: (team, $) => {
-    return $.or(isTeamMember(team), $staff);
+    return $.or(isTeamMember(team), $.claims.staff);
   },
   create: {
     when: (team, $) => {
@@ -410,7 +408,6 @@ export const teamMemberRules = defineModelRules(schema, "teamMember", {
 
 ```ts title="src/sync/permissions/billing.ts"
 import { defineModelRules, defineRule } from "@clientdb/server";
-import { $staff } from "../claims";
 import { schema } from "../schema";
 import { isTeamAdmin } from "./accounts";
 
@@ -423,7 +420,7 @@ export const canManageBilling = defineRule(schema, "subscription", (subscription
 
 export const subscriptionRules = defineModelRules(schema, "subscription", {
   read: (subscription, $) => {
-    return $.or(canManageBilling(subscription), $staff);
+    return $.or(canManageBilling(subscription), $.claims.staff);
   },
 });
 
@@ -438,7 +435,7 @@ export const licenseRules = defineModelRules(schema, "license", {
         return $.anyOf({
           customer: license.subscription.customerId.is($.viewer.id),
           assignee: license.assigneeId.is($.viewer.id),
-          staff: $staff,
+          staff: $.claims.staff,
         });
       },
     },
@@ -506,7 +503,6 @@ Your server says who is signed in; the browser never does:
 import type { SyncSession } from "@clientdb/server";
 import { auth } from "@/lib/auth";
 import { getStaffLogin } from "@/lib/staff";
-import { $staff } from "./claims";
 
 export async function getSyncSession(request: Request, options: { asStaff: boolean }): Promise<SyncSession | null> {
   const session = await auth.api.getSession({ headers: request.headers });
@@ -517,7 +513,7 @@ export async function getSyncSession(request: Request, options: { asStaff: boole
   const isStaff = staffLogin !== null;
   return {
     viewer: session.user.id,
-    claims: [$staff(isStaff)], // granted only when the argument is true (the default)
+    claims: { staff: isStaff },
     readOnly: session.user.suspendedAt !== null, // may read, may not write
     load: isStaff ? "lazy" : "all", // the most this session's client may download at once
     forceSync: isStaff, // may read rows again straight from the database
@@ -525,20 +521,19 @@ export async function getSyncSession(request: Request, options: { asStaff: boole
 }
 ```
 
-Only the admin route asks for `$staff` (see [Server setup](#nextjs)). A staff member opening the customer dashboard is an ordinary customer there, so its eager models don't load every customer they could read as staff.
+Only the admin route sets `staff` (see [Server setup](#nextjs)). A staff member opening the customer dashboard is an ordinary customer there, so its eager models don't load every customer they could read as staff.
 
 `load` guards downloads on the server, whatever a client asks for: a customer's dashboard may download everything its user reads (`"all"`), and a staff session only rows by id, unique field, relation or server query (`"lazy"`), never a whole model. The default, `"schema"`, allows the schema's eager models and whole-model reads. A client asking for more is refused with a `NotAllowedError` (see [Load modes](/docs/guides/load-modes)). `forceSync` is off unless the session allows it (see [Force sync](#force-sync-reading-rows-again-from-the-database)).
 
-clientdb calls the session callback on every HTTP request, and on a live WebSocket each time its sync token renews (every 5 minutes by default, `tokens.ttlSeconds`). So when the two-day staff login ends, the next check finds no `$staff`, and the server removes from that device every row it could read only as staff. Nothing else to set up: a claim lasts as long as your callback keeps granting it.
+clientdb calls the session callback on every HTTP request, and on a live WebSocket each time its sync token renews (every 5 minutes by default, `tokens.ttlSeconds`). So when the two-day staff login ends, the next check sets no `staff`, and the server removes from that device every row it could read only as staff. Nothing else to set up: a claim lasts as long as your callback keeps setting it.
 
-On the client, `db.$viewer` is the signed-in user's row, and `db.$session` holds what the server verified: `viewerId`, `claims`, `readOnly` and `hasClaim(claim)`.
+On the client, `db.$viewer` is the signed-in user's row, and `db.$session` holds the rest of what the server verified: `claims` (each declared claim, typed) and `readOnly`.
 
 ```ts title="src/app/admin/session.ts"
 import { adminDb } from "@/sync/adminDb";
-import { $staff } from "@/sync/claims";
 
 export function canIssueRefunds() {
-  return adminDb.$session.hasClaim($staff);
+  return adminDb.$session.claims.staff;
 }
 
 export async function signOut() {
