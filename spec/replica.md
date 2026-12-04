@@ -176,7 +176,7 @@ While a full revalidation is pending, the packet waits (it is applied, in order,
 - **invalidate(models, lazyOnly?):** those models are revalidated (§7.4); with `lazyOnly` (rows that may have become readable through a parent) only the lazy ones, since a model held whole gets those rows with the parent.
 - **plan(hash):** adopt it (§7.5); everything is revalidated before anything else applies.
 
-Then `confirmed`, then `rejected` settle transactions, and `syncId` moves when the packet carries a position at or past the cursor. A token change records its position in `tokensChangedAt`: the packet's position, or, for a packet without one (a pull's `actions` line), the next position the stream reaches. Until then every answer counts as stale. Finally the replica evaluates and asks for what the batch calls for (§7.3, §7.4).
+Then `confirmed`, then `rejected` settle transactions, and `syncId` moves when the packet carries a position at or past the cursor. A token change records its position in `tokensChangedAt`: the packet's position, or, for a packet without one (a pull's `actions` line), the next packet with a position at or past the cursor, including one at the cursor itself (a pull ends at the position it started from when nothing was logged meanwhile), or a barrier's answer there. Until then every answer counts as stale. Finally the replica evaluates and asks for what the batch calls for (§7.3, §7.4).
 
 **advance(syncId)** (a barrier's answer: the stream reached `syncId` with nothing for this replica) moves `syncId` forward, except while a full revalidation is pending.
 

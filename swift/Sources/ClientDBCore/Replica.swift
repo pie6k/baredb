@@ -1230,10 +1230,15 @@ public final class Replica {
   private func move(to next: String) {
     syncId = next
     persistMeta = true
-    if tokensChangePending {
-      tokensChangePending = false
-      tokensChangedAt = cursor
-    }
+    positionTokenChange()
+  }
+
+  /// A token change waiting for its position takes the cursor: the stream confirmed it, at this position or past it
+  /// (a pull ends at the position it started from when nothing was logged meanwhile).
+  private func positionTokenChange() {
+    guard tokensChangePending else { return }
+    tokensChangePending = false
+    tokensChangedAt = cursor
   }
 
   private func dropMissing(_ load: LoadKey, answered: Set<RowState>, stamp: Int) {
@@ -1464,6 +1469,7 @@ public final class Replica {
     for rejection in packet.rejected { settle(rejection.clientTransactionId, rejection) }
     if tokensMoved && packet.syncId == nil { tokensChangePending = true }
     if let next = packet.syncId, positionStamp(next) >= cursor, next != syncId { move(to: next) }
+    else if let next = packet.syncId, positionStamp(next) >= cursor { positionTokenChange() }
     if tokensMoved && packet.syncId != nil { tokensChangedAt = cursor }
     evaluatedAt = cursor
     settleAccess(events)
@@ -1471,8 +1477,8 @@ public final class Replica {
 
   /// The stream reached `syncId` without anything for this replica (a barrier's answer).
   public func advance(_ next: String) {
-    if awaitingFull || positionStamp(next) <= cursor { return }
-    move(to: next)
+    if awaitingFull || positionStamp(next) < cursor { return }
+    if positionStamp(next) == cursor { positionTokenChange() } else { move(to: next) }
   }
 
   private func adoptPlan(_ hash: String) {

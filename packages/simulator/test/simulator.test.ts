@@ -65,6 +65,7 @@ describe("sync simulator", () => {
     ["noSessionDelta", [37]],
     ["tokensFromServerOnly", [210000029]],
     ["edgeKeysFromCurrent", [246119414]],
+    ["tokensPositionedByNewHead", [13]],
   ])("catches the broken variant %s", (variant, seeds) => {
     expect(firstViolation(variant, seeds)).not.toBeNull();
   });

@@ -125,13 +125,76 @@ describePg("a claim the session loses between requests", () => {
     calls.length = 0;
     await env.pool.query(`UPDATE "m_subscription" SET plan = plan`);
     await new Promise((resolve) => setTimeout(resolve, 2_000));
-    process.stderr.write(`AT2 ${calls.filter((call) => call === "revalidate").length}\n`);
     await new Promise((resolve) => setTimeout(resolve, 3_000));
     const revalidations = calls.filter((call) => call === "revalidate").length;
-    process.stderr.write(`AT5 ${revalidations}\n`);
     expect(revalidations).toBeLessThanOrEqual(3);
     await Promise.race([db.$sync(), new Promise((_, reject) => setTimeout(() => reject(new Error(`$sync didn't settle: ${calls.join(" ")}`)), 5_000))]);
     // The requests' session is the truth for what the client may hold.
     expect(db.subscription.get(ids.personal)).toBeUndefined();
+  });
+
+  // Screen Studio's dashboard: the cookie switches from an admin token to a plain one for the same user, then `$sync()`.
+  it.each([true, false])("a client whose token switches from admin to plain settles at once (live %s)", async (live) => {
+    const env = await freshEngine(framecastSchema, framecastPermissions);
+    cleanups.push(env.close);
+    const ids = await seedFramecast(env.engine);
+    await env.engine.idle();
+    const sync = createSyncServer(env.engine, {
+      session: (request) => {
+        const token = requestToken(request)!;
+        return { viewer: token.replace(/:admin$/, ""), claims: [$staff(token.endsWith(":admin"))], load: "lazy" };
+      },
+      // Open sockets check their session again every second.
+      tokens: { secret: "x".repeat(32), ttlSeconds: 1 },
+    });
+    const server: Server = createServer();
+    sync.attach(server);
+    await new Promise<void>((resolve) => server.listen(0, resolve));
+    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    cleanups.push(() => sync.close());
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/sync`;
+    const calls: string[] = [];
+    let token = `${ids.sam}:admin`;
+    const db = createDatabaseClient({
+      schema: framecastSchema,
+      url,
+      live,
+      load: "lazy",
+      token: () => token,
+      fetch: (input, init) => {
+        calls.push(new URL(String(input)).pathname.split("/").pop()!);
+        return fetch(input, init);
+      },
+    });
+    cleanups.push(() => db.$close());
+    await db.$ready();
+    // The dashboard holds the viewer's own row, readable both as staff and as themselves.
+    db.subscription.where({ id: ids.personal }).all;
+    db.user.where({ id: ids.sam }).all;
+    await db.$sync();
+    await db.$sync();
+    expect(db.subscription.get(ids.personal)).toBeTruthy();
+    expect(db.user.get(ids.olga)).toBeTruthy();
+    expect(db.user.get(ids.sam)).toBeTruthy();
+
+    token = ids.sam;
+    calls.length = 0;
+    // The app reads on: the answer comes back at the position the pull ended at, nothing having been logged since.
+    db.user.where({ id: ids.ada }).all;
+    const settled = () => Promise.race([db.$sync(), new Promise((_, reject) => setTimeout(() => reject(new Error(`$sync didn't settle after ${calls.length} calls: ${calls.slice(0, 12).join(" ")}`)), 3_000))]);
+    await settled();
+    // A socket's session is the old one until its next check.
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    await settled();
+    expect(db.subscription.get(ids.personal)).toBeUndefined();
+    expect(db.user.get(ids.olga)).toBeUndefined();
+    expect(db.user.get(ids.sam)).toBeTruthy();
+    expect(db.$tokens.has("claim:staff|*")).toBe(false);
+    expect(calls.filter((call) => call === "revalidate").length).toBeLessThanOrEqual(3);
+    await settled();
+    calls.length = 0;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    await settled();
+    expect(calls.filter((call) => call === "revalidate" || call === "partial")).toEqual([]);
   });
 });

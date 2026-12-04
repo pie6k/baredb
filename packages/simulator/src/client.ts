@@ -47,6 +47,8 @@ export class Client {
   private readonly staged = new Map<string, Set<string>>();
   /** The stream position by which the client last saw its tokens change (answers read before it are stale). */
   private tokensChangedAt = 0;
+  /** A token change waiting for its position (variant `tokensPositionedByNewHead`): every answer is stale until then. */
+  private tokensPending = false;
   /** The stream position evaluation removals are tombstoned at (the head of the pull being applied). */
   private evaluatedAt = 0;
   /** Stamp of the last full revalidation: everything older is outdated as a whole. */
@@ -156,8 +158,12 @@ export class Client {
       }
     }
     if (result.messages.some((message) => message.t === "tokens")) {
-      this.tokensChangedAt = result.head;
+      if (this.flag("tokensPositionedByNewHead") && result.head === this.cursor) this.tokensPending = true;
+      else this.tokensChangedAt = result.head;
       this.tokensAsked = this.asked + 1;
+    } else if (this.tokensPending && result.head !== this.cursor) {
+      this.tokensPending = false;
+      this.tokensChangedAt = result.head;
     }
     this.cursor = result.head;
     this.evaluatedAt = result.head;
@@ -176,7 +182,7 @@ export class Client {
     this.onLog?.(`${this.name} answer ${pending.kind} ${pending.kind === "load" ? JSON.stringify(pending.request) : JSON.stringify(pending.scope.keys)} @${pending.result.stamp}: ${[pending.result, ...(pending.kind === "revalidate" ? pending.keyResults.values() : [])].flatMap((r) => r.rows.map((x) => `${x.model}:${x.row.id}`)).join(" ")}`);
     if (pending.kind === "load") {
       // Read before the full revalidation's answer, at a stamp it can share: it may hold older data than that answer.
-      if ((pending.result.stamp < this.tokensChangedAt || pending.result.stamp < this.baseline || pending.asked < this.fullAsked || this.askedBeforeTokens(pending.asked)) && !this.flag("applyPreTokenAnswers")) {
+      if ((this.tokensPending || pending.result.stamp < this.tokensChangedAt || pending.result.stamp < this.baseline || pending.asked < this.fullAsked || this.askedBeforeTokens(pending.asked)) && !this.flag("applyPreTokenAnswers")) {
         // Read before the viewer's tokens last changed: rows it holds may have left (or entered) reach since, without
         // actions this client could receive. Ask again.
         this.request(pending.request, pending.key);
@@ -628,7 +634,7 @@ export class Client {
       return;
     }
     const beforeFull = result.stamp < this.baseline || (!pending.full && pending.asked < this.fullAsked);
-    if (result.planVersion < this.planVersion || ((result.stamp < this.tokensChangedAt || beforeFull || this.askedBeforeTokens(pending.asked)) && !this.flag("applyPreTokenAnswers"))) {
+    if (result.planVersion < this.planVersion || ((this.tokensPending || result.stamp < this.tokensChangedAt || beforeFull || this.askedBeforeTokens(pending.asked)) && !this.flag("applyPreTokenAnswers"))) {
       // Computed under an access plan this client already moved past, or before its tokens last changed: ask again.
       if (pending.full) {
         this.awaitingFull = false;

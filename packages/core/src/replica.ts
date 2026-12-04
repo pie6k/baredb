@@ -1295,10 +1295,17 @@ export class Replica {
   private moveTo(syncId: string) {
     this.syncId = syncId;
     this.persistMeta = true;
-    if (this.tokensChangePending) {
-      this.tokensChangePending = false;
-      this.tokensChangedAt = this.cursor;
-    }
+    this.positionTokenChange();
+  }
+
+  /**
+   * A token change waiting for its position takes the cursor: the stream confirmed it, at this position or past it
+   * (a pull ends at the position it started from when nothing was logged meanwhile).
+   */
+  private positionTokenChange() {
+    if (!this.tokensChangePending) return;
+    this.tokensChangePending = false;
+    this.tokensChangedAt = this.cursor;
   }
 
   private dropMissing(load: LoadKey, answered: ReadonlySet<RowState>, stamp: number) {
@@ -1545,6 +1552,7 @@ export class Replica {
     for (const rejection of packet.rejected ?? []) this.settle(rejection.clientTransactionId, rejection);
     if (tokens && packet.syncId === null) this.tokensChangePending = true;
     if (packet.syncId !== null && positionStamp(packet.syncId) >= this.cursor && packet.syncId !== this.syncId) this.moveTo(packet.syncId);
+    else if (packet.syncId !== null && positionStamp(packet.syncId) >= this.cursor) this.positionTokenChange();
     if (tokens && packet.syncId !== null) this.tokensChangedAt = this.cursor;
     this.evaluatedAt = this.cursor;
     this.settleAccess({ appeared, gained, lost, invalidated, plan });
@@ -1552,8 +1560,9 @@ export class Replica {
 
   /** The stream reached `syncId` without anything for this replica (a barrier's answer). */
   advance(syncId: string) {
-    if (this.awaitingFull || positionStamp(syncId) <= this.cursor) return;
-    this.moveTo(syncId);
+    if (this.awaitingFull || positionStamp(syncId) < this.cursor) return;
+    if (positionStamp(syncId) === this.cursor) this.positionTokenChange();
+    else this.moveTo(syncId);
   }
 
   private adoptPlan(hash: string) {

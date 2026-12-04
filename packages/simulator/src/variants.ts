@@ -61,8 +61,10 @@ export type Variant =
   | "noSessionDelta"
   /** A token load leaves out what the server's other tokens grant, not what the client's did (a session's claim it doesn't know of yet). */
   | "tokensFromServerOnly"
-  /** A child deleted together with its parent gets no edge keys (the parent is gone when the drain reads it). */
+  /** Edge keys come from the parent's current state only, not its state before committed changes not logged yet. */
   | "edgeKeysFromCurrent"
+  /** A pull's token change takes its position only from a later head, not from the head the pull ended at when nothing was logged meanwhile. */
+  | "tokensPositionedByNewHead"
   /** Not broken: decides visibility by a full evaluation at send time instead of the drain's exact readers. */
   | "sendTimeVisibility";
 

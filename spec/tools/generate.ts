@@ -202,6 +202,18 @@ const scenarios: { name: string; description: string; schema?: string; load?: "l
     ],
   },
   {
+    name: "pulled-token-change-same-position",
+    description:
+      "A pull that ends at the position it started from (nothing logged meanwhile) still positions its token change: answers read at that position apply.",
+    steps: [
+      ...seed,
+      { do: "receive", packet: { syncId: "2", actions: [] } },
+      { do: "receive", packet: { syncId: null, actions: [{ type: "tokens", add: ["team.member|t2"], remove: [] }] } },
+      { do: "receive", packet: { syncId: "2", actions: [] } },
+      { do: "finishLoad", result: loaded([full("issue", issue("i2", { title: "read at 2" }), 2)], [], 2) },
+    ],
+  },
+  {
     name: "tombstones",
     description: "A server delete leaves a tombstone: older copies can't resurrect the row, newer ones can.",
     steps: [
