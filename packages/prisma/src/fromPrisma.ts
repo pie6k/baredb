@@ -213,6 +213,12 @@ type ArchivableCheck<D extends PrismaDatamodel, N extends string, Option> = Opti
     : Option
   : Option;
 
+/** Each field of each key must be a scalar field of model N (relation fields hold no column). */
+type UniqueCheck<D extends PrismaDatamodel, N extends string, Option> = { readonly [I in keyof Option]: UniqueKeyCheck<D, N, Option[I]> };
+type UniqueKeyCheck<D extends PrismaDatamodel, N extends string, Key> = {
+  readonly [J in keyof Key]: Key[J] extends ScalarFieldName<D, N> ? Key[J] : `${N} has no scalar field "${Key[J] & string}"`;
+};
+
 type ModelOptionsCheck<D extends PrismaDatamodel, O, N extends string, Options> = {
   readonly [K in keyof Options]: K extends "id"
     ? PrefixableId<ModelNamed<D, N>> extends true
@@ -222,9 +228,11 @@ type ModelOptionsCheck<D extends PrismaDatamodel, O, N extends string, Options> 
       ? { readonly [R in keyof Options[K]]: RelationCheck<D, O, N, R & string, Options[K][R]> }
       : K extends "archivable"
         ? ArchivableCheck<D, N, Options[K]>
-        : K extends "load" | "restricted"
-          ? Options[K]
-          : `unknown option "${K & string}" (models take load, id, restricted, archivable and relations)`;
+        : K extends "unique"
+          ? UniqueCheck<D, N, Options[K]>
+          : K extends "load" | "restricted"
+            ? Options[K]
+            : `unknown option "${K & string}" (models take load, id, restricted, archivable, relations and unique)`;
 };
 
 type ModelsCheck<D extends PrismaDatamodel, O, Models> = {
@@ -517,7 +525,7 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
     if (!known(name)) throw new Error(`models: "${name}" is not a Prisma model`);
     if (excluded.has(name)) throw new Error(`models: ${name} doesn't sync (${options?.sync ? "it isn't in sync" : "it's excluded"}), so it takes no options`);
     for (const key of Object.keys(modelOptions[name] ?? {})) {
-      if (!MODEL_OPTIONS.has(key)) throw new Error(`models.${name}: unknown option "${key}" (models take load, id, restricted, archivable and relations)`);
+      if (!MODEL_OPTIONS.has(key)) throw new Error(`models.${name}: unknown option "${key}" (models take load, id, restricted, archivable, relations and unique)`);
     }
   }
   const kept = datamodel.models.filter((candidate) => !excluded.has(candidate.name));

@@ -1,6 +1,6 @@
 import { expectTypeOf } from "expect-type";
 import { describe, expect, it } from "vitest";
-import { exportSchema, storageOf, type ClientRow, type Insert, type Row } from "@clientdb/schema";
+import { exportSchema, storageOf, type ClientRow, type Insert, type Row, type UniqueKeysOf } from "@clientdb/schema";
 import type { EntitiesOf } from "@clientdb/client";
 import { fromPrisma, prismaMapping, type FromPrismaOptions } from "@clientdb/prisma";
 import { prismaModels as datamodel } from "./sharekit/generated/clientdb";
@@ -265,6 +265,25 @@ describe("fromPrisma models", () => {
     // @ts-expect-error restricted moved into models
     expect(() => fromPrisma(datamodel, { ...base, restricted: { Upload: ["uploaderEmail"] } })).toThrow('fromPrisma: unknown option "restricted"');
     expect(() => fromPrisma(datamodel, { ...base, serverOnly: ["TeamInvite"], models: { TeamInvite: { load: "eager" } } })).toThrow("TeamInvite is serverOnly");
+  });
+
+  it("takes unique keys schema.prisma can't declare in `models.<Model>.unique`, checked against the model's scalar fields", () => {
+    const schema = fromPrisma(datamodel, { ...base, models: { Upload: { unique: [["linkId", "uploaderEmail"]] } } });
+    expect(schema.meta.upload.uniqueKeys).toContainEqual(["linkId", "uploaderEmail"]);
+    expectTypeOf<"linkId,uploaderEmail">().toMatchTypeOf<UniqueKeysOf<typeof schema, "upload">>();
+    const satisfying = { ...base, models: { Upload: { unique: [["linkId", "uploaderEmail"]] } } } satisfies FromPrismaOptions<typeof datamodel>;
+    expect(fromPrisma(datamodel, satisfying).meta.upload.uniqueKeys).toContainEqual(["linkId", "uploaderEmail"]);
+    const listed = fromPrisma(datamodel, { sync: ["Team", "Upload"], omit: { Upload: SECRETS.Upload }, notSecret: { Team: NOT_SECRET.Team }, models: { Upload: { unique: [["linkId", "uploaderEmail"]] } } });
+    expect(listed.meta.upload.uniqueKeys).toContainEqual(["linkId", "uploaderEmail"]);
+
+    // @ts-expect-error Upload has no scalar field "linkKey"
+    expect(() => fromPrisma(datamodel, { ...base, models: { Upload: { unique: [["linkId", "linkKey"]] } } })).toThrow('models.Upload.unique: Upload has no field "linkKey"');
+    // @ts-expect-error Upload has no scalar field "team": a relation holds no column, its foreign key teamId does
+    expect(() => fromPrisma(datamodel, { ...base, models: { Upload: { unique: [["team", "uploaderEmail"]] } } })).toThrow('models.Upload.unique: Upload has no field "team"');
+    // @ts-expect-error unknown option "uniqe"
+    expect(() => fromPrisma(datamodel, { ...base, models: { Upload: { uniqe: [["linkId"]] } } })).toThrow(
+      'models.Upload: unknown option "uniqe" (models take load, id, restricted, archivable, relations and unique)',
+    );
   });
 
   it("refuses misspelled model names in models, omit and notSecret, in types and at runtime", () => {
