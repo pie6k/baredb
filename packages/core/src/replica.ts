@@ -263,7 +263,7 @@ interface RequestRecord {
   readonly id: number;
   readonly items: readonly RevalidateItem[];
   readonly full: boolean;
-  /** `fullRevalidations` when it was sent. */
+  /** `requestGeneration` when it was sent. */
   readonly askedAt: number;
 }
 
@@ -363,10 +363,12 @@ export class Replica {
   /** Stamp of the last full revalidation: answers read before it are stale. */
   private baseline = 0;
   /**
-   * Full revalidations applied so far. An answer to a request sent before the last one is asked again: read before
-   * it, possibly at the same stamp, it may hold older rows. Shells pass it to `finishLoad` as `askedAt`.
+   * Advances with every full revalidation applied and every change of the viewer's tokens. An answer to a request sent
+   * in an earlier generation is asked again: read before the full one or before the tokens changed, possibly at the
+   * same stamp (a session's claim changes at a position without a log entry), it may hold older rows or tokens. Shells
+   * pass it to `finishLoad` as `askedAt`.
    */
-  fullRevalidations = 0;
+  requestGeneration = 0;
   /** A full revalidation is pending: stream packets wait for it (`queued`), other answers are asked again after it. */
   awaitingFull = false;
   private readonly queued: SyncPacket[] = [];
@@ -1254,7 +1256,7 @@ export class Replica {
    */
   finishLoad(result: LoadResult | null, options: { into?: number; ids?: { readonly model: string; readonly ids: readonly string[] }; askedAt?: number } = {}): LoadOutcome {
     if (!result) return { load: null, retry: false };
-    if (this.awaitingFull || this.stale(result.stamp, result.planHash) || (options.askedAt ?? this.fullRevalidations) < this.fullRevalidations) return { load: null, retry: true };
+    if (this.awaitingFull || this.stale(result.stamp, result.planHash) || (options.askedAt ?? this.requestGeneration) < this.requestGeneration) return { load: null, retry: true };
     const record = this.trackLoads ? this.recordLoad(options.into) : null;
     for (const load of result.covered) this.cover(load.model, load.field, load.key, record);
     const answered = new Set<RowState>();
@@ -1277,8 +1279,8 @@ export class Replica {
     }
     const keys = result.covered.map((load) => coverageKey(load.model, load.field, load.key));
     this.replaySince(result.stamp, result.tokens, keys, rows);
-    this.refreshIfTokensGrew(result.tokens, keys);
-    this.settleAccess({ ...NO_EVENTS, appeared });
+    const { gained, lost } = this.adoptTokens(result.tokens);
+    this.settleAccess({ ...NO_EVENTS, appeared, gained, lost });
     const tracked = record && (record.keys.size || record.rows.size) ? record : null;
     if (record && !tracked) this.loads.delete(record.id);
     return { load: tracked && this.loads.has(tracked.id) ? tracked.id : null, retry: false };
@@ -1611,6 +1613,7 @@ export class Replica {
 
   private tokensMoved(gained: readonly string[], lost: readonly string[]) {
     this.accessStale = true;
+    if (gained.length || lost.length) this.requestGeneration++;
     for (const token of gained) if (!this.tokensLost.delete(token)) this.tokensGained.add(token);
     for (const token of lost) if (!this.tokensGained.delete(token)) this.tokensLost.add(token);
   }
@@ -1971,7 +1974,7 @@ export class Replica {
   }
 
   private request(items: readonly RevalidateItem[], full: boolean) {
-    const record: RequestRecord = { id: this.nextRequestId++, items, full, askedAt: this.fullRevalidations };
+    const record: RequestRecord = { id: this.nextRequestId++, items, full, askedAt: this.requestGeneration };
     this.inFlight.set(record.id, record);
     this.requests.push({ id: record.id, request: this.revalidateRequest(record) });
   }
@@ -2035,7 +2038,7 @@ export class Replica {
       this.deferred.push(record);
       return;
     }
-    if (this.stale(result.stamp, result.planHash) || (!record.full && record.askedAt < this.fullRevalidations)) {
+    if (this.stale(result.stamp, result.planHash) || record.askedAt < this.requestGeneration) {
       if (record.full) this.requestFullRevalidation(true);
       else this.request(record.items, false);
       return;
@@ -2065,7 +2068,6 @@ export class Replica {
       this.takeAnswer(answer.actions, stamp, requested, returned, appeared, rows);
     });
     this.replaySince(stamp, result.tokens, keys, rows);
-    this.refreshIfTokensGrew(result.tokens, keys);
     for (const item of record.items) {
       if ("key" in item) {
         const table = this.tables[item.key.model];
@@ -2080,22 +2082,10 @@ export class Replica {
         for (const id of item.ids.ids) if (!returned.has(rowKey(item.ids.model, id))) this.removeHeld(item.ids.model, id, stamp, true);
       }
     }
-    const gained: string[] = [];
-    const lost: string[] = [];
-    if (stamp >= this.cursor) {
-      const next = new Set(result.tokens);
-      for (const token of next) if (!this.tokens.has(token)) gained.push(token);
-      for (const token of this.tokens) if (!next.has(token)) lost.push(token);
-      if (gained.length || lost.length) {
-        this.tokens = next;
-        this.tokensChanged = true;
-        this.persistMeta = true;
-        this.tokensMoved(gained, lost);
-      }
-    }
+    const { gained, lost } = this.adoptTokens(result.tokens);
     if (record.full) {
       this.baseline = Math.max(this.baseline, stamp);
-      this.fullRevalidations++;
+      this.requestGeneration++;
     }
     if (record.full && this.awaitingFull) {
       this.adoptPlan(result.planHash);
@@ -2238,15 +2228,24 @@ export class Replica {
   }
 
   /** Lazy: an answer computed before the viewer gained a token misses what that token grants: its keys are read again. */
-  private refreshIfTokensGrew(tokens: readonly string[], keys: readonly string[]) {
-    const lazyKeys = keys.filter((key) => {
-      const load = this.covered.get(key);
-      return load !== undefined && this.isLazy(this.tables[load.model]!.meta);
-    });
-    if (!lazyKeys.length) return;
-    const read = new Set(tokens);
-    if ([...this.tokens].some((token) => !read.has(token))) this.sendRevalidation({ models: [], keys: lazyKeys, ids: new Map() }, false);
+  /**
+   * An answer that isn't stale names the viewer's tokens at its stamp. No tokens action came between its stamp and the
+   * cursor (it would be stale), so a difference is the session's own (a claim gained or lost, which the log doesn't
+   * carry): the answer's tokens are taken, whatever the cursor.
+   */
+  private adoptTokens(tokens: readonly string[]): { gained: string[]; lost: string[] } {
+    const next = new Set(tokens);
+    const gained = tokens.filter((token) => !this.tokens.has(token));
+    const lost = [...this.tokens].filter((token) => !next.has(token));
+    if (gained.length || lost.length) {
+      this.tokens = next;
+      this.tokensChanged = true;
+      this.persistMeta = true;
+      this.tokensMoved(gained, lost);
+    }
+    return { gained, lost };
   }
+
 
   /** A coverage key's interest addresses: the key itself and, for a collection under a parent, the parent row. */
   private keyAddresses(coverageId: string): string[] {

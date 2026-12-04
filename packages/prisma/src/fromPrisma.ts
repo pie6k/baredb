@@ -385,7 +385,7 @@ function reportConversions(models: readonly PrismaModel[]) {
   if (conversionsReported || env?.NODE_ENV === "production" || "window" in globalThis) return;
   conversionsReported = true;
   const notes = conversions(models);
-  if (notes.length) console.info(`clientdb: ${notes.join("; ")}.`);
+  if (notes.length) console.warn(`clientdb: ${notes.join("; ")}.`);
 }
 
 type Listing = Readonly<Record<string, readonly string[] | undefined>>;

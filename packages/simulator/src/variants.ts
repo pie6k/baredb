@@ -55,6 +55,10 @@ export type Variant =
   | "bulkOwnTokensOnly"
   /** Answers read ahead of the stream are applied before the stream catches up. */
   | "answersAheadOfStream"
+  /** A revalidation answer's tokens replace the client's only when it is at the cursor; a token the answer lacks is asked about again. */
+  | "tokensOnlyAtCursor"
+  /** A pull doesn't send the session's own token changes (claims), only the logged ones. */
+  | "noSessionDelta"
   /** Not broken: decides visibility by a full evaluation at send time instead of the drain's exact readers. */
   | "sendTimeVisibility";
 
@@ -83,4 +87,6 @@ export const BROKEN_VARIANTS: readonly Exclude<Variant, "correct">[] = [
   "noEvaluationTombstones",
   "bulkOwnTokensOnly",
   "answersAheadOfStream",
+  "tokensOnlyAtCursor",
+  "noSessionDelta",
 ];

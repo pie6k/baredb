@@ -22,10 +22,13 @@ const upsert = (id: string, teamId: string, key: string, stamp: number) => {
 const byTeam = (teamId: string) => {
   return { model: "license", field: "teamId", key: teamId };
 };
-const loaded = (actions: LoadResult["actions"], covered: LoadResult["covered"], stamp: number, tokens: string[] = []): LoadResult => {
+/** The viewer's tokens, as every answer names them (the last replica's from `withTokens`). */
+let viewerTokens: string[] = [];
+const loaded = (actions: LoadResult["actions"], covered: LoadResult["covered"], stamp: number, tokens: string[] = viewerTokens): LoadResult => {
   return { actions, covered, stamp, tokens, planHash: plan.hash };
 };
 const withTokens = (tokens: string[]) => {
+  viewerTokens = tokens;
   const replica = new Replica(schema, { clientId: "c" });
   replica.setAccess({ tokens, planHash: plan.hash, plan });
   return replica;

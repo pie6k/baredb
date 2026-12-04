@@ -299,7 +299,7 @@ private struct RequestRecord {
   let id: Int
   let items: [RevalidateItem]
   let full: Bool
-  /// `fullRevalidations` when it was sent.
+  /// `requestGeneration` when it was sent.
   let askedAt: Int
 }
 
@@ -382,9 +382,11 @@ public final class Replica {
   private var evaluatedAt = 0
   /// Stamp of the last full revalidation: answers read before it are stale.
   private var baseline = 0
-  /// Full revalidations applied so far. An answer to a request sent before the last one is asked again: read before
-  /// it, possibly at the same stamp, it may hold older rows. Shells pass it to `finishLoad` as `askedAt`.
-  public private(set) var fullRevalidations = 0
+  /// Advances with every full revalidation applied and every change of the viewer's tokens. An answer to a request
+  /// sent in an earlier generation is asked again: read before the full one or before the tokens changed, possibly at
+  /// the same stamp (a session's claim changes at a position without a log entry), it may hold older rows or tokens.
+  /// Shells pass it to `finishLoad` as `askedAt`.
+  public private(set) var requestGeneration = 0
   /// A full revalidation is pending: stream packets wait for it, other answers are asked again after it.
   public private(set) var awaitingFull = false
   private var queued: [SyncPacket] = []
@@ -1187,7 +1189,7 @@ public final class Replica {
   @discardableResult
   public func finishLoad(_ result: LoadResult?, into: Int? = nil, ids requested: (model: String, ids: [String])? = nil, askedAt: Int? = nil) -> LoadOutcome {
     guard let result else { return LoadOutcome(load: nil, retry: false) }
-    if awaitingFull || stale(result.stamp, result.planHash) || (askedAt ?? fullRevalidations) < fullRevalidations { return LoadOutcome(load: nil, retry: true) }
+    if awaitingFull || stale(result.stamp, result.planHash) || (askedAt ?? requestGeneration) < requestGeneration { return LoadOutcome(load: nil, retry: true) }
     let record = trackLoads ? recordLoad(into: into) : nil
     for load in result.covered { cover(load, holder: record) }
     var answered = Set<RowState>()
@@ -1209,8 +1211,9 @@ public final class Replica {
     }
     let keys = result.covered.map(\.coverageKey)
     replaySince(result.stamp, result.tokens, keys, rows)
-    refreshIfTokensGrew(result.tokens, keys)
-    settleAccess(AccessEvents(appeared: appeared))
+    var events = AccessEvents(appeared: appeared)
+    (events.gained, events.lost) = adoptTokens(result.tokens)
+    settleAccess(events)
     var tracked: Int?
     if let record {
       if let load = loads[record], !load.keys.isEmpty || !load.rows.isEmpty { tracked = record } else { loads[record] = nil }
@@ -1270,6 +1273,7 @@ public final class Replica {
       for token in tokens { self.tokens.insert(token) }
       tokensChanged = true
       accessStale = true
+      requestGeneration += 1
     }
     persistMeta = true
   }
@@ -1445,6 +1449,7 @@ public final class Replica {
         }
         tokensChanged = true
         persistMeta = true
+        if !add.isEmpty || !remove.isEmpty { requestGeneration += 1 }
         // What depended on a lost token goes now: if it comes back in the same batch, actions routed while it was gone never reached this replica.
         if !remove.isEmpty { removeUnreadable() }
       case .invalidate(let models, let lazyOnly):
@@ -1792,7 +1797,7 @@ public final class Replica {
   }
 
   private func request(_ items: [RevalidateItem], full: Bool) {
-    let record = RequestRecord(id: nextRequestId, items: items, full: full, askedAt: fullRevalidations)
+    let record = RequestRecord(id: nextRequestId, items: items, full: full, askedAt: requestGeneration)
     nextRequestId += 1
     inFlight[record.id] = record
     requests.append(ReplicaRequest(id: record.id, request: revalidateRequest(record)))
@@ -1849,7 +1854,7 @@ public final class Replica {
       deferred.append(record)
       return
     }
-    if stale(result.stamp, result.planHash) || (!record.full && record.askedAt < fullRevalidations) {
+    if stale(result.stamp, result.planHash) || record.askedAt < requestGeneration {
       if record.full { requestFullRevalidation(blocking: true) } else { request(record.items, full: false) }
       return
     }
@@ -1877,7 +1882,6 @@ public final class Replica {
       }
     }
     replaySince(stamp, result.tokens, keys, rows)
-    refreshIfTokensGrew(result.tokens, keys)
     for item in record.items {
       switch item {
       case .key(let load):
@@ -1902,22 +1906,10 @@ public final class Replica {
     // stream brought newer copies of (the answer didn't replace those, and they were evaluated against older parents).
     let above = record.full ? aboveNewer(stamp) : nil
     var events = AccessEvents(appeared: above.map { above in appeared.filter { above.contains($0) } } ?? appeared)
-    if stamp >= cursor {
-      let next = Set(result.tokens)
-      let current = Set(tokens.elements)
-      events.gained = result.tokens.filter { !current.contains($0) }
-      events.lost = tokens.elements.filter { !next.contains($0) }
-      if !events.gained.isEmpty || !events.lost.isEmpty {
-        tokens = OrderedSet()
-        for token in result.tokens { tokens.insert(token) }
-        tokensChanged = true
-        persistMeta = true
-        accessStale = true
-      }
-    }
+    (events.gained, events.lost) = adoptTokens(result.tokens)
     if record.full {
       baseline = max(baseline, stamp)
-      fullRevalidations += 1
+      requestGeneration += 1
     }
     if record.full && awaitingFull {
       adoptPlan(result.planHash)
@@ -2054,13 +2046,25 @@ public final class Replica {
     settleAccess(AccessEvents(appeared: appeared))
   }
 
-  /// Lazy: an answer computed before the viewer gained a token misses what that token grants: its keys are read again.
-  private func refreshIfTokensGrew(_ read: [String], _ keys: [String]) {
-    let lazyKeys = keys.filter { key in covered[key].map { isLazy(tableByName[$0.model]!.meta) } ?? false }
-    if lazyKeys.isEmpty { return }
-    let readSet = Set(read)
-    if tokens.contains(where: { !readSet.contains($0) }) { sendRevalidation(Scope(keys: lazyKeys), full: false) }
+  /// An answer that isn't stale names the viewer's tokens at its stamp. No tokens action came between its stamp and
+  /// the cursor (it would be stale), so a difference is the session's own (a claim gained or lost, which the log
+  /// doesn't carry): the answer's tokens are taken, whatever the cursor.
+  private func adoptTokens(_ read: [String]) -> (gained: [String], lost: [String]) {
+    let next = Set(read)
+    let current = Set(tokens.elements)
+    let gained = read.filter { !current.contains($0) }
+    let lost = tokens.elements.filter { !next.contains($0) }
+    if !gained.isEmpty || !lost.isEmpty {
+      tokens = OrderedSet()
+      for token in read { tokens.insert(token) }
+      tokensChanged = true
+      persistMeta = true
+      accessStale = true
+      requestGeneration += 1
+    }
+    return (gained, lost)
   }
+
 
   /// A coverage key's interest addresses: the key itself and, for a collection under a parent, the parent row.
   private func keyAddresses(_ coverageId: String) -> [String] {

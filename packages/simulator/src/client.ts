@@ -54,15 +54,28 @@ export class Client {
   /** Requests are numbered; answers to requests sent before the last applied full revalidation are asked again. */
   private asked = 0;
   private fullAsked = 0;
+  /**
+   * Requests numbered below this were sent before the tokens last changed: their answers are asked again. A session's
+   * change (a claim) happens at a position without a log entry, so stamps can't order answers around it; requests can.
+   */
+  private tokensAsked = 0;
   onLog: ((line: string) => void) | null = null;
+
+  /**
+   * The session the client's stream (pulls) is served under: it follows `session` (its requests') only when the
+   * server checks it again, as a socket's session lags a cookie that changed.
+   */
+  streamSession: Session;
 
   constructor(
     readonly name: string,
-    readonly session: Session,
+    /** The session its requests (loads, revalidations, replays) are answered under, resolved on every request. */
+    public session: Session,
     readonly mode: "all" | "lazy",
     private readonly world: World,
     readonly variant: Variant,
   ) {
+    this.streamSession = session;
     this.planVersion = world.plan.version;
     this.flags = new Set(variant.split("+"));
   }
@@ -100,7 +113,7 @@ export class Client {
   /** One pull: the log after the cursor, applied, then the follow-up requests it calls for. */
   pull(): boolean {
     if (!this.connected || !this.bootstrapped || this.awaitingFull) return false;
-    const result = this.world.pull(this.session, this.cursor, this.tokens, this.mode === "lazy" ? this.interest() : null, this.planVersion);
+    const result = this.world.pull(this.streamSession, this.cursor, this.tokens, this.mode === "lazy" ? this.interest() : null, this.planVersion);
     if (result.t === "revalidate") {
       this.requestFullRevalidation();
       return true;
@@ -142,7 +155,10 @@ export class Client {
           break;
       }
     }
-    if (result.messages.some((message) => message.t === "tokens")) this.tokensChangedAt = result.head;
+    if (result.messages.some((message) => message.t === "tokens")) {
+      this.tokensChangedAt = result.head;
+      this.tokensAsked = this.asked + 1;
+    }
     this.cursor = result.head;
     this.evaluatedAt = result.head;
     this.settle({ appeared, gained, invalidated, plan });
@@ -160,7 +176,7 @@ export class Client {
     this.onLog?.(`${this.name} answer ${pending.kind} ${pending.kind === "load" ? JSON.stringify(pending.request) : JSON.stringify(pending.scope.keys)} @${pending.result.stamp}: ${[pending.result, ...(pending.kind === "revalidate" ? pending.keyResults.values() : [])].flatMap((r) => r.rows.map((x) => `${x.model}:${x.row.id}`)).join(" ")}`);
     if (pending.kind === "load") {
       // Read before the full revalidation's answer, at a stamp it can share: it may hold older data than that answer.
-      if ((pending.result.stamp < this.tokensChangedAt || pending.result.stamp < this.baseline || pending.asked < this.fullAsked) && !this.flag("applyPreTokenAnswers")) {
+      if ((pending.result.stamp < this.tokensChangedAt || pending.result.stamp < this.baseline || pending.asked < this.fullAsked || this.askedBeforeTokens(pending.asked)) && !this.flag("applyPreTokenAnswers")) {
         // Read before the viewer's tokens last changed: rows it holds may have left (or entered) reach since, without
         // actions this client could receive. Ask again.
         this.request(pending.request, pending.key);
@@ -179,14 +195,17 @@ export class Client {
       if (pending.key) this.keys.add(pending.key);
       const appeared = this.applyRows(pending.result, true);
       appeared.push(...this.replaySince(pending.result, pending.key ? [pending.key] : []));
-      if (pending.key) this.refreshIfTokensGrew(pending.result, [pending.key]);
+      if (pending.key && this.flag("tokensOnlyAtCursor")) this.refreshIfTokensGrew(pending.result, [pending.key]);
+      // As a revalidation's: a load that isn't stale names the tokens the server holds at its stamp.
+      const gained = this.flag("tokensOnlyAtCursor") ? [] : [...pending.result.tokens].filter((token) => !this.tokens.has(token));
+      if (!this.flag("tokensOnlyAtCursor")) this.takeTokens(pending.result.tokens);
       const request = pending.request;
       if (request.t === "ids") {
         for (const id of request.ids) {
           if (!pending.result.rows.some((row) => row.model === request.model && row.row.id === id)) this.absent.set(k(request.model, id), pending.result.stamp);
         }
       }
-      this.settle({ appeared, gained: [], invalidated: [], plan: false });
+      this.settle({ appeared, gained, invalidated: [], plan: false });
       return true;
     }
     this.applyRevalidation(pending);
@@ -428,6 +447,17 @@ export class Client {
     return appeared;
   }
 
+  private askedBeforeTokens(asked: number): boolean {
+    return !this.flag("tokensOnlyAtCursor") && asked < this.tokensAsked;
+  }
+
+  /** An answer's tokens replace the client's; a change makes the answers to earlier requests stale. */
+  private takeTokens(tokens: ReadonlySet<string>) {
+    const changed = tokens.size !== this.tokens.size || [...tokens].some((token) => !this.tokens.has(token));
+    this.tokens = new Set(tokens);
+    if (changed) this.tokensAsked = this.asked + 1;
+  }
+
   /** A lazy answer computed before the client gained a token misses what that token grants: ask again. */
   private refreshIfTokensGrew(result: LoadResult, keys: readonly string[]) {
     if (this.mode !== "lazy" || !keys.length || this.flag("noLazyRevalidateOnGain")) return;
@@ -590,7 +620,7 @@ export class Client {
       return;
     }
     const beforeFull = result.stamp < this.baseline || (!pending.full && pending.asked < this.fullAsked);
-    if (result.planVersion < this.planVersion || ((result.stamp < this.tokensChangedAt || beforeFull) && !this.flag("applyPreTokenAnswers"))) {
+    if (result.planVersion < this.planVersion || ((result.stamp < this.tokensChangedAt || beforeFull || this.askedBeforeTokens(pending.asked)) && !this.flag("applyPreTokenAnswers"))) {
       // Computed under an access plan this client already moved past, or before its tokens last changed: ask again.
       if (pending.full) {
         this.awaitingFull = false;
@@ -629,7 +659,9 @@ export class Client {
     if (scope.models.length) take(result);
     for (const answer of pending.keyResults.values()) take(answer);
     appeared.push(...this.replaySince(result, scope.keys, [...pending.keyResults.values()].flatMap((answer) => answer.rows)));
-    this.refreshIfTokensGrew(result, scope.keys);
+    // Only a stale answer predates a token the client holds (it was asked again above); one that isn't names the
+    // tokens the server holds at its stamp, which the client takes below.
+    if (this.flag("tokensOnlyAtCursor")) this.refreshIfTokensGrew(result, scope.keys);
     // Held rows in scope the answer lacks are gone (unless the stream brought a newer copy since).
     const remove = (model: ModelName, id: string) => {
       const key = k(model, id);
@@ -649,9 +681,11 @@ export class Client {
       const [model, field, value] = key.split("|") as [ModelName, string, string];
       for (const row of [...this.data[model].values()]) if (String(row[field]) === value) remove(model, row.id);
     }
-    // Tokens: the answer's set is the truth at `stamp`; later stream deltas follow it.
-    const gained = stamp >= this.cursor ? [...result.tokens].filter((token) => !this.tokens.has(token)) : [];
-    if (stamp >= this.cursor) this.tokens = new Set(result.tokens);
+    // Tokens: the answer's set is the truth at `stamp`. No tokens action came between `stamp` and the cursor (the answer
+    // would be stale), so a difference is the session's (a claim it gained or lost): the client takes it.
+    const adopt = !this.flag("tokensOnlyAtCursor") || stamp >= this.cursor;
+    const gained = adopt ? [...result.tokens].filter((token) => !this.tokens.has(token)) : [];
+    if (adopt) this.takeTokens(result.tokens);
     if (pending.full) {
       this.baseline = Math.max(this.baseline, stamp);
       this.fullAsked = Math.max(this.fullAsked, pending.asked);

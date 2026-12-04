@@ -53,7 +53,7 @@ describePg("engine lifecycle", () => {
     const database = await freshDatabase();
     const previous = process.env.DATABASE_URL;
     process.env.DATABASE_URL = database;
-    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const info = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
       const engine = createEngine({ schema: issuesSchema, permissions: issuesPermissions });
       await engine.migrate();

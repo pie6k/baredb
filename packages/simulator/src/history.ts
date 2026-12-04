@@ -283,6 +283,15 @@ export class Sim {
     } else if (choice < 0.865) {
       w.changePlan(randomPlan(r, w.plan.version + 1));
       this.log(`plan change ${JSON.stringify(w.plan)}`);
+    } else if (choice < 0.885) {
+      // The staff claim comes from the session, resolved again on the next request (an allowlist changed); the
+      // stream's session follows at once (a pull resolves it too) or later (a socket's is checked periodically).
+      client.session = { ...client.session, staff: !client.session.staff };
+      if (choice < 0.875) client.streamSession = client.session;
+      this.log(`${client.name} claim staff ${client.session.staff ? "granted" : "removed"}${choice < 0.875 ? "" : " (stream session later)"}`);
+    } else if (choice < 0.895 && client.streamSession !== client.session) {
+      client.streamSession = client.session;
+      this.log(`${client.name} stream session checked again`);
     }
   }
 
@@ -314,6 +323,8 @@ export class Sim {
       w.commit(xid);
       this.log(`commit tx${xid} (quiesce)`);
     }
+    // Sockets check their sessions again eventually.
+    for (const client of this.clients) client.streamSession = client.session;
     this.settleAll();
     if (this.faults) {
       // Missed captures are repaired by periodic revalidation only.

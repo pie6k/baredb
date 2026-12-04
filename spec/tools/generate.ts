@@ -113,11 +113,12 @@ const update = (model: string, id: string, data: Record<string, unknown>): Opera
 const del = (model: string, id: string): Operation => ({ type: "delete", model, id });
 const create = (model: keyof typeof meta, data: Record<string, unknown>): Operation => ({ type: "create", model, id: data.id as string, data });
 
-const loaded = (actions: SyncAction[], covered: LoadKey[], stamp: number, plan: AccessPlan | null = null, viewerTokens: string[] = []) => ({
+/** A load's answer; without `viewerTokens` it names the replica's tokens at that step, as a server's answer would. */
+const loaded = (actions: SyncAction[], covered: LoadKey[], stamp: number, plan: AccessPlan | null = null, viewerTokens: string[] | null = null) => ({
   actions,
   covered,
   stamp,
-  tokens: viewerTokens,
+  tokens: viewerTokens as string[],
   planHash: plan?.hash ?? "",
 });
 const memberTokens = [...viewer, "team.member|t1", "team.member|t2"];
@@ -511,6 +512,25 @@ const scenarios: { name: string; description: string; schema?: string; load?: "l
     ],
   },
   {
+    name: "answer-tokens-from-session",
+    description:
+      "An answer that isn't stale names the viewer's tokens at its stamp: one it lacks (a claim the session lost, which the log doesn't carry) is dropped even when the stream is past the stamp, and nothing is asked again.",
+    steps: [
+      ...member,
+      { do: "receive", packet: { syncId: "4", actions: [{ type: "invalidate", models: ["comment"] }] } },
+      { do: "receive", packet: { syncId: "6", actions: [] } },
+      (previous) => ({
+        do: "answer",
+        id: lastRequest(previous),
+        result: answered(
+          5,
+          latestRequest(previous).request.items.map(() => ({ same: true })),
+          memberTokens.filter((token) => token !== "team.member|t2"),
+        ),
+      }),
+    ],
+  },
+  {
     name: "revalidate-stale",
     description: "A revalidation answer read before the viewer's tokens changed is asked again; one read under the current tokens applies.",
     steps: [
@@ -748,7 +768,8 @@ for (const scenario of scenarios) {
   const replica = createReplica(schemas[vector.schema]!, vector);
   const steps: Step[] = [];
   for (const entry of scenario.steps) {
-    const step = typeof entry === "function" ? entry(steps.map((done) => done.expect!)) : entry;
+    let step = typeof entry === "function" ? entry(steps.map((done) => done.expect!)) : entry;
+    if (step.do === "finishLoad" && step.result && step.result.tokens === null) step = { ...step, result: { ...step.result, tokens: [...replica.tokens].sort() } };
     steps.push({ ...step, expect: runStep(replica, step) });
   }
   const out: Vector = { ...vector, steps };

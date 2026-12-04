@@ -516,6 +516,12 @@ export class World {
       if (message) messages.push(message);
       if (message?.t === "upsert" && growing) growing.add(`${message.model}:${message.id}`);
     }
+    // Then the session's own tokens (claims changed between sessions) as one delta, as the server's catch-up sends it.
+    if (plan === this.plan.version && !this.flag("noSessionDelta")) {
+      const add = [...now].filter((token) => !walk.has(token));
+      const remove = [...walk].filter((token) => !now.has(token));
+      if (add.length || remove.length) messages.push({ t: "tokens", add, remove });
+    }
     this.messagesSent += messages.length;
     return { t: "ok", messages, head: this.head };
   }
@@ -565,7 +571,8 @@ export class World {
         const gained = new Set([request.token, ...(request.alsoGained ?? [])]);
         const before = this.visibility(new Set([...tokens].filter((token) => !gained.has(token))));
         const granted = (model: ModelName, row: Row) => !before.rows[model].has(row.id) || (model === "issue" && visibility.notes.has(row.id) && !before.notes.has(row.id));
-        for (const model of MODELS) for (const row of this.data[model].values()) if (effectiveTokens(this.plan, this.data, model, row).has(request.token) && granted(model, row)) add(model, row);
+        // Rows (or the note) readable now and not without the gained tokens: those reach a held row through them.
+        for (const model of MODELS) for (const row of this.data[model].values()) if (granted(model, row) && (visibility.rows[model].has(row.id))) add(model, row);
         break;
       }
       case "subtree": {
