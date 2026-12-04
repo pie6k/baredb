@@ -30,6 +30,8 @@ export interface PrismaModel {
   readonly dbName: string | null;
   readonly fields: readonly PrismaField[];
   readonly primaryKey: { readonly fields: readonly string[] } | null;
+  /** `@@unique([…])` keys (absent from datamodels generated before clientdb read them). */
+  readonly uniqueIndexes?: readonly { readonly name: string | null; readonly fields: readonly string[] }[];
 }
 
 export interface PrismaEnum {
@@ -49,6 +51,7 @@ export interface DmmfDatamodelLike {
     readonly name: string;
     readonly dbName?: string | null;
     readonly primaryKey?: { readonly fields: readonly string[] } | null;
+    readonly uniqueIndexes?: readonly { readonly name?: string | null; readonly fields: readonly string[] }[];
     readonly fields: readonly Record<string, unknown>[];
   }[];
   readonly enums: readonly { readonly name: string; readonly dbName?: string | null; readonly values: readonly { readonly name: string; readonly dbName?: string | null }[] }[];
@@ -65,6 +68,7 @@ export function datamodelSubset(source: DmmfDatamodelLike, options: { readonly s
       name: prismaModel.name,
       dbName: prismaModel.dbName ?? null,
       primaryKey: prismaModel.primaryKey ? { fields: [...prismaModel.primaryKey.fields] } : null,
+      uniqueIndexes: (prismaModel.uniqueIndexes ?? []).map((index) => ({ name: index.name ?? null, fields: [...index.fields] })),
       fields: prismaModel.fields.map((field) => ({
         name: field.name as string,
         kind: field.kind as PrismaField["kind"],

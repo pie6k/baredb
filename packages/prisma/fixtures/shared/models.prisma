@@ -40,4 +40,6 @@ model Todo {
   /// A second uuid column with a default (Prisma 5 names it `uuid(4)`).
   externalRef String   @default(uuid()) @db.Uuid
   updatedAt   DateTime @updatedAt @db.Timestamptz(3)
+
+  @@unique([projectId, title])
 }

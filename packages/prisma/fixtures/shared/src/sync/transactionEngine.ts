@@ -1,7 +1,8 @@
-import { createEngine } from "@clientdb/server";
+import { createEngine, defineMessages } from "@clientdb/server";
 import { prismaTransaction } from "@clientdb/prisma";
 import { prisma } from "@/lib/prisma";
 import { permissions } from "./permissions";
+import { schema } from "./schema";
 
 /** Todos ids whose transaction committed, in order (afterCommit). */
 export const committedTodos: string[] = [];
@@ -10,6 +11,7 @@ export const committedTodos: string[] = [];
 export const transactionEngine = createEngine({
   permissions,
   transaction: prismaTransaction(prisma, { timeoutMs: 20_000 }),
+  messages: defineMessages(schema, { conflict: { todo: { "projectId,title": "This project already has a todo with this title." } } }),
   async beforeCommit(writes, $) {
     for (const { operation, after } of writes.of("todo")) {
       if (operation !== "create" || !after) continue;

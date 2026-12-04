@@ -204,6 +204,7 @@ If one user may read 100,000 rows of an eager model, all of them load at startup
 | `archivable: true` | adds `archivedAt` and `archivedBy`, and `project.archive()` / `project.unarchive()`: an archived row is hidden on every device, with the rows that cascade from it, and kept in the database. See [Archive and delete](/docs/server/archive-delete) |
 | `serverOnly: true` | the model stays on the server. Rules can read it (a membership table that decides who sees what), your backend can write it, and clients get no API for it or its relations. It needs no rules |
 | `indexes: [["projectId", "role"]]` | extra indexes on engine-owned tables, for reads that filter on several fields |
+| `unique: [["teamId", "nameKey"]]` | keys of several fields that identify one row (a single field is `.unique()`). Engine-owned tables get a unique index for each, and a refused duplicate can be worded by its key: see [refusals in your words](/docs/server/engine#refusals-in-your-words) |
 
 ## The viewer model
 

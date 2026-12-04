@@ -42,6 +42,7 @@ export const engine = createEngine({
 | `bulkRows` | a statement changing more rows of one table than this is logged as one invalidation of the model (default 1,000) |
 | `hooks` | `onWriteRejected` and `onAccessRemoved`, for logs and metrics ([below](#hooks)) |
 | `transaction` | the transaction clients' changes are written in, such as `prismaTransaction(prisma)` from `@clientdb/prisma` ([below](#server-logic-in-the-same-transaction)). Default: one on the engine's own pool |
+| `messages` | what devices are told when the server refuses their change, in your words ([below](#refusals-in-your-words)) |
 | `beforeCommit` | `(writes, $) => …`: sees every row a client transaction wrote, before it commits, and can write in the same transaction ([below](#server-logic-in-the-same-transaction)) |
 | `retention` | how long the sync log and archived rows are kept ([below](#retention)) |
 | `bootstrapRowWarning` | warn when one first load sends more rows than this (default 20,000; `false` turns it off) |
@@ -72,6 +73,51 @@ export const hooks: EngineHooks = {
 - `onAccessRemoved` runs when a session loses [tokens](/docs/server/access-plan#tokens), so rows leave its devices. `reason` is `"claim"` when your session callback stopped granting a claim, and `"rules"` when a write changed what the rules give the viewer.
 
 A hook that throws is logged and never breaks sync.
+
+### Refusals in your words
+
+When the server refuses a change that looked fine on the device, the person can see the real reason, in your words, through the transaction handle's rejection (`{ code, message }`). One typed record covers it:
+
+```ts title="src/sync/messages.ts"
+import { defineMessages } from "@clientdb/server";
+import { schema } from "./schema";
+
+export const messages = defineMessages(schema, {
+  // A duplicate, by model and unique key: the key's fields joined with commas, as declared.
+  conflict: {
+    tag: { "teamId,nameKey": "Your team already has a tag with this name." },
+    user: { email: "Someone already uses this email." },
+  },
+  // A rule that refused, by model and operation (create, update, delete, archive).
+  forbidden: {
+    tag: { update: "Only admins and the tag's creator can rename it." },
+  },
+  // Whatever nothing above names, by code.
+  fallback: {
+    Forbidden: "You don't have permission to do that.",
+    Conflict: "Someone changed this at the same time. Try again.",
+    Validation: "This change couldn't be saved.",
+    NotFound: "This was deleted in the meantime.",
+  },
+});
+```
+
+```ts title="src/sync/engine.ts"
+export const engine = createEngine({ permissions, messages });
+```
+
+- **Duplicates are recognized by key, not by index name.** When Postgres refuses a duplicate, the engine looks the index up in Postgres's catalog: its table and its columns. It then maps them to the model and fields, so `Tag_teamId_nameKey_key` never appears in your code, and any naming works. Unique keys come from `.unique()` fields and the `unique` model option; with Prisma, from `@unique` and `@@unique` in `schema.prisma`.
+- **Typed:** a model, unique key or operation that doesn't exist is a compile error, and an error when the module loads.
+- **Your own words pass through:** a message `validate` returns, and one thrown from `beforeCommit` with `TransactionRejected`, reach the device as they are:
+
+```ts
+import { TransactionRejected } from "@clientdb/server";
+
+// in beforeCommit
+if (activeSlots > 20) throw new TransactionRejected("Validation", "A request can have at most 20 slots.");
+```
+
+- Without `messages`, or for a refusal no entry covers, devices get clientdb's own wording, such as `tag.update name (admin: no)`.
 
 ### Server logic in the same transaction
 

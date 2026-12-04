@@ -70,12 +70,21 @@ const PRISMA_CODES: Readonly<Record<string, string>> = {
  */
 function databaseError(error: unknown): unknown {
   if (!error || typeof error !== "object") return error;
-  const prismaError = error as { code?: unknown; message?: string; meta?: { code?: unknown; message?: unknown; driverAdapterError?: { cause?: { originalCode?: unknown; originalMessage?: unknown } } } };
+  const prismaError = error as {
+    code?: unknown;
+    message?: string;
+    meta?: { code?: unknown; message?: unknown; driverAdapterError?: { cause?: { originalCode?: unknown; originalMessage?: unknown; constraint?: { index?: unknown } } } };
+  };
   if (typeof prismaError.code === "string" && /^[0-9A-Z]{5}$/.test(prismaError.code) && !prismaError.code.startsWith("P")) return error;
   const cause = prismaError.meta?.driverAdapterError?.cause;
   const sqlState = [cause?.originalCode, prismaError.meta?.code].find((code): code is string => typeof code === "string" && /^[0-9A-Z]{5}$/.test(code));
   const code = sqlState ?? (typeof prismaError.code === "string" ? PRISMA_CODES[prismaError.code] : undefined);
   if (!code) return error;
   const message = [cause?.originalMessage, prismaError.meta?.message].find((text): text is string => typeof text === "string") ?? prismaError.message ?? String(error);
-  return Object.assign(new Error(message, { cause: error }), { code });
+  // The unique index a duplicate hit, as pg reports it in `constraint`: Prisma 7's adapters name it, Prisma 5 and 6
+  // only quote it in Postgres's message ("… violates unique constraint "Tag_teamId_nameKey_key"").
+  const constraint = typeof cause?.constraint?.index === "string" ? cause.constraint.index : /unique constraint "((?:[^"]|"")+)"/.exec(message)?.[1]?.replaceAll('""', '"');
+  // Prisma 5 and 6 pass only Postgres's detail ("Key (a, b)=(…) already exists."), which names the key's columns.
+  const detail = [prismaError.meta?.message, cause?.originalMessage].find((text): text is string => typeof text === "string" && text.startsWith("Key ("));
+  return Object.assign(new Error(message, { cause: error }), { code, ...(constraint ? { constraint } : {}), ...(detail ? { detail } : {}) });
 }

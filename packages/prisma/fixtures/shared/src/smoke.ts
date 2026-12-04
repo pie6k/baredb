@@ -69,6 +69,8 @@ try {
   check(!(await refused.result).ok && !(await prisma.todo.findUnique({ where: { id: refused.id } })), "a refusal in beforeCommit rolls the change back");
   const tooLong = await transaction("x".repeat(300)).result;
   check(!tooLong.ok && tooLong.rejection.message === "a value doesn't fit its database column (create todo)", `Prisma's database errors are worded as pg's (${JSON.stringify(tooLong)})`);
+  const duplicate = await transaction("Planned").result;
+  check(!duplicate.ok && duplicate.rejection.message === "This project already has a todo with this title.", `a duplicate is worded by its @@unique key (${JSON.stringify(duplicate)})`);
   check(committedTodos.length === 1, "afterCommit never ran for a rolled-back change");
   console.log("smoke: ok");
 } finally {

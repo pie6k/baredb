@@ -1,4 +1,4 @@
-import { createSchema, model, t, withStorage, type AnyField, type BelongsTo, type Edge, type Field, type LoadMode, type Model, type ModelDef, type OnDelete, type Schema } from "@clientdb/schema";
+import { createSchema, model, t, withStorage, type UniqueKeyName, type AnyField, type BelongsTo, type Edge, type Field, type LoadMode, type Model, type ModelDef, type OnDelete, type Schema } from "@clientdb/schema";
 import type { PrismaDatamodel, PrismaField, PrismaModel } from "./dmmf";
 import { idFromOf, modelKey } from "./keys";
 import { prismaMapping } from "./mapping";
@@ -63,6 +63,11 @@ export interface PrismaModelOptions<Fields extends string = string, Relations ex
    * `retention.archived` deletes them. Needs nullable `archivedAt DateTime?` and `archivedBy String?` columns.
    */
   readonly archivable?: boolean;
+  /**
+   * Unique keys schema.prisma can't declare, such as a partial unique index from a migration of your own:
+   * `unique: [["requestId", "label"]]`. `@unique` and `@@unique` keys are read from schema.prisma.
+   */
+  readonly unique?: readonly (readonly Fields[])[];
 }
 
 type ModelOptionsFor<D extends PrismaDatamodel, N> = PrismaModelOptions<ScalarFieldName<D, N>, ForeignKeyRelations<ModelNamed<D, N>>["name"]>;
@@ -275,9 +280,16 @@ type ModelsFor<D extends PrismaDatamodel, O> = {
     Uncapitalize<N>,
     FieldsFor<D, ModelNamed<D, N>, OmittedOf<O, N, ModelNamed<D, N>>, RestrictedOf<O, N>>,
     N extends ServerOnlyOf<O> ? true : false,
-    DeclaredRelationsFor<D, O, N>
+    DeclaredRelationsFor<D, O, N>,
+    PrismaUniqueKeys<ModelNamed<D, N>, O, N>
   >;
 };
+
+/** `@unique` fields, `@@unique` keys and the `unique` option's keys, each as `UniqueKeyName`. */
+type PrismaUniqueKeys<M extends PrismaModel, O, N> =
+  | Extract<ScalarFields<M>, { readonly isUnique: true }>["name"]
+  | (M extends { readonly uniqueIndexes: readonly (infer Index)[] } ? (Index extends { readonly fields: infer Key } ? UniqueKeyName<Key> : never) : never)
+  | (ModelOptionsOf<O, N> extends { readonly unique: readonly (infer Key)[] } ? UniqueKeyName<Key> : never);
 
 type BackRelation<D extends PrismaDatamodel, R extends PrismaField> = Extract<
   ModelNamed<D, R["type"]>["fields"][number],
@@ -312,7 +324,7 @@ const OPTION_LIST: OPTION_LIST = "fromPrisma takes sync, exclude, syncAuthModels
 export function isClientdbModel(prismaModel: Pick<PrismaModel, "name" | "dbName">): boolean {
   return prismaModel.dbName?.startsWith("clientdb_") === true || prismaModel.name.startsWith("Clientdb");
 }
-const MODEL_OPTIONS = optionKeys<PrismaModelOptions>({ load: true, id: true, restricted: true, relations: true, archivable: true });
+const MODEL_OPTIONS = optionKeys<PrismaModelOptions>({ load: true, id: true, restricted: true, relations: true, archivable: true, unique: true });
 const ARCHIVE_COLUMNS = [
   ["archivedAt", "DateTime"],
   ["archivedBy", "String"],
@@ -524,8 +536,17 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
       declared[relation.name] = relation.nullable ? unreadable.nullable() : unreadable;
     }
     if (settings.load !== undefined && serverOnly.has(prismaModel.name)) throw new Error(`models.${prismaModel.name}.load: ${prismaModel.name} is serverOnly, so it never loads on clients`);
+    // Plain fields are `.unique()`; unique keys of several fields, or of a relation's key, are model keys.
+    const synced = new Set(prismaModel.fields.filter((field) => !omitted.has(field.name)).map((field) => field.name));
+    for (const key of settings.unique ?? []) for (const name of key) if (!prismaModel.fields.some((field) => field.name === name && (field.kind === "scalar" || field.kind === "enum"))) throw new Error(`models.${prismaModel.name}.unique: ${prismaModel.name} has no field "${name}"`);
+    const unique = [
+      ...prismaModel.fields.filter((field) => field.isUnique && relationsByKey.has(field.name)).map((field) => [field.name]),
+      ...(prismaModel.uniqueIndexes ?? []).map((index) => [...index.fields]),
+      ...(settings.unique ?? []).map((key) => [...key]),
+    ].filter((key) => key.every((name) => synced.has(name)));
     models[modelKey(prismaModel.name)] = model(declared as never, {
       ...(settings.load !== undefined ? { load: settings.load } : {}),
+      ...(unique.length ? { unique } : {}),
       ...(serverOnly.has(prismaModel.name) ? { serverOnly: true } : {}),
       ...(archivable ? { archivable: true } : {}),
       ...(idFrom ? { idFrom } : {}),

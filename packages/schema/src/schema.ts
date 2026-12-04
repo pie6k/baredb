@@ -1,6 +1,6 @@
 import type { AnyField, FieldConfig, FieldIsGenerated, FieldIsOptionalOnInsert, FieldIsRestricted, FieldValue } from "./fields";
 import { hashString, stableStringify } from "./hash";
-import type { AnyModel, AnyModelInput, Columns, LoadMode, ModelDef, ModelFields, ModelServerOnly } from "./model";
+import type { AnyModel, AnyModelInput, Columns, LoadMode, ModelDef, ModelFields, ModelServerOnly, ModelUniqueKeys } from "./model";
 import type { AnyEdge, BelongsTo, Edge, KeyColumn, OnDelete } from "./relations";
 
 export interface ForwardRelationMeta {
@@ -36,6 +36,8 @@ export interface ModelMeta {
   readonly cascadingChildren: readonly InverseRelationMeta[];
   /** Index key lists; every FK and every unique field is indexed automatically. */
   readonly indexes: readonly (readonly string[])[];
+  /** Keys that identify one row: each `.unique()` field, and the `unique` option's keys, in declaration order. */
+  readonly uniqueKeys: readonly (readonly string[])[];
   readonly load: LoadMode;
   /**
    * The fields a lazy load can name: `id`, every unique field, every foreign key. A read by any other field
@@ -101,7 +103,7 @@ export interface SchemaOptions<M> {
  * ---------------------------------------------------------------------------------------------- */
 
 export type NamedModels<M extends Record<string, AnyModelInput>> = {
-  [K in keyof M & string]: ModelDef<K, ModelFields<M[K]>, ModelServerOnly<M[K]>, M[K]["declared"]>;
+  [K in keyof M & string]: ModelDef<K, ModelFields<M[K]>, ModelServerOnly<M[K]>, M[K]["declared"], ModelUniqueKeys<M[K]>>;
 };
 
 type EdgesOfModel<Name extends string, D> = {
@@ -217,6 +219,11 @@ function buildMeta(models: Record<string, AnyModel>, edges: readonly AnyEdge[]):
     const modelForward = forward[name] ?? {};
     const fkIndexes = Object.values(modelForward).map((r) => [r.fk]);
     const declared = (def.options.indexes ?? []).map((i) => [...i]);
+    for (const key of def.options.unique ?? []) {
+      if (key.length === 0) throw new Error(`createSchema: ${name}.unique has an empty key`);
+      for (const field of key) if (!fieldNames.includes(field)) throw new Error(`createSchema: ${name}.unique names "${field}", which isn't a field of ${name}`);
+    }
+    const uniqueKeys = [...fieldNames.filter((f) => fields[f]!.unique === true).map((f) => [f]), ...(def.options.unique ?? []).map((key) => [...key])];
     const indexed = fieldNames.filter((f) => (fields[f]!.indexed || fields[f]!.unique) && f !== "id").map((f) => [f]);
     const indexes = dedupeIndexes([...fkIndexes, ...declared, ...indexed]);
     const fieldHashes = Object.fromEntries(fieldNames.map((f) => [f, hashString(stableStringify(fieldSignature(fields[f]!)))]));
@@ -250,6 +257,7 @@ function buildMeta(models: Record<string, AnyModel>, edges: readonly AnyEdge[]):
       cascadingParents: Object.values(modelForward).filter((r) => r.onDelete === "cascade"),
       cascadingChildren: Object.values(inverse[name] ?? {}).filter((r) => r.onDelete === "cascade"),
       indexes,
+      uniqueKeys,
       load,
       loadKeys,
       generatedFields,
@@ -284,6 +292,9 @@ export type ModelNames<S extends AnySchema> = keyof S["models"] & string;
 /** Models that reach clients: every model except `serverOnly` ones. */
 export type ClientModelNames<S extends AnySchema> = { [K in ModelNames<S>]: S["models"][K]["serverOnly"] extends true ? never : K }[ModelNames<S>];
 export type FieldsOf<S extends AnySchema, N extends ModelNames<S>> = S["models"][N]["fields"];
+
+/** A model's unique keys, each its fields joined with commas: `"email"`, `"teamId,nameKey"`. */
+export type UniqueKeysOf<S extends AnySchema, N extends ModelNames<S>> = NonNullable<S["models"][N]["__uniqueKeys"]>;
 
 export type Row<S extends AnySchema, N extends ModelNames<S>> = {
   -readonly [K in keyof FieldsOf<S, N>]: FieldValue<FieldsOf<S, N>[K]>;

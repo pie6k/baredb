@@ -38,6 +38,9 @@ export function schemaDDL(schema: AnySchema): string[] {
     for (const field of meta.fieldNames) {
       if (meta.fields[field]!.unique) statements.push(`CREATE UNIQUE INDEX IF NOT EXISTS ${quote(`m_${meta.name}_${field}_unique`)} ON ${table} (tenant_id, ${quote(field)})`);
     }
+    for (const key of meta.uniqueKeys) {
+      if (key.length > 1) statements.push(`CREATE UNIQUE INDEX IF NOT EXISTS ${quote(`m_${meta.name}_${key.join("_")}_unique`)} ON ${table} (tenant_id, ${key.map(quote).join(", ")})`);
+    }
     for (const index of meta.indexes) {
       if (index.length === 1 && meta.fields[index[0]!]?.unique) continue;
       statements.push(`CREATE INDEX IF NOT EXISTS ${quote(`m_${meta.name}_${index.join("_")}`)} ON ${table} (tenant_id, ${index.map(quote).join(", ")})`);

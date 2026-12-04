@@ -74,6 +74,7 @@ Models of clientdb's own tables are never app models. That covers names starting
 | `restricted: ["inviteCode"]` | fields only some viewers receive, each with its own [field read rule](/docs/server/permissions#restricted-fields) |
 | `archivable: true` | enables `archive()` and `unarchive()`. Needs nullable `archivedAt DateTime?` and `archivedBy String?` columns |
 | `id: { prefix: "todo" }` | ids created on devices are `todo_<UUIDv7>`. Needs a single `String` id column (not `@db.Uuid`) |
+| `unique: [["requestId", "label"]]` | unique keys `schema.prisma` can't declare, such as a partial unique index from a migration of your own. `@unique` and `@@unique` keys are read from `schema.prisma` |
 
 The checks behind these options:
 

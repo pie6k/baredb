@@ -1,4 +1,4 @@
-import { Field, implicitId, t, type AnyField } from "./fields";
+import { Field, implicitId, t, type AnyField, type FieldIsUnique } from "./fields";
 import { BelongsTo, type AnyBelongsTo, type KeyColumn, type RelationConfig } from "./relations";
 
 /**
@@ -11,6 +11,11 @@ export type LoadMode = "eager" | "lazy";
 export interface ModelOptions<F> {
   readonly load?: LoadMode;
   readonly indexes?: readonly (readonly (keyof F & string)[])[];
+  /**
+   * Keys of several fields that identify one row, as the database's unique indexes do: `unique: [["teamId", "nameKey"]]`.
+   * A single field is unique with `.unique()`. Refusals of a duplicate name the key (see `defineMessages`).
+   */
+  readonly unique?: readonly (readonly (keyof F & string)[])[];
   /**
    * Adds `archivedAt` and `archivedBy` and enables `archive()` / `unarchive()`. Archived rows are kept until the
    * engine's `retention.archived` deletes them.
@@ -94,12 +99,21 @@ export type AnyModelInput = Model<ModelShape, ModelOptions<any>>;
 export type ModelFields<M> = M extends Model<infer D, infer O> ? FieldsWithArchive<FieldsWithId<Columns<D>>, O> : never;
 export type ModelServerOnly<M> = M extends Model<any, infer O> ? (O extends { serverOnly: true } ? true : false) : never;
 
+/** A unique key as one string: its fields, in order, joined with commas (`"teamId,nameKey"`). */
+export type UniqueKeyName<K> = K extends readonly [infer First extends string, ...infer Rest] ? (Rest extends readonly [] ? First : `${First},${UniqueKeyName<Rest>}`) : K extends readonly string[] ? string : never;
+
+/** A model's unique keys: its `.unique()` fields, and the `unique` option's keys. */
+export type ModelUniqueKeys<M> = M extends Model<any, infer O>
+  ? { [F in keyof ModelFields<M>]: FieldIsUnique<ModelFields<M>[F]> extends true ? F : never }[keyof ModelFields<M>] & string | (O extends { readonly unique: readonly (infer K)[] } ? UniqueKeyName<K> : never)
+  : never;
+
 /** A model inside a schema, under its name. */
 export interface ModelDef<
   Name extends string = string,
   F extends Record<string, AnyField> = Record<string, AnyField>,
   ServerOnly extends boolean = boolean,
   Declared = ModelShape,
+  UniqueKeys extends string = string,
 > {
   readonly kind: "model";
   readonly name: Name;
@@ -108,9 +122,11 @@ export interface ModelDef<
   readonly options: ModelOptions<Record<string, AnyField>>;
   /** The fields and relations as written (client and permission types map over it, keeping each property's declaration). */
   readonly declared: Declared;
+  /** Types only: the model's unique keys (see `UniqueKeyName`). */
+  readonly __uniqueKeys?: UniqueKeys;
 }
 
-export type AnyModel = ModelDef<string, Record<string, AnyField>, boolean, any>;
+export type AnyModel = ModelDef<string, Record<string, AnyField>, boolean, any, string>;
 
 /**
  * A model: its fields and its relations to other models, which are named by their key in `createSchema`.

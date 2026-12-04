@@ -6,7 +6,7 @@ import pg from "pg";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { generateId } from "@clientdb/schema";
-import { connectClient, createEngine, createSession, type SyncEngine } from "@clientdb/server";
+import { connectClient, createEngine, createSession, defineMessages, TransactionRejected, type SyncEngine } from "@clientdb/server";
 import { prismaTransaction } from "@clientdb/prisma";
 import { PrismaClient } from "./sharekit/generated/prisma/client";
 import { sharekitPermissions, sharekitSchema } from "./sharekit/sharekit";
@@ -49,13 +49,15 @@ describePg("clients' changes in the app's Prisma transaction, with beforeCommit 
       permissions: sharekitPermissions,
       database: pool,
       transaction: prismaTransaction(prisma, { timeoutMs: 20_000 }),
+      // `@@unique([teamId, slug])` in schema.prisma, read by the generator.
+      messages: defineMessages(sharekitSchema, { conflict: { uploadLink: { "teamId,slug": "Another link already uses this address." } } }),
       async beforeCommit(writes, $) {
         seen.push([...writes].map((write) => ({ model: write.model, operation: write.operation, before: write.before, after: write.after })));
         for (const { before, after } of writes.of("team")) {
           // Typed by model: a misspelled field doesn't compile.
           // @ts-expect-error `nmae` is not a field of team
           void after?.nmae;
-          if (after?.name === "Refused") throw new Error("this name is taken by policy");
+          if (after?.name === "Refused") throw new TransactionRejected("Validation", "This name is taken by policy.");
           if (before?.name !== after?.name) {
             // The app's own server logic, with its own ORM, in the same transaction.
             await $.transaction.team.update({ where: { id: after!.id }, data: { brandColor: "#renamed" } });
@@ -110,20 +112,20 @@ describePg("clients' changes in the app's Prisma transaction, with beforeCommit 
         { type: "update", model: "team", id: team, data: { name: "Refused" } },
       ],
     });
-    expect(result).toMatchObject({ ok: false, rejection: { code: "Validation" } });
+    expect(result).toMatchObject({ ok: false, rejection: { code: "Validation", message: "This name is taken by policy." } });
     expect((await prisma.team.findUniqueOrThrow({ where: { id: team } })).name).toBe("Acme Inc");
     expect(await prisma.uploadLink.findUnique({ where: { id: link } })).toBeNull();
     expect(committed).toHaveLength(1);
   });
 
-  it("words a constraint the database refused through Prisma like one refused through pg", async () => {
+  it("words a duplicate the database refused through Prisma by its unique key", async () => {
     const link = generateId();
     const result = await engine.mutate({ session: createSession("alice"), clientId: "c1" }, {
       clientId: "c1",
       clientTransactionId: generateId(),
       operations: [{ type: "create", model: "uploadLink", id: link, data: { id: link, teamId: team, slug: "inbox", title: "Twice" } }],
     });
-    expect(result).toEqual({ ok: false, rejection: { clientTransactionId: expect.any(String), code: "Conflict", message: "another row already holds a value that must be unique (create uploadLink)" } });
+    expect(result).toEqual({ ok: false, rejection: { clientTransactionId: expect.any(String), code: "Conflict", message: "Another link already uses this address." } });
   });
 
   it("answers a resent transaction as a duplicate without applying it again", async () => {

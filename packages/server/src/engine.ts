@@ -44,6 +44,7 @@ import { DEFAULT_TENANT, type Session } from "./auth";
 import type { TableQuery } from "./pg/query";
 import type { Pool, PoolClient } from "pg";
 import { WriteList, type CommitHelpers, type SqlExecutor, type TransactionRunner, type WriteRecord, type Writes } from "./commit";
+import { TransactionRejected, type EngineMessages, type RefusedOperation } from "./messages";
 import { RuleInterpreter, type RowObject } from "./permissions/interpret";
 import { branchLabels, type ModelUpdateGroup, type Permissions } from "./permissions/ir";
 import { unprovenRelations } from "./permissions/readability";
@@ -286,6 +287,12 @@ export interface EngineOptions<S extends AnySchema = AnySchema, T = PoolClient> 
    */
   beforeCommit?(writes: Writes<S>, $: CommitHelpers<T>): void | Promise<void>;
   /**
+   * What devices are told when the server refuses their change, in your words: duplicates by model and unique key,
+   * rule refusals by model and operation, and fallbacks by code (see `defineMessages`). Messages `validate` returns and
+   * `TransactionRejected` carries are sent as they are.
+   */
+  readonly messages?: EngineMessages<S>;
+  /**
    * How long the sync log, applied transaction ids and archived rows are kept, e.g. `{ log: "30d", archived: "90d" }`
    * (default: the log 30 days, archived rows forever). `start()` applies it hourly; `engine.prune()` on demand.
    */
@@ -471,7 +478,7 @@ class TxWriter {
     const validator = this.engine.permissions.validator(model);
     if (!validator || this.system) return;
     const error = await validator({ operation: type, before, after, viewer: this.viewerId, db: { find: (m, f, v) => this.db.find(m, f, v) } });
-    if (error) throw new Rejection("Validation", error);
+    if (error) throw new TransactionRejected("Validation", error);
   }
 
   /** `enforce` only checks: each listed field must already hold the enforced value. */
@@ -642,6 +649,12 @@ class TxWriter {
       this.writes.push({ model: entry.model, id: entry.id, operation: "delete", before: entry.row, after: null });
     }
   }
+}
+
+/** A table name as the catalog has it: the last part of a qualified name, unquoted. */
+function unquoted(table: string): string {
+  const last = table.match(/("(?:[^"]|"")+"|[^."]+)$/)?.[1] ?? table;
+  return last.startsWith('"') ? last.slice(1, -1).replaceAll('""', '"') : last;
 }
 
 /** Ends a transaction early with a result (a duplicate, a stale resend): thrown so the runner rolls back. */
@@ -2435,7 +2448,9 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       } catch (error) {
         if (error instanceof Finished) return error.result;
         const failed = writer as TxWriter | null;
-        if (error instanceof Rejection) return refuse(error.code, error.message, failed?.at ?? null, error.failedBranches);
+        // Already in the app's words (`validate`, `beforeCommit`): sent as they are.
+        if (error instanceof TransactionRejected) return refuse(error.code, error.message, failed?.at ?? null);
+        if (error instanceof Rejection) return refuse(error.code, this.worded(error.code, error.message, failed?.at ?? null), failed?.at ?? null, error.failedBranches);
         const code = (error as { code?: string }).code;
         if (code && RETRYABLE.has(code) && attempt < 5) continue;
         if (error instanceof Unavailable) throw error;
@@ -2445,9 +2460,82 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         if (!refused) console.error(`clientdb: transaction ${tx.clientTransactionId} failed`, error);
         const at = failed?.at ?? null;
         const where = at?.model ? ` (${at.operation} ${at.model})` : "";
-        return refuse(refused?.code ?? "Validation", `${refused?.message ?? "the server couldn't apply this transaction"}${where}`, at);
+        if (code === "23505") {
+          const violation = error as { constraint?: unknown; detail?: unknown };
+          const key = (await this.uniqueKeyOf(violation.constraint).catch(() => null)) ?? (at?.model ? this.uniqueKeyFromDetail(at.model, violation.detail) : null);
+          const message = key ? this.options.messages?.conflict?.[key.model as never]?.[key.key as never] : undefined;
+          if (message) return refuse("Conflict", message, at);
+        }
+        const refusal = refused?.code ?? "Validation";
+        return refuse(refusal, this.worded(refusal, `${refused?.message ?? "the server couldn't apply this transaction"}${where}`, at), at);
       }
     }
+  }
+
+  /** A refusal in the app's words (`messages`), when it has some for it. */
+  private worded(code: TransactionRejection["code"], message: string, at: TxWriter["at"]): string {
+    const messages = this.options.messages;
+    if (!messages) return message;
+    if (code === "Forbidden" && at?.model) {
+      const operation: RefusedOperation = at.operation === "unarchive" ? "archive" : at.operation === "restore" ? "create" : at.operation;
+      const specific = messages.forbidden?.[at.model as never]?.[operation];
+      if (specific) return specific;
+    }
+    if (code === "Forbidden" || code === "Conflict" || code === "Validation" || code === "NotFound") return messages.fallback?.[code] ?? message;
+    return message;
+  }
+
+  private uniqueKeys = new Map<string, Promise<{ model: string; key: string } | null>>();
+
+  /**
+   * The model and unique key behind a unique index, from Postgres's catalog (its table and columns), mapped through the
+   * schema's storage: names of indexes never matter. Cached per process.
+   */
+  private uniqueKeyOf(index: unknown): Promise<{ model: string; key: string } | null> {
+    if (typeof index !== "string" || !index) return Promise.resolve(null);
+    let found = this.uniqueKeys.get(index);
+    if (!found) {
+      found = (async () => {
+        const result = await this.pool.query(
+          `SELECT t.relname::text AS table, array_agg(a.attname::text ORDER BY k.position) AS columns
+             FROM pg_class i
+             JOIN pg_index x ON x.indexrelid = i.oid AND x.indisunique
+             JOIN pg_class t ON t.oid = x.indrelid
+             CROSS JOIN LATERAL unnest(x.indkey::int2[]) WITH ORDINALITY AS k(attnum, position)
+             JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum
+            WHERE i.relname = $1
+            GROUP BY t.relname`,
+          [index],
+        );
+        for (const row of result.rows as { table: string; columns: string[] }[]) {
+          for (const meta of Object.values(this.schema.meta)) {
+            const sql = this.tables.sql(meta.name);
+            if (unquoted(sql.table) !== row.table) continue;
+            const fields = row.columns.map((column) => meta.fieldNames.find((field) => sql.storedColumn(field) === column)).filter((field): field is string => field !== undefined);
+            const declared = meta.uniqueKeys.find((key) => key.length === fields.length && key.every((field) => fields.includes(field)));
+            return { model: meta.name, key: (declared ?? fields).join(",") };
+          }
+        }
+        return null;
+      })();
+      this.uniqueKeys.set(index, found);
+    }
+    return found;
+  }
+
+  /**
+   * The unique key of `model` whose columns Postgres's detail names (`Key (a, b)=(…) already exists.`), for drivers that
+   * don't report the index: the statement that failed wrote `model`.
+   */
+  private uniqueKeyFromDetail(model: string, detail: unknown): { model: string; key: string } | null {
+    const listed = typeof detail === "string" ? /^Key \((.+?)\)=\(/.exec(detail)?.[1] : undefined;
+    if (!listed || !this.schema.meta[model]) return null;
+    const columns = [...listed.matchAll(/"((?:[^"]|"")+)"|([^,\s]+)/g)].map((match) => (match[1] ?? match[2]!).replaceAll('""', '"'));
+    const meta = this.schema.meta[model]!;
+    const sql = this.tables.sql(model);
+    const fields = columns.map((column) => meta.fieldNames.find((field) => sql.storedColumn(field) === column)).filter((field): field is string => field !== undefined);
+    const declared = meta.uniqueKeys.find((key) => key.length === fields.length && key.every((field) => fields.includes(field)));
+    return declared ? { model, key: declared.join(",") } : null;
   }
 
   /** A transaction for a client's change: the app's runner (`transaction`), or one on the engine's pool. */
