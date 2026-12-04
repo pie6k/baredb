@@ -43,6 +43,7 @@ import { Reader, wireRow, wireValues, type EagerChild, type ReadRow } from "./lo
 import { DEFAULT_TENANT, type Session } from "./auth";
 import type { TableQuery } from "./pg/query";
 import type { Pool, PoolClient } from "pg";
+import { WriteList, type CommitHelpers, type SqlExecutor, type TransactionRunner, type WriteRecord, type Writes } from "./commit";
 import { RuleInterpreter, type RowObject } from "./permissions/interpret";
 import { branchLabels, type ModelUpdateGroup, type Permissions } from "./permissions/ir";
 import { unprovenRelations } from "./permissions/readability";
@@ -215,7 +216,7 @@ export interface EngineHooks {
   readonly onAccessRemoved?: (event: AccessRemovedEvent) => void | Promise<void>;
 }
 
-export interface EngineOptions<S extends AnySchema = AnySchema> {
+export interface EngineOptions<S extends AnySchema = AnySchema, T = PoolClient> {
   /** The rules, from `definePermissions`; the engine's schema is the one passed to `definePermissions(schema, …)`. */
   readonly permissions: Permissions<S>;
   /** Optional: when given, it must be the permissions' schema. */
@@ -270,6 +271,20 @@ export interface EngineOptions<S extends AnySchema = AnySchema> {
   readonly bootstrapRowWarning?: number | false;
   /** Called on refused writes and removed access, with no row data (safe to log). */
   readonly hooks?: EngineHooks;
+  /**
+   * Opens the transaction clients' changes are written in, so they commit with your own server logic, written with your
+   * own ORM: `prismaTransaction(prisma)` from `@clientdb/prisma`. Default: a transaction on the engine's own pool, whose
+   * `pg` client `beforeCommit` gets as `$.transaction`.
+   */
+  readonly transaction?: TransactionRunner<T>;
+  /**
+   * Called with every row a client transaction wrote, after the rules accepted it and before it commits, in the same
+   * transaction. Write with `$.transaction` (your ORM) or `$.sql`: those writes commit with the client's and sync like
+   * any other. Throwing refuses the whole transaction, and nothing of it commits. It keeps the transaction open while it
+   * runs: other writes to the same rows wait for it, and the change reaches devices only after it commits, so keep it
+   * fast. Not called for `systemWrite`.
+   */
+  beforeCommit?(writes: Writes<S>, $: CommitHelpers<T>): void | Promise<void>;
   /**
    * How long the sync log, applied transaction ids and archived rows are kept, e.g. `{ log: "30d", archived: "90d" }`
    * (default: the log 30 days, archived rows forever). `start()` applies it hourly; `engine.prune()` on demand.
@@ -352,6 +367,8 @@ const FOLLOW_BATCH = 1000;
 class TxWriter {
   /** `model:id` of rows this transaction wrote: the viewer knows they exist. */
   private readonly written = new Set<string>();
+  /** Every row written, in order (what `beforeCommit` sees). */
+  readonly writes: WriteRecord[] = [];
   private readonly interpreter: RuleInterpreter;
   private readonly viewer: { readonly id: string | null; readonly claims: ReadonlySet<string> };
   /** The operation being applied (what a rejection names). */
@@ -553,8 +570,9 @@ class TxWriter {
     if (archived) await this.allow(model, "archive", row);
     await this.validate(model, "create", null, row);
     if (await this.db.getForWrite(model, row.id as string, false)) throw new Rejection("Conflict", `${model} ${row.id} already exists`);
-    await this.db.insert(model, row);
+    const stored = await this.db.insert(model, row);
     this.written.add(`${model}:${row.id}`);
+    this.writes.push({ model, id: String(stored.id), operation: "create", before: null, after: stored });
   }
 
   private async update(model: string, id: string, data: RowObject, kind: "update" | "archive" | "unarchive") {
@@ -581,8 +599,9 @@ class TxWriter {
       await this.allow(model, "archive", before);
     }
     await this.validate(model, kind, before, after);
-    await this.db.update(model, id, patch);
+    const stored = await this.db.update(model, id, patch);
     this.written.add(`${model}:${id}`);
+    this.writes.push({ model, id, operation: kind, before, after: stored });
   }
 
   private async delete(model: string, id: string) {
@@ -590,9 +609,9 @@ class TxWriter {
     const row = await this.existing(model, id);
     await this.allow(model, "delete", row);
     await this.validate(model, "delete", row, null);
-    const order: { model: string; id: string }[] = [];
+    const order: { model: string; id: string; row: RowObject }[] = [];
     const visited = new Set<string>();
-    const visit = async (m: string, rowId: string) => {
+    const visit = async (m: string, rowId: string, current: RowObject) => {
       visited.add(`${m}:${rowId}`);
       for (const childMeta of Object.values(this.schema.meta)) {
         for (const relation of Object.values(childMeta.forward)) {
@@ -601,25 +620,33 @@ class TxWriter {
             const childId = String(child.id);
             if (visited.has(`${childMeta.name}:${childId}`)) continue;
             if (relation.onDelete === "cascade") {
-              if (await this.db.getForWrite(childMeta.name, childId, true)) await visit(childMeta.name, childId);
+              const locked = await this.db.getForWrite(childMeta.name, childId, true);
+              if (locked) await visit(childMeta.name, childId, locked);
             } else if (relation.onDelete === "setNull") {
-              const current = await this.db.getForWrite(childMeta.name, childId, true);
-              if (!current || current[relation.fk] === null) continue;
-              await this.db.update(childMeta.name, childId, { [relation.fk]: null });
+              const locked = await this.db.getForWrite(childMeta.name, childId, true);
+              if (!locked || locked[relation.fk] === null) continue;
+              const stored = await this.db.update(childMeta.name, childId, { [relation.fk]: null });
+              this.writes.push({ model: childMeta.name, id: childId, operation: "update", before: locked, after: stored });
             } else {
               throw new Rejection("Conflict", `Cannot delete ${m} ${rowId}: referenced by ${childMeta.name}.${relation.fk}`);
             }
           }
         }
       }
-      order.push({ model: m, id: rowId });
+      order.push({ model: m, id: rowId, row: current });
     };
-    await visit(model, id);
+    await visit(model, id, row);
     for (const entry of order) {
       await this.db.delete(entry.model, entry.id);
       this.written.add(`${entry.model}:${entry.id}`);
+      this.writes.push({ model: entry.model, id: entry.id, operation: "delete", before: entry.row, after: null });
     }
   }
+}
+
+/** Ends a transaction early with a result (a duplicate, a stale resend): thrown so the runner rolls back. */
+class Finished {
+  constructor(readonly result: { ok: true; duplicate?: boolean } | { ok: false; rejection: TransactionRejection }) {}
 }
 
 /** The model an operation writes (a restore's first row's). */
@@ -908,7 +935,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   private lastPrune = 0;
   private pruning: Promise<unknown> | null = null;
 
-  constructor(readonly options: EngineOptions<S>) {
+  constructor(readonly options: EngineOptions<S, any>) {
     this.schema = engineSchema(options);
     this.retention = parseRetention(options.retention);
     this.permissions = options.permissions;
@@ -2321,52 +2348,71 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     this.tenantScope(session.tenant);
     if (session.readOnly && !system) return refuse("ReadOnly", session.viewer === null ? "anonymous sessions are read-only" : "this session is read-only", null);
     await this.ready();
+    const beforeCommit = clientId && !system ? this.options.beforeCommit : undefined;
     for (let attempt = 0; ; attempt++) {
-      let client: PoolClient | null = null;
       let writer: TxWriter | null = null;
+      let afterCommit: (() => void | Promise<void>)[] = [];
       try {
-        client = await this.pool.connect();
         await this.loadServedVersion();
-        await client.query("BEGIN");
-        // The queue is empty when every id it handed out was drained (as the capture trigger reads it).
-        const scoped = await client.query(
-          `SELECT set_config('clientdb.tenant', $1, true), (SELECT version FROM clientdb.plan WHERE id = 1) AS version,
-            (SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM clientdb.changes_id_seq) <= (SELECT drained FROM clientdb.head WHERE id = 1) AS queue_empty`,
-          [session.tenant],
-        );
-        this.assertServedVersion(scoped.rows[0]!.version);
-        if (clientId && !system) {
-          // Idempotency: a client resending after a reconnect must not apply a transaction twice.
-          const fresh = await client.query(
-            `INSERT INTO clientdb.transactions (tenant_id, client_id, client_transaction_id, head) SELECT $1, $2, $3, head FROM clientdb.head WHERE id = 1 ON CONFLICT DO NOTHING RETURNING 1`,
-            [session.tenant, clientId, tx.clientTransactionId],
+        const outcome = await this.runTransaction(async (sql, transaction) => {
+          afterCommit = [];
+          // The queue is empty when every id it handed out was drained (as the capture trigger reads it).
+          const scoped = await sql.query(
+            `SELECT set_config('clientdb.tenant', $1, true), (SELECT version FROM clientdb.plan WHERE id = 1) AS version,
+              (SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM clientdb.changes_id_seq) <= (SELECT drained FROM clientdb.head WHERE id = 1) AS queue_empty`,
+            [session.tenant],
           );
-          if (fresh.rowCount === 0) {
-            await client.query("ROLLBACK");
-            return { ok: true, duplicate: true };
+          this.assertServedVersion(scoped.rows[0]!.version);
+          if (clientId && !system) {
+            // Idempotency: a client resending after a reconnect must not apply a transaction twice.
+            const fresh = await sql.query(
+              `INSERT INTO clientdb.transactions (tenant_id, client_id, client_transaction_id, head) SELECT $1, $2, $3, head FROM clientdb.head WHERE id = 1 ON CONFLICT DO NOTHING RETURNING 1 AS fresh`,
+              [session.tenant, clientId, tx.clientTransactionId],
+            );
+            if (fresh.rows.length === 0) throw new Finished({ ok: true, duplicate: true });
+            // Its id isn't kept: either it is new, or it was applied before `pruneTransactions` deleted it. Read after the insert,
+            // so a prune that deleted the id has committed its horizon too.
+            const horizon = Number((await sql.query(`SELECT transactions_horizon FROM clientdb.head WHERE id = 1`)).rows[0]!.transactions_horizon);
+            const base = parsePosition(tx.base);
+            if (horizon > 0 && (base === null || base.position < horizon)) {
+              throw new Finished(refuse("Stale", "the server may have applied this transaction already and no longer keeps its id (retention.transactions); it was not applied again", null));
+            }
           }
-          // Its id isn't kept: either it is new, or it was applied before `pruneTransactions` deleted it. Read after the insert,
-          // so a prune that deleted the id has committed its horizon too.
-          const horizon = Number((await client.query(`SELECT transactions_horizon FROM clientdb.head WHERE id = 1`)).rows[0].transactions_horizon);
-          const base = parsePosition(tx.base);
-          if (horizon > 0 && (base === null || base.position < horizon)) {
-            await client.query("ROLLBACK");
-            return refuse("Stale", "the server may have applied this transaction already and no longer keeps its id (retention.transactions); it was not applied again", null);
+          writer = new TxWriter(this as unknown as SyncEngine, new PgAccess(sql, this.schema, session.tenant, true, this.tables), session, system);
+          for (const op of tx.operations) await writer.apply(op);
+          if (beforeCommit && writer.writes.length) {
+            await beforeCommit.call(this.options, new WriteList(writer.writes), {
+              viewer: { id: session.viewer, claims: session.claims },
+              session,
+              clientId: clientId!,
+              transactionId: tx.clientTransactionId,
+              transaction,
+              sql,
+              afterCommit: (work) => {
+                afterCommit.push(work);
+              },
+            });
           }
-        }
-        writer = new TxWriter(this as unknown as SyncEngine, new PgAccess(client, this.schema, session.tenant, true, this.tables), session, system);
-        for (const op of tx.operations) await writer.apply(op);
-        if (clientId && !system) {
-          await client.query(`INSERT INTO clientdb.changes (tenant_id, client_id, client_transaction_id) VALUES ($1, $2, $3)`, [session.tenant, clientId, tx.clientTransactionId]);
-          // As the capture trigger: only a queue that was empty when the transaction began needs waking.
-          if (scoped.rows[0]!.queue_empty) await client.query(`SELECT pg_notify('clientdb_changes', '')`);
-        }
-        await client.query("COMMIT");
+          if (clientId && !system) {
+            await sql.query(`INSERT INTO clientdb.changes (tenant_id, client_id, client_transaction_id) VALUES ($1, $2, $3)`, [session.tenant, clientId, tx.clientTransactionId]);
+            // As the capture trigger: only a queue that was empty when the transaction began needs waking.
+            if (scoped.rows[0]!.queue_empty) await sql.query(`SELECT 1 AS notified FROM (SELECT pg_notify('clientdb_changes', '')) AS notify`);
+          }
+          return { ok: true } as const;
+        });
         this.wake();
-        return { ok: true };
+        for (const work of afterCommit) {
+          try {
+            await work();
+          } catch (error) {
+            console.error(`clientdb: afterCommit work of transaction ${tx.clientTransactionId} failed`, error);
+          }
+        }
+        return outcome;
       } catch (error) {
-        await client?.query("ROLLBACK").catch(() => {});
-        if (error instanceof Rejection) return refuse(error.code, error.message, writer?.at ?? null, error.failedBranches);
+        if (error instanceof Finished) return error.result;
+        const failed = writer as TxWriter | null;
+        if (error instanceof Rejection) return refuse(error.code, error.message, failed?.at ?? null, error.failedBranches);
         const code = (error as { code?: string }).code;
         if (code && RETRYABLE.has(code) && attempt < 5) continue;
         if (error instanceof Unavailable) throw error;
@@ -2374,13 +2420,30 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         if (isTransient(error)) throw new Unavailable(`the database failed applying transaction ${tx.clientTransactionId}; retry`, { cause: error });
         const refused = databaseRefusal(error);
         if (!refused) console.error(`clientdb: transaction ${tx.clientTransactionId} failed`, error);
-        const at = writer?.at ?? null;
+        const at = failed?.at ?? null;
         const where = at?.model ? ` (${at.operation} ${at.model})` : "";
         return refuse(refused?.code ?? "Validation", `${refused?.message ?? "the server couldn't apply this transaction"}${where}`, at);
-      } finally {
-        client?.release();
       }
     }
+  }
+
+  /** A transaction for a client's change: the app's runner (`transaction`), or one on the engine's pool. */
+  private runTransaction<R>(work: (sql: SqlExecutor, transaction: unknown) => Promise<R>): Promise<R> {
+    if (this.options.transaction) return this.options.transaction(work) as Promise<R>;
+    return (async () => {
+      const client = await this.pool.connect();
+      try {
+        await client.query("BEGIN");
+        const result = await work(client, client);
+        await client.query("COMMIT");
+        return result;
+      } catch (error) {
+        await client.query("ROLLBACK").catch(() => {});
+        throw error;
+      } finally {
+        client.release();
+      }
+    })();
   }
 
   /** Applies operations without permission checks (seeding, migrations, server jobs). `tenant` defaults to `"default"`. */
@@ -2464,7 +2527,7 @@ function systemSession(tenant: string): Session {
 
 const DEV_ENGINES = Symbol.for("clientdb.devEngines");
 
-function engineSchema<S extends AnySchema>(options: EngineOptions<S>): S {
+function engineSchema<S extends AnySchema>(options: EngineOptions<S, any>): S {
   if (options.schema && options.schema !== options.permissions.schema) {
     throw new Error("createEngine: `schema` isn't the schema the permissions were made from (definePermissions(schema, …)); pass only `permissions`");
   }
@@ -2492,7 +2555,7 @@ function warnUnprovenRelations(schema: AnySchema, compiled: CompiledAccess) {
   );
 }
 
-export function createEngine<S extends AnySchema>(options: EngineOptions<S>): SyncEngine<S> {
+export function createEngine<S extends AnySchema, T = PoolClient>(options: EngineOptions<S, T>): SyncEngine<S> {
   const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {};
   // Only under a dev server (`next dev` sets NODE_ENV=development): never in production or tests.
   if (env.NODE_ENV !== "development" || isPool(options.database)) return new SyncEngine(options);
@@ -2511,6 +2574,8 @@ export function createEngine<S extends AnySchema>(options: EngineOptions<S>): Sy
       cascadeRowLimit: options.cascadeRowLimit,
       bootstrapRowWarning: options.bootstrapRowWarning,
       retention: options.retention,
+      transaction: source(options.transaction),
+      beforeCommit: source(options.beforeCommit),
     }),
   );
   const cache = ((globalThis as Record<symbol, unknown>)[DEV_ENGINES] ??= new Map()) as Map<string, { version: string; engine: SyncEngine<AnySchema> }>;

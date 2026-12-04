@@ -41,6 +41,8 @@ export const engine = createEngine({
 | `setup` | `"auto"` (default): create schema `clientdb` and the capture triggers on first use, and bring them up to date. `"verify"`: only check them, and refuse to serve until `clientdb setup` ran |
 | `bulkRows` | a statement changing more rows of one table than this is logged as one invalidation of the model (default 1,000) |
 | `hooks` | `onWriteRejected` and `onAccessRemoved`, for logs and metrics ([below](#hooks)) |
+| `transaction` | the transaction clients' changes are written in, such as `prismaTransaction(prisma)` from `@clientdb/prisma` ([below](#server-logic-in-the-same-transaction)). Default: one on the engine's own pool |
+| `beforeCommit` | `(writes, $) => …`: sees every row a client transaction wrote, before it commits, and can write in the same transaction ([below](#server-logic-in-the-same-transaction)) |
 | `retention` | how long the sync log and archived rows are kept ([below](#retention)) |
 | `bootstrapRowWarning` | warn when one first load sends more rows than this (default 20,000; `false` turns it off) |
 | `cascadeRowLimit` | the most rows one load brings through [eager relations](/docs/schema#eager-relations) (default 5,000) |
@@ -70,6 +72,44 @@ export const hooks: EngineHooks = {
 - `onAccessRemoved` runs when a session loses [tokens](/docs/server/access-plan#tokens), so rows leave its devices. `reason` is `"claim"` when your session callback stopped granting a claim, and `"rules"` when a write changed what the rules give the viewer.
 
 A hook that throws is logged and never breaks sync.
+
+### Server logic in the same transaction
+
+A device's change can run your own server logic, written with your own ORM, and commit with it or not at all: record history, update counters, check rules that span several rows, set server-clock timestamps.
+
+```ts title="src/sync/engine.ts"
+import { createEngine } from "@clientdb/server";
+import { prismaTransaction } from "@clientdb/prisma";
+import { prisma } from "@/lib/prisma";
+import { sendMentionEmails } from "@/lib/email";
+import { permissions } from "./permissions";
+
+export const engine = createEngine({
+  permissions,
+  transaction: prismaTransaction(prisma, { timeoutMs: 20_000 }),
+  async beforeCommit(writes, $) {
+    for (const { before, after } of writes.of("todo")) {
+      if (after && before?.done === false && after.done) {
+        await $.transaction.activity.create({ data: { todoId: after.id, actorId: $.viewer.id!, kind: "completed" } });
+      }
+    }
+    for (const { after } of writes.of("comment")) {
+      if (after) $.afterCommit(() => sendMentionEmails(after.id));
+    }
+  },
+});
+```
+
+- **`transaction`** opens the transaction the engine writes a client's change in. `prismaTransaction(prisma, { timeoutMs, maxWaitMs, isolationLevel })` uses Prisma's interactive transactions on Prisma 5, 6 and 7. The engine runs its own statements on the same transaction. Without `transaction`, the engine uses its own pool, and `$.transaction` is that transaction's `pg` client.
+- **`beforeCommit(writes, $)`** runs once per client transaction, after the rules accepted every operation and before the commit. `writes` lists every row the transaction wrote, in order, cascades included: `{ model, id, operation, before, after }`, with `operation` one of `create`, `update`, `delete`, `archive` and `unarchive`. `writes.of("todo")` gives one model's writes, typed by it. `$` has `viewer`, `session`, `clientId`, `transactionId`, `transaction` (your ORM's transaction client), `sql` (raw SQL on the same transaction) and `afterCommit`.
+- **Writes the hook makes** commit with the device's change, and sync to every device like any other write, through the capture triggers. They aren't in `writes`.
+- **Throwing** refuses the whole transaction: nothing of it commits, the device's change is rolled back on the device, and the device is told `Validation` with a generic message. The error is logged.
+- **`$.afterCommit(work)`** runs `work` once the transaction committed, and never for one that rolled back, before the device hears back. Use it for email and calls to other services. A failure is logged and never undoes the commit.
+- `beforeCommit` isn't called for `engine.systemWrite`, your server's own writes.
+
+<Callout type="warning">
+The hook runs inside the write transaction, so a slow hook keeps it open. Other writes to the same rows wait for it, and the change reaches other devices only after the commit. Keep the hook to database work, and move slow calls to `$.afterCommit`. With `prismaTransaction`, the whole write must finish within `timeoutMs` (Prisma's default is 5 seconds).
+</Callout>
 
 ### Retention
 

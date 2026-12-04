@@ -3,10 +3,12 @@
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createDatabaseClient } from "@clientdb/client";
-import { createSyncServer } from "@clientdb/server";
+import { createSession, createSyncServer } from "@clientdb/server";
+import { generateId } from "@clientdb/schema";
 import { prisma } from "@/lib/prisma";
 import { engine } from "@/sync/engine";
 import { schema } from "@/sync/schema";
+import { committedTodos, transactionEngine } from "@/sync/transactionEngine";
 
 function check(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(`smoke: ${message}`);
@@ -52,11 +54,28 @@ try {
   await engine.sequenceNow();
   await db.$sync();
   await eventually(() => db.todo.get(created.id)?.done === true && !db.todo.get(fromPrisma.id), "Prisma's update and delete reach the client");
+
+  // The same change in the app's Prisma transaction: the hook's Prisma write commits with it, then afterCommit runs.
+  const transaction = (title: string) => {
+    const id = generateId();
+    const data = { id, projectId: project.id, authorId: alice.id, title, done: false, externalRef: crypto.randomUUID(), updatedAt: Date.now() };
+    return { id, result: transactionEngine.mutate({ session: createSession(alice.id), clientId: "smoke" }, { clientId: "smoke", clientTransactionId: generateId(), operations: [{ type: "create", model: "todo", id, data }] }) };
+  };
+  const kept = transaction("Planned");
+  check((await kept.result).ok, "a change in Prisma's transaction commits");
+  check((await prisma.project.findUnique({ where: { id: project.id } }))?.name === "Launch (Planned)", "beforeCommit's Prisma write committed with it");
+  check(committedTodos.join() === kept.id, "afterCommit ran once the transaction committed");
+  const refused = transaction("Refused");
+  check(!(await refused.result).ok && !(await prisma.todo.findUnique({ where: { id: refused.id } })), "a refusal in beforeCommit rolls the change back");
+  const tooLong = await transaction("x".repeat(300)).result;
+  check(!tooLong.ok && tooLong.rejection.message === "a value doesn't fit its database column (create todo)", `Prisma's database errors are worded as pg's (${JSON.stringify(tooLong)})`);
+  check(committedTodos.length === 1, "afterCommit never ran for a rolled-back change");
   console.log("smoke: ok");
 } finally {
   await db.$close();
   await sync.close();
   await new Promise<void>((resolve) => server.close(() => resolve()));
   await engine.close();
+  await transactionEngine.close();
   await prisma.$disconnect();
 }

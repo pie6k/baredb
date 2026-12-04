@@ -179,6 +179,29 @@ export async function promote(memberId: string) {
 
 The triggers catch nested writes, `createMany` / `updateMany` / `deleteMany`, raw SQL and rows Postgres changed by cascade. A statement that changes more than 1,000 rows of one table (`createEngine({ bulkRows })`) is logged as one invalidation of the model instead of row by row, and clients revalidate what they hold of it; a `TRUNCATE` is one too. See [Writes from your server](/docs/server/postgres#writes-from-your-server).
 
+## Devices' changes in your Prisma transaction
+
+To run your own Prisma code with a device's change, in the same commit, create the engine with `transaction: prismaTransaction(prisma)` and a `beforeCommit` hook. `$.transaction` is Prisma's transaction client:
+
+```ts title="src/sync/engine.ts"
+import { createEngine } from "@clientdb/server";
+import { prismaTransaction } from "@clientdb/prisma";
+import { prisma } from "@/lib/prisma";
+import { permissions } from "./permissions";
+
+export const engine = createEngine({
+  permissions,
+  transaction: prismaTransaction(prisma, { timeoutMs: 20_000 }),
+  async beforeCommit(writes, $) {
+    for (const { after } of writes.of("member")) {
+      if (after) await $.transaction.auditLog.create({ data: { actorId: $.viewer.id!, action: "member.changed", subjectId: after.id } });
+    }
+  },
+});
+```
+
+It works on Prisma 5, 6 and 7, with or without a driver adapter. See [Server logic in the same transaction](/docs/server/engine#server-logic-in-the-same-transaction).
+
 ## Deploying
 
 There is nothing to adopt: rows that existed before clientdb are read from your tables like any other.

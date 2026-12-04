@@ -308,10 +308,13 @@ class ExternalModelSql implements ModelSql {
     return key.map((k, i) => `${alias}.${quote(this.columnOf(k).column)} = $${params.push(parts[i])}::${this.columnOf(k).sqlType}`).join(" AND ");
   }
   selectList(alias: string) {
-    // pg reads `timestamp without time zone` in the process time zone; Prisma stores UTC wall time there.
+    // pg reads `timestamp without time zone` in the process time zone; Prisma stores UTC wall time there. Decimals are
+    // read as text, exactly as stored ("49.00"), whichever driver runs the query (Prisma's adapters read numbers).
     const fields = Object.keys(this.mapped.columns).map((field) => {
-      const column = `${alias}.${quote(this.mapped.columns[field]!.column)}`;
-      return `${isWallTime(this.mapped.columns[field]!.sqlType) ? `(${column} AT TIME ZONE 'UTC')` : column} AS ${quote(field)}`;
+      const mapped = this.mapped.columns[field]!;
+      const column = `${alias}.${quote(mapped.column)}`;
+      const read = isWallTime(mapped.sqlType) ? `(${column} AT TIME ZONE 'UTC')` : mapped.conversion === "decimal" ? `${column}::text` : column;
+      return `${read} AS ${quote(field)}`;
     });
     if (!("id" in this.mapped.columns)) fields.push(`${this.id(alias)} AS "id"`);
     return fields.join(", ");
