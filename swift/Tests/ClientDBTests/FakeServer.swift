@@ -296,7 +296,7 @@ actor FakeServer: SyncTransport {
         return .rows(upserts(load.model) { load.field == nil || $0[meta.fieldIndex[load.field!]!].jsString == load.key.jsString })
       case .ids(let model, let ids):
         return .rows(upserts(model) { ids.contains($0[0].stringValue!) })
-      case .token(_, let models), .subtree(_, _, let models):
+      case .token(_, let models, _), .subtree(_, _, let models):
         return .rows(models.flatMap { model in upserts(model) { _ in true } })
       }
     }
