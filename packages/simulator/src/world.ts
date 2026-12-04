@@ -85,8 +85,8 @@ export interface Session {
 
 export type LoadRequest =
   | { readonly t: "all" }
-  /** What the token newly grants: rows (or the restricted field) unreadable without it and `alsoGained`. */
-  | { readonly t: "token"; readonly token: string; readonly alsoGained?: readonly string[] }
+  /** What the token grants beyond `heldBefore`: rows (or the restricted field) unreadable with the tokens the client held and the viewer still has. */
+  | { readonly t: "token"; readonly token: string; readonly heldBefore?: readonly string[] }
   | { readonly t: "subtree"; readonly model: ModelName; readonly id: string }
   | { readonly t: "key"; readonly model: ModelName; readonly field: string; readonly value: string }
   | { readonly t: "ids"; readonly model: ModelName; readonly ids: readonly string[] };
@@ -568,8 +568,8 @@ export class World {
         for (const model of MODELS) for (const row of this.data[model].values()) add(model, row);
         break;
       case "token": {
-        const gained = new Set([request.token, ...(request.alsoGained ?? [])]);
-        const before = this.visibility(new Set([...tokens].filter((token) => !gained.has(token))));
+        const held = new Set(request.heldBefore ?? []);
+        const before = this.visibility(new Set(request.heldBefore && !this.flag("tokensFromServerOnly") ? [...tokens].filter((token) => token !== request.token && held.has(token)) : [...tokens].filter((token) => token !== request.token)));
         const granted = (model: ModelName, row: Row) => !before.rows[model].has(row.id) || (model === "issue" && visibility.notes.has(row.id) && !before.notes.has(row.id));
         // Rows (or the note) readable now and not without the gained tokens: those reach a held row through them.
         for (const model of MODELS) for (const row of this.data[model].values()) if (granted(model, row) && (visibility.rows[model].has(row.id))) add(model, row);

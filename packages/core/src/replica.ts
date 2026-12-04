@@ -1788,8 +1788,9 @@ export class Replica {
     if (events.invalidated.size || lifted.size) this.requestRevalidation([...new Set([...events.invalidated, ...lifted])]);
     if (events.gained.length) {
       const whole = this.wholeModels();
-      const alsoGained = (token: string) => events.gained.filter((other) => other !== token);
-      if (whole.length) for (const token of events.gained) this.request([{ token, models: whole, ...(events.gained.length > 1 ? { alsoGained: alsoGained(token) } : {}) }], false);
+      const gained = new Set(events.gained);
+      const heldBefore = [...this.tokens].filter((token) => !gained.has(token)).sort();
+      if (whole.length) for (const token of events.gained) this.request([{ token, models: whole, heldBefore }], false);
       const lazy = this.lazyModels();
       if (lazy.length) this.requestRevalidation(lazy);
     }

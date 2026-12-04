@@ -1615,7 +1615,9 @@ public final class Replica {
     if !revalidate.isEmpty { requestRevalidation(revalidate.elements) }
     if !events.gained.isEmpty {
       let whole = wholeModels()
-      if !whole.isEmpty { for token in events.gained { request([.token(token, models: whole, alsoGained: events.gained.filter { $0 != token })], full: false) } }
+      let gained = Set(events.gained)
+      let heldBefore = tokens.elements.filter { !gained.contains($0) }.sorted { $0.jsLess($1) }
+      if !whole.isEmpty { for token in events.gained { request([.token(token, models: whole, heldBefore: heldBefore)], full: false) } }
       let lazy = lazyModels()
       if !lazy.isEmpty { requestRevalidation(lazy) }
     }

@@ -59,6 +59,8 @@ export type Variant =
   | "tokensOnlyAtCursor"
   /** A pull doesn't send the session's own token changes (claims), only the logged ones. */
   | "noSessionDelta"
+  /** A token load leaves out what the server's other tokens grant, not what the client's did (a session's claim it doesn't know of yet). */
+  | "tokensFromServerOnly"
   /** Not broken: decides visibility by a full evaluation at send time instead of the drain's exact readers. */
   | "sendTimeVisibility";
 

@@ -49,16 +49,16 @@ export class PredicateCompiler {
 
   /**
    * Readable rows whose effective tokens include `token` (`effectiveTokens`): reached through a term naming it, or
-   * through edges from such a row, or whose restricted field it may reveal. With `gained` (the tokens the viewer just
-   * gained, `token` among them), only what they newly grant: rows unreadable without them, or a restricted field.
+   * through edges from such a row, or whose restricted field it may reveal. With `held` (the tokens the client held
+   * before it gained `token`), only what it doesn't hold yet: rows, or a restricted field, unreadable with the tokens
+   * both the client held and the viewer has now (a session may have changed tokens the client doesn't know of yet).
    */
-  tokenScope(model: string, alias: string, token: string, context: PredicateContext, gained: readonly string[] | null = null): string {
+  tokenScope(model: string, alias: string, token: string, context: PredicateContext, held: ReadonlySet<string> | null = null): string {
     const fieldTerms = Object.values(this.plan.models[model]?.fields ?? {});
     const fields = fieldTerms.map((terms) => this.terms(model, terms, alias, context, [model], token));
     const scoped = `(${this.readable(model, alias, context)}) AND (${[this.modelPredicate(model, alias, context, [model], token), ...fields].join(" OR ")})`;
-    if (!gained) return scoped;
-    const removed = new Set(gained);
-    const before: PredicateContext = { ...context, tokens: new Set([...context.tokens].filter((held) => !removed.has(held))) };
+    if (!held) return scoped;
+    const before: PredicateContext = { ...context, tokens: new Set([...context.tokens].filter((viewerToken) => viewerToken !== token && held.has(viewerToken))) };
     // A null column makes a predicate null: NOT of it must still hold.
     const revealed = fieldTerms.map((terms) => `(COALESCE(${this.terms(model, terms, alias, context, [model], null)}, FALSE) AND NOT COALESCE(${this.terms(model, terms, alias, before, [model], null)}, FALSE))`);
     return `${scoped} AND (${[`NOT COALESCE(${this.readable(model, alias, before)}, FALSE)`, ...revealed].join(" OR ")})`;

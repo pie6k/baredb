@@ -327,16 +327,16 @@ public struct ReplayResult: Sendable, Hashable {
 public enum RevalidateItem: Sendable, Hashable {
   case key(LoadKey)
   case ids(model: String, ids: [String])
-  /// What the token newly grants, gained together with `alsoGained`.
-  case token(String, models: [String], alsoGained: [String] = [])
+  /// What the token grants beyond the tokens the client held before it (`heldBefore`; nil: everything it grants).
+  case token(String, models: [String], heldBefore: [String]? = nil)
   case subtree(model: String, id: String, models: [String])
 
   public var json: JSONValue {
     switch self {
     case .key(let load): ["key": load.json]
     case .ids(let model, let ids): ["ids": ["model": .string(model), "ids": stringList(ids)]]
-    case .token(let token, let models, let alsoGained):
-      alsoGained.isEmpty ? ["token": .string(token), "models": stringList(models)] : ["token": .string(token), "models": stringList(models), "alsoGained": stringList(alsoGained)]
+    case .token(let token, let models, let heldBefore):
+      heldBefore.map { ["token": .string(token), "models": stringList(models), "heldBefore": stringList($0)] } ?? ["token": .string(token), "models": stringList(models)]
     case .subtree(let model, let id, let models): ["subtree": ["model": .string(model), "id": .string(id)], "models": stringList(models)]
     }
   }
@@ -344,7 +344,7 @@ public enum RevalidateItem: Sendable, Hashable {
   public init(json: JSONValue) throws {
     if let key = json["key"] { self = .key(try LoadKey(json: key)) }
     else if let ids = json["ids"] { self = .ids(model: try string(ids, "model"), ids: strings(ids["ids"])) }
-    else if let token = json["token"]?.stringValue { self = .token(token, models: strings(json["models"]), alsoGained: strings(json["alsoGained"])) }
+    else if let token = json["token"]?.stringValue { self = .token(token, models: strings(json["models"]), heldBefore: json["heldBefore"] == nil ? nil : strings(json["heldBefore"])) }
     else if let subtree = json["subtree"] { self = .subtree(model: try string(subtree, "model"), id: try string(subtree, "id"), models: strings(json["models"])) }
     else { throw ProtocolError("Bad revalidate item \(json.serialized())") }
   }
