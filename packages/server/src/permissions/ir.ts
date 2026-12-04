@@ -312,10 +312,10 @@ export type Branch = Condition | readonly Condition[];
 export interface PermissionHelpers<S extends AnySchema, V extends string = ViewerOf<S>> {
   readonly viewer: Viewer<S, V>;
   /** Every condition holds. */
-  and(...items: Condition[]): ExprNode;
+  readonly and: (...items: Condition[]) => ExprNode;
   /** At least one condition holds. */
-  or(...items: Condition[]): ExprNode;
-  not(item: Condition): ExprNode;
+  readonly or: (...items: Condition[]) => ExprNode;
+  readonly not: (item: Condition) => ExprNode;
   /**
    * Labeled branches, at least one of which holds. A branch is a condition or a list of conditions that
    * must all hold. Labels appear in `explain()` and rejections.
@@ -324,7 +324,7 @@ export interface PermissionHelpers<S extends AnySchema, V extends string = Viewe
    * $.anyOf({ author: todo.authorId.is($.viewer.id), team: [todo.isPrivate.is(false), isMember(todo.project)] })
    * ```
    */
-  anyOf(branches: Readonly<Record<string, Branch>>): ExprNode;
+  readonly anyOf: (branches: Readonly<Record<string, Branch>>) => ExprNode;
   /** Visible to everyone, including anonymous sessions. */
   readonly public: ExprNode;
   /**
@@ -333,14 +333,14 @@ export interface PermissionHelpers<S extends AnySchema, V extends string = Viewe
    */
   readonly authenticated: ExprNode;
   /** Names a condition: a stable, readable id for the viewer-side kind it compiles to. */
-  named(name: string, item: Condition): ExprNode;
+  readonly named: (name: string, item: Condition) => ExprNode;
   /**
    * The viewer may read `row` under its model's read rule: `$.canRead(comment.todo)` makes a comment readable
    * whenever its todo is: the whole read rule of the parent, one relation away.
    */
-  canRead(row: AnyRowRef): ExprNode;
+  readonly canRead: (row: AnyRowRef) => ExprNode;
   /** Membership in an explicit group (the `groups` option of `definePermissions`), anchored at a field of the row or global. */
-  group(name: string, anchor?: FieldRef<string> | FieldRef<string | null>): ExprNode;
+  readonly group: (name: string, anchor?: FieldRef<string> | FieldRef<string | null>) => ExprNode;
 }
 
 const RULE_SET = Symbol.for("clientdb.ruleSet");

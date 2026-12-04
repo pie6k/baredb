@@ -30,7 +30,7 @@ export type Schema = typeof schema;
 
 ## One file per model
 
-A rule receives the row and `$`, the permission helpers: `$.viewer.id` is the signed-in user, and `$.anyOf`, `$.and` and the others combine conditions. Nothing is shared between files except what you import.
+A rule receives the row and `$`, the permission helpers: `$.viewer.id` is the signed-in user, and `$.anyOf`, `$.and` and the others combine conditions. Nothing is shared between files except what you import. The helpers are plain functions, so you can also destructure them, `(todo, { or, and, viewer }) => or(…)`, without lint rules such as `@typescript-eslint/unbound-method` objecting.
 
 Conditions you reuse across models are defined once with `defineRule`, next to the model they're about. The row's type comes from the model name:
 
