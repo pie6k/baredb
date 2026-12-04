@@ -48,8 +48,6 @@ public protocol LiveConnection: Sendable {
 public protocol SyncTransport: Sendable {
   /// `models`: only these of the models `load` holds whole (`.lazy`: no rows at all, the session's meta only).
   func bootstrap(models: [String]?, load: LoadMode) async throws -> AsyncThrowingStream<StreamMessage, Error>
-  /// The same, naming the client's model hashes: models whose hash differs from the server's aren't sent.
-  func bootstrap(models: [String]?, load: LoadMode, modelHashes: [String: String]?) async throws -> AsyncThrowingStream<StreamMessage, Error>
   func pull(_ request: PullRequest) async throws -> AsyncThrowingStream<StreamMessage, Error>
   func push(clientId: String, transactions: [WireTransaction]) async throws -> [PushResult]
   /// Rows of lazy models for every load key in `loads` (with their eager relations), in one request.
@@ -63,13 +61,16 @@ public protocol SyncTransport: Sendable {
   /// Reads rows again from the database (`POST …/force-sync`).
   func forceSync(_ request: ForceSyncRequest) async throws -> ForceSyncResult
   func connect(_ hello: Hello) async throws -> any LiveConnection
+  /// This transport naming `schema` on every request (`ClientDB-Schema`, the WebSocket `hello`'s `schema`).
+  func forSchema(_ schema: Schema) -> any SyncTransport
+  /// Records the client's manifest on the server (`POST …/schema`) after it answered `SchemaUnknown`.
+  func registerSchema() async throws
 }
 
 extension SyncTransport {
   public func partial(_ loads: [LoadKey], clientId: String?) async throws -> LoadResult { try await partial(loads) }
-  public func bootstrap(models: [String]?, load: LoadMode, modelHashes: [String: String]?) async throws -> AsyncThrowingStream<StreamMessage, Error> {
-    try await bootstrap(models: models, load: load)
-  }
+  public func forSchema(_ schema: Schema) -> any SyncTransport { self }
+  public func registerSchema() async throws {}
 }
 
 /// URLSession transport: NDJSON over HTTP and a WebSocket, both with `Authorization: Bearer`.
@@ -77,6 +78,9 @@ public struct HTTPTransport: SyncTransport {
   public let baseURL: URL
   public let token: @Sendable () async throws -> String?
   public let session: URLSession
+  /// The client's schema id and manifest (`forSchema`): every request names the id, and `registerSchema` sends the manifest.
+  public private(set) var schemaId: String?
+  private var manifest: [String: String]?
 
   /// `baseURL` is the sync mount point, e.g. `https://app.example.com/api/sync`.
   public init(baseURL: URL, session: URLSession = .shared, token: @escaping @Sendable () async throws -> String? = { nil }) {
@@ -92,6 +96,7 @@ public struct HTTPTransport: SyncTransport {
     request.httpMethod = method
     request.cachePolicy = .reloadIgnoringLocalCacheData
     if let token = try await token() { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+    if let schemaId { request.setValue(schemaId, forHTTPHeaderField: schemaHeader) }
     if let body {
       request.httpBody = body.data
       request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -115,7 +120,35 @@ public struct HTTPTransport: SyncTransport {
     }
   }
 
+  public func forSchema(_ schema: Schema) -> any SyncTransport {
+    var copy = self
+    copy.schemaId = schema.id
+    copy.manifest = schema.manifest
+    return copy
+  }
+
+  public func registerSchema() async throws {
+    guard let manifest else { return }
+    let models = JSONObject(manifest.keys.sorted().map { ($0, JSONValue.string(manifest[$0]!)) })
+    _ = try await sent(request("schema", method: "POST", body: ["models": .object(models)]))
+  }
+
+  /// A server that doesn't know the schema id (a client newer than the server's release) answers `SchemaUnknown`:
+  /// the manifest is registered, and the request sent once more.
+  private func registering<T>(_ send: () async throws -> T) async throws -> T {
+    do {
+      return try await send()
+    } catch SyncError.server(code: "SchemaUnknown", _) where manifest != nil {
+      try await registerSchema()
+      return try await send()
+    }
+  }
+
   private func ndjson(_ request: URLRequest) async throws -> AsyncThrowingStream<StreamMessage, Error> {
+    try await registering { try await stream(request) }
+  }
+
+  private func stream(_ request: URLRequest) async throws -> AsyncThrowingStream<StreamMessage, Error> {
     #if canImport(FoundationNetworking)
       // swift-corelibs-foundation has no `bytes(for:)`; read the whole response.
       let (data, response) = try await session.data(for: request)
@@ -147,18 +180,17 @@ public struct HTTPTransport: SyncTransport {
   }
 
   private func json(_ request: URLRequest) async throws -> JSONValue {
+    try await registering { try await sent(request) }
+  }
+
+  private func sent(_ request: URLRequest) async throws -> JSONValue {
     let (data, response) = try await session.data(for: request)
     try await check(response) { data }
     return try JSONValue.parse(data)
   }
 
   public func bootstrap(models: [String]?, load: LoadMode) async throws -> AsyncThrowingStream<StreamMessage, Error> {
-    try await bootstrap(models: models, load: load, modelHashes: nil)
-  }
-
-  public func bootstrap(models: [String]?, load: LoadMode, modelHashes: [String: String]?) async throws -> AsyncThrowingStream<StreamMessage, Error> {
     var query: [URLQueryItem] = []
-    if let modelHashes { query.append(URLQueryItem(name: "modelHashes", value: modelHashes.keys.sorted().map { "\($0):\(modelHashes[$0]!)" }.joined(separator: ","))) }
     if let models { query.append(URLQueryItem(name: "models", value: models.joined(separator: ","))) }
     if load != .schema { query.append(URLQueryItem(name: "load", value: load.rawValue)) }
     return try await ndjson(request("bootstrap", query: query))
@@ -209,7 +241,7 @@ public struct HTTPTransport: SyncTransport {
     let task = session.webSocketTask(with: request)
     let connection = WebSocketConnection(task: task)
     task.resume()
-    try await connection.send(.hello(hello))
+    try await connection.send(.hello(hello, schema: schemaId ?? ""))
     return connection
   }
 }

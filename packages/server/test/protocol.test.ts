@@ -20,7 +20,7 @@ afterEach(async () => {
   for (const c of cleanups.splice(0)) await c();
 });
 
-describePg("wire protocol v3 (spec/protocol.schema.json)", () => {
+describePg("wire protocol v4 (spec/protocol.schema.json)", () => {
   it("everything the server emits matches the spec", async () => {
     const env = await freshEngine(issuesSchema, issuesPermissions);
     cleanups.push(env.close);
@@ -43,7 +43,7 @@ describePg("wire protocol v3 (spec/protocol.schema.json)", () => {
     const boot: unknown[] = [];
     for await (const m of engine.bootstrap(bobSession)) boot.push(m);
     for (const m of boot) check("StreamMessage", m);
-    expect(boot[0]).toMatchObject({ t: "meta", protocol: PROTOCOL_VERSION, schemaHash: issuesSchema.hash });
+    expect(boot[0]).toMatchObject({ t: "meta", protocol: PROTOCOL_VERSION, schema: issuesSchema.id, compatibility: "current" });
     const rows = boot.find((m) => (m as { t: string; model?: string }).t === "rows" && (m as { model: string }).model === "issue") as { rows: unknown[][] };
     // The row's values, then its stamp.
     expect(rows.rows[0]!.length).toBe(issuesSchema.meta.issue.fieldNames.length + 1);
@@ -86,12 +86,18 @@ describePg("wire protocol v3 (spec/protocol.schema.json)", () => {
     const old = await handler(new Request("http://x/sync/pull", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ protocol: 2, clientId: "c", since: "0", knownGroups: [] }) }));
     expect(old.status).toBe(409);
     expect(await old.json()).toMatchObject({ t: "error", code: "ProtocolMismatch" });
-    const models = await handler(new Request("http://x/sync/bootstrap?models=team"));
+    const schemaHeader = { "clientdb-schema": issuesSchema.id };
+    const models = await handler(new Request("http://x/sync/bootstrap?models=team", { headers: schemaHeader }));
     const lines = (await models.text()).trim().split("\n").map((l) => JSON.parse(l) as { t: string; model?: string });
     expect(lines.filter((m) => m.model).every((m) => m.model === "team")).toBe(true);
 
     check("PullRequest", { protocol: PROTOCOL_VERSION, clientId: "x", since: "0", knownTokens: [], planHash: "f00d", load: "all", interest: ["issue:i1", "comment.issueId=i1"] });
-    check("ClientMessage", { t: "hello", protocol: PROTOCOL_VERSION, clientId: "x", since: null, knownTokens: [], planHash: null, load: "lazy" });
+    check("ClientMessage", { t: "hello", protocol: PROTOCOL_VERSION, schema: issuesSchema.id, clientId: "x", since: null, knownTokens: [], planHash: null, load: "lazy" });
+    check("ServerMessage", { t: "hello", ...engine.schemaState(issuesSchema.manifest), ...engine.sessionState(bobSession) });
+    check("SchemaRegistration", { models: issuesSchema.manifest });
+    const unknown = await handler(new Request("http://x/sync/bootstrap", { headers: { "clientdb-schema": "0".repeat(32) } }));
+    expect(unknown.status).toBe(412);
+    check("ErrorMessage", await unknown.json());
     const revalidate = { items: [{ key: { model: "issue", field: null, key: null } }, { ids: { model: "comment", ids: ["c1", "gone"] } }] };
     check("RevalidateRequest", revalidate);
     const revalidated = await engine.revalidate(bobSession, revalidate);
@@ -111,7 +117,7 @@ describePg("wire protocol v3 (spec/protocol.schema.json)", () => {
     for await (const m of engine.bootstrap(createSession(ids.bob, { tenant, load: "all" }), { load: "all" })) everything.push(m);
     for (const m of everything) check("StreamMessage", m);
     expect(everything.some((m) => (m as { model?: string }).model === "comment")).toBe(true);
-    const refused = await handler(new Request("http://x/sync/bootstrap?load=all"));
+    const refused = await handler(new Request("http://x/sync/bootstrap?load=all", { headers: schemaHeader }));
     expect(refused.status).toBe(403);
     check("ErrorMessage", await refused.json());
     const forceSync = { model: "issue", ids: [ids.i2] };

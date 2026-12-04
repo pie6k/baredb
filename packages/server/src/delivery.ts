@@ -16,7 +16,7 @@ export interface StreamState {
   readonly walk: Set<string>;
   readonly interest: Set<string> | null;
   planHash: string | null;
-  /** The models the client can read, its hash matching the server's (`Hello.modelHashes`); null: every model. */
+  /** The models the client reads: those whose hash its schema shares with the server's (`ConnectOptions.manifest`); null: every model. */
   readonly models?: ReadonlySet<string> | null;
   /**
    * The viewer's stored tokens of kinds with claim filters (`kind|anchor␟claim:…`), by the token they give: `walk`

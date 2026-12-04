@@ -6,7 +6,7 @@ import { issuesPermissions } from "./issuesPermissions";
 import { describePg, freshEngine } from "./pg";
 
 const SECRET = "a-sync-token-secret-of-at-least-32-characters";
-const request = (token: string | null, url = "http://app/api/sync/bootstrap") => new Request(url, { headers: token ? { authorization: `Bearer ${token}` } : {} });
+const request = (token: string | null, url = "http://app/api/sync/bootstrap") => new Request(url, { headers: { "clientdb-schema": issuesSchema.id, ...(token ? { authorization: `Bearer ${token}` } : {}) } });
 
 describe("verifyJwt", () => {
   it("trusts HS256 tokens signed with the secret, and nothing else", async () => {

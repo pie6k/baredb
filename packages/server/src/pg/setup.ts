@@ -13,8 +13,9 @@ import type { ModelSql, Queryable, Tables } from "./tables";
  *   client transaction the engine applied. The drain turns committed entries into log actions.
  * - `log`: one action per position; `head` the last position; `transactions` the client transaction ids applied;
  *   `viewer_tokens` every viewer's tokens as last logged; `plan` the access plan served; `version` the storage version.
+ * - `schemas`: every manifest a release or a client recorded, by schema id: what each schema id's clients understand.
  */
-export const STORAGE_VERSION = 2;
+export const STORAGE_VERSION = 3;
 const CAPTURE_VERSION = 3;
 /** A bulk marker lists at most this many tokens; more make it model-wide. */
 export const BULK_TOKEN_LIMIT = 100;
@@ -34,6 +35,7 @@ export function storageDDL(): string[] {
     `CREATE TABLE IF NOT EXISTS clientdb.viewer_tokens (tenant_id text NOT NULL, viewer_id text NOT NULL, tokens text[] NOT NULL, PRIMARY KEY (tenant_id, viewer_id))`,
     `CREATE TABLE IF NOT EXISTS clientdb.plan (id int PRIMARY KEY, hash text NOT NULL, plan jsonb NOT NULL, version text NOT NULL, snapshot jsonb)`,
     `CREATE TABLE IF NOT EXISTS clientdb.migrations (version int PRIMARY KEY, name text, applied_at timestamptz NOT NULL DEFAULT now())`,
+    `CREATE TABLE IF NOT EXISTS clientdb.schemas (id text PRIMARY KEY, models jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now())`,
     `INSERT INTO clientdb.version (id, storage) VALUES (1, ${STORAGE_VERSION}) ON CONFLICT (id) DO UPDATE SET storage = EXCLUDED.storage`,
   ];
 }

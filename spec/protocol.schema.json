@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://clientdb.com/spec/protocol.schema.json",
-  "title": "clientdb wire protocol v3",
+  "title": "clientdb wire protocol v4",
   "description": "Every message exchanged between clients and the server. See spec/protocol.md.",
   "$defs": {
     "SessionViewer": {
@@ -419,14 +419,9 @@
       "type": "object",
       "required": ["protocol", "clientId", "since", "knownTokens", "planHash"],
       "properties": {
-        "protocol": { "const": 3 },
+        "protocol": { "const": 4 },
         "clientId": { "type": "string" },
         "since": { "type": ["string", "null"] },
-        "modelHashes": {
-          "type": "object",
-          "additionalProperties": { "type": "string" },
-          "description": "The client's hash of each model it has: the server sends it changes only of models whose hash matches its own."
-        },
         "knownTokens": {
           "$ref": "#/$defs/Tokens",
           "description": "The viewer's tokens as of since."
@@ -478,8 +473,29 @@
       "description": "\"lazy\": no rows up front; \"schema\": the schema's eager models; \"all\": every model the session can read. A session allows a mode and every one before it.",
       "enum": ["lazy", "schema", "all"]
     },
+    "SchemaId": {
+      "description": "Names a manifest: the first 32 hex digits of the SHA-256 of its canonical JSON (keys sorted, no spaces). Sent as the ClientDB-Schema header on HTTP and as schema in the WebSocket hello.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "SchemaManifest": {
+      "description": "Each model a client syncs, with its hash (the schema IR's model hash).",
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "SchemaCompatibility": {
+      "description": "How the client's schema compares with the server's: current (the same), updateAvailable (every model the client has is unchanged; it keeps syncing), reloadRequired (a model it has changed or is gone, or a rule makes one depend on a model it lacks).",
+      "enum": ["current", "updateAvailable", "reloadRequired"]
+    },
+    "SchemaRegistration": {
+      "description": "Body of POST …/schema: the manifest of a schema id the server answered SchemaUnknown. The answer is { schema }, the id the server computed.",
+      "type": "object",
+      "required": ["models"],
+      "properties": { "models": { "$ref": "#/$defs/SchemaManifest" } },
+      "additionalProperties": false
+    },
     "ErrorMessage": {
-      "description": "A refused request or socket. code NotAllowed (HTTP 403, WebSocket close 4403) names the permission the session lacks.",
+      "description": "A refused request or socket. code NotAllowed (HTTP 403, WebSocket close 4403) names the permission the session lacks; SchemaUnknown (HTTP 412, WebSocket close 4412): register the manifest at POST …/schema and retry.",
       "type": "object",
       "required": ["t", "code", "message"],
       "properties": {
@@ -533,14 +549,15 @@
             "protocol",
             "syncId",
             "planHash",
-            "schemaHash",
+            "schema",
+            "compatibility",
             "viewer",
             "claims",
             "readOnly"
           ],
           "properties": {
             "t": { "const": "meta" },
-            "protocol": { "const": 3 },
+            "protocol": { "const": 4 },
             "syncId": { "type": "string" },
             "tokens": { "$ref": "#/$defs/Tokens" },
             "planHash": { "type": "string" },
@@ -548,12 +565,8 @@
               "$ref": "#/$defs/AccessPlan",
               "description": "Sent when the client's plan hash differs."
             },
-            "schemaHash": { "type": "string" },
-            "modelHashes": {
-              "type": "object",
-              "additionalProperties": { "type": "string" },
-              "description": "The server's hash of each model clients sync: a client keeps syncing when every model it has is unchanged (updateAvailable), and must reload otherwise."
-            },
+            "schema": { "$ref": "#/$defs/SchemaId", "description": "The server's schema id." },
+            "compatibility": { "$ref": "#/$defs/SchemaCompatibility" },
             "viewer": { "$ref": "#/$defs/SessionViewer" },
             "claims": { "$ref": "#/$defs/Claims" },
             "readOnly": { "$ref": "#/$defs/ReadOnly" }
@@ -974,8 +987,8 @@
           "allOf": [
             {
               "type": "object",
-              "required": ["t"],
-              "properties": { "t": { "const": "hello" } }
+              "required": ["t", "schema"],
+              "properties": { "t": { "const": "hello" }, "schema": { "$ref": "#/$defs/SchemaId" } }
             },
             { "$ref": "#/$defs/Hello" }
           ]
@@ -1030,9 +1043,11 @@
       "oneOf": [
         {
           "type": "object",
-          "required": ["t", "viewer", "claims", "readOnly"],
+          "required": ["t", "schema", "compatibility", "viewer", "claims", "readOnly"],
           "properties": {
             "t": { "const": "hello" },
+            "schema": { "$ref": "#/$defs/SchemaId", "description": "The server's schema id." },
+            "compatibility": { "$ref": "#/$defs/SchemaCompatibility" },
             "viewer": { "$ref": "#/$defs/SessionViewer" },
             "claims": { "$ref": "#/$defs/Claims" },
             "readOnly": { "$ref": "#/$defs/ReadOnly" }

@@ -43,7 +43,7 @@ Setup stores the schema and rules a release serves. From then on, a process of a
 
 The schema has a stable hash, also computed per model and per field. It covers fields, relations (with `onDelete` and `eager`) and each model's `load` mode, so a client still running an older bundle can't, for example, treat a model that became lazy as fully on the device.
 
-Every bootstrap, pull and live connection carries the client's hash of each model it has, and the server's `meta` its own. The server sends a client only the models whose hash matches, so a tab opened before a deploy that only added models keeps syncing what it knows. `db.$version` says where the client stands:
+Every request names the client's schema by one id: a hash of its models and their hashes. Each release records its own models under its id in schema `clientdb` when it sets up or starts. A client whose id the server doesn't know (a tab newer than the server it reached, mid-deploy) sends its models once, and the server keeps them. The server sends a client only the models whose hash it shares, and refuses its writes to the others. So a tab opened before a deploy that only added models keeps syncing what it knows. `db.$version` says where the client stands:
 
 | `db.$version` | When | The client |
 |---|---|---|

@@ -25,8 +25,9 @@ import {
   type SyncPacket,
   type WireRow,
   type WireTransaction,
-  schemaVersion,
-  type SchemaVersion,
+  SCHEMA_HEADER,
+  type SchemaCompatibility,
+  type SchemaRegistration,
 } from "@clientdb/core";
 import { isClaim, type AnySchema, type Claim, type ClaimKind, type ClaimValue, type ModelNames, type ViewerModel } from "@clientdb/schema";
 import { ClientView, sameSession, sameViewer, type ClientOptions } from "./client";
@@ -157,7 +158,7 @@ export interface DatabaseApi<S extends AnySchema, M = {}> {
    * reload). `"reloadRequired"`: a model it uses changed, so it stops syncing and refuses writes (see `onReloadRequired`).
    * Reactive.
    */
-  readonly $version: SchemaVersion;
+  readonly $version: SchemaCompatibility;
   /** `leader` owns the connection; `follower` tabs relay through it. Single-tab clients are leaders. */
   readonly $role: "leader" | "follower";
   /** Runs `fn` as one transaction: applied immediately, sent atomically, undone as one step. */
@@ -256,12 +257,13 @@ class Deferred {
   }
 }
 
+/** The server changed a model this client uses (or speaks another protocol): reload the app. Ids are schema ids. */
 export class SchemaOutdatedError extends Error {
   constructor(
-    readonly serverHash: string,
-    readonly clientHash: string,
+    readonly serverSchema: string,
+    readonly clientSchema: string,
   ) {
-    super(`Schema mismatch: server ${serverHash}, client ${clientHash}; reload the app`);
+    super(`Schema mismatch: server ${serverSchema}, client ${clientSchema}; reload the app`);
   }
 }
 
@@ -414,13 +416,15 @@ class HttpTransport {
     private readonly schema: AnySchema,
   ) {
     this.doFetch = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
-    this.modelHashes = Object.fromEntries(Object.values(schema.meta).filter((meta) => !meta.serverOnly).map((meta) => [meta.name, meta.hash]));
   }
 
-  /** This client's hash of each model it syncs: the server sends it only models whose hash matches. */
-  readonly modelHashes: Readonly<Record<string, string>>;
-  /** Told how the server's schema compares with this client's, on every response that says (see `SchemaVersion`). */
-  versionChanged: (version: SchemaVersion, serverHash: string) => void = () => {};
+  /** This client's schema id, sent on every request (`ClientDB-Schema`, the WebSocket `hello`'s `schema`). */
+  get schemaId(): string {
+    return this.schema.id;
+  }
+
+  /** Told how the server's schema compares with this client's, on every response that says (`meta`, the WebSocket `hello`). */
+  versionChanged: (version: SchemaCompatibility, serverSchema: string) => void = () => {};
 
   /** Resolved on first use, not at creation: a module-level client is also evaluated during SSR (no `location`). */
   get base(): string {
@@ -436,11 +440,30 @@ class HttpTransport {
     return (await this.options.token?.()) ?? null;
   }
 
-  private async request(path: string, params: Record<string, string> = {}) {
-    const token = await this.token();
-    const url = new URL(`${this.base}${path}`);
-    for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
-    return { url, headers: token ? { authorization: `Bearer ${token}` } : ({} as Record<string, string>) };
+  /**
+   * Sends a request with the client's credentials and schema id. A server that doesn't know the schema id (a newer
+   * client than the server's release, say) answers `SchemaUnknown`: the client registers its manifest and asks again.
+   */
+  private async send(path: string, init: RequestInit = {}, params: Record<string, string> = {}): Promise<Response> {
+    for (let attempt = 0; ; attempt++) {
+      const token = await this.token();
+      const url = new URL(`${this.base}${path}`);
+      for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
+      const headers: Record<string, string> = { [SCHEMA_HEADER]: this.schema.id, ...(token ? { authorization: `Bearer ${token}` } : {}), ...(init.headers as Record<string, string> | undefined) };
+      const res = await this.doFetch(url, { ...init, headers });
+      if (res.status !== 412 || attempt > 0) return res;
+      await this.registerSchema();
+    }
+  }
+
+  /** Records this client's manifest on the server (`POST …/schema`), so it resolves the client's schema id. */
+  async registerSchema(): Promise<void> {
+    const res = await this.send("/schema", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ models: this.schema.manifest } satisfies SchemaRegistration) });
+    if (!res.ok) throw await requestFailure(res, "schema registration");
+  }
+
+  private post(path: string, body: unknown): Promise<Response> {
+    return this.send(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   }
 
   /** A sync token for a WebSocket on another host, minted by the server's `GET …/token`. */
@@ -456,8 +479,7 @@ class HttpTransport {
 
   /** A new sync token, sent on the open socket before the old one expires so the server keeps it open. */
   async renewLiveToken(): Promise<string> {
-    const { url, headers } = await this.request("/token");
-    const res = await this.doFetch(url, { headers, credentials: "include" });
+    const res = await this.send("/token", { credentials: "include" });
     if (!res.ok) throw new SyncRequestError(res.status, `/token failed: ${res.status}`);
     this.syncToken = (await res.json()) as { token: string; expiresAt: number };
     return this.syncToken.token;
@@ -477,8 +499,7 @@ class HttpTransport {
   }
 
   private async stream(path: string, init: RequestInit, params?: Record<string, string>): Promise<AsyncGenerator<StreamMessage>> {
-    const { url, headers } = await this.request(path, params);
-    const res = await this.doFetch(url, { ...init, headers: { ...headers, ...(init.headers as Record<string, string> | undefined) } });
+    const res = await this.send(path, init, params);
     if (res.status === 409) throw new SchemaOutdatedError("protocol", String(PROTOCOL_VERSION));
     if (!res.ok) throw await requestFailure(res, path);
     if (!res.body) throw new SyncRequestError(res.status, `${path} failed: empty response`);
@@ -488,10 +509,9 @@ class HttpTransport {
   private async *checked(messages: AsyncGenerator<StreamMessage>): AsyncGenerator<StreamMessage> {
     for await (const message of messages) {
       if (message.t === "meta") {
-        if (message.protocol !== PROTOCOL_VERSION) throw new SchemaOutdatedError(message.schemaHash, this.schema.hash);
-        const version = schemaVersion({ schemaHash: this.schema.hash, modelHashes: this.modelHashes }, message, message.plan);
-        this.versionChanged(version, message.schemaHash);
-        if (version === "reloadRequired") throw new SchemaOutdatedError(message.schemaHash, this.schema.hash);
+        if (message.protocol !== PROTOCOL_VERSION) throw new SchemaOutdatedError(message.schema, this.schema.id);
+        this.versionChanged(message.compatibility, message.schema);
+        if (message.compatibility === "reloadRequired") throw new SchemaOutdatedError(message.schema, this.schema.id);
       }
       if (message.t === "error") throw new Error(`${message.code}: ${message.message}`);
       yield message;
@@ -507,12 +527,11 @@ class HttpTransport {
     if (options.models) params.models = options.models.join(",");
     if (options.load !== "schema") params.load = options.load;
     if (options.planHash !== null) params.planHash = options.planHash;
-    params.modelHashes = Object.entries(this.modelHashes).map(([model, hash]) => `${model}:${hash}`).join(",");
     return this.stream("/bootstrap", {}, params);
   }
 
   pull(body: object) {
-    return this.stream("/pull", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ protocol: PROTOCOL_VERSION, modelHashes: this.modelHashes, ...body }) });
+    return this.stream("/pull", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ protocol: PROTOCOL_VERSION, ...body }) });
   }
 
   /**
@@ -530,33 +549,29 @@ class HttpTransport {
   }
 
   private async partialChunk(loads: readonly LoadKey[]): Promise<LoadResult> {
-    const { url, headers } = await this.request("/partial");
     const body = { clientId: this.clientId() ?? undefined, loads: loads.map((load) => ({ model: load.model, field: load.field, key: load.field === null ? null : String(load.key) })) };
-    const res = await this.doFetch(url, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body) });
+    const res = await this.post("/partial", body);
     if (!res.ok) throw await requestFailure(res, "partial load");
     return (await res.json()) as LoadResult;
   }
 
   /** Reads held rows again (`POST /revalidate`). */
   async revalidate(request: RevalidateRequest): Promise<RevalidateResult> {
-    const { url, headers } = await this.request("/revalidate");
-    const res = await this.doFetch(url, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify({ ...request, clientId: this.clientId() ?? undefined }) });
+    const res = await this.post("/revalidate", { ...request, clientId: this.clientId() ?? undefined });
     if (!res.ok) throw await requestFailure(res, "revalidate");
     return (await res.json()) as RevalidateResult;
   }
 
   /** One page of a server query (`POST /query`). */
   async query(request: QueryRequest): Promise<QueryResult> {
-    const { url, headers } = await this.request("/query");
-    const res = await this.doFetch(url, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(request) });
+    const res = await this.post("/query", request);
     if (!res.ok) throw await requestFailure(res, "query");
     return (await res.json()) as QueryResult;
   }
 
   /** Reads rows again (`POST /force-sync`). */
   async forceSync(request: ForceSyncRequest): Promise<ForceSyncResult> {
-    const { url, headers } = await this.request("/force-sync");
-    const res = await this.doFetch(url, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify({ ...request, clientId: this.clientId() ?? undefined }) });
+    const res = await this.post("/force-sync", { ...request, clientId: this.clientId() ?? undefined });
     if (!res.ok) throw await requestFailure(res, "forceSync");
     return (await res.json()) as ForceSyncResult;
   }
@@ -1155,9 +1170,13 @@ function createDriver(host: DriverHost): Driver {
     }
   }
 
+  /** A registration of this client's schema after the socket answered `SchemaUnknown`: the next socket waits for it. */
+  let schemaRegistration: Promise<void> | null = null;
+
   async function open() {
     if (closed || offline || role !== "leader") return;
     setStatus("connecting");
+    if (schemaRegistration) await schemaRegistration;
     const WS = options.WebSocket ?? globalThis.WebSocket;
     const ws = new WS(await http.liveUrl());
     socket = ws;
@@ -1203,7 +1222,7 @@ function createDriver(host: DriverHost): Driver {
             clientIds,
             ...(load === "schema" ? {} : { load }),
             ...(interest ? { interest } : {}),
-            modelHashes: http.modelHashes,
+            schema: http.schemaId,
           } satisfies ClientMessage),
         );
         if (transactions.length) {
@@ -1238,11 +1257,27 @@ function createDriver(host: DriverHost): Driver {
         barriers.get(message.id)?.(true);
         barriers.delete(message.id);
       } else if (message.t === "hello" || message.t === "session") {
+        if (message.t === "hello") {
+          http.versionChanged(message.compatibility, message.schema);
+          if (message.compatibility === "reloadRequired") {
+            failed(new SchemaOutdatedError(message.schema, http.schemaId));
+            ws.close();
+            return;
+          }
+        }
         void verifiedSession(sessionOf(message), true).catch((error) => {
           // Another viewer than the stored data's: start over (the socket resumes from scratch).
           if (error instanceof ViewerChanged) ws.close();
           else report(error);
         });
+      } else if (message.code === "SchemaUnknown") {
+        // The server closes the socket; the next one opens once the server has this client's manifest.
+        schemaRegistration = http
+          .registerSchema()
+          .catch(report)
+          .finally(() => {
+            schemaRegistration = null;
+          });
       } else if (message.code === "ProtocolMismatch") {
         const error = new SchemaOutdatedError("protocol", String(PROTOCOL_VERSION));
         failed(error);
@@ -1515,16 +1550,16 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
   let driver: Driver | null = null;
   let status: SyncStatus = "idle";
   let statusAtom: ReactiveAtom | null = null;
-  let version: SchemaVersion = "current";
+  let version: SchemaCompatibility = "current";
   let versionAtom: ReactiveAtom | null = null;
   if (http) {
-    http.versionChanged = (next, serverHash) => {
+    http.versionChanged = (next, serverSchema) => {
       if (next === version) return;
       const first = next === "reloadRequired" && version !== "reloadRequired";
       version = next;
       versionAtom?.changed();
       if (!first) return;
-      view.refuseWrites(new SchemaOutdatedError(serverHash, options.schema.hash));
+      view.refuseWrites(new SchemaOutdatedError(serverSchema, options.schema.id));
       const reload = () => (globalThis as { location?: { reload(): void } }).location?.reload();
       if (options.onReloadRequired) return options.onReloadRequired({ reload });
       const confirm = (globalThis as { confirm?: (message: string) => boolean }).confirm;

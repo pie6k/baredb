@@ -152,12 +152,12 @@ describePg("claims", () => {
     const engine = await work();
     let staff = true;
     const handler = createFetchHandler(engine, { session: () => ({ viewer: ids.ann, claims: [staffClaim(staff)] }) });
-    const granted = await lines(await handler(new Request("http://app/api/sync/bootstrap")));
+    const granted = await lines(await handler(new Request("http://app/api/sync/bootstrap", { headers: { "clientdb-schema": engine.schema.id } })));
     expect(granted[0]).toMatchObject({ t: "meta", viewer: { model: "user", id: ids.ann }, claims: { staff: true }, readOnly: false });
     expect((granted[0] as Extract<StreamMessage, { t: "meta" }>).tokens).toContain("claim:staff|*");
     expect(granted.some((message) => message.t === "rows" && message.model === "team" && message.rows.length === 2)).toBe(true);
     staff = false;
-    const plain = await lines(await handler(new Request("http://app/api/sync/bootstrap")));
+    const plain = await lines(await handler(new Request("http://app/api/sync/bootstrap", { headers: { "clientdb-schema": engine.schema.id } })));
     expect(plain[0]).toMatchObject({ t: "meta", claims: {} });
     expect((plain[0] as Extract<StreamMessage, { t: "meta" }>).tokens).not.toContain("claim:staff|*");
   });
@@ -250,9 +250,9 @@ describePg("read-only sessions", () => {
     const engine = await work({ onWriteRejected: (event) => void rejected.push(event) });
     const handler = createFetchHandler(engine, { session: () => ({ viewer: ids.ann, claims: [staffClaim(true)] }), readOnly: true });
     const post = (path: string, body: object) => {
-      return handler(new Request(`http://app/api/sync/${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ protocol: PROTOCOL_VERSION, ...body }) }));
+      return handler(new Request(`http://app/api/sync/${path}`, { method: "POST", headers: { "content-type": "application/json", "clientdb-schema": engine.schema.id }, body: JSON.stringify({ protocol: PROTOCOL_VERSION, ...body }) }));
     };
-    const bootstrap = await lines(await handler(new Request("http://app/api/sync/bootstrap")));
+    const bootstrap = await lines(await handler(new Request("http://app/api/sync/bootstrap", { headers: { "clientdb-schema": engine.schema.id } })));
     expect(bootstrap[0]).toMatchObject({ t: "meta", readOnly: true, claims: { staff: true } });
 
     const pushed = (await (await post("push", { clientId: "c1", transactions: [update("project", ids.projectA, { name: "Pushed" })] })).json()) as { results: { status: string; rejection?: { code: string } }[] };
@@ -285,7 +285,7 @@ describePg("read-only sessions", () => {
       },
     });
     const push = async (viewer: string, suspended: boolean, transaction: WireTransaction) => {
-      const headers = { "content-type": "application/json", "x-viewer": viewer, "x-suspended": suspended ? "yes" : "no" };
+      const headers = { "content-type": "application/json", "clientdb-schema": engine.schema.id, "x-viewer": viewer, "x-suspended": suspended ? "yes" : "no" };
       const response = await handler(new Request("http://app/api/sync/push", { method: "POST", headers, body: JSON.stringify({ protocol: PROTOCOL_VERSION, clientId: "c1", transactions: [transaction] }) }));
       return ((await response.json()) as { results: { status: string; rejection?: { code: string } }[] }).results[0]!;
     };
@@ -380,7 +380,7 @@ describePg("live sessions", () => {
     const messages: { t: string; code?: string }[] = [];
     socket.on("message", (data) => void messages.push(JSON.parse(String(data))));
     await new Promise((resolve) => socket.once("open", resolve));
-    socket.send(JSON.stringify({ t: "hello", protocol: PROTOCOL_VERSION, clientId: "raw", since: null, knownGroups: [] }));
+    socket.send(JSON.stringify({ t: "hello", protocol: PROTOCOL_VERSION, schema: workSchema.id, clientId: "raw", since: null, knownGroups: [] }));
     await until(() => messages.some((message) => message.t === "hello"));
     signedIn = false;
     const closed = await new Promise<number>((resolve) => socket.once("close", (code) => resolve(code)));

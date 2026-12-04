@@ -1,9 +1,11 @@
-import { hashString, resolveDefault, stableStringify, storageOf, type AnySchema, type ModelMeta } from "@clientdb/schema";
+import { hashString, resolveDefault, schemaIdOf, stableStringify, storageOf, type AnySchema, type ModelMeta, type SchemaManifest } from "@clientdb/schema";
 import {
   Digest,
   FORCE_SYNC_MAX_IDS,
   PROTOCOL_VERSION,
   assertFieldValue,
+  schemaCompatibility,
+  sharedModels,
   canonicalRow,
   claimToken,
   claimTokens,
@@ -32,6 +34,7 @@ import {
   type RevalidateItem,
   type RevalidateRequest,
   type RevalidateResult,
+  type SchemaState,
   type SessionClaims,
   type SessionPermission,
   type SessionState,
@@ -180,8 +183,8 @@ export type BootstrapMessage =
 export interface BootstrapOptions {
   /** Only these of the models the load mode sends (a client refetching models whose hash changed). */
   readonly models?: readonly string[];
-  /** The client's hash of each model it has: models whose hash differs from the server's aren't sent. */
-  readonly modelHashes?: Readonly<Record<string, string>>;
+  /** The client's manifest (see `ConnectOptions.manifest`): models whose hash differs from the server's aren't sent. */
+  readonly manifest?: SchemaManifest;
   /**
    * `"lazy"`: no rows, only `meta` and `end` (a client that loads every model lazily). `"all"`: every model the
    * session can read. Default `"schema"`: the eager models. Refused (`NotAllowedError`) beyond the session's `load`.
@@ -348,6 +351,8 @@ function resumeProblemOf(since: { position: number; nonce: string } | null, head
 }
 
 const DRAIN_LOCK = "hashtext('clientdb_drain')";
+/** The most models a registered manifest (`POST …/schema`) may name. */
+const MANIFEST_MODEL_LIMIT = 10_000;
 const RETRYABLE = new Set(["40P01", "40001"]);
 /** Captured changes one drain step takes. */
 const DRAIN_BATCH = 500;
@@ -700,8 +705,12 @@ export interface ConnectOptions {
   readonly clientIds?: readonly string[];
   /** The addresses the client wants changes of (see `Hello.interest`); absent: every change it may read. */
   readonly interest?: readonly string[];
-  /** The client's hash of each model it has (`Hello.modelHashes`): it receives changes only of models whose hash matches. */
-  readonly modelHashes?: Readonly<Record<string, string>>;
+  /**
+   * The manifest of the client's schema id (`ClientDB-Schema`, the `hello`'s `schema`): it receives rows only of models
+   * whose hash it shares with the server, and its writes to others are refused (`SchemaOutdated`). Absent: every model
+   * (in-process clients built on the server's schema).
+   */
+  readonly manifest?: SchemaManifest;
   /** In-process clients (`connectClient`): resolves once what the client started on received packets (loads, revalidations) is applied; `idle()` waits for it. */
   readonly applied?: () => Promise<void>;
   /**
@@ -732,14 +741,14 @@ export class Connection {
   readonly load: LoadMode;
 
   /** What the connection needs once connected (not the hello's token and interest lists). */
-  readonly options: Pick<ConnectOptions, "session" | "clientId" | "send" | "sendReplay" | "applied" | "abort">;
+  readonly options: Pick<ConnectOptions, "session" | "clientId" | "send" | "sendReplay" | "applied" | "abort" | "manifest">;
 
   constructor(
     private readonly engine: SyncEngine,
     options: ConnectOptions,
   ) {
-    const { session, clientId, send, sendReplay, applied, abort } = options;
-    this.options = { session, clientId, send, sendReplay, applied, abort };
+    const { session, clientId, send, sendReplay, applied, abort, manifest } = options;
+    this.options = { session, clientId, send, sendReplay, applied, abort, manifest };
     this.clientIds = new Set([options.clientId, ...(options.clientIds ?? [])]);
     this.session = options.session;
     this.load = options.load ?? "schema";
@@ -750,7 +759,7 @@ export class Connection {
       walk: new Set(),
       interest: options.interest ? new Set(options.interest) : null,
       planHash: options.planHash ?? null,
-      models: engine.compatibleModels(options.modelHashes),
+      models: engine.sharedModels(options.manifest),
     };
   }
 
@@ -853,7 +862,7 @@ export class Connection {
         // Confirmations are routed by the transaction's own client id (a multi-tab leader relays others').
         const clientId = tx.clientId || this.options.clientId;
         this.addClientId(clientId);
-        const result = await this.engine.mutate({ session: this.session, clientId }, tx);
+        const result = await this.engine.mutate({ session: this.session, clientId, manifest: this.options.manifest }, tx);
         if (!result.ok) this.send({ syncId: null, actions: [], rejected: [result.rejection] });
         // Already applied earlier (resend after reconnect): its confirmation may have been missed.
         else if (result.duplicate) this.send({ syncId: null, actions: [], confirmed: [tx.clientTransactionId] });
@@ -1102,6 +1111,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       const { migrationProblem, setupDatabase } = await import("./migrations");
       const problem = await migrationProblem(this as unknown as SyncEngine);
       if (problem === null) {
+        await this.recordOwnSchema();
         this.served = true;
         return null;
       }
@@ -1570,16 +1580,53 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }
 
   /** The models a client loading as `load` holds whole: what its bootstrap sends. */
-  /** The hash of each model clients sync (`MetaMessage.modelHashes`). */
-  get modelHashes(): Readonly<Record<string, string>> {
-    return (this.modelHashesCache ??= Object.fromEntries(Object.values(this.schema.meta).filter((meta) => !meta.serverOnly).map((meta) => [meta.name, meta.hash])));
+  /** The models a client with this manifest reads: those whose hash it shares with the server. Null: no manifest (every model). */
+  sharedModels(manifest: SchemaManifest | undefined): ReadonlySet<string> | null {
+    return manifest ? sharedModels(manifest, this.schema.manifest) : null;
   }
-  private modelHashesCache: Readonly<Record<string, string>> | null = null;
 
-  /** The models a client with these hashes can read: those whose hash is the server's. Null: the client didn't say (every model). */
-  compatibleModels(hashes: Readonly<Record<string, string>> | undefined): ReadonlySet<string> | null {
-    if (!hashes || typeof hashes !== "object") return null;
-    return new Set(Object.entries(this.modelHashes).filter(([model, hash]) => hashes[model] === hash).map(([model]) => model));
+  /** The schema this server serves, and how a client with `manifest` compares (`meta`, the WebSocket `hello`). */
+  schemaState(manifest: SchemaManifest | undefined): SchemaState {
+    return { schema: this.schema.id, compatibility: manifest ? schemaCompatibility(manifest, this.schema.manifest, this.plan) : "current" };
+  }
+
+  private readonly manifests = new Map<string, SchemaManifest>();
+
+  /**
+   * The manifest of a schema id: this server's own, one an earlier or later release recorded at setup, or one a client
+   * registered (`POST …/schema`). Null when nobody recorded it: the client is answered `SchemaUnknown` and registers it.
+   */
+  async resolveSchema(id: string): Promise<SchemaManifest | null> {
+    if (id === this.schema.id) return this.schema.manifest;
+    const known = this.manifests.get(id);
+    if (known) return known;
+    await this.ready();
+    const row = (await this.pool.query(`SELECT models FROM clientdb.schemas WHERE id = $1`, [id])).rows[0];
+    if (!row) return null;
+    const manifest = row.models as SchemaManifest;
+    this.manifests.set(id, manifest);
+    return manifest;
+  }
+
+  /** Records a manifest under its schema id (refused unless it is model names to hash strings) and returns the id. */
+  async registerSchema(manifest: unknown): Promise<string> {
+    const entries = manifest && typeof manifest === "object" && !Array.isArray(manifest) ? Object.entries(manifest) : null;
+    if (!entries || entries.length > MANIFEST_MODEL_LIMIT || entries.some(([model, hash]) => !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(model) || typeof hash !== "string" || !/^[0-9a-f]{1,64}$/.test(hash))) {
+      throw new RequestError("Validation", `models must map at most ${MANIFEST_MODEL_LIMIT} model names to their hashes`);
+    }
+    const models: SchemaManifest = Object.fromEntries(entries as [string, string][]);
+    const id = schemaIdOf(models);
+    if (id !== this.schema.id && !this.manifests.has(id)) {
+      await this.ready();
+      await this.pool.query(`INSERT INTO clientdb.schemas (id, models) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`, [id, JSON.stringify(models)]);
+      this.manifests.set(id, models);
+    }
+    return id;
+  }
+
+  /** Records this release's manifest (setup does too), so every other release's servers resolve its clients' schema id. */
+  private recordOwnSchema() {
+    return this.pool.query(`INSERT INTO clientdb.schemas (id, models) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`, [this.schema.id, JSON.stringify(this.schema.manifest)]);
   }
 
   wholeModels(load: LoadMode): string[] {
@@ -1708,7 +1755,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     );
   }
 
-  private meta(session: Session, position: string, tokens: readonly string[] | null, planHash: string | null | undefined): MetaMessage {
+  private meta(session: Session, position: string, tokens: readonly string[] | null, planHash: string | null | undefined, manifest: SchemaManifest | undefined): MetaMessage {
     return {
       t: "meta",
       protocol: PROTOCOL_VERSION,
@@ -1716,8 +1763,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       ...(tokens ? { tokens } : {}),
       planHash: this.plan.hash,
       ...(planHash !== this.plan.hash ? { plan: this.plan } : {}),
-      schemaHash: this.schema.hash,
-      modelHashes: this.modelHashes,
+      ...this.schemaState(manifest),
       ...this.sessionState(session),
     };
   }
@@ -1734,7 +1780,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     if (options.sequenceInline !== false) await this.sequenceNow();
     await this.storeViewer(session);
     const batchSize = options.batchSize ?? 2000;
-    const compatible = this.compatibleModels(options.modelHashes);
+    const compatible = this.sharedModels(options.manifest);
     const wholeModels = this.wholeModels(load).filter((model) => !compatible || compatible.has(model));
     const models = wholeModels.filter((model) => !options.models || options.models.includes(model));
     // Each page is read in a short transaction of its own, and the connection goes back to the pool before the page is
@@ -1769,7 +1815,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       const start = await this.readStart(sql);
       return { ...start, tokens: await this.sessionTokens(session, sql, start.head) };
     });
-    yield this.meta(session, position, tokens, options.planHash);
+    yield this.meta(session, position, tokens, options.planHash, options.manifest);
     const reader = this.reader(sql, session, tokens, head, new Set(wholeModels));
     const counts = new Map<string, number>();
     const roots: { model: string; ids: string[] }[] = [];
@@ -2093,8 +2139,8 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     planHash?: string | null;
     clientIds?: readonly string[];
     interest?: readonly string[];
-    /** See `ConnectOptions.modelHashes`. */
-    modelHashes?: Readonly<Record<string, string>>;
+    /** See `ConnectOptions.manifest`. */
+    manifest?: SchemaManifest;
     replays?: readonly Replay[];
     pending?: readonly string[];
     transactions?: readonly WireTransaction[];
@@ -2118,7 +2164,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     }
     for (const tx of input.transactions ?? []) {
       clientIds.add(tx.clientId);
-      const result = await this.mutate({ session: input.session, clientId: tx.clientId || input.clientId }, tx);
+      const result = await this.mutate({ session: input.session, clientId: tx.clientId || input.clientId, manifest: input.manifest }, tx);
       if (!result.ok) rejected.push(result.rejection);
     }
     if (input.sequenceInline !== false) await this.sequenceNow();
@@ -2137,14 +2183,14 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       const { tokens, qualified } = await this.heldTokens(input.session, client, head);
       // Without tokens: the client gets changes to its own (`knownTokens`) as actions. Sent after the commit, like the
       // rest: a client that stops reading never holds the transaction.
-      const meta = this.meta(input.session, position, null, input.planHash);
+      const meta = this.meta(input.session, position, null, input.planHash, input.manifest);
       const state: StreamState = {
         tenantId: input.session.tenant,
         viewerId: input.session.viewer,
         clientIds,
         walk: new Set(input.knownTokens),
         interest: input.interest ? new Set(input.interest) : null,
-        models: this.compatibleModels(input.modelHashes),
+        models: this.sharedModels(input.manifest),
         planHash: input.planHash ?? null,
         qualified: qualifiedByToken(qualified),
       };
@@ -2190,10 +2236,10 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }
 
   /** HTTP push: applies transactions (idempotent per client and transaction id), then drains inline. */
-  async push(input: { session: Session; clientId: string; transactions: readonly WireTransaction[]; sequenceInline?: boolean }): Promise<PushResult[]> {
+  async push(input: { session: Session; clientId: string; transactions: readonly WireTransaction[]; manifest?: SchemaManifest; sequenceInline?: boolean }): Promise<PushResult[]> {
     const results: PushResult[] = [];
     for (const tx of input.transactions) {
-      const result = await this.mutate({ session: input.session, clientId: tx.clientId || input.clientId }, tx);
+      const result = await this.mutate({ session: input.session, clientId: tx.clientId || input.clientId, manifest: input.manifest }, tx);
       results.push(result.ok ? { clientTransactionId: tx.clientTransactionId, status: result.duplicate ? "duplicate" : "ok" } : { clientTransactionId: tx.clientTransactionId, status: "rejected", rejection: result.rejection });
     }
     if (input.sequenceInline !== false) await this.sequenceNow();
@@ -2408,7 +2454,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
    * its confirmation marker after them, so the confirmation reaches the client with (or after) its effects.
    */
   async mutate(
-    input: { readonly session: Session; readonly clientId: string | null },
+    input: { readonly session: Session; readonly clientId: string | null; readonly manifest?: SchemaManifest },
     tx: WireTransaction,
     system = false,
   ): Promise<{ ok: true; duplicate?: boolean } | { ok: false; rejection: TransactionRejection }> {
@@ -2426,6 +2472,12 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     };
     this.tenantScope(session.tenant);
     if (session.readOnly && !system) return refuse("ReadOnly", session.viewer === null ? "anonymous sessions are read-only" : "this session is read-only", null);
+    const shared = system ? null : this.sharedModels(input.manifest);
+    if (shared) {
+      const written = tx.operations.flatMap((op) => (op.type === "restore" ? op.rows.map((row) => row.model) : [op.model]));
+      const outdated = written.find((model) => !shared.has(model));
+      if (outdated !== undefined) return refuse("SchemaOutdated", `${outdated} isn't the same model on the server as in this client: reload to write it`, null);
+    }
     await this.ready();
     const beforeCommit = clientId && !system ? this.options.beforeCommit : undefined;
     for (let attempt = 0; ; attempt++) {

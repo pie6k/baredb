@@ -174,7 +174,7 @@ describePg("server queries", () => {
     const { engine, viewer } = await shop();
     const handler = createFetchHandler(engine, { session: () => ({ viewer }) });
     const post = async (body: unknown) => {
-      const response = await handler(new Request("http://x/sync/query", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }));
+      const response = await handler(new Request("http://x/sync/query", { method: "POST", headers: { "content-type": "application/json", "clientdb-schema": engine.schema.id }, body: JSON.stringify(body) }));
       return { status: response.status, body: (await response.json()) as Record<string, unknown> };
     };
     const ok = await post(request([{ field: "email", op: "is", value: "ann@acme.com" }], null, 5));

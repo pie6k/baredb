@@ -168,7 +168,7 @@ describePg("Node.js servers", () => {
 
       const push = await fetch(`${origin}/api/sync/push`, {
         method: "POST",
-        headers: { authorization: `Bearer ${ids.alice}`, "content-type": "application/json" },
+        headers: { authorization: `Bearer ${ids.alice}`, "content-type": "application/json", "clientdb-schema": issuesSchema.id },
         body: JSON.stringify({
           clientId: "http-client",
           transactions: [{ clientId: "http-client", clientTransactionId: generateId(), operations: [{ type: "create", model: "comment", id: generateId(), data: { issueId: ids.issue, body: "over HTTP" } }] }],
@@ -215,14 +215,14 @@ describePg("Node.js servers", () => {
       const { origin } = await boot(setups[name]!, { bodyLimit: 1024 });
       const big = await fetch(`${origin}/api/sync/push`, {
         method: "POST",
-        headers: { authorization: `Bearer ${ids.alice}`, "content-type": "application/json" },
+        headers: { authorization: `Bearer ${ids.alice}`, "content-type": "application/json", "clientdb-schema": issuesSchema.id },
         body: JSON.stringify({ clientId: "c", transactions: [], padding: "x".repeat(4096) }),
       });
       expect(big.status).toBe(413);
 
       const broken = await fetch(`${origin}/api/sync/push`, {
         method: "POST",
-        headers: { authorization: "Bearer boom", "content-type": "application/json" },
+        headers: { authorization: "Bearer boom", "content-type": "application/json", "clientdb-schema": issuesSchema.id },
         body: JSON.stringify({ clientId: "c", transactions: [] }),
       });
       expect(broken.status).toBe(500);

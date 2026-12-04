@@ -35,7 +35,7 @@ function issueServer() {
     const row = issueRow();
     const stamp = state.stamp;
     const syncId = String(state.syncId);
-    const meta: StreamMessage = { t: "meta", protocol: PROTOCOL_VERSION, syncId, tokens: [], planHash: "", schemaHash: issuesSchema.hash, viewer: { model: "user", id: "alice" }, claims: {}, readOnly: false };
+    const meta: StreamMessage = { t: "meta", protocol: PROTOCOL_VERSION, syncId, tokens: [], planHash: "", schema: issuesSchema.id, compatibility: "current", viewer: { model: "user", id: "alice" }, claims: {}, readOnly: false };
     if (gate) await gate;
     const lines: StreamMessage[] = path.endsWith("/bootstrap")
       ? [meta, { t: "rows", model: "issue", rows: [[...row, stamp]] }, { t: "end", syncId }]

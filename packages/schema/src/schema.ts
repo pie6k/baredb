@@ -1,5 +1,6 @@
 import type { AnyField, FieldConfig, FieldIsGenerated, FieldIsOptionalOnInsert, FieldIsRestricted, FieldValue } from "./fields";
 import { hashString, stableStringify } from "./hash";
+import { sha256Hex } from "./sha256";
 import type { AnyModel, AnyModelInput, Columns, LoadMode, ModelDef, ModelFields, ModelServerOnly, ModelUniqueKeys } from "./model";
 import type { AnyEdge, BelongsTo, Edge, KeyColumn, OnDelete } from "./relations";
 
@@ -70,11 +71,26 @@ export interface Schema<
   readonly edges: E;
   readonly meta: Readonly<Record<keyof M & string, ModelMeta>>;
   readonly hash: string;
+  /** Each model clients sync, with its hash: what a client built on this schema understands. */
+  readonly manifest: SchemaManifest;
+  /** Names the manifest on the wire (`ClientDB-Schema`): see `schemaIdOf`. */
+  readonly id: string;
   /** The model whose rows are the signed-in users (`db.$viewer`, `$.viewer`), or null when there is none. */
   readonly viewer: V | null;
 }
 
 export type AnySchema = Schema<Record<string, AnyModel>, readonly AnyEdge[], string>;
+
+/** Model name to model hash, for the models clients sync (`serverOnly` ones left out). */
+export type SchemaManifest = Readonly<Record<string, string>>;
+
+/**
+ * A manifest's schema id: the first 32 hex digits of the SHA-256 of its canonical JSON (keys sorted, no spaces). A
+ * server stores manifests clients send under their id, so the id must be one no other manifest can produce.
+ */
+export function schemaIdOf(manifest: SchemaManifest): string {
+  return sha256Hex(stableStringify(manifest)).slice(0, 32);
+}
 
 /**
  * The type of a built schema, to name it once so editor hovers stay short:
@@ -170,10 +186,11 @@ export function createSchema<const M extends Record<string, AnyModelInput>, cons
   }
   const meta = buildMeta(named, edges);
   const hash = hashString(stableStringify(Object.values(meta).map((m) => [m.name, m.hash])));
+  const manifest: SchemaManifest = Object.fromEntries(Object.values(meta).filter((m) => !m.serverOnly).map((m) => [m.name, m.hash]));
   const viewer = options?.viewer ?? (meta.user && !meta.user.serverOnly ? "user" : null);
   if (viewer !== null && !meta[viewer]) throw new Error(`createSchema: unknown viewer model "${viewer}"`);
   if (viewer !== null && meta[viewer]!.serverOnly) throw new Error(`createSchema: the viewer model "${viewer}" can't be serverOnly`);
-  return { models: named, edges, meta, hash, viewer } as never;
+  return { models: named, edges, meta, hash, manifest, id: schemaIdOf(manifest), viewer } as never;
 }
 
 /** What stored data depends on (an id prefix only changes new ids, so it is in the model hash instead). */

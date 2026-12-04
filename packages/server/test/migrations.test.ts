@@ -208,7 +208,7 @@ describePg("migrations", () => {
     cleanups.push(env.close);
     const ids = await seedIssues(env.engine, "default");
     const bootstrap = async (engine: SyncEngine) => {
-      const response = await createFetchHandler(engine, { session: () => ({ viewer: ids.alice }) })(new Request("http://app/api/sync/bootstrap"));
+      const response = await createFetchHandler(engine, { session: () => ({ viewer: ids.alice }) })(new Request("http://app/api/sync/bootstrap", { headers: { "clientdb-schema": engine.schema.id } }));
       // Drain the stream: an unread bootstrap keeps its read transaction open.
       return { status: response.status, body: await response.text() };
     };

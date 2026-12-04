@@ -22,10 +22,12 @@ export {
   type Row,
   type Schema,
   type SchemaChange,
+  type SchemaManifest,
   type SchemaOptions,
   type SchemaSnapshot,
   type ViewerModel,
   type Update,
+  schemaIdOf,
 } from "./schema";
 export { declareClaim, isClaim, isClaimSetting, isUuid, type Claim, type ClaimKind, type ClaimSetting, type ClaimValue } from "./claims";
 export { generateId } from "./id";

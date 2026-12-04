@@ -31,9 +31,9 @@ public final class ClientDB {
   public let clientId: String
   /// Sync state (idle without a server).
   public internal(set) var syncStatus: SyncStatus = .idle
-  /// How the server's schema compares with this build's (see `SchemaVersion`). `.updateAvailable`: keeps syncing,
+  /// How the server's schema compares with this build's (see `SchemaCompatibility`). `.updateAvailable`: keeps syncing,
   /// offer an update. `.reloadRequired`: stopped syncing, and writes throw (see `SyncOptions.onReloadRequired`).
-  public internal(set) var version: SchemaVersion = .current
+  public internal(set) var version: SchemaCompatibility = .current
   /// Set when the server changed a model this build uses: every write throws it.
   @ObservationIgnored var writesRefused: Error?
   /// A realtime (WebSocket) connection is open.

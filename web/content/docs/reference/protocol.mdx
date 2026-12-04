@@ -1,6 +1,6 @@
 ---
 title: "Protocol and spec"
-description: "The language-neutral contract between the server and every client: wire protocol v3, tokens and the access plan, revalidation, interest, sessions, load keys, server queries, replica semantics, the schema IR and conformance vectors."
+description: "The language-neutral contract between the server and every client: wire protocol v4, tokens and the access plan, revalidation, interest, sessions, load keys, server queries, replica semantics, the schema IR and conformance vectors."
 ---
 
 <Callout type="note" title="Under the hood">
@@ -11,14 +11,14 @@ Everything a client implementation needs lives in the repo's `spec/` folder. The
 
 | File | What |
 |---|---|
-| `spec/protocol.md`, `spec/protocol.schema.json` | Wire protocol v3: endpoints, NDJSON messages, encodings, tokens, revalidation, interest, sessions, rejections |
+| `spec/protocol.md`, `spec/protocol.schema.json` | Wire protocol v4: endpoints, NDJSON messages, encodings, tokens, revalidation, interest, sessions, rejections |
 | `spec/replica.md` | Replica semantics: rows and stamps, replaying pending changes, `expand`, drafts, undo, server input, evaluating the access plan, revalidation, replays, change sets |
 | `spec/schema-ir.schema.json`, `spec/schemas/*.json` | The schema IR (`clientdb.schema.json`) |
 | `spec/vector.schema.json`, `spec/vectors/*.json` | Conformance vectors: steps plus the exact observation after each (68, run by both clients) |
 
-## Wire protocol v3
+## Wire protocol v4
 
-JSON everywhere; streams are NDJSON (one JSON value per line). `PROTOCOL_VERSION = 3` is sent in `meta`, the client's `hello` and pull requests. A server answers a mismatched version with an `error` (`code: "ProtocolMismatch"`). See [Schema versions](#schema-versions) for clients of another schema.
+JSON everywhere; streams are NDJSON (one JSON value per line). `PROTOCOL_VERSION = 4`, sent in `meta`, the client's `hello` and pull requests. A server answers a mismatched version with an `error` (`code: "ProtocolMismatch"`, HTTP 409). Every HTTP request names the client's schema in the `ClientDB-Schema` header (see [Schema ids](#schema-ids)).
 
 ### Encoding
 
@@ -37,7 +37,7 @@ All under the base URL (`…/sync`, `/api/sync` by default).
 
 | Request | Response |
 |---|---|
-| `GET /bootstrap` | NDJSON: `meta` (sync id, tokens, plan, schema hash, session); per eager model, `rows`* and `done`; the eager-relation cascade and one `covered`; `end`. `?models=a,b` refetches those models; `?load=lazy` sends only `meta` and `end`; `?load=all` every model the session reads |
+| `GET /bootstrap` | NDJSON: `meta` (sync id, tokens, plan, schema id and compatibility, session); per eager model, `rows`* and `done`; the eager-relation cascade and one `covered`; `end`. `?models=a,b` refetches those models; `?load=lazy` sends only `meta` and `end`; `?load=all` every model the session reads |
 | `POST /pull`, `PullRequest` | NDJSON: `meta`; `actions`* (the log since `since`, compacted, filtered by the client's interest); `replay`* (answers to requested replays); `end` with `syncId`, `confirmed`, `rejected`. Or a single `revalidate`, `reset` or `interestUnknown`. Pushed `transactions` apply first |
 | `POST /push`, `{ clientId, transactions }` | `{ results: [{ clientTransactionId, ok, duplicate?, rejection? }] }` |
 | `GET` or `POST /partial` | `LoadResult`, `{ actions, covered, stamp, tokens, planHash }`: the readable rows of load keys (up to 1,000 per request), their cascade and the parents they need |
@@ -46,6 +46,7 @@ All under the base URL (`…/sync`, `/api/sync` by default).
 | `POST /force-sync`, `{ model, ids }` | `ForceSyncResult`, a `LoadResult` plus `missing`: up to 100 rows read again from the database for the caller; see [Force sync](/docs/guides/force-sync) |
 | `WS /live` | the client sends `hello` (with its interest), then `transactions`, `token`, `sync` barriers and `interest`; the server sends `hello` (the verified session), then `packet`, `replay`, `session`, `synced` and `error`; or `revalidate` or `reset` after its `hello`, and closes the socket |
 | `GET /token` | `{ token, expiresAt }`: a short-lived sync token carrying the verified session (servers with `tokens`) |
+| `POST /schema`, `{ models }` | `{ schema }`: records the manifest of a schema id the server answered `SchemaUnknown` (see [Schema ids](#schema-ids)) |
 
 A request the session may not make is answered 403 `{ t: "error", code: "NotAllowed", permission, message }` (`"load"` or `"forceSync"`); on a WebSocket, that `error` and close code 4403. The client stops instead of retrying.
 
@@ -76,7 +77,7 @@ A client sends each transaction until it is confirmed or rejected, so the server
 
 ### Sessions
 
-**Auth:** HTTP requests send `Authorization: Bearer <token>`. Browsers send `?token=` on the WebSocket, because they can't set WebSocket headers; native clients send the header there too. The server reads `?token=` on WebSocket upgrades only. POST bodies are `Content-Type: application/json` (415 otherwise). Cookies work for same-origin HTTP and same-origin WebSockets; a WebSocket from another origin needs a sync token or an origin that `cors` allows (403 otherwise). The server derives the session from these credentials only, and reports it in every `meta` and in the WebSocket `hello`:
+**Auth:** HTTP requests send `Authorization: Bearer <token>`, and every one names the client's schema in `ClientDB-Schema` (a cross-origin preflight must allow both headers). Browsers send `?token=` on the WebSocket, because they can't set WebSocket headers; native clients send the header there too. The server reads `?token=` on WebSocket upgrades only. POST bodies are `Content-Type: application/json` (415 otherwise). Cookies work for same-origin HTTP and same-origin WebSockets; a WebSocket from another origin needs a sync token or an origin that `cors` allows (403 otherwise). The server derives the session from these credentials only, and reports it in every `meta` and in the WebSocket `hello`:
 
 - `viewer`: `{ model, id }` for a row of the viewer model, or `null` for anonymous sessions;
 - `claims`: the session's claims by name: `true` for a yes-or-no claim, a string for one value, a sorted list for several (`{ "staff": true, "currentTeam": "t1" }`); unset claims are absent;
@@ -99,7 +100,7 @@ A rejected transaction comes back in `rejected` as `{ clientTransactionId, code,
 | `AccessLost` | the client lost a row the transaction wrote before sending it (issued on the client; the whole transaction is refused) |
 | `Conflict` | a created row already exists, or rows still reference a row being deleted through a `restrict` relation |
 | `Validation` | malformed operations, unknown fields, values of the wrong type, generated fields |
-| `SchemaOutdated` | the transaction was written against another schema version |
+| `SchemaOutdated` | the transaction writes a model the client's schema doesn't share with the server; reload |
 | `NotFound` | the row the operation names doesn't exist, or the viewer can't read it (refused alike, so rejections never reveal hidden rows) |
 | `Stale` | the server may have applied the transaction already and no longer keeps its id (see [Resent transactions](#resent-transactions)); it is not applied again |
 
@@ -158,12 +159,20 @@ Key rules from `spec/replica.md`:
 - **Server input:** a copy older than the held one or a tombstone loses; at the same stamp only an answer wins. After every batch the replica evaluates the access plan: rows it no longer grants are dropped (their unsent transactions rejected with `AccessLost`) and tombstoned at the position just applied; rows held only through a parent that isn't on the device are read again by id.
 - **Undo** builds inverse operations from the recorded steps, skipping fields whose current value isn't what the transaction wrote, and reports them.
 
-## Schema versions
+## Schema ids
 
-`meta` carries the server's `schemaHash` and `modelHashes` (each synced model's hash). The client sends its own `modelHashes` in the bootstrap query (`modelHashes=issue:3f2a…,team:9c1b…`), in each `PullRequest` and in the WebSocket `hello`. The server then delivers rows and invalidations only of models whose hash matches the client's (bootstrap, pull and live), so a client never receives a shape it wasn't built for. A client that sends no `modelHashes` gets every model, as before.
+A client names its schema with one **schema id** on every request: the `ClientDB-Schema` header on HTTP, and `schema` in the WebSocket `hello` (browsers can't set WebSocket headers).
 
-The client compares the two:
+- **The manifest:** the models the client syncs, each with its hash from the schema IR, `{ "issue": "3f2a9c1b", "team": "9c1b3f2a" }`.
+- **The id:** the first 32 hex digits of the SHA-256 of the manifest's canonical JSON: keys sorted, no spaces, UTF-8. `spec/schema-ids.json` lists manifests and their ids; an implementation computes the same.
+- **What the server knows:** every release records its own manifest in `clientdb.schemas` when it sets up or starts. A server resolves a request's id to its manifest, and from there to the models whose hash the client shares with it:
+  - it delivers rows and invalidations only of those models, on every endpoint (bootstrap, pull, live, loads, revalidation, queries, force sync);
+  - it refuses writes to the others (`SchemaOutdated`).
+- **An id the server doesn't know** (a client newer than the server's release, during a deploy) is answered `SchemaUnknown`: HTTP 412 `{ t: "error", code: "SchemaUnknown", message }`, or on the WebSocket that `error` and close code 4412. The client sends its manifest once, `POST /schema { models }`. The server computes the id itself (a client never chooses it), stores the manifest, and answers `{ schema }`; the client then retries.
+- **A request without `ClientDB-Schema`** speaks an older protocol: 409 `ProtocolMismatch`.
 
-- same `schemaHash`: `current`;
-- every model it has has the same hash on the server, and no read rule of one of them follows an edge or parent to a model it lacks: `updateAvailable`. It keeps syncing and writing;
-- otherwise, or when `meta` has no `modelHashes` (an older server): `reloadRequired`. It stops syncing with `SchemaOutdated`, refuses local writes and asks the user to reload.
+`meta` and the WebSocket `hello` carry `schema` (the server's id) and `compatibility`, which the server computes:
+
+- `current`: the client's manifest is the server's;
+- `updateAvailable`: every model the client has has the same hash on the server, and no read rule of one of them follows an edge or parent to a model it lacks. It keeps syncing and writing;
+- `reloadRequired`: otherwise. The client stops syncing with `SchemaOutdated`, refuses local writes and asks the user to reload.

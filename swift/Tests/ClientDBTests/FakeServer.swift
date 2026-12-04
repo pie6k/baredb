@@ -39,12 +39,12 @@ actor FakeServer: SyncTransport {
   var partialRequests: [[String]] = []
   var queries: [QueryRequest] = []
   var revalidations: [RevalidateRequest] = []
-  var schemaHash: String
+  /// What `meta` and the socket's `hello` tell the client about its schema.
+  var compatibility = SchemaCompatibility.current
   var session = SessionState(viewer: SessionViewer(model: "user", id: "u-alice"), claims: ["staff": .granted, "currentTeam": .value("t1")])
 
   init(schema: Schema) {
     self.schema = schema
-    schemaHash = schema.hash
     let models = JSONObject(schema.models.map { ($0.name, ["read": [["atoms": [["t": "public"]]]], "fields": [:]] as JSONValue) })
     plan = try! AccessPlan(json: ["hash": "fakeplan", "models": .object(models)])
   }
@@ -53,10 +53,8 @@ actor FakeServer: SyncTransport {
   func check(_ condition: @Sendable (isolated FakeServer) -> Bool) -> Bool { condition(self) }
 
   func setReject(_ reject: @escaping @Sendable (WireTransaction) -> String?) { self.reject = reject }
-  func setSchemaHash(_ hash: String) { schemaHash = hash }
-  /// The server's per-model hashes in `meta` (nil: a server before 0.6.4).
-  var modelHashes: [String: String]?
-  func setModelHashes(_ hashes: [String: String]?) { modelHashes = hashes }
+  func setCompatibility(_ compatibility: SchemaCompatibility) { self.compatibility = compatibility }
+  var schemaState: SchemaState { SchemaState(schema: compatibility == .current ? schema.id : "server-schema", compatibility: compatibility) }
   func setSession(_ session: SessionState) { self.session = session }
   /// Commits past the client's position and forgets the positions up to there (a restore from a backup).
   func restoreFromBackup() {
@@ -162,7 +160,7 @@ actor FakeServer: SyncTransport {
   }
 
   private var meta: StreamMessage {
-    .meta(protocol: protocolVersion, syncId: String(syncId), tokens: tokens, planHash: plan.hash, plan: plan, schemaHash: schemaHash, modelHashes: modelHashes, session: session)
+    .meta(protocol: protocolVersion, syncId: String(syncId), tokens: tokens, planHash: plan.hash, plan: plan, schema: schemaState, session: session)
   }
 
   nonisolated func bootstrap(models: [String]?, load: LoadMode) async throws -> AsyncThrowingStream<StreamMessage, Error> {
@@ -381,7 +379,7 @@ actor FakeServer: SyncTransport {
       live.continuation.yield(.revalidate(reason: "pruned"))
       return live
     }
-    live.continuation.yield(.hello(session))
+    live.continuation.yield(.hello(schemaState, session))
     lives.append((live, since))
     broadcast()
     return live

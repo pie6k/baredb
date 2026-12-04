@@ -1,4 +1,5 @@
-import { PROTOCOL_VERSION, type ForceSyncRequest, type LoadMode, type PullRequest, type QueryRequest, type RevalidateRequest, type WireTransaction } from "@clientdb/core";
+import { PROTOCOL_VERSION, SCHEMA_HEADER, type ForceSyncRequest, type LoadMode, type PullRequest, type QueryRequest, type RevalidateRequest, type SchemaRegistration, type SyncAction, type WireTransaction } from "@clientdb/core";
+import type { SchemaManifest } from "@clientdb/schema";
 import { assertSecret, isLoadMode, mintSyncToken, requestToken, resolveSession, verifySyncToken, type Session, type SessionFn, type SyncTokenOptions } from "./auth";
 import { assertLoadAllowed, NotAllowedError, RequestError, Unavailable, type SyncEngine } from "./engine";
 import { InterestCache } from "./interestCache";
@@ -154,6 +155,18 @@ function loadParameter(value: unknown): LoadMode | null {
   return isLoadMode(value) ? value : null;
 }
 
+/** An answer's rows, keeping only models the client's schema shares with the server (a deploy between its requests). */
+function sharedRows<T>(answer: T, shared: ReadonlySet<string> | null): T {
+  if (!shared) return answer;
+  const keep = (actions: readonly SyncAction[]) => actions.filter((action) => !("model" in action) || shared.has(action.model));
+  const result = answer as { actions?: readonly SyncAction[]; items?: readonly ({ actions: readonly SyncAction[] } | { same: true })[] };
+  return {
+    ...answer,
+    ...(result.actions ? { actions: keep(result.actions) } : {}),
+    ...(result.items ? { items: result.items.map((item) => ("actions" in item ? { ...item, actions: keep(item.actions) } : item)) } : {}),
+  };
+}
+
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
 
 /** How long a streamed response may wait for the device to take its next chunk before it is ended (see `downloadIdleTimeoutMs`). */
@@ -204,7 +217,10 @@ function ndjson(iterator: AsyncIterator<unknown> | Iterator<unknown>, failed: (e
  *   JSON `{ stamp, syncId, tokens, planHash, plan?, items }`.
  * - `POST …/force-sync` with `{ model, ids }`: revalidates those rows (see `SyncEngine.forceSync`), JSON
  *   `{ actions, covered, stamp, tokens, planHash, missing }`.
+ * - `POST …/schema` with `{ models }`: records the manifest of a schema id the server answered `SchemaUnknown`, JSON `{ schema }`.
  *
+ * Every request but `/token` and `/schema` names the client's schema id in `ClientDB-Schema`: 409 `ProtocolMismatch`
+ * without it, 412 `SchemaUnknown` when the server has no manifest for it.
  * A session that may not do what a request asks (`SyncSession.load`, `SyncSession.forceSync`) is answered 403
  * `{ t: "error", code: "NotAllowed", permission, message }`.
  * - `GET  …/token` (with `tokens`): a short-lived sync token carrying the signed-in session.
@@ -255,15 +271,23 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
     const session = await resolve(request, route);
     if (!session) return json({ t: "error", code: "Unauthorized", message: "no signed-in session" }, 401);
     if (route === "token" && request.method === "GET" && options.tokens) return json(await mintSyncToken(session, options.tokens));
+    if (route === "schema" && request.method === "POST") {
+      const body = (await readJson(request, bodyLimit)) as SchemaRegistration;
+      return json({ schema: await engine.registerSchema(body?.models) });
+    }
+    const schemaId = request.headers.get(SCHEMA_HEADER);
+    if (!schemaId) return json({ t: "error", code: "ProtocolMismatch", message: `server speaks protocol ${PROTOCOL_VERSION}, whose requests name their schema in ClientDB-Schema` }, 409);
+    const manifest: SchemaManifest | null = await engine.resolveSchema(schemaId);
+    if (!manifest) return json({ t: "error", code: "SchemaUnknown", message: `schema ${schemaId} is unknown here: POST its manifest to /schema, then retry` }, 412);
+    const shared = engine.sharedModels(manifest);
     if (route === "bootstrap" && request.method === "GET") {
       const models = url.searchParams.get("models");
       const load = loadParameter(url.searchParams.get("load"));
       if (!load) return json({ t: "error", code: "Validation", message: 'load must be "lazy", "schema" or "all"' }, 400);
       assertLoadAllowed(session, load);
-      const hashes = url.searchParams.get("modelHashes");
       const bootstrap = engine.bootstrap(session, {
         models: models ? models.split(",") : undefined,
-        modelHashes: hashes === null ? undefined : Object.fromEntries(hashes.split(",").filter(Boolean).map((pair) => [pair.slice(0, pair.lastIndexOf(":")), pair.slice(pair.lastIndexOf(":") + 1)])),
+        manifest,
         load,
         planHash: url.searchParams.get("planHash"),
         sequenceInline: inline,
@@ -291,7 +315,7 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
             planHash: typeof body.planHash === "string" ? body.planHash : null,
             clientIds: body.clientIds,
             interest,
-            modelHashes: body.modelHashes && typeof body.modelHashes === "object" ? body.modelHashes : undefined,
+            manifest,
             replays: Array.isArray(body.replays) ? body.replays : undefined,
             pending: body.pending,
             transactions: body.transactions,
@@ -306,35 +330,35 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
       const body = (await readJson(request, bodyLimit)) as PushRequestBody;
       if (!body?.clientId || !Array.isArray(body.transactions)) return json({ error: "clientId and transactions are required" }, 400);
       seen(body, session);
-      const results = await engine.push({ session, clientId: body.clientId, transactions: body.transactions, sequenceInline: inline });
+      const results = await engine.push({ session, clientId: body.clientId, transactions: body.transactions, manifest, sequenceInline: inline });
       return json({ results });
     }
     if (route === "partial" && request.method === "GET") {
       const field = url.searchParams.get("field") || null;
       const load = { model: url.searchParams.get("model") ?? "", field, key: field === null ? null : url.searchParams.get("key") };
-      return json(await engine.partialMany(session, [load], { sequenceInline: inline }));
+      return json(sharedRows(await engine.partialMany(session, [load], { sequenceInline: inline }), shared));
     }
     if (route === "partial" && request.method === "POST") {
       const body = (await readJson(request, bodyLimit)) as PartialRequestBody;
       if (!Array.isArray(body?.loads) || body.loads.length > 1000) return json({ error: "loads (at most 1000) are required" }, 400);
       seen(body, session);
       const loads = body.loads.map((load) => ({ model: String(load.model), field: load.field ?? null, key: load.field == null ? null : load.key }));
-      return json(await engine.partialMany(session, loads, { sequenceInline: inline }));
+      return json(sharedRows(await engine.partialMany(session, loads, { sequenceInline: inline }), shared));
     }
     if (route === "query" && request.method === "POST") {
       const body = (await readJson(request, bodyLimit)) as QueryRequest;
-      return json(await engine.query(session, body, { sequenceInline: inline }));
+      return json(sharedRows(await engine.query(session, body, { sequenceInline: inline }), shared));
     }
     if (route === "revalidate" && request.method === "POST") {
       const body = (await readJson(request, bodyLimit)) as RevalidateRequest;
       if (!Array.isArray(body?.items)) return json({ t: "error", code: "Validation", message: "items are required" }, 400);
       seen(body, session);
-      return json(await engine.revalidate(session, body, { sequenceInline: inline }));
+      return json(sharedRows(await engine.revalidate(session, body, { sequenceInline: inline }), shared));
     }
     if (route === "force-sync" && request.method === "POST") {
       const body = (await readJson(request, bodyLimit)) as ForceSyncRequest;
       seen(body, session);
-      return json(await engine.forceSync(session, body, { sequenceInline: inline }));
+      return json(sharedRows(await engine.forceSync(session, body, { sequenceInline: inline }), shared));
     }
     return json({ error: "not found" }, 404);
   };
@@ -345,7 +369,7 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
       const preflight: Record<string, string> = cors["access-control-allow-origin"]
         ? {
             "access-control-allow-methods": "GET, POST",
-            "access-control-allow-headers": request.headers.get("access-control-request-headers") ?? "authorization, content-type",
+            "access-control-allow-headers": request.headers.get("access-control-request-headers") ?? `authorization, content-type, ${SCHEMA_HEADER}`,
             "access-control-max-age": "7200",
           }
         : {};

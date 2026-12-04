@@ -6,6 +6,7 @@ import { generateId } from "@clientdb/schema";
 import { clientdbHandler, connectClient, createSession, type SyncEngine } from "@clientdb/server";
 import { issuesPermissions } from "./issuesPermissions";
 import { describePg, freshEngine } from "./pg";
+import { PROTOCOL_VERSION } from "@clientdb/core";
 
 const tenant = "pull";
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -77,7 +78,7 @@ describePg("socket-free sync (HTTP pull/push, Next.js route handlers)", () => {
   it("Next.js route handlers: auth, NDJSON bootstrap, idempotent push, pull with confirmations", async () => {
     const { route, ids } = await serverless();
     const req = (path: string, init?: RequestInit & { token?: string | null }) =>
-      new NextRequest(`http://app.test/api/sync/${path}`, { ...init, headers: { ...(init?.token === null ? {} : { authorization: `Bearer ${init?.token ?? ids.alice}` }), "content-type": "application/json" } } as never);
+      new NextRequest(`http://app.test/api/sync/${path}`, { ...init, headers: { ...(init?.token === null ? {} : { authorization: `Bearer ${init?.token ?? ids.alice}` }), "content-type": "application/json", "clientdb-schema": issuesSchema.id } } as never);
 
     expect((await route.GET(req("bootstrap", { token: null }))).status).toBe(401);
     const boot = await route.GET(req("bootstrap"));
@@ -96,7 +97,7 @@ describePg("socket-free sync (HTTP pull/push, Next.js route handlers)", () => {
     const bobPush = await route.POST(req("push", { method: "POST", token: ids.bob, body: JSON.stringify({ clientId: "bob-client", transactions: [forbidden] }) }));
     expect((await bobPush.json()).results[0]).toMatchObject({ status: "rejected", rejection: { code: "Forbidden" } });
 
-    const pull = await route.POST(req("pull", { method: "POST", body: JSON.stringify({ protocol: 3, clientId: "next-client", since, knownTokens: lines[0].tokens, planHash: lines[0].planHash, pending: [update.clientTransactionId] }) }));
+    const pull = await route.POST(req("pull", { method: "POST", body: JSON.stringify({ protocol: PROTOCOL_VERSION, clientId: "next-client", since, knownTokens: lines[0].tokens, planHash: lines[0].planHash, pending: [update.clientTransactionId] }) }));
     const messages = (await pull.text()).trim().split("\n").map((l) => JSON.parse(l));
     expect(messages.map((m) => m.t)).toEqual(["meta", "actions", "end"]);
     expect(messages[1].actions.some((a: { type: string; row?: unknown[] }) => a.type === "upsert" && a.row?.[issuesSchema.meta.issue.fieldIndex.title!] === "From a route handler")).toBe(true);

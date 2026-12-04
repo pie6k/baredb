@@ -3,6 +3,7 @@ import type { Http2ServerRequest, Http2ServerResponse } from "node:http2";
 import { Readable, type Duplex } from "node:stream";
 import { WebSocketServer, type WebSocket } from "ws";
 import { PROTOCOL_VERSION, type ClientMessage, type ServerMessage, type SyncPacket } from "@clientdb/core";
+import type { SchemaManifest } from "@clientdb/schema";
 import { loadRefusal, NotAllowedError, ResetRequired, RevalidateRequired, type Connection, type ConnectOptions, type SyncEngine } from "./engine";
 import { assertSecret, DEFAULT_TOKEN_TTL_SECONDS, isLoadMode, requestToken, resolveSession, sameClaims, verifySyncToken, type Session } from "./auth";
 import { createFetchHandler, DEFAULT_BODY_LIMIT, originAllowed, type CorsOptions, type SessionOptions } from "./fetch";
@@ -471,12 +472,26 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
       }
       if (message.t === "hello") {
         if (connection) return;
-        if (message.protocol !== PROTOCOL_VERSION) {
+        if (message.protocol !== PROTOCOL_VERSION || typeof message.schema !== "string") {
           send({ t: "error", code: "ProtocolMismatch", message: `server speaks protocol ${PROTOCOL_VERSION}` });
           ws.close();
           return;
         }
-        send({ t: "hello", ...engine.sessionState(current) });
+        let manifest: SchemaManifest | null;
+        try {
+          manifest = await engine.resolveSchema(message.schema);
+        } catch (error) {
+          report(error, { method: "GET", url: request.url }, "clientdb: resolving a socket's schema failed");
+          ws.close(1011, "server error, reconnect");
+          return;
+        }
+        if (connection) return;
+        if (!manifest) {
+          send({ t: "error", code: "SchemaUnknown", message: `schema ${message.schema} is unknown here: POST its manifest to /schema, then reconnect` });
+          ws.close(4412, "schema unknown");
+          return;
+        }
+        send({ t: "hello", ...engine.schemaState(manifest), ...engine.sessionState(current) });
         try {
           connection = await engine.connect({
             session: current,
@@ -487,7 +502,7 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
             planHash: typeof message.planHash === "string" ? message.planHash : null,
             clientIds: message.clientIds,
             interest: Array.isArray(message.interest) ? message.interest : undefined,
-            modelHashes: message.modelHashes && typeof message.modelHashes === "object" ? message.modelHashes : undefined,
+            manifest,
             ...transport,
           });
         } catch (error) {

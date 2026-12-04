@@ -103,7 +103,7 @@ describe("observer() with mobxReactivity", () => {
   it("re-renders on $status changes", async () => {
     const fetch: typeof globalThis.fetch = async () => {
       const lines: StreamMessage[] = [
-        { t: "meta", protocol: PROTOCOL_VERSION, syncId: "1", tokens: [], planHash: "", schemaHash: issuesSchema.hash, viewer: null, claims: {}, readOnly: true },
+        { t: "meta", protocol: PROTOCOL_VERSION, syncId: "1", tokens: [], planHash: "", schema: issuesSchema.id, compatibility: "current", viewer: null, claims: {}, readOnly: true },
         { t: "end", syncId: "1" },
       ];
       return new Response(lines.map((line) => `${JSON.stringify(line)}\n`).join(""));

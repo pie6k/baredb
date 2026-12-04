@@ -174,3 +174,22 @@ struct AccessTests {
     #expect(interestHash(["issue:i1", "comment.issueId=i1"]) == "2.cad486673741ac8f")
   }
 }
+
+@Suite("Schema ids (spec/schema-ids.json)")
+struct SchemaIdTests {
+  @Test func computesEveryVectorsId() throws {
+    let vectors = try JSONValue.parse(Data(contentsOf: specURL.appendingPathComponent("schema-ids.json"))).arrayValue ?? []
+    #expect(vectors.count > 4)
+    for vector in vectors {
+      let manifest = (vector["manifest"]?.objectValue ?? [:]).reduce(into: [String: String]()) { $0[$1.key] = $1.value.stringValue }
+      #expect(schemaId(of: manifest) == vector["id"]?.stringValue, "\(vector["name"]?.stringValue ?? "")")
+    }
+  }
+
+  @Test func namesASchemaByItsSyncedModels() throws {
+    let vectors = try JSONValue.parse(Data(contentsOf: specURL.appendingPathComponent("schema-ids.json"))).arrayValue ?? []
+    let issues = try schemaCache.schema("issues.json")
+    #expect(issues.id == vectors.first { $0["name"]?.stringValue == "issues.json" }?["id"]?.stringValue)
+    #expect(issues.manifest.count == issues.models.filter { !$0.serverOnly }.count)
+  }
+}

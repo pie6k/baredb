@@ -105,7 +105,7 @@ describePg("transport security", () => {
     for (const contentType of ["text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x", null]) {
       const response = await fetch(`${http}/push`, {
         method: "POST",
-        headers: { cookie: `sid=${ids.alice}`, ...(contentType ? { "content-type": contentType } : {}) },
+        headers: { cookie: `sid=${ids.alice}`, "clientdb-schema": issuesSchema.id, ...(contentType ? { "content-type": contentType } : {}) },
         body: JSON.stringify({ clientId: "forged", transactions: [transaction] }),
       });
       expect(response.status).toBe(415);
@@ -113,7 +113,7 @@ describePg("transport security", () => {
     }
     const pull = await fetch(`${http}/pull`, {
       method: "POST",
-      headers: { cookie: `sid=${ids.alice}`, "content-type": "text/plain" },
+      headers: { cookie: `sid=${ids.alice}`, "clientdb-schema": issuesSchema.id, "content-type": "text/plain" },
       body: JSON.stringify({ protocol: 1, clientId: "forged", since: "0", transactions: [transaction] }),
     });
     expect(pull.status).toBe(415);
@@ -121,7 +121,7 @@ describePg("transport security", () => {
     await engine.idle();
     const pushed = await fetch(`${http}/push`, {
       method: "POST",
-      headers: { cookie: `sid=${ids.alice}`, "content-type": "application/json; charset=utf-8" },
+      headers: { cookie: `sid=${ids.alice}`, "clientdb-schema": issuesSchema.id, "content-type": "application/json; charset=utf-8" },
       body: JSON.stringify({ clientId: "app", transactions: [] }),
     });
     expect(pushed.status).toBe(200);
@@ -132,10 +132,10 @@ describePg("transport security", () => {
   it("reads tokens from the query string on WebSocket upgrades only, where they can't end up in links and Referer headers", async () => {
     const { http, live } = await boot({ tokens: { secret } });
     const { token } = await mintSyncToken(createSession(ids.alice, { tenant }), { secret });
-    const inQuery = await fetch(`${http}/bootstrap?token=${token}`);
+    const inQuery = await fetch(`${http}/bootstrap?token=${token}`, { headers: { "clientdb-schema": issuesSchema.id } });
     expect(inQuery.status).toBe(401);
     await inQuery.body?.cancel();
-    const inHeader = await fetch(`${http}/bootstrap`, { headers: { authorization: `Bearer ${token}` } });
+    const inHeader = await fetch(`${http}/bootstrap`, { headers: { authorization: `Bearer ${token}`, "clientdb-schema": issuesSchema.id } });
     expect(inHeader.status).toBe(200);
     await inHeader.body?.cancel();
     expect(await upgradeOutcome(`${live}?token=${token}`, {})).toBe("open");

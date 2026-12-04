@@ -21,7 +21,7 @@ describePg("createFetchHandler onError", () => {
       session: () => ({ viewer: "alice" }),
       onError: (error, request) => reported.push({ message: (error as Error).message, path: new URL(request.url).pathname, method: request.method }),
     });
-    const post = (path: string, body: unknown) => handler(new Request(`http://app.test/api/sync/${path}`, { method: "POST", body: JSON.stringify(body), headers: { "content-type": "application/json" } }));
+    const post = (path: string, body: unknown) => handler(new Request(`http://app.test/api/sync/${path}`, { method: "POST", body: JSON.stringify(body), headers: { "content-type": "application/json", "clientdb-schema": env.engine.schema.id } }));
     const logged = vi.spyOn(console, "error").mockImplementation(() => {});
 
     // An invalid request is the client's problem: answered 400, not reported.
@@ -52,7 +52,7 @@ describePg("createFetchHandler onError", () => {
     const handler = createFetchHandler(env.engine, { session: () => ({ viewer: "alice" }) });
     const logged = vi.spyOn(console, "error").mockImplementation(() => {});
     vi.spyOn(env.engine, "partialMany").mockRejectedValueOnce(new Error("disk on fire"));
-    const response = await handler(new Request("http://app.test/api/sync/partial", { method: "POST", body: JSON.stringify({ loads: [{ model: "issue", field: null, key: null }] }), headers: { "content-type": "application/json" } }));
+    const response = await handler(new Request("http://app.test/api/sync/partial", { method: "POST", body: JSON.stringify({ loads: [{ model: "issue", field: null, key: null }] }), headers: { "content-type": "application/json", "clientdb-schema": env.engine.schema.id } }));
     expect(response.status).toBe(500);
     expect(logged).toHaveBeenCalledWith("clientdb: request failed", expect.objectContaining({ message: "disk on fire" }));
   });

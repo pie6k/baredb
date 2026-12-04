@@ -135,6 +135,8 @@ async function setupOnce(engine: SyncEngine, input: ReturnType<SyncEngine["setup
       `INSERT INTO clientdb.plan (id, hash, plan, version, snapshot) VALUES (1, $1, $2, $3, $4) ON CONFLICT (id) DO UPDATE SET hash = EXCLUDED.hash, plan = EXCLUDED.plan, version = EXCLUDED.version, snapshot = EXCLUDED.snapshot`,
       [engine.plan.hash, JSON.stringify(engine.plan), version, JSON.stringify(schemaSnapshot(engine.schema))],
     );
+    // Other releases' servers resolve this release's clients by it (`SyncEngine.resolveSchema`).
+    await client.query(`INSERT INTO clientdb.schemas (id, models) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`, [engine.schema.id, JSON.stringify(engine.schema.manifest)]);
     if (planChanged) {
       // Tokens computed under the old plan: a viewer's are stored again when it next connects.
       await client.query(`DELETE FROM clientdb.viewer_tokens`);

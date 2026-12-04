@@ -1,11 +1,31 @@
+import type { SchemaManifest } from "@clientdb/schema";
 import type { AccessPlan, SessionClaims } from "./access";
+import type { SchemaCompatibility } from "./compatibility";
 
 /**
- * Wire protocol v3, shared by every client implementation and the server (`spec/protocol.md`,
+ * Wire protocol v4, shared by every client implementation and the server (`spec/protocol.md`,
  * `spec/protocol.schema.json`). Rows travel as arrays in schema field order; operations are keyed by field
  * name so the server can validate every name it writes.
  */
-export const PROTOCOL_VERSION = 3;
+export const PROTOCOL_VERSION = 4;
+
+/**
+ * The header every HTTP request names its schema id in (`Schema.id`); the WebSocket `hello` carries it as `schema`. A
+ * request without it speaks an older protocol (`ProtocolMismatch`).
+ */
+export const SCHEMA_HEADER = "clientdb-schema";
+
+/** Body of `POST …/schema`: the manifest of a schema id the server answered `SchemaUnknown` for. */
+export interface SchemaRegistration {
+  readonly models: SchemaManifest;
+}
+
+/** The schema the server serves and how the client's compares (`meta`, the WebSocket `hello`). */
+export interface SchemaState {
+  /** The server's schema id. */
+  readonly schema: string;
+  readonly compatibility: SchemaCompatibility;
+}
 
 export type RowData = Record<string, unknown>;
 
@@ -113,11 +133,6 @@ export interface Hello {
    * `model.field=value`, `model:*`. Without it, the server sends every row change the viewer may read.
    */
   readonly interest?: readonly string[];
-  /**
-   * The client's own hash of each model it has (`ModelMeta.hash`): the server sends it changes only of models whose hash
-   * matches its own, so a client older than the server never receives rows it can't read. Absent: every model.
-   */
-  readonly modelHashes?: Readonly<Record<string, string>>;
 }
 
 /**
@@ -316,13 +331,8 @@ export type MetaMessage = {
   readonly planHash: string;
   /** Sent when the client's plan hash differs. */
   readonly plan?: AccessPlan;
-  readonly schemaHash: string;
-  /**
-   * The server's hash of each model clients sync. A client compares them with its own: models it has with the same
-   * hash keep syncing; one it has that the server changed or no longer has means it must reload.
-   */
-  readonly modelHashes?: Readonly<Record<string, string>>;
-} & SessionState;
+} & SchemaState &
+  SessionState;
 
 /** NDJSON lines of `GET …/bootstrap` and `POST …/pull`. */
 export type StreamMessage =
@@ -345,7 +355,8 @@ export type StreamMessage =
 
 /** WebSocket messages. */
 export type ClientMessage =
-  | ({ readonly t: "hello" } & Hello)
+  /** `schema`: the client's schema id, as `ClientDB-Schema` names it on HTTP. */
+  | ({ readonly t: "hello"; readonly schema: string } & Hello)
   | { readonly t: "transactions"; readonly transactions: readonly WireTransaction[] }
   /** A renewed sync token for a connection opened with one (before the current one expires). */
   | { readonly t: "token"; readonly token: string }
@@ -357,8 +368,8 @@ export type ClientMessage =
    */
   | { readonly t: "interest"; readonly add: readonly string[]; readonly replay?: Replay };
 export type ServerMessage =
-  /** First message on a WebSocket: the session the server verified this connection as. */
-  | ({ readonly t: "hello" } & SessionState)
+  /** First message on a WebSocket: the session the server verified this connection as, and the schema it serves. */
+  | ({ readonly t: "hello" } & SchemaState & SessionState)
   /** The session changed on a periodic check or a token renewal (claims, read-only). */
   | ({ readonly t: "session" } & SessionState)
   | { readonly t: "packet"; readonly packet: SyncPacket }

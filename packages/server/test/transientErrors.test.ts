@@ -52,7 +52,7 @@ describePg("a write whose database connection fails", () => {
       handler.POST(
         new NextRequest("http://localhost/api/sync/push", {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: { "content-type": "application/json", "clientdb-schema": env.engine.schema.id },
           body: JSON.stringify({ clientId: "olga", transactions: [rename(env.ids.olgaLaptop, "Laptop B", "tx-2")] }),
         }),
       );

@@ -74,7 +74,7 @@ struct ViewerChanged: Error {}
 final class SyncClient {
   private weak var db: ClientDB?
   private let options: SyncOptions
-  private var transport: any SyncTransport { options.transport }
+  private let transport: any SyncTransport
   private var running = true
   /// An outdated client or a refused session: no retries until a sync succeeds again.
   private var stopped = false
@@ -106,6 +106,7 @@ final class SyncClient {
   init(db: ClientDB, options: SyncOptions) {
     self.db = db
     self.options = options
+    transport = options.transport.forSchema(db.schema)
   }
 
   private func setStatus(_ status: SyncStatus) {
@@ -229,21 +230,26 @@ final class SyncClient {
     for transaction in transactions where transaction.clientId != own { others.insert(transaction.clientId) }
     return Hello(
       clientId: own, since: db?.replica.syncId, knownTokens: db?.replica.tokens.elements ?? [], planHash: db?.replica.planHash, clientIds: others.elements,
-      load: load, interest: interest ? db?.replica.interest() : nil, modelHashes: db?.schema.syncedModelHashes)
+      load: load, interest: interest ? db?.replica.interest() : nil)
   }
 
-  private func checkMeta(protocol version: Int, schemaHash: String, modelHashes: [String: String]?, plan: AccessPlan?) throws {
-    guard let db else { return }
+  private func checkMeta(protocol version: Int, schema: SchemaState) throws {
     if version != protocolVersion { throw SyncError.server(code: "ProtocolMismatch", message: "server speaks protocol \(version)") }
-    let next = schemaVersion(clientSchemaHash: db.schema.hash, clientModelHashes: db.schema.syncedModelHashes, serverSchemaHash: schemaHash, serverModelHashes: modelHashes, plan: plan)
+    try checkSchema(schema)
+  }
+
+  /// The server's verdict on this build's schema (`meta`, the WebSocket `hello`): a reload stops sync and refuses writes.
+  private func checkSchema(_ schema: SchemaState) throws {
+    guard let db else { return }
+    let next = schema.compatibility
     let first = next == .reloadRequired && db.version != .reloadRequired
     if db.version != next { db.version = next }
     if next == .reloadRequired {
       if first {
-        db.writesRefused = SyncError.schemaOutdated(server: schemaHash, client: db.schema.hash)
+        db.writesRefused = SyncError.schemaOutdated(server: schema.schema, client: db.schema.id)
         options.onReloadRequired?()
       }
-      throw SyncError.schemaOutdated(server: schemaHash, client: db.schema.hash)
+      throw SyncError.schemaOutdated(server: schema.schema, client: db.schema.id)
     }
   }
 
@@ -254,11 +260,11 @@ final class SyncClient {
     guard let db else { return }
     setStatus(.bootstrapping)
     var syncId: String?
-    for try await message in try await transport.bootstrap(models: models, load: load, modelHashes: db.schema.syncedModelHashes) {
+    for try await message in try await transport.bootstrap(models: models, load: load) {
       try checkRunning()
       switch message {
-      case .meta(let version, let metaSyncId, let tokens, let planHash, let plan, let schemaHash, let modelHashes, let session):
-        try checkMeta(protocol: version, schemaHash: schemaHash, modelHashes: modelHashes, plan: plan)
+      case .meta(let version, let metaSyncId, let tokens, let planHash, let plan, let schema, let session):
+        try checkMeta(protocol: version, schema: schema)
         db.verified(session)
         if models != nil { continue }
         syncId = metaSyncId
@@ -379,8 +385,8 @@ final class SyncClient {
         }
         sentInterest = interest.sent
         switch message {
-        case .meta(let version, _, _, _, let plan, let schemaHash, let modelHashes, let session):
-          try checkMeta(protocol: version, schemaHash: schemaHash, modelHashes: modelHashes, plan: plan)
+        case .meta(let version, _, _, _, _, let schema, let session):
+          try checkMeta(protocol: version, schema: schema)
           if db.verified(session) { throw ViewerChanged() }
         case .actions(let actions):
           db.receive(SyncPacket(syncId: nil, actions: actions))
@@ -532,7 +538,10 @@ final class SyncClient {
     for try await message in connection.messages {
       try checkRunning()
       switch message {
-      case .hello(let session), .session(let session):
+      case .hello(let schema, let session):
+        try checkSchema(schema)
+        if db.verified(session) { throw ViewerChanged() }
+      case .session(let session):
         // Another viewer than the stored data's: start over (the next connection resumes from scratch).
         if db.verified(session) { throw ViewerChanged() }
       case .packet(let packet):
@@ -553,6 +562,10 @@ final class SyncClient {
         await db.unsend(firstSentOnSocket)
         // The server closes the socket; the reconnect resumes from where the fresh load ends.
         try await startOver()
+        return
+      case .error("SchemaUnknown", _, _):
+        // The server closes the socket; the next one opens once the server has this build's manifest.
+        try await transport.registerSchema()
         return
       case .error(let code, let message, let permission):
         throw SyncError.server(code: code, message: message, permission: permission)

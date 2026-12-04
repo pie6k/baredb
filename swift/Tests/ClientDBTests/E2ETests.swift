@@ -228,6 +228,18 @@ struct E2ETests {
     await staff.close()
   }
 
+  @Test func unknownSchemaIsRegisteredAndToldToReload() async throws {
+    // A build whose issue model differs from the server's: a schema id the server has never seen.
+    let issue = Schema.generated.models.first { $0.name == "issue" }!.hash
+    let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("clientdb.schema.json")
+    let changed = try Schema(json: String(contentsOf: file, encoding: .utf8).replacingOccurrences(of: "\"hash\": \"\(issue)\"", with: "\"hash\": \"0000000f\""))
+    #expect(changed.id != Schema.generated.id)
+    let db = try await ClientDB.open(schema: changed, sync: SyncOptions(url: e2eURL!, pollInterval: nil, token: { Seed.alice }))
+    await #expect(throws: (any Error).self) { try await db.ready() }
+    #expect(db.version == .reloadRequired)
+    await db.close()
+  }
+
   @Test func wrongTokenIsUnauthorized() async throws {
     let db = try await ClientDB.open(schema: .generated, sync: SyncOptions(url: e2eURL!, pollInterval: nil, token: { "nobody" }))
     try await until("offline") { if case .offline = db.syncStatus { true } else { false } }

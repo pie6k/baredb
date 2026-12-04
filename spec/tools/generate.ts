@@ -5,7 +5,7 @@
 import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { agencySchema, issuesSchema } from "@clientdb/fixtures";
-import { createSchema, exportSchema, model, t, type AnySchema } from "@clientdb/schema";
+import { createSchema, exportSchema, model, schemaIdOf, t, type AnySchema } from "@clientdb/schema";
 import {
   accessPlan,
   createReplica,
@@ -816,5 +816,16 @@ for (const scenario of scenarios) {
   writeFileSync(`${root}/vectors/${scenario.name}.json`, `${head}[\n${steps.map((step) => JSON.stringify(step)).join(",\n")}\n]}\n`);
 }
 console.log(`${scenarios.length} vectors written`);
+
+// Schema ids (`schemaIdOf`): manifests and the ids every implementation must compute for them.
+const manifests: Record<string, Readonly<Record<string, string>>> = {
+  empty: {},
+  one: { issue: "3f2a9c1b" },
+  "keys sorted, not in insertion order": { team: "9c1b3f2a", issue: "3f2a9c1b", comment: "0011aaff" },
+  "non-ASCII hash text": { note: "é😀" },
+  ...Object.fromEntries(Object.entries(schemas).map(([file, s]) => [file, s.manifest])),
+};
+const schemaIds = Object.entries(manifests).map(([name, manifest]) => ({ name, manifest, id: schemaIdOf(manifest) }));
+writeFileSync(`${root}/schema-ids.json`, `${JSON.stringify(schemaIds, null, 2)}\n`);
 
 export type { WireTransaction };

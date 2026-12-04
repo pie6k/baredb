@@ -962,14 +962,14 @@ struct SyncTests {
 
   @Test func readyThrowsWhenSyncStops() async throws {
     let server = FakeServer(schema: .generated)
-    await server.setSchemaHash("other")
+    await server.setCompatibility(.reloadRequired)
     let db = try await open(server)
     await #expect(throws: (any Error).self) { try await db.ready() }
   }
 
   @Test func schemaMismatchStopsSync() async throws {
     let server = FakeServer(schema: .generated)
-    await server.setSchemaHash("other")
+    await server.setCompatibility(.reloadRequired)
     let db = try await open(server)
     await eventually { if case .outdated = db.syncStatus { true } else { false } }
     guard case .outdated = db.syncStatus else {
@@ -980,8 +980,7 @@ struct SyncTests {
 
   @Test func newerServerWithUnchangedModelsKeepsSyncing() async throws {
     let server = FakeServer(schema: .generated)
-    await server.setSchemaHash("newer")
-    await server.setModelHashes(Schema.generated.syncedModelHashes.merging(["label": "new model"]) { current, _ in current })
+    await server.setCompatibility(.updateAvailable)
     let db = try await open(server)
     try await db.ready()
     #expect(db.version == .updateAvailable)
@@ -991,8 +990,7 @@ struct SyncTests {
 
   @Test func changedModelRequiresReloadAndRefusesWrites() async throws {
     let server = FakeServer(schema: .generated)
-    await server.setSchemaHash("newer")
-    await server.setModelHashes(Schema.generated.syncedModelHashes.merging(["issue": "changed"]) { _, changed in changed })
+    await server.setCompatibility(.reloadRequired)
     let calls = ReloadCalls()
     let db = try await ClientDB.open(
       schema: .generated, storage: MemoryStorage(),

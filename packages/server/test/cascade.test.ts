@@ -216,7 +216,7 @@ describePg("eager-relation cascades", () => {
     const { engine, rows, create } = await accounts();
     await seedAccounts(engine, rows, create);
     const handler = createFetchHandler(engine, { session: () => ({ viewer: rows.ann }) });
-    const response = await handler(new Request("http://x/sync/partial", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ loads: [{ model: "subscription", field: null, key: null }] }) }));
+    const response = await handler(new Request("http://x/sync/partial", { method: "POST", headers: { "content-type": "application/json", "clientdb-schema": engine.schema.id }, body: JSON.stringify({ loads: [{ model: "subscription", field: null, key: null }] }) }));
     const result = (await response.json()) as { actions: SyncAction[]; covered: LoadKey[] };
     expect(ids(result.actions, "subscription")).toEqual([rows.s1, rows.bobSubscription].sort());
     expect(ids(result.actions, "license")).toEqual([rows.l1, rows.l2]);
@@ -320,7 +320,7 @@ describePg("bootstraps with eager relations", () => {
   it("over HTTP: a client gets the cascade with its bootstrap; ?load=lazy sends only the session's meta", async () => {
     const { engine, rows } = await workspaces();
     const handler = createFetchHandler(engine, { session: () => ({ viewer: rows.ann }) });
-    const lines = async (url: string) => (await (await handler(new Request(url))).text()).trim().split("\n").map((line) => JSON.parse(line) as BootstrapMessage);
+    const lines = async (url: string) => (await (await handler(new Request(url, { headers: { "clientdb-schema": engine.schema.id } }))).text()).trim().split("\n").map((line) => JSON.parse(line) as BootstrapMessage);
     const full = await lines("http://x/sync/bootstrap");
     expect(full.some((message) => message.t === "rows" && message.model === "task")).toBe(true);
     expect(full.some((message) => message.t === "covered")).toBe(true);

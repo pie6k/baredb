@@ -2,7 +2,10 @@ import Foundation
 
 /// Wire protocol v3 (`spec/protocol.md`, `spec/protocol.schema.json`). Rows travel as arrays in schema
 /// field order; operations are keyed by field name.
-public let protocolVersion = 3
+public let protocolVersion = 4
+
+/// The header every HTTP request names its schema id in (`Schema.id`); the WebSocket `hello` carries it as `schema`.
+public let schemaHeader = "ClientDB-Schema"
 
 public typealias RowData = JSONObject
 /// A row as stored and bootstrapped: `[...fields, stamp]`, followed by the names of its hidden restricted fields when
@@ -220,13 +223,6 @@ public struct LoadKey: Sendable, Hashable {
 }
 
 private func loadKeys(_ json: JSONValue?) throws -> [LoadKey] { try (json?.arrayValue ?? []).map(LoadKey.init(json:)) }
-
-private func stringMap(_ json: JSONValue?) -> [String: String]? {
-  guard let object = json?.objectValue else { return nil }
-  var map: [String: String] = [:]
-  for (key, value) in object { if let string = value.stringValue { map[key] = string } }
-  return map
-}
 
 private func plan(_ json: JSONValue?) throws -> AccessPlan? {
   guard let json, !json.isNull else { return nil }
@@ -456,11 +452,8 @@ public struct Hello: Sendable, Hashable {
   public var load: LoadMode
   /// The addresses whose row changes the client wants (lazy models); nil: every change the viewer may read.
   public var interest: [String]?
-  /// The client's hash of each model it has: the server sends it changes only of models whose hash matches.
-  public var modelHashes: [String: String]?
 
-  public init(clientId: String, since: String?, knownTokens: [String], planHash: String?, clientIds: [String] = [], load: LoadMode = .schema, interest: [String]? = nil, modelHashes: [String: String]? = nil) {
-    self.modelHashes = modelHashes
+  public init(clientId: String, since: String?, knownTokens: [String], planHash: String?, clientIds: [String] = [], load: LoadMode = .schema, interest: [String]? = nil) {
     self.clientId = clientId
     self.since = since
     self.knownTokens = knownTokens
@@ -478,7 +471,6 @@ public struct Hello: Sendable, Hashable {
     if !clientIds.isEmpty { object["clientIds"] = stringList(clientIds) }
     if load != .schema { object["load"] = .string(load.rawValue) }
     if let interest { object["interest"] = stringList(interest) }
-    if let modelHashes { object["modelHashes"] = .object(JSONObject(modelHashes.keys.sorted { $0.jsLess($1) }.map { ($0, .string(modelHashes[$0]!)) })) }
     return object
   }
 }
@@ -820,8 +812,8 @@ public struct ForceSyncResult: Sendable, Hashable {
 
 /// NDJSON lines of `GET …/bootstrap` and `POST …/pull`.
 public enum StreamMessage: Sendable, Hashable {
-  /// `modelHashes`: the server's hash of each model it syncs (nil from a server before 0.6.4).
-  case meta(protocol: Int, syncId: String, tokens: [String], planHash: String, plan: AccessPlan?, schemaHash: String, modelHashes: [String: String]?, session: SessionState)
+  /// `schema`: the server's schema id and how the client's compares.
+  case meta(protocol: Int, syncId: String, tokens: [String], planHash: String, plan: AccessPlan?, schema: SchemaState, session: SessionState)
   case rows(model: String, rows: [WireRow])
   case done(model: String)
   /// Load keys the bootstrap's eager-relation cascade delivered completely.
@@ -843,8 +835,7 @@ public enum StreamMessage: Sendable, Hashable {
     case "meta":
       self = .meta(
         protocol: json["protocol"]?.intValue ?? 0, syncId: json["syncId"]?.stringValue ?? "0", tokens: strings(json["tokens"]),
-        planHash: json["planHash"]?.stringValue ?? "", plan: try plan(json["plan"]), schemaHash: json["schemaHash"]?.stringValue ?? "",
-        modelHashes: stringMap(json["modelHashes"]),
+        planHash: json["planHash"]?.stringValue ?? "", plan: try plan(json["plan"]), schema: SchemaState(json: json),
         session: SessionState(json: json))
     case "rows": self = .rows(model: try string(json, "model"), rows: (json["rows"]?.arrayValue ?? []).map { $0.arrayValue ?? [] })
     case "done": self = .done(model: try string(json, "model"))
@@ -866,8 +857,8 @@ public enum StreamMessage: Sendable, Hashable {
 
 /// WebSocket messages from the server.
 public enum ServerMessage: Sendable, Hashable {
-  /// First message on a connection: the session the server verified it as.
-  case hello(SessionState)
+  /// First message on a connection: the schema the server serves and the session it verified the connection as.
+  case hello(SchemaState, SessionState)
   /// The session changed on a periodic check or a token renewal (claims, read-only).
   case session(SessionState)
   case packet(SyncPacket)
@@ -883,7 +874,7 @@ public enum ServerMessage: Sendable, Hashable {
 
   public init(json: JSONValue) throws {
     switch json["t"]?.stringValue {
-    case "hello": self = .hello(SessionState(json: json))
+    case "hello": self = .hello(SchemaState(json: json), SessionState(json: json))
     case "session": self = .session(SessionState(json: json))
     case "packet": self = .packet(try SyncPacket(json: json["packet"] ?? [:]))
     case "replay": self = .replay(try ReplayResult(json: json))
@@ -900,7 +891,8 @@ private func errorPermission(_ json: JSONValue) -> SessionPermission? { json["pe
 
 /// WebSocket messages to the server.
 public enum ClientMessage: Sendable, Hashable {
-  case hello(Hello)
+  /// `schema`: the client's schema id, as `ClientDB-Schema` names it on HTTP.
+  case hello(Hello, schema: String)
   case transactions([WireTransaction])
   /// A renewed sync token, sent before the one the socket opened with expires.
   case token(String)
@@ -911,9 +903,10 @@ public enum ClientMessage: Sendable, Hashable {
 
   public var json: JSONValue {
     switch self {
-    case .hello(let hello):
+    case .hello(let hello, let schema):
       var object: JSONObject = ["t": "hello"]
       for (key, value) in hello.json { object[key] = value }
+      object["schema"] = .string(schema)
       return .object(object)
     case .transactions(let transactions): return ["t": "transactions", "transactions": .array(transactions.map(\.json))]
     case .token(let token): return ["t": "token", "token": .string(token)]
