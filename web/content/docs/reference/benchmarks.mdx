@@ -94,7 +94,7 @@ No `engine.start()`, draining inline in requests. Measured through the fetch-sta
 
 | Metric | Result |
 |---|---|
-| One transaction through `engine.push` incl. inline draining, p50 / p99 | 2.6–3.0 / 4.3–16 ms |
+| One transaction through `engine.push` incl. inline draining, p50 / p99 | 2.3–2.4 / 5.1–11 ms |
 | Pull with nothing new, p50 / p99 | 1.18 / 2.43 ms |
 | Transaction + pull in one `/pull` request, p50 / p99 | 3.85 / 8.0 ms |
 | Pull after 1,000 changes (compacted, streamed) | 68 ms |

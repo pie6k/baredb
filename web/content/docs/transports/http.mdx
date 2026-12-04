@@ -198,7 +198,7 @@ Through the fetch handler (the same code the Next.js route uses), without networ
 
 | Metric | Result |
 |---|---|
-| One transaction through `engine.push` incl. inline sequencing, p50 / p99 | 2.21 / 4.23 ms |
+| One transaction through `engine.push` incl. inline sequencing, p50 / p99 | 2.39 / 5.36 ms |
 | Pull with nothing new, p50 / p99 | 0.76 / 2.47 ms |
 | Transaction + pull in one `/pull` request, p50 / p99 | 2.78 / 6.45 ms |
 | Pull after 1,000 changes (compacted, streamed) | 12.6 ms, 274 KB |
