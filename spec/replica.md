@@ -261,7 +261,7 @@ A conformance vector (`spec/vector.schema.json`) lists steps. After each step, t
 - `visible`: visible rows per model, sorted by id, as field arrays (a hidden restricted field shows as null; `persist`'s `hidden` tells it apart); models without visible rows are omitted;
 - `archived`: sorted `model:id`;
 - `drafts`: `model:id` → field → value;
-- `outbox`: wire transactions in commit order, without `base`;
+- `outbox`: wire transactions in commit order, without `baseSyncId`;
 - `settled`;
 - `persist`: rows sorted by model then id;
 - `syncId`;

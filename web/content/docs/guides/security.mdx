@@ -55,7 +55,7 @@ Return `load: "lazy"` from `session()` for sessions that may read far more than 
 
 clientdb doesn't rate-limit. Put limits in your proxy or platform, per IP and per signed-in user, on:
 
-- `POST …/push` and the WebSocket's transactions (writes);
+- the transactions of `POST …/pull` and of the WebSocket (writes);
 - `POST …/query` (server queries; `maxLimit` in the query rules caps the page size);
 - `POST …/force-sync` (staff repairs, when sessions allow `forceSync`; each call takes at most 100 ids, and one viewer's calls run one at a time per process);
 - `GET …/token` and new WebSocket connections.

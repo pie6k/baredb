@@ -2,7 +2,7 @@ import { performance } from "node:perf_hooks";
 import pg from "pg";
 import { issuesSchema } from "@clientdb/fixtures";
 import { generateId } from "@clientdb/schema";
-import { PROTOCOL_VERSION } from "@clientdb/core";
+import { clientHeaders } from "@clientdb/core";
 import { createEngine, createFetchHandler, createSession, defineModelRules, definePermissions, defineRule } from "@clientdb/server";
 
 /**
@@ -69,8 +69,9 @@ async function main() {
     const throughput = Math.round(PUSHES / ((performance.now() - t0) / 1000));
 
     const handler = createFetchHandler(instances[0]!, { session: () => ({ viewer: alice, tenant }) });
-    const call = async (body: unknown) => {
-      const response = await handler(new Request("http://bench/sync/pull", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ protocol: PROTOCOL_VERSION, ...(body as object) }) }));
+    const call = async (body: unknown, planHash?: string) => {
+      const headers = { "content-type": "application/json", ...clientHeaders({ schema: issuesSchema.id, clientId: "bench-http", planHash }) };
+      const response = await handler(new Request("http://bench/sync/pull", { method: "POST", headers, body: JSON.stringify(body) }));
       if (!response.ok) throw new Error(`pull: ${response.status} ${await response.text()}`);
       return response.text();
     };
@@ -78,7 +79,7 @@ async function main() {
       const row = (await pool.query(`SELECT h.head, l.nonce FROM clientdb.head h LEFT JOIN clientdb.log l ON l.position = h.head WHERE h.id = 1`)).rows[0];
       return Number(row.head) === 0 ? "0" : `${row.head}-${row.nonce}`;
     };
-    const meta = JSON.parse((await call({ clientId: "bench-http", since: await headNow(), knownTokens: [], planHash: null })).split("\n")[0]!) as { tokens: string[]; planHash: string };
+    const meta = JSON.parse((await call({ sinceSyncId: await headNow(), knownTokens: [] })).split("\n")[0]!) as { tokens: string[]; planHash: string };
     const pullTimes: number[] = [];
     let bytes = 0;
     for (let round = 0; round < 5; round++) {
@@ -88,7 +89,7 @@ async function main() {
       }
       await setup.sequenceNow();
       const t1 = performance.now();
-      bytes = (await call({ clientId: "bench-http", since: before, knownTokens: meta.tokens, planHash: meta.planHash })).length;
+      bytes = (await call({ sinceSyncId: before, knownTokens: meta.tokens }, meta.planHash)).length;
       pullTimes.push(performance.now() - t1);
     }
     const median = [...pullTimes].sort((a, b) => a - b)[2]!;

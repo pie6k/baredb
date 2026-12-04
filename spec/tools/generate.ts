@@ -8,7 +8,10 @@ import { agencySchema, issuesSchema } from "@clientdb/fixtures";
 import { createSchema, exportSchema, model, schemaIdOf, t, type AnySchema } from "@clientdb/schema";
 import {
   accessPlan,
+  canonicalRow,
   createReplica,
+  Digest,
+  interestHash,
   runStep,
   toRowArray,
   type AccessPlan,
@@ -817,7 +820,8 @@ for (const scenario of scenarios) {
 }
 console.log(`${scenarios.length} vectors written`);
 
-// Schema ids (`schemaIdOf`): manifests and the ids every implementation must compute for them.
+// The hashes every implementation must compute alike (`hashes.json`): schema ids (`schemaIdOf`), interest hashes
+// (`interestHash`) and revalidation digests (`canonicalRow`, `Digest`).
 const manifests: Record<string, Readonly<Record<string, string>>> = {
   empty: {},
   one: { issue: "3f2a9c1b" },
@@ -826,6 +830,36 @@ const manifests: Record<string, Readonly<Record<string, string>>> = {
   ...Object.fromEntries(Object.entries(schemas).map(([file, s]) => [file, s.manifest])),
 };
 const schemaIds = Object.entries(manifests).map(([name, manifest]) => ({ name, manifest, id: schemaIdOf(manifest) }));
-writeFileSync(`${root}/schema-ids.json`, `${JSON.stringify(schemaIds, null, 2)}\n`);
+const interests: Record<string, readonly string[]> = {
+  empty: [],
+  one: ["issue:i1"],
+  "every address form": ["issue:i1", "comment.issueId=i1", "team:*"],
+  "the same set in another order": ["team:*", "comment.issueId=i1", "issue:i1"],
+  "non-ASCII (UTF-16 code units)": ["note.title=é😀"],
+};
+const interestHashes = Object.entries(interests).map(([name, addresses]) => ({ name, addresses, hash: interestHash(addresses) }));
+type DigestRow = { model: string; id: string; fields: string[]; values: unknown[]; hidden?: string[] };
+const digestCases: Record<string, DigestRow[]> = {
+  "no rows": [],
+  "one row": [{ model: "issue", id: "i1", fields: ["id", "title", "done"], values: ["i1", "First", false] }],
+  "nested objects: keys sorted": [{ model: "issue", id: "i1", fields: ["id", "title", "meta"], values: ["i1", 'Héllo "q"', { b: 1, a: [true, null] }] }],
+  "hidden restricted fields": [{ model: "user", id: "u1", fields: ["id", "name", "salary"], values: ["u1", "Ann", null], hidden: ["salary"] }],
+  "numbers, decimals and timestamps": [{ model: "payment", id: "p1", fields: ["id", "amount", "count", "paidAt"], values: ["p1", "12.50", 3, 1767225600000] }],
+  "several rows, in any order": [
+    { model: "issue", id: "i2", fields: ["id", "title"], values: ["i2", "Second"] },
+    { model: "issue", id: "i1", fields: ["id", "title"], values: ["i1", "First"] },
+    { model: "comment", id: "c1", fields: ["id", "body"], values: ["c1", "😀"] },
+  ],
+};
+const rowDigests = Object.entries(digestCases).map(([name, rows]) => {
+  const digest = new Digest();
+  const encoded = rows.map((row) => {
+    const encoding = canonicalRow(row.fields, row.values, row.hidden);
+    digest.add(row.model, row.id, encoding);
+    return { ...row, encoded: encoding };
+  });
+  return { name, rows: encoded, digest: digest.toString() };
+});
+writeFileSync(`${root}/hashes.json`, `${JSON.stringify({ schemaIds, interestHashes, rowDigests }, null, 2)}\n`);
 
 export type { WireTransaction };

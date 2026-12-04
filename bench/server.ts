@@ -6,7 +6,7 @@ import { generateId } from "@clientdb/schema";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createDatabaseClient } from "@clientdb/client";
-import { PROTOCOL_VERSION } from "@clientdb/core";
+import { clientHeaders } from "@clientdb/core";
 import { connectClient, createEngine, createFetchHandler, createSession, createSyncServer, defineModelRules, definePermissions, defineRule, MemorySnapshotStore, requestToken } from "@clientdb/server";
 
 /**
@@ -215,8 +215,9 @@ async function main() {
         return viewer ? { viewer, tenant } : null;
       },
     });
-    const call = async (path: string, body: unknown) => {
-      const response = await handler(new Request(`http://bench/sync/${path}`, { method: "POST", headers: { "content-type": "application/json", "x-viewer": alice }, body: JSON.stringify({ protocol: PROTOCOL_VERSION, ...(body as object) }) }));
+    const call = async (path: string, body: unknown, planHash?: string) => {
+      const headers = { "content-type": "application/json", "x-viewer": alice, ...clientHeaders({ schema: issuesSchema.id, clientId: "bench-http", planHash }) };
+      const response = await handler(new Request(`http://bench/sync/${path}`, { method: "POST", headers, body: JSON.stringify(body) }));
       if (!response.ok) throw new Error(`${path}: ${response.status} ${await response.text()}`);
       return response.text();
     };
@@ -225,21 +226,21 @@ async function main() {
       return Number(row.head) === 0 ? "0" : `${row.head}-${row.nonce}`;
     };
     // Like a real client, send the tokens and plan we already hold.
-    const meta = JSON.parse((await call("pull", { clientId: "bench-http", since: await headNow(), knownTokens: [], planHash: null })).split("\n")[0]!) as { tokens: string[]; planHash: string };
-    const known = { knownTokens: meta.tokens, planHash: meta.planHash };
+    const meta = JSON.parse((await call("pull", { sinceSyncId: await headNow(), knownTokens: [] })).split("\n")[0]!) as { tokens: string[]; planHash: string };
+    const known = { knownTokens: meta.tokens };
     const pushTimes: number[] = [];
     const emptyPull: number[] = [];
     const roundTrip: number[] = [];
     for (let i = 0; i < 100; i++) {
       const t0 = performance.now();
-      await call("push", { clientId: "bench-http", transactions: [{ clientId: "bench-http", clientTransactionId: generateId(), operations: [{ type: "update", model: "issue", id: issueIds[i]!, data: { title: `http ${i}` } }] }] });
+      await lambda.push({ session: aliceSession, clientId: "bench-http", transactions: [{ clientId: "bench-http", clientTransactionId: generateId(), operations: [{ type: "update", model: "issue", id: issueIds[i]!, data: { title: `http ${i}` } }] }] });
       pushTimes.push(performance.now() - t0);
       const since = await headNow();
       const t1 = performance.now();
-      await call("pull", { clientId: "bench-http", since, ...known });
+      await call("pull", { sinceSyncId: since, ...known }, meta.planHash);
       emptyPull.push(performance.now() - t1);
       const t2 = performance.now();
-      await call("pull", { clientId: "bench-http", since, ...known, transactions: [{ clientId: "bench-http", clientTransactionId: generateId(), operations: [{ type: "update", model: "issue", id: issueIds[i]!, data: { title: `rt ${i}` } }] }] });
+      await call("pull", { sinceSyncId: since, ...known, transactions: [{ clientId: "bench-http", clientTransactionId: generateId(), operations: [{ type: "update", model: "issue", id: issueIds[i]!, data: { title: `rt ${i}` } }] }] }, meta.planHash);
       roundTrip.push(performance.now() - t2);
     }
     const before = await headNow();
@@ -247,7 +248,7 @@ async function main() {
       await lambda.systemWrite(Array.from({ length: 50 }, (_, j) => ({ type: "update" as const, model: "issue", id: issueIds[i + j]!, data: { title: `bulk ${i + j}` } })), { tenant });
     }
     const pullStart = performance.now();
-    const pulled = await call("pull", { clientId: "bench-http", since: before, ...known });
+    const pulled = await call("pull", { sinceSyncId: before, ...known }, meta.planHash);
     const pull1000Ms = performance.now() - pullStart;
     const lambdas = Array.from({ length: 8 }, () => createEngine({ schema: issuesSchema, permissions, database: pool }));
     const M = 1000;

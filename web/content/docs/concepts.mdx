@@ -12,7 +12,7 @@ You don't need this page to use clientdb. It explains how things work inside, fo
 
 ```text
  browser tab(s)                          server (Node / Next.js route handlers)       Postgres
-┌───────────────────────────┐  pull/push  ┌─────────────────────────────────────┐  ┌──────────────────────────┐
+┌───────────────────────────┐  HTTP pull  ┌─────────────────────────────────────┐  ┌──────────────────────────┐
 │ db.issue.where(…)  (live) │ ──────────▶ │ permissions → access plan           │  │ app tables (yours/Prisma)│
 │ optimistic tx, undo       │  or WS live │ write: check rules, write rows      │─▶│  + capture triggers      │
 │ access plan, evaluated    │ ◀────────── │ drain: queue → ordered log          │  │ clientdb.changes → .log  │

@@ -5,11 +5,11 @@ The language-neutral contract between the server and every client implementation
 | File | What |
 |---|---|
 | `replica.md` | Replica semantics: rows, overlay replay, `expand` (cascades, setNull, restrict), drafts, undo, server input, change sets |
-| `protocol.md`, `protocol.schema.json` | Wire protocol v4: endpoints, NDJSON messages, encodings |
+| `protocol.md`, `protocol.schema.json` | Wire protocol v4: headers, errors and close codes, endpoints, NDJSON messages, encodings |
 | `schema-ir.schema.json`, `schemas/*.json` | The schema IR (`clientdb.schema.json`) and the IR of the test schemas |
-| `schema-ids.json` | Manifests and the schema ids every implementation must compute for them |
+| `hashes.json` | Schema manifests and their ids, interest sets and their hashes, rows with their canonical encodings and revalidation digests: what every implementation must compute for them |
 | `vector.schema.json`, `vectors/*.json` | Conformance vectors: steps plus the exact observation after each |
-| `tools/generate.ts` | Regenerates `schemas/` and `vectors/` from the reference core (`yarn spec:generate`) |
+| `tools/generate.ts` | Regenerates `schemas/`, `vectors/` and `hashes.json` from the reference core (`yarn spec:generate`) |
 
 ## Conformance
 

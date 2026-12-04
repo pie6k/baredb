@@ -253,7 +253,7 @@ export const { GET, POST } = clientdbHandler(engine, {
 
 `session(request)` is the only place clientdb learns who is signed in: the browser never says who it is, your server does. It's called on every request, so signing out takes effect at once. It can also return `readOnly: true` for a user who may read but not write, and claims such as "staff" (see [Permission recipes](/docs/guides/permission-recipes#staff-and-other-facts-about-the-session)). Same-origin requests carry the session cookie.
 
-The handler serves every endpoint the client uses: `…/bootstrap` (the first load), `…/pull` and `…/push` (sync), `…/partial` (lazy loads) and `…/query` (server queries).
+The handler serves every endpoint the client uses: `…/bootstrap` (the first load), `…/pull` (sync, writes included), `…/partial` (lazy loads) and `…/query` (server queries).
 
 No route segment config is needed: route handlers run on Node.js by default (Postgres needs TCP), and a handler that reads the request is always dynamic. Don't add `export const runtime` or `export const dynamic`: Next 16 rejects both when `cacheComponents` is on, which `create-next-app` enables by default.
 

@@ -244,7 +244,7 @@ export interface ModelAccessor<E, I, _N extends string = string> extends Collect
   readonly archived: Collection<E>;
   /** Asks the server for the rows matching `where` (the model's `query` rules say which fields and operators). */
   query(options: QueryOptions<E>): ServerQuery<E>;
-  /** `forceSync()` for up to 100 rows of this model by id, whether they are on the device or not. */
+  /** `forceSync()` for rows of this model by id, whether they are on the device or not (in requests of the server's `limits.forceSyncIds`). */
   forceSync(ids: readonly string[]): Promise<ForceSyncOutcome>;
 }
 
@@ -264,7 +264,7 @@ export interface ReadOnlyModelAccessor<E> extends Collection<E> {
   readonly archived: Collection<E>;
   /** Asks the server for the rows matching `where` (the model's `query` rules say which fields and operators). */
   query(options: QueryOptions<E>): ServerQuery<E>;
-  /** `forceSync()` for up to 100 rows of this model by id, whether they are on the device or not. */
+  /** `forceSync()` for rows of this model by id, whether they are on the device or not (in requests of the server's `limits.forceSyncIds`). */
   forceSync(ids: readonly string[]): Promise<ForceSyncOutcome>;
 }
 

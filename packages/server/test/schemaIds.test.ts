@@ -31,8 +31,8 @@ afterEach(async () => {
 });
 
 describe("schema ids", () => {
-  it("are the ids of spec/schema-ids.json, whatever order the manifest lists its models in", () => {
-    const vectors = JSON.parse(readFileSync(new URL("../../../spec/schema-ids.json", import.meta.url), "utf8")) as { name: string; manifest: Record<string, string>; id: string }[];
+  it("are the ids of spec/hashes.json, whatever order the manifest lists its models in", () => {
+    const vectors = (JSON.parse(readFileSync(new URL("../../../spec/hashes.json", import.meta.url), "utf8")) as { schemaIds: { name: string; manifest: Record<string, string>; id: string }[] }).schemaIds;
     expect(vectors.length).toBeGreaterThan(4);
     for (const vector of vectors) expect(schemaIdOf(vector.manifest), vector.name).toBe(vector.id);
     expect(schemaIdOf({ b: "2", a: "1" })).toBe(schemaIdOf({ a: "1", b: "2" }));

@@ -1,5 +1,6 @@
 import WebSocket from "ws";
-import { PROTOCOL_VERSION } from "@clientdb/core";
+import { clientHeaders, PROTOCOL_VERSION } from "@clientdb/core";
+import { scaleSchema } from "./app";
 import { teamsOf, userId, type Dataset } from "./dataset";
 import { Histogram, now } from "./histogram";
 import { rowKeys, type ClientReport, type Stamp } from "./messages";
@@ -102,19 +103,19 @@ async function* lines(response: Response): AsyncGenerator<string> {
   if (buffer) yield buffer;
 }
 
-const headers = (viewer: number) => ({ authorization: `Bearer ${userId(viewer)}`, "content-type": "application/json" });
+const headers = (client: SimulatedClient) => ({ authorization: `Bearer ${userId(client.viewer)}`, "content-type": "application/json", ...clientHeaders({ schema: scaleSchema.id, clientId: client.clientId, planHash: client.planHash }) });
 
 async function bootstrap(client: SimulatedClient, lazy: boolean) {
   const started = now();
-  const response = await fetch(`${base}/api/sync/bootstrap${lazy ? "?load=lazy" : ""}`, { headers: headers(client.viewer) });
+  const response = await fetch(`${base}/api/sync/bootstrap${lazy ? "?load=lazy" : ""}`, { headers: headers(client) });
   if (!response.ok) throw new Error(`bootstrap: ${response.status} ${await response.text()}`);
   for await (const line of lines(response)) {
-    const message = JSON.parse(line) as { t: string; syncId?: string; tokens?: string[]; planHash?: string; rows?: unknown[] };
-    if (message.t === "meta") {
+    const message = JSON.parse(line) as { type: string; syncId?: string; tokens?: string[]; planHash?: string; rows?: unknown[] };
+    if (message.type === "meta") {
       client.since = message.syncId!;
       client.tokens = message.tokens!;
       client.planHash = message.planHash!;
-    } else if (message.t === "rows") rows += message.rows!.length;
+    } else if (message.type === "rows") rows += message.rows!.length;
   }
   requests.record(now() - started);
 }
@@ -122,15 +123,15 @@ async function bootstrap(client: SimulatedClient, lazy: boolean) {
 function openSocket(client: SimulatedClient) {
   const socket = new WebSocket(`${base.replace(/^http/, "ws")}/api/sync/live?token=${userId(client.viewer)}`, { perMessageDeflate: false });
   socket.on("open", () => {
-    socket.send(JSON.stringify({ t: "hello", protocol: PROTOCOL_VERSION, clientId: client.clientId, since: client.since, knownTokens: client.tokens, planHash: client.planHash }));
+    socket.send(JSON.stringify({ type: "hello", protocol: PROTOCOL_VERSION, schema: scaleSchema.id, clientId: client.clientId, sinceSyncId: client.since, knownTokens: client.tokens, planHash: client.planHash }));
   });
   socket.on("message", (data: Buffer) => {
     const at = now();
     messages++;
     bytes += data.length;
-    const message = JSON.parse(data.toString()) as { t: string; packet?: { syncId: string | null; actions: { type: string; row?: unknown[] }[] } };
-    if (message.t === "hello") connected(client);
-    if (message.t !== "packet") return;
+    const message = JSON.parse(data.toString()) as { type: string; packet?: { syncId: string | null; actions: { type: string; row?: unknown[] }[] } };
+    if (message.type === "hello") connected(client);
+    if (message.type !== "packet") return;
     receiveActions(client, message.packet!.actions, at);
     if (message.packet!.syncId) client.since = message.packet!.syncId;
   });
@@ -148,21 +149,21 @@ async function poll(client: SimulatedClient) {
   const started = now();
   const response = await fetch(`${base}/api/sync/pull`, {
     method: "POST",
-    headers: headers(client.viewer),
-    body: JSON.stringify({ protocol: PROTOCOL_VERSION, clientId: client.clientId, since: client.since, knownTokens: client.tokens, planHash: client.planHash }),
+    headers: headers(client),
+    body: JSON.stringify({ sinceSyncId: client.since, knownTokens: client.tokens }),
   });
   if (!response.ok) throw new Error(`pull: ${response.status}`);
   for await (const line of lines(response)) {
     const at = now();
-    const message = JSON.parse(line) as { t: string; syncId?: string; actions?: { type: string; add?: string[]; remove?: string[]; row?: unknown[] }[] };
-    if (message.t === "actions") {
+    const message = JSON.parse(line) as { type: string; syncId?: string; actions?: { type: string; add?: string[]; remove?: string[]; row?: unknown[] }[] };
+    if (message.type === "actions") {
       for (const action of message.actions!) {
         if (action.type !== "tokens") continue;
         client.tokens = [...client.tokens.filter((token) => !action.remove!.includes(token)), ...action.add!];
       }
       receiveActions(client, message.actions!, at);
     }
-    else if (message.t === "end") client.since = message.syncId!;
+    else if (message.type === "end") client.since = message.syncId!;
   }
   messages++;
   requests.record(now() - started);

@@ -4,7 +4,7 @@ navTitle: "Node.js servers"
 description: "Run the sync endpoints and the realtime WebSocket on a plain Node.js server: node:http, Express, Fastify or Hono, with CORS, body limits and graceful shutdown."
 ---
 
-On a long-running Node.js server, `createSyncServer` serves the same HTTP endpoints as the [Next.js handler](/docs/transports/http) (`/bootstrap`, `/pull`, `/push`, `/partial`, `/query`, and `/token` with `tokens`) plus the [WebSocket](/docs/transports/websocket) at `/live`, all under one base path (`/api/sync` by default, which is where clients look unless you set their `url`). It also starts the engine's background sequencer, which live clients need.
+On a long-running Node.js server, `createSyncServer` serves the same HTTP endpoints as the [Next.js handler](/docs/transports/http) (`/bootstrap`, `/pull`, `/partial`, `/revalidate`, `/query`, `/force-sync`, `/schema`, and `/token` with `tokens`) plus the [WebSocket](/docs/transports/websocket) at `/live`, all under one base path (`/api/sync` by default, which is where clients look unless you set their `url`). It also starts the engine's background sequencer, which live clients need.
 
 Every example below uses the same engine module and auth:
 

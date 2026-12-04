@@ -30,8 +30,8 @@ function observedWebSocket(onPacket: (packet: { actions: { type: string; model?:
       super.onmessage = handler
         ? (event: MessageEvent) => {
             handler(event);
-            const message = JSON.parse(String(event.data)) as { t: string; packet?: { actions: { type: string; row?: unknown[] }[] } };
-            if (message.t === "packet") onPacket(message.packet!);
+            const message = JSON.parse(String(event.data)) as { type: string; packet?: { actions: { type: string; row?: unknown[] }[] } };
+            if (message.type === "packet") onPacket(message.packet!);
           }
         : null;
     }

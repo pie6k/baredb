@@ -1,0 +1,264 @@
+{
+  "schemaIds": [
+    {
+      "name": "empty",
+      "manifest": {},
+      "id": "44136fa355b3678a1146ad16f7e8649e"
+    },
+    {
+      "name": "one",
+      "manifest": {
+        "issue": "3f2a9c1b"
+      },
+      "id": "a1fcfd945e7911bbefcc1a1852182b1c"
+    },
+    {
+      "name": "keys sorted, not in insertion order",
+      "manifest": {
+        "team": "9c1b3f2a",
+        "issue": "3f2a9c1b",
+        "comment": "0011aaff"
+      },
+      "id": "6d0a8aa9cd604354c53b4fa54cb9d8e9"
+    },
+    {
+      "name": "non-ASCII hash text",
+      "manifest": {
+        "note": "é😀"
+      },
+      "id": "9badb8222ab59ee8032d71012f1c17db"
+    },
+    {
+      "name": "issues.json",
+      "manifest": {
+        "user": "f765efc8",
+        "team": "f765efc8",
+        "teamMember": "ac151358",
+        "issue": "241e3276",
+        "comment": "370c973d"
+      },
+      "id": "dee966bf5e476ce031a6cbcfbe70c68d"
+    },
+    {
+      "name": "agency.json",
+      "manifest": {
+        "member": "0fe2dd5e",
+        "memberPrivate": "6cd133e3",
+        "clientOrg": "f765efc8",
+        "team": "5d790114",
+        "teamMembership": "c99d1f62",
+        "project": "d20cb1e9",
+        "projectShare": "9e4256c4",
+        "task": "567a1b4a",
+        "taskWatcher": "c6eb9798",
+        "comment": "2fc8f240",
+        "attachment": "51ee2206",
+        "timeEntry": "b03c851b",
+        "timeRate": "f8f7f7f8"
+      },
+      "id": "900745134a7180cf29e97c2104d76b43"
+    },
+    {
+      "name": "license.json",
+      "manifest": {
+        "license": "92159379"
+      },
+      "id": "534e05b4388b403d77502636d1f2cf08"
+    },
+    {
+      "name": "cascades.json",
+      "manifest": {
+        "board": "1d1163ba",
+        "person": "1d1163ba",
+        "card": "d0b9f225"
+      },
+      "id": "3167489ff7646fb8359cdc6289a13f33"
+    }
+  ],
+  "interestHashes": [
+    {
+      "name": "empty",
+      "addresses": [],
+      "hash": "0.0000000000000000"
+    },
+    {
+      "name": "one",
+      "addresses": [
+        "issue:i1"
+      ],
+      "hash": "1.fc93717cc439353a"
+    },
+    {
+      "name": "every address form",
+      "addresses": [
+        "issue:i1",
+        "comment.issueId=i1",
+        "team:*"
+      ],
+      "hash": "3.96e4d95f12bc3de1"
+    },
+    {
+      "name": "the same set in another order",
+      "addresses": [
+        "team:*",
+        "comment.issueId=i1",
+        "issue:i1"
+      ],
+      "hash": "3.96e4d95f12bc3de1"
+    },
+    {
+      "name": "non-ASCII (UTF-16 code units)",
+      "addresses": [
+        "note.title=é😀"
+      ],
+      "hash": "1.b823c5bee82df2d4"
+    }
+  ],
+  "rowDigests": [
+    {
+      "name": "no rows",
+      "rows": [],
+      "digest": "0000000000000000"
+    },
+    {
+      "name": "one row",
+      "rows": [
+        {
+          "model": "issue",
+          "id": "i1",
+          "fields": [
+            "id",
+            "title",
+            "done"
+          ],
+          "values": [
+            "i1",
+            "First",
+            false
+          ],
+          "encoded": "[\"i1\",\"First\",false]"
+        }
+      ],
+      "digest": "bcc59fdfa6e37543"
+    },
+    {
+      "name": "nested objects: keys sorted",
+      "rows": [
+        {
+          "model": "issue",
+          "id": "i1",
+          "fields": [
+            "id",
+            "title",
+            "meta"
+          ],
+          "values": [
+            "i1",
+            "Héllo \"q\"",
+            {
+              "b": 1,
+              "a": [
+                true,
+                null
+              ]
+            }
+          ],
+          "encoded": "[\"i1\",\"Héllo \\\"q\\\"\",{\"a\":[true,null],\"b\":1}]"
+        }
+      ],
+      "digest": "2b6ada8e3017ad5f"
+    },
+    {
+      "name": "hidden restricted fields",
+      "rows": [
+        {
+          "model": "user",
+          "id": "u1",
+          "fields": [
+            "id",
+            "name",
+            "salary"
+          ],
+          "values": [
+            "u1",
+            "Ann",
+            null
+          ],
+          "hidden": [
+            "salary"
+          ],
+          "encoded": "[\"u1\",\"Ann\",~]"
+        }
+      ],
+      "digest": "cefe8cb33c2a7ecb"
+    },
+    {
+      "name": "numbers, decimals and timestamps",
+      "rows": [
+        {
+          "model": "payment",
+          "id": "p1",
+          "fields": [
+            "id",
+            "amount",
+            "count",
+            "paidAt"
+          ],
+          "values": [
+            "p1",
+            "12.50",
+            3,
+            1767225600000
+          ],
+          "encoded": "[\"p1\",\"12.50\",3,1767225600000]"
+        }
+      ],
+      "digest": "f8f73ae270f0977a"
+    },
+    {
+      "name": "several rows, in any order",
+      "rows": [
+        {
+          "model": "issue",
+          "id": "i2",
+          "fields": [
+            "id",
+            "title"
+          ],
+          "values": [
+            "i2",
+            "Second"
+          ],
+          "encoded": "[\"i2\",\"Second\"]"
+        },
+        {
+          "model": "issue",
+          "id": "i1",
+          "fields": [
+            "id",
+            "title"
+          ],
+          "values": [
+            "i1",
+            "First"
+          ],
+          "encoded": "[\"i1\",\"First\"]"
+        },
+        {
+          "model": "comment",
+          "id": "c1",
+          "fields": [
+            "id",
+            "body"
+          ],
+          "values": [
+            "c1",
+            "😀"
+          ],
+          "encoded": "[\"c1\",\"😀\"]"
+        }
+      ],
+      "digest": "ab00f2a030e5b29b"
+    }
+  ]
+}

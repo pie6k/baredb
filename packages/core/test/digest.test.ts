@@ -1,5 +1,36 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { Digest, EMPTY_DIGEST, canonicalRow } from "../src/digest";
+import { interestHash } from "../src/interest";
+
+interface Hashes {
+  readonly interestHashes: readonly { readonly name: string; readonly addresses: readonly string[]; readonly hash: string }[];
+  readonly rowDigests: readonly {
+    readonly name: string;
+    readonly rows: readonly { readonly model: string; readonly id: string; readonly fields: string[]; readonly values: unknown[]; readonly hidden?: string[]; readonly encoded: string }[];
+    readonly digest: string;
+  }[];
+}
+const hashes = JSON.parse(readFileSync(new URL("../../../spec/hashes.json", import.meta.url), "utf8")) as Hashes;
+
+describe("spec/hashes.json", () => {
+  it("interest hashes", () => {
+    expect(hashes.interestHashes.length).toBeGreaterThan(3);
+    for (const vector of hashes.interestHashes) expect(interestHash(vector.addresses), vector.name).toBe(vector.hash);
+  });
+
+  it("row encodings and digests", () => {
+    expect(hashes.rowDigests.length).toBeGreaterThan(3);
+    for (const vector of hashes.rowDigests) {
+      const digest = new Digest();
+      for (const row of vector.rows) {
+        expect(canonicalRow(row.fields, row.values, row.hidden), vector.name).toBe(row.encoded);
+        digest.add(row.model, row.id, row.encoded);
+      }
+      expect(digest.toString(), vector.name).toBe(vector.digest);
+    }
+  });
+});
 
 describe("revalidation digests", () => {
   it("matches the reference 64-bit FNV-1a", () => {
