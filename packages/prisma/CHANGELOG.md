@@ -1,5 +1,25 @@
 # @clientdb/prisma
 
+## 0.6.1
+
+### Patch Changes
+
+- ecd0fe8: `fromPrisma` accepts `models.<Model>.relations.<relation>.mayBeUnreadable: true` at runtime (it threw `unknown option "mayBeUnreadable"`, although the types and the rest of the code supported it). The runtime option lists are now checked against the option types, so they can't drift apart again.
+- 0f07e4d: A client no longer revalidates forever when its session loses (or gains) a claim between requests, for example when an email leaves an admin allowlist while a socket's session still has the claim. An answer that isn't stale now removes tokens it lacks whatever the stream position (a claim change has no log entry, so the difference is the session's; tokens it adds still come with the stream), and answers to requests sent before the client's tokens last changed are asked again (`replica.requestGeneration`, which shells pass to `finishLoad` as `askedAt`, replaces `fullRevalidations`). Before, a lazy client holding a claim the answers lacked asked again after every answer while the stream was ahead of them, and `$sync()` never settled.
+  
+  The `@clientdb/prisma` BigInt and id notices and the server's `DATABASE_URL` notice go to stderr.
+- Updated dependencies [f5d8c8f]
+- Updated dependencies [c97a3f2]
+- Updated dependencies [c6330fa]
+- Updated dependencies [7d8c051]
+- Updated dependencies [6b078bb]
+- Updated dependencies [3e4a59d]
+- Updated dependencies [0f07e4d]
+- Updated dependencies [be3a012]
+- Updated dependencies [8cb87a6]
+  - @clientdb/server@0.6.1
+  - @clientdb/schema@0.6.1
+
 ## 0.6.0
 
 ### Minor Changes

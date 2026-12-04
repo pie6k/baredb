@@ -1,5 +1,34 @@
 # @clientdb/server
 
+## 0.6.1
+
+### Patch Changes
+
+- f5d8c8f: Faster access changes. The client evaluates the access plan incrementally: a change re-evaluates only the rows it can reach (the changed rows, rows naming a gained or lost token, and their children through edges), with the same result as a full evaluation. A token item returns only what the token newly grants (`alsoGained` names the other tokens gained in the same batch). Fixes quadratic list building in revalidation answers, the drain and retention, and `count` / `isEmpty` of unobserved queries no longer build the result. On the issues benchmark (25,000 issues): promote 108 → 50 ms, demote 54 → 20 ms, hide → move-out 14 → 4 ms (0.5.0: 52, 19, 3.9).
+  
+  Evaluation now upgrades a row first found pending once a term passes, whatever the order rows are visited in (TypeScript, Swift and the simulator).
+  
+  `db.<model>.count` and `isEmpty` of a whole model (no `where`) are O(1). The drain recomputes the viewers a change affects together (one lock, one write), and reads repeated while computing a viewer's tokens or checking a write's rules run once.
+- c97a3f2: Less CPU and memory per WebSocket connection. Recipients of the same actions at the same position share one packet, serialized and encoded once; deliveries run in place instead of through a promise per connection; positions are formatted once per entry. Connections no longer keep the hello's token and interest lists (the send callback's closure held them), and token strings are shared between connections. 20,000 connections: server heap 966 → 650 MB, RSS 1.58 GB → 0.8 GB, commit → visible p50 about 11–19 ms (saturated before).
+- c6330fa: Less Postgres CPU per captured write. The capture trigger (and an engine write) decides whether to wake the sequencer by comparing the queue's sequence with the drained position instead of counting committed queue entries, which checked every concurrent writer's entries. Existing databases get the new trigger function on the next setup. Concurrent upserts with the engine draining: 7,400 → 10,500 writes/s at 0.21 ms of Postgres CPU each (0.5.0: 8,628 at 0.23).
+- 7d8c051: A child's change is routed through its parent as the parent was before any of its committed changes still waiting to be logged, as well as now. A child deleted just before its parent moved or was deleted (committed first, logged later) no longer misses the clients that read it through the parent, which could keep the deleted child once they read the parent another way.
+- 6b078bb: Cheaper polls. A pull starts with one query (served plan, head, the client's position and the oldest logged one) instead of four, and serves the viewer's stored tokens from memory while no tokens action for them was published since they were read. A pull's `meta` no longer carries `tokens` (`MetaMessage.tokens` is optional): changes to the client's `knownTokens` arrive as `tokens` actions, as before. 5,000 clients polling every 5 s: server CPU 76% → 57%; 10,000: 102% → 78%.
+- 3e4a59d: Faster inline drains from many serverless instances. A drain that waited for another instance's drain returns when that one left nothing queued, instead of racing for the lock again. Drains take fewer round trips (the head lock and the queue batch in one statement, the log and the head in one), and followers are notified after the drain commits in a transaction that doesn't wait for its flush: a transaction that notifies holds Postgres's notification lock until its commit is on disk, so drains that notified serialized on each other's fsync. 8 instances: 650 → 1,050 pushes/s.
+- 0f07e4d: A client no longer revalidates forever when its session loses (or gains) a claim between requests, for example when an email leaves an admin allowlist while a socket's session still has the claim. An answer that isn't stale now removes tokens it lacks whatever the stream position (a claim change has no log entry, so the difference is the session's; tokens it adds still come with the stream), and answers to requests sent before the client's tokens last changed are asked again (`replica.requestGeneration`, which shells pass to `finishLoad` as `askedAt`, replaces `fullRevalidations`). Before, a lazy client holding a claim the answers lacked asked again after every answer while the stream was ahead of them, and `$sync()` never settled.
+  
+  The `@clientdb/prisma` BigInt and id notices and the server's `DATABASE_URL` notice go to stderr.
+- be3a012: Setup no longer deadlocks with writes in progress. It skips idempotent DDL whose objects already exist (so setup with nothing to change locks no table), locks the tables whose capture triggers it replaces before touching schema `clientdb` (the order writers take them in), waits at most 3 s for a lock, and retries on deadlock, serialization failure or lock timeout. `clientdb setup --print-sql` against an existing database prints only what is missing.
+  
+  The startup readability check proves a relation through a narrower membership (`isAdmin(row.team)` where the team is readable through `isMember(team)`), so it no longer warns about those.
+- 8cb87a6: A token item names the tokens the client held before the gain (`heldBefore`) instead of the others gained with it: the server leaves out only what those tokens (the ones the viewer still has) granted. Leaving out what the viewer's other current tokens grant missed rows when a session had gained a claim the client didn't know of yet.
+- Updated dependencies [f5d8c8f]
+- Updated dependencies [6b078bb]
+- Updated dependencies [0f07e4d]
+- Updated dependencies [8cb87a6]
+  - @clientdb/core@0.6.1
+  - @clientdb/client@0.6.1
+  - @clientdb/schema@0.6.1
+
 ## 0.6.0
 
 ### Minor Changes

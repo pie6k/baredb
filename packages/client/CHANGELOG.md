@@ -1,5 +1,26 @@
 # @clientdb/client
 
+## 0.6.1
+
+### Patch Changes
+
+- f5d8c8f: Faster access changes. The client evaluates the access plan incrementally: a change re-evaluates only the rows it can reach (the changed rows, rows naming a gained or lost token, and their children through edges), with the same result as a full evaluation. A token item returns only what the token newly grants (`alsoGained` names the other tokens gained in the same batch). Fixes quadratic list building in revalidation answers, the drain and retention, and `count` / `isEmpty` of unobserved queries no longer build the result. On the issues benchmark (25,000 issues): promote 108 → 50 ms, demote 54 → 20 ms, hide → move-out 14 → 4 ms (0.5.0: 52, 19, 3.9).
+  
+  Evaluation now upgrades a row first found pending once a term passes, whatever the order rows are visited in (TypeScript, Swift and the simulator).
+  
+  `db.<model>.count` and `isEmpty` of a whole model (no `where`) are O(1). The drain recomputes the viewers a change affects together (one lock, one write), and reads repeated while computing a viewer's tokens or checking a write's rules run once.
+- 6b078bb: Cheaper polls. A pull starts with one query (served plan, head, the client's position and the oldest logged one) instead of four, and serves the viewer's stored tokens from memory while no tokens action for them was published since they were read. A pull's `meta` no longer carries `tokens` (`MetaMessage.tokens` is optional): changes to the client's `knownTokens` arrive as `tokens` actions, as before. 5,000 clients polling every 5 s: server CPU 76% → 57%; 10,000: 102% → 78%.
+- 0f07e4d: A client no longer revalidates forever when its session loses (or gains) a claim between requests, for example when an email leaves an admin allowlist while a socket's session still has the claim. An answer that isn't stale now removes tokens it lacks whatever the stream position (a claim change has no log entry, so the difference is the session's; tokens it adds still come with the stream), and answers to requests sent before the client's tokens last changed are asked again (`replica.requestGeneration`, which shells pass to `finishLoad` as `askedAt`, replaces `fullRevalidations`). Before, a lazy client holding a claim the answers lacked asked again after every answer while the stream was ahead of them, and `$sync()` never settled.
+  
+  The `@clientdb/prisma` BigInt and id notices and the server's `DATABASE_URL` notice go to stderr.
+- 8cb87a6: A token item names the tokens the client held before the gain (`heldBefore`) instead of the others gained with it: the server leaves out only what those tokens (the ones the viewer still has) granted. Leaving out what the viewer's other current tokens grant missed rows when a session had gained a claim the client didn't know of yet.
+- Updated dependencies [f5d8c8f]
+- Updated dependencies [6b078bb]
+- Updated dependencies [0f07e4d]
+- Updated dependencies [8cb87a6]
+  - @clientdb/core@0.6.1
+  - @clientdb/schema@0.6.1
+
 ## 0.6.0
 
 ### Minor Changes

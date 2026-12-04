@@ -1,5 +1,15 @@
 # @clientdb/react
 
+## 0.6.1
+
+### Patch Changes
+
+- Updated dependencies [f5d8c8f]
+- Updated dependencies [6b078bb]
+- Updated dependencies [0f07e4d]
+- Updated dependencies [8cb87a6]
+  - @clientdb/client@0.6.1
+
 ## 0.6.0
 
 ### Minor Changes
