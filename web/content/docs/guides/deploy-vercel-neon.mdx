@@ -77,6 +77,6 @@ Each Neon branch has its own schema `clientdb` and log, so preview deployments a
 
 ## What to watch
 
-- **Throughput**: inline sequencing reached 1,184 tx/s across 8 instances in the benchmark. If you outgrow it, run a WebSocket server with `engine.start()` elsewhere; route handlers keep working against the same log.
+- **Throughput**: inline sequencing reached 1,030–1,100 tx/s across 8 instances in the benchmark. If you outgrow it, run a WebSocket server with `engine.start()` elsewhere; route handlers keep working against the same log.
 - **Log growth**: `retention: { log: "30d" }` keeps 30 days of the sync log; `clientdb migrate` after each deploy prunes the rest (with no long-running process, nothing prunes hourly). A client that last synced before the oldest kept entry loads afresh and keeps its unsent changes. `engine.prune()` from a cron job prunes between deploys.
 - **Scale-to-zero**: fine. Nothing holds a slot or a long-lived session.

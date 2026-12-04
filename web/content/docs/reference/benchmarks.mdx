@@ -76,17 +76,17 @@ The first pull after loading many rows sends their addresses once (7 KB for 100 
 
 | Metric | Result |
 |---|---|
-| Seeding through the engine (500 rows/tx) | 5,530 rows/s |
-| Bootstrap in process, admin (25,000 issues) / member (20,000) | 382 / 289 ms |
-| HTTP NDJSON bootstrap into a client, admin: cold / warm snapshot cache | 222–242 / 128–130 ms |
-| Write latency (permission checks + write + capture), p50 / p99 | 1.06 / 2.57 ms |
-| Commit → visible on another client, p50 / p99 | 2.38 / 5.56 ms |
-| Throughput, background drain, 16 concurrent writers: committed / delivered | 3,277 / 3,253 tx/s |
-| Catch-up after 1,000 changes offline (reconnect) | 10.1 ms |
-| Promote → all 5,000 hidden issues usable on the member's client | 51–62 ms |
-| Demote → hidden issues evicted | 20–28 ms |
-| Hide one issue → move-out on the member's client | 3.9–4.3 ms |
-| Hide an issue with 2,000 comments | 0.8 ms |
+| Seeding through the engine (500 rows/tx) | 4,900–5,440 rows/s |
+| Bootstrap in process, admin (25,000 issues) / member (20,000) | 387–551 / 275–404 ms |
+| HTTP NDJSON bootstrap into a client, admin: cold / warm snapshot cache | 209–284 / 127–162 ms |
+| Write latency (permission checks + write + capture), p50 / p99 | 1.02–1.09 / 2.69–2.89 ms |
+| Commit → visible on another client, p50 / p99 | 2.23–2.45 / 5.88–6.24 ms |
+| Throughput, background drain, 16 concurrent writers: committed / delivered | 2,782–3,477 / 2,762–3,438 tx/s |
+| Catch-up after 1,000 changes offline (reconnect) | 8.1–12.2 ms |
+| Promote → all 5,000 hidden issues usable on the member's client | 60–90 ms |
+| Demote → hidden issues evicted | 29–37 ms |
+| Hide one issue → move-out on the member's client | 4.3–4.8 ms |
+| Hide an issue with 2,000 comments | 0.7–1.1 ms |
 
 ## Socket-free mode
 
@@ -94,11 +94,11 @@ No `engine.start()`, draining inline in requests. Measured through the fetch-sta
 
 | Metric | Result |
 |---|---|
-| One transaction through `engine.push` incl. inline draining, p50 / p99 | 2.3–2.4 / 5.1–11 ms |
-| Pull with nothing new, p50 / p99 | 1.18 / 2.43 ms |
-| Transaction + pull in one `/pull` request, p50 / p99 | 3.85 / 8.0 ms |
-| Pull after 1,000 changes (compacted, streamed) | 68 ms |
-| Throughput, 8 concurrent serverless instances | 770–800 tx/s (920–1,050 on single-row pushes, `bench:serverless`) |
+| One transaction through `engine.push` incl. inline draining, p50 / p99 | 2.27–2.47 / 4.3–9.5 ms |
+| Pull with nothing new, p50 / p99 | 1.16–1.35 / 2.98–3.66 ms |
+| Transaction + pull in one `/pull` request, p50 / p99 | 3.65–3.92 / 5.5–11.7 ms |
+| Pull after 1,000 changes (compacted, streamed) | 77–178 ms, 214 KB (one first pull; `bench:serverless`, median of five on 2,000 issues: 11.5–12.8 ms, 215 KB) |
+| Throughput, 8 concurrent serverless instances | 850–1,110 tx/s (1,030–1,100 on single-row pushes, `bench:serverless`) |
 
 Inline drains from many instances serialize on a transaction-scoped advisory lock, which caps throughput below the background drain.
 

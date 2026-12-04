@@ -79,7 +79,9 @@ async function main() {
       const row = (await pool.query(`SELECT h.head, l.nonce FROM clientdb.head h LEFT JOIN clientdb.log l ON l.position = h.head WHERE h.id = 1`)).rows[0];
       return Number(row.head) === 0 ? "0" : `${row.head}-${row.nonce}`;
     };
-    const meta = JSON.parse((await call({ sinceSyncId: await headNow(), knownTokens: [] })).split("\n")[0]!) as { tokens: string[]; planHash: string };
+    // A bootstrap's meta names the viewer's tokens and plan (a pull's doesn't).
+    const bootstrap = await handler(new Request("http://bench/sync/bootstrap?load=lazy", { headers: clientHeaders({ schema: issuesSchema.id, clientId: "bench-http" }) }));
+    const meta = JSON.parse((await bootstrap.text()).split("\n")[0]!) as { tokens: string[]; planHash: string };
     const pullTimes: number[] = [];
     let bytes = 0;
     for (let round = 0; round < 5; round++) {
