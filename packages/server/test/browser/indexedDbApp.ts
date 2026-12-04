@@ -20,6 +20,7 @@ db.$ready().then(
 Object.assign(window, {
   state,
   role: () => db.$role,
+  syncStatus: () => db.$status,
   issues: () => db.issue.count,
   teams: () => db.team.count,
 });

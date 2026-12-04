@@ -1306,8 +1306,11 @@ function createDriver(host: DriverHost): Driver {
    */
   async function followerBootstrap(attempt: number): Promise<void> {
     if (closed || role !== "follower" || view.replica.syncId !== null) return;
+    const before = status;
     try {
       await bootstrap();
+      // The leader's status messages say how the shared connection is; this tab's own download is done.
+      if (status === "bootstrapping") setStatus(before);
       if (view.replica.syncId !== null) ready.resolve();
     } catch (error) {
       if (error instanceof SchemaOutdatedError) throw error;

@@ -88,6 +88,7 @@ describePg("IndexedDB deleted, then reload (Chromium)", () => {
     return page.evaluate(() => ({
       issues: (window as unknown as { issues(): number }).issues(),
       role: (window as unknown as { role(): string }).role(),
+      status: (window as unknown as { syncStatus(): string }).syncStatus(),
     }));
   }
 
@@ -125,7 +126,9 @@ describePg("IndexedDB deleted, then reload (Chromium)", () => {
     await deleteDatabase(context, page, origin);
     for (let reload = 0; reload < 2; reload++) {
       await page.reload();
-      expect(await ready(page)).toMatchObject({ issues: 3, role: "follower" });
+      const reloaded = await ready(page);
+      expect(reloaded).toMatchObject({ issues: 3, role: "follower" });
+      expect(reloaded.status).not.toBe("bootstrapping");
     }
 
     // Back in the foreground, the leader carries on, and so does the other tab.
