@@ -841,6 +841,7 @@ function createDriver(host: DriverHost): Driver {
   async function bootstrap(models?: readonly string[]) {
     setStatus("bootstrapping");
     let syncId: string | null = null;
+    let ended = false;
     for await (const message of await http.bootstrap({ models, load, planHash: view.replica.planHash })) {
       if (message.t === "meta") {
         await verifiedSession(sessionOf(message), false);
@@ -849,8 +850,13 @@ function createDriver(host: DriverHost): Driver {
         view.setAccess({ tokens: message.tokens ?? [], planHash: message.planHash, plan: message.plan });
       } else if (message.t === "rows") view.ingest(message.model, message.rows);
       else if (message.t === "covered") view.markLoaded(message.covered);
-      else if (message.t === "end" && !models) view.receive({ syncId, actions: [] });
+      else if (message.t === "end") {
+        ended = true;
+        if (!models) view.receive({ syncId, actions: [] });
+      }
     }
+    // A stream cut short (a dropped connection, a proxy timeout) has no `end`: what arrived isn't all there is.
+    if (!ended) throw new SyncRequestError(0, "bootstrap ended before the server finished sending");
   }
 
   /**
@@ -947,6 +953,7 @@ function createDriver(host: DriverHost): Driver {
     const { transactions, firstSent } = await outgoing();
     const own = view.clientId;
     const interest = pullInterest();
+    let ended = false;
     try {
       for await (const message of await http.pull({
         ...(load === "schema" ? {} : { load }),
@@ -968,8 +975,10 @@ function createDriver(host: DriverHost): Driver {
         if (message.t === "meta") await verifiedSession(sessionOf(message), true);
         else if (message.t === "actions") onServerPacket({ syncId: null, actions: message.actions });
         else if (message.t === "replay") onReplay(message);
-        else if (message.t === "end") onServerPacket({ syncId: message.syncId ?? null, actions: [], confirmed: message.confirmed ?? [], rejected: message.rejected ?? [] });
-        else if (message.t === "revalidate") {
+        else if (message.t === "end") {
+          ended = true;
+          onServerPacket({ syncId: message.syncId ?? null, actions: [], confirmed: message.confirmed ?? [], rejected: message.rejected ?? [] });
+        } else if (message.t === "revalidate") {
           await unsend(firstSent);
           await revalidateAll();
           return pullOnce();
@@ -980,6 +989,7 @@ function createDriver(host: DriverHost): Driver {
           return pullOnce();
         }
       }
+      if (!ended) throw new SyncRequestError(0, "pull ended before the server finished sending");
     } catch (error) {
       if (!(error instanceof ViewerChanged)) throw error;
       await freshLoad();
@@ -1264,6 +1274,7 @@ function createDriver(host: DriverHost): Driver {
   }
 
   let loadedFromStorage = false;
+  let followerRetryTimer: ReturnType<typeof setTimeout> | null = null;
 
   /** Loads local data (offline-first), or bootstraps from the network when there is none. */
   async function loadData() {
@@ -1284,12 +1295,31 @@ function createDriver(host: DriverHost): Driver {
       view.restore({ rows: {}, tokens: [], plan: null, syncId: null, outbox: state.outbox });
       for (const tx of state.outbox) journaled.set(tx.clientTransactionId, tx.base);
     }
-    if (multiTab) {
-      // A tab that ends up a follower has no network of its own: it bootstraps here. A leader retries on failure.
-      await bootstrap().catch((error: unknown) => {
-        if (error instanceof SchemaOutdatedError) throw error;
-        report(error);
-      });
+    // A tab that ends up a follower has no network of its own: it bootstraps here. A leader retries on failure.
+    if (multiTab) await followerBootstrap(0);
+  }
+
+  /**
+   * A tab without stored data downloads its own, and is ready once that's complete: it never waits for another tab,
+   * which may be in the background, where browsers throttle timers to about one a minute. A failed download retries
+   * with backoff while this tab is a follower; a tab that becomes the leader loads through its own sync instead.
+   */
+  async function followerBootstrap(attempt: number): Promise<void> {
+    if (closed || role !== "follower" || view.replica.syncId !== null) return;
+    try {
+      await bootstrap();
+      if (view.replica.syncId !== null) ready.resolve();
+    } catch (error) {
+      if (error instanceof SchemaOutdatedError) throw error;
+      report(error);
+      if (closed || role !== "follower") return;
+      followerRetryTimer = setTimeout(() => {
+        followerRetryTimer = null;
+        void followerBootstrap(attempt + 1).catch((failure: Error) => {
+          report(failure);
+          ready.reject(failure);
+        });
+      }, backoff(attempt));
     }
   }
 
@@ -1303,6 +1333,14 @@ function createDriver(host: DriverHost): Driver {
 
   async function becomeLeader() {
     role = "leader";
+    if (followerRetryTimer) clearTimeout(followerRetryTimer);
+    followerRetryTimer = null;
+    // Storage failing (deleted under this tab, full, hung) mustn't keep the tab off the network: it syncs without it.
+    await persistAsLeader().catch(report);
+    await startNetwork();
+  }
+
+  async function persistAsLeader() {
     if (storage) {
       if (!loadedFromStorage || multiTab) await storage.writeAll(view.snapshot(), { syncId: view.replica.syncId, tokens: [...view.replica.tokens], plan: view.replica.plan });
       const session = view.session;
@@ -1312,7 +1350,6 @@ function createDriver(host: DriverHost): Driver {
       }
       cleanups.push(view.onPersist((delta) => void storage.write(delta).catch(report)));
     }
-    await startNetwork();
   }
 
   cleanups.push(view.onOutboxChange(() => void journal().catch(report)));
@@ -1427,6 +1464,7 @@ function createDriver(host: DriverHost): Driver {
       for (const cleanup of cleanups.splice(0)) cleanup();
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (retryTimer) clearTimeout(retryTimer);
+      if (followerRetryTimer) clearTimeout(followerRetryTimer);
       socket?.close();
       setStatus("closed");
       channel?.close();

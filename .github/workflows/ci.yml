@@ -39,6 +39,8 @@ jobs:
         run: yarn docs:check
       - name: Spec vectors are up to date
         run: yarn spec:generate && git diff --exit-code spec/
+      - name: Chromium for the browser tests (IndexedDB, tabs)
+        run: yarn playwright install --with-deps chromium
       - run: yarn test
       - name: Real Prisma 5, 6 and 7 projects install the packed packages and run the documented setup
         run: yarn test:prisma-fixtures
