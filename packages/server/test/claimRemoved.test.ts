@@ -124,7 +124,7 @@ describePg("a claim the session loses between requests", () => {
     });
     staff = false;
     calls.length = 0;
-    await env.pool.query(`UPDATE "m_subscription" SET plan = plan`);
+    await env.pool.query(`UPDATE "m_subscription" SET seats = seats + 1`);
     await new Promise((resolve) => setTimeout(resolve, 2_000));
     await new Promise((resolve) => setTimeout(resolve, 3_000));
     const revalidations = calls.filter((call) => call === "revalidate").length;

@@ -891,7 +891,6 @@ struct SyncTests {
     }
     let db = try await open(server)
     try await db.ready()
-    // An answer to a request sent before the bootstrap's tokens arrive is asked again: query once they are there.
     try await db.sync()
     let query = db.comments.query(where: .startsWith(\.body, "a"), sortedBy: \.body, limit: 2)
     #expect(db.comments.query(where: .startsWith(\.body, "a"), sortedBy: \.body, limit: 2) === query, "interned by request")
@@ -902,26 +901,29 @@ struct SyncTests {
     try await query.loadMore()
     #expect(query.rows.map(\.body) == ["apple", "apricot", "avocado"])
     #expect(!query.hasMore)
+    // A page whose answer arrives after a full revalidation or a token change it predates is asked again, so the
+    // first page may have been asked twice; the second page follows from the first page's cursor.
     let requests = await server.queries
-    #expect(requests.count == 2)
+    #expect(requests.count == 2 || (requests.count == 3 && requests[1].after == nil), "\(requests)")
     #expect(requests[0].clauses == [.condition(QueryCondition(field: "body", op: .startsWith, value: "a"))])
     #expect(requests[0].order == QueryOrder(field: "body"))
-    #expect(requests[1].after == QueryCursor(value: "apricot", id: "c3"))
+    #expect(requests.last?.after == QueryCursor(value: "apricot", id: "c3"))
 
     // Local writes that match show up live.
     try db.comments.create(.init(id: "c9", issueId: "i1", body: "aardvark"))
     #expect(query.rows.first?.body == "aardvark")
 
     // The session's groups changed: the answer may be stale, so it reads as partial and asks again.
+    let asked = await server.queries.count
     await server.holdAnswers()
     await server.grant("g2")
     try await db.sync()
     #expect(query.status == .partial)
     await server.releaseAnswers()
     await eventually { query.status == .complete }
-    #expect(await server.queries.count == 4, "both loaded pages are asked again")
+    #expect(await server.queries.count == asked + 2, "both loaded pages are asked again")
     try await query.refresh()
-    #expect(await server.queries.count == 6)
+    #expect(await server.queries.count == asked + 4)
     await db.close()
   }
 
