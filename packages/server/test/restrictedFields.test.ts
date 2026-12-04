@@ -121,7 +121,7 @@ const cardIndex = billingSchema.meta.receipt.fieldIndex.cardLast4!;
 async function bootstrapOf(engine: SyncEngine, viewer: string, claims: readonly ReturnType<typeof staffClaim>[] = []) {
   const messages: BootstrapMessage[] = [];
   for await (const message of engine.bootstrap(createSession(viewer, { claims }))) messages.push(message);
-  return (model: string) => new Map(messages.flatMap((message) => (message.t === "rows" && message.model === model ? message.rows.map((row) => [row[0] as string, row] as const) : [])));
+  return (model: string) => new Map(messages.flatMap((message) => (message.type === "rows" && message.model === model ? message.rows.map((row) => [row[0] as string, row] as const) : [])));
 }
 
 const upserts = (actions: readonly SyncAction[], model: string) =>
@@ -194,7 +194,7 @@ describePg("restricted fields", () => {
     expect(live("cara").row[keyIndex]).toBe("KEY-ROTATED");
 
     const pulled: SyncAction[] = [];
-    for await (const message of engine.pull({ session: createSession(ids.adam), clientId: "adam-pull", since: head, knownTokens: await engine.sessionTokens(createSession(ids.adam), engine.pool), planHash: engine.plan.hash })) if (message.t === "actions") pulled.push(...message.actions);
+    for await (const message of engine.pull({ session: createSession(ids.adam), clientId: "adam-pull", since: head, knownTokens: await engine.sessionTokens(createSession(ids.adam), engine.pool), planHash: engine.plan.hash })) if (message.type === "actions") pulled.push(...message.actions);
     expect(upserts(pulled, "license").get(ids.seat)!.row[keyIndex]).toBeNull();
     expect(upserts(pulled, "license").get(ids.seat)!.hidden).toEqual(["key"]);
     expect(live("cara").hidden).toBeUndefined();
@@ -325,8 +325,8 @@ describe("restricted field rules", () => {
     const withFields = Object.entries(plan.models).filter(([, access]) => Object.keys(access.fields).length).map(([model]) => model);
     expect(withFields).toEqual(["license", "receipt"]);
     expect(Object.keys(plan.models.license!.fields)).toEqual(["key"]);
-    expect(plan.models.license!.fields.key!.some((term) => term.atoms.some((atom) => atom.t === "claim" && atom.name === "staff"))).toBe(true);
-    expect(plan.models.device!.read.every((term) => term.atoms.some((atom) => atom.t === "edge" && atom.model === "license"))).toBe(true);
+    expect(plan.models.license!.fields.key!.some((term) => term.atoms.some((atom) => atom.type === "claim" && atom.name === "staff"))).toBe(true);
+    expect(plan.models.device!.read.every((term) => term.atoms.some((atom) => atom.type === "edge" && atom.model === "license"))).toBe(true);
   });
 
   it("exports restricted fields in the schema IR and keeps them out of load keys", () => {

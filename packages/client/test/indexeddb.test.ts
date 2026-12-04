@@ -7,7 +7,7 @@ import { createSchema, model, t } from "@clientdb/schema";
 it("keeps hidden fields, the viewer's tokens and the access plan across a reload from IndexedDB", async () => {
   const license = model({ name: t.string(), key: t.string().restricted() }, { load: "eager" });
   const schema = createSchema({ license });
-  const plan = accessPlan({ license: { read: [{ atoms: [{ t: "global", kind: "admin" }] }], fields: { key: [{ atoms: [{ t: "global", kind: "customer" }] }] } } });
+  const plan = accessPlan({ license: { read: [{ atoms: [{ type: "global", kind: "admin" }] }], fields: { key: [{ atoms: [{ type: "global", kind: "customer" }] }] } } });
   const storage = indexedDb({ name: "restricted", indexedDB: new IDBFactory() })(schema);
   await storage.writeAll(
     [

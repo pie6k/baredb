@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { clientHeaders } from "@clientdb/core";
 import { issuesSchema } from "@clientdb/fixtures";
 import { generateId } from "@clientdb/schema";
 import { createFetchHandler, createSession, createSyncServer, mintSyncToken, signJwt, verifyJwt } from "@clientdb/server";
@@ -6,7 +7,7 @@ import { issuesPermissions } from "./issuesPermissions";
 import { describePg, freshEngine } from "./pg";
 
 const SECRET = "a-sync-token-secret-of-at-least-32-characters";
-const request = (token: string | null, url = "http://app/api/sync/bootstrap") => new Request(url, { headers: { "clientdb-schema": issuesSchema.id, ...(token ? { authorization: `Bearer ${token}` } : {}) } });
+const request = (token: string | null, url = "http://app/api/sync/bootstrap") => new Request(url, { headers: { ...clientHeaders({ schema: issuesSchema.id, clientId: "test-client" }), ...(token ? { authorization: `Bearer ${token}` } : {}) } });
 
 describe("verifyJwt", () => {
   it("trusts HS256 tokens signed with the secret, and nothing else", async () => {
@@ -114,14 +115,14 @@ describePg("identity on the sync endpoints", () => {
       session: (incoming) => (incoming.headers.get("cookie") === "session=alice" ? { viewer: alice } : null),
       tokens: { secret: SECRET, ttlSeconds: 60 },
     });
-    expect((await handler(new Request("http://app/api/sync/token"))).status).toBe(401);
-    const minted = await handler(new Request("http://app/api/sync/token", { headers: { cookie: "session=alice" } }));
+    expect((await handler(new Request("http://app/api/sync/token", { headers: { "clientdb-protocol": "4" } }))).status).toBe(401);
+    const minted = await handler(new Request("http://app/api/sync/token", { headers: { cookie: "session=alice", "clientdb-protocol": "4" } }));
     const { token, expiresAt } = (await minted.json()) as { token: string; expiresAt: number };
     expect(expiresAt).toBeGreaterThan(Date.now());
     const bootstrap = await handler(request(token));
     expect(bootstrap.status).toBe(200);
     const meta = JSON.parse((await bootstrap.text()).split("\n")[0]!);
-    expect(meta).toMatchObject({ t: "meta", viewer: { model: "user", id: alice } });
+    expect(meta).toMatchObject({ type: "meta", viewer: { model: "user", id: alice } });
     const forged = await handler(request(await signJwt({ sub: alice, exp: Math.floor(Date.now() / 1000) + 60 }, "wrong")));
     expect(forged.status).toBe(401);
     // Signed with the same secret but not a sync token (no clientdb-sync audience), e.g. another app's token.

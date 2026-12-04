@@ -133,13 +133,13 @@ function condFields(condition: Cond, into: Set<string>) {
 }
 
 function atomFields(atom: Atom, into: Set<string>) {
-  switch (atom.t) {
+  switch (atom.type) {
     case "token":
     case "fkToken":
       into.add(atom.column);
       break;
     case "deny":
-      if (atom.token.t === "token" || atom.token.t === "fkToken") into.add(atom.token.column);
+      if (atom.token.type === "token" || atom.token.type === "fkToken") into.add(atom.token.column);
       break;
     case "local":
       condFields(atom.condition, into);
@@ -165,7 +165,7 @@ export function captureSpecs(schema: AnySchema, compiled: CompiledAccess, permis
       for (const atom of term.atoms) {
         atomFields(atom, signature.get(model)!);
         // A child's condition on its parent reads the parent's columns.
-        if (atom.t === "parent") condFields(atom.condition, signature.get(atom.model)!);
+        if (atom.type === "parent") condFields(atom.condition, signature.get(atom.model)!);
       }
     }
   }
@@ -190,7 +190,7 @@ export function captureSpecs(schema: AnySchema, compiled: CompiledAccess, permis
       model: meta.name,
       routing: fields,
       signature: meta.fieldNames.filter((field) => signature.get(meta.name)!.has(field)),
-      tokens: terms.length > 0 && !terms.some((term) => term.atoms.some((atom) => atom.t === "edge")),
+      tokens: terms.length > 0 && !terms.some((term) => term.atoms.some((atom) => atom.type === "edge")),
       synced: meta.fieldNames,
     });
   }
@@ -218,7 +218,7 @@ export function triggerArguments(sql: ModelSql, spec: CaptureSpec, plan: AccessP
   if (spec.tokens) {
     for (const term of allTerms(plan, spec.model)) {
       for (const atom of term.atoms) {
-        switch (atom.t) {
+        switch (atom.type) {
           case "token":
           case "fkToken":
             tokens.push(`${literal(`${atom.kind}|`)} || (${column(atom.column)})::text`);

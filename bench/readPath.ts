@@ -99,7 +99,7 @@ async function main() {
       },
       'customer: load: "all" bootstrap': async () => {
         let rows = 0;
-        for await (const message of engine.bootstrap(customer(random()), { load: "all", sequenceInline: false })) if (message.t === "rows") rows += message.rows.length;
+        for await (const message of engine.bootstrap(customer(random()), { load: "all", sequenceInline: false })) if (message.type === "rows") rows += message.rows.length;
         return rows;
       },
       "staff: one licence key by id (lazy load)": async () => {

@@ -45,7 +45,7 @@ async function olgasLaptop(retention: RetentionOptions) {
     const request = new NextRequest(input instanceof URL ? input : String(input), init as ConstructorParameters<typeof NextRequest>[1]);
     const response = await (request.method === "GET" ? route.GET(request) : route.POST(request));
     const body = await response.clone().text();
-    if (request.nextUrl.pathname.endsWith("/pull")) network.pulls.push(body.trim().split("\n").map((line) => JSON.parse(line).t));
+    if (request.nextUrl.pathname.endsWith("/pull")) network.pulls.push(body.trim().split("\n").map((line) => JSON.parse(line).type));
     if (network.mode === "answers lost") throw new TypeError("network connection was lost");
     return response;
   };
@@ -161,7 +161,7 @@ describePg("resending after the server pruned what it kept", () => {
     await until(() => laptop.$status === "offline");
     const rename = laptop.device.get(ids.olgaLaptop)!.update({ name: "Olga's old laptop" });
     await engine.systemWrite([{ type: "update", model: "teamMember", id: ids.maxInStudio, data: { role: "admin" } }]);
-    await engine.mutate({ session: createSession(ids.max), clientId: "max-phone" }, { clientId: "max-phone", clientTransactionId: "max-1", operations: [], base: "0" });
+    await engine.mutate({ session: createSession(ids.max), clientId: "max-phone" }, { clientId: "max-phone", clientTransactionId: "max-1", operations: [], baseSyncId: "0" });
     await engine.idle();
     await threeHoursPass(engine);
     expect((await engine.prune()).transactions).toBe(1);

@@ -2,7 +2,7 @@ import { hashString, resolveDefault, schemaIdOf, stableStringify, storageOf, typ
 import {
   Digest,
   FORCE_SYNC_MAX_IDS,
-  PROTOCOL_VERSION,
+  PARTIAL_MAX_LOADS,
   assertFieldValue,
   schemaCompatibility,
   sharedModels,
@@ -21,6 +21,7 @@ import {
   type ForceSyncResult,
   type LoadKey,
   type LoadMode,
+  type Limits,
   type LoadResult,
   type MetaMessage,
   type Operation,
@@ -33,6 +34,7 @@ import {
   type RevalidateAnswer,
   type RevalidateItem,
   type RevalidateRequest,
+  type ServerState,
   type RevalidateResult,
   type SchemaState,
   type SessionClaims,
@@ -118,11 +120,11 @@ export function isTransient(error: unknown): boolean {
 
 /**
  * A request outside the rules (`Forbidden`, HTTP 403: a server query outside the model's `query` rules) or
- * malformed (`Validation`, HTTP 400: a bad query, revalidation or `forceSync` request).
+ * malformed (`BadRequest`, HTTP 400: a bad query, revalidation or `forceSync` request).
  */
 export class RequestError extends Error {
   constructor(
-    readonly code: "Forbidden" | "Validation",
+    readonly code: "Forbidden" | "BadRequest",
     message: string,
   ) {
     super(message);
@@ -159,11 +161,11 @@ export function assertLoadAllowed(session: Session, requested: LoadMode): void {
 
 export type PullMessage =
   | MetaMessage
-  | { readonly t: "actions"; readonly actions: readonly SyncAction[] }
-  | ({ readonly t: "replay" } & ReplayResult)
-  | { readonly t: "end"; readonly syncId: string; readonly confirmed: readonly string[]; readonly rejected: readonly TransactionRejection[] }
-  | { readonly t: "revalidate"; readonly reason: string }
-  | { readonly t: "reset"; readonly reason: string };
+  | { readonly type: "actions"; readonly actions: readonly SyncAction[] }
+  | ({ readonly type: "replay" } & ReplayResult)
+  | { readonly type: "end"; readonly syncId: string; readonly confirmed: readonly string[]; readonly rejected: readonly TransactionRejection[] }
+  | { readonly type: "revalidate"; readonly reason: string }
+  | { readonly type: "reset"; readonly reason: string };
 
 export interface PushResult {
   readonly clientTransactionId: string;
@@ -174,11 +176,22 @@ export interface PushResult {
 export type BootstrapMessage =
   | MetaMessage
   /** Rows as `[...values, stamp]` in schema field order, then the hidden restricted fields' names when there are any. */
-  | { readonly t: "rows"; readonly model: string; readonly rows: readonly WireRow[] }
-  | { readonly t: "done"; readonly model: string }
+  | { readonly type: "rows"; readonly model: string; readonly rows: readonly WireRow[] }
+  | { readonly type: "done"; readonly model: string }
   /** Load keys the eager-relation cascade of the bootstrap delivered completely. */
-  | { readonly t: "covered"; readonly covered: readonly LoadKey[] }
-  | { readonly t: "end" };
+  | { readonly type: "covered"; readonly covered: readonly LoadKey[] }
+  | { readonly type: "end" };
+
+/** Options of a read (`partialMany`, `query`, `revalidate`, `forceSync`). */
+export interface ReadOptions {
+  /** Drain pending changes first, so the read covers them. Default true. */
+  readonly sequenceInline?: boolean;
+  /** The plan the client has (`ClientDB-Plan-Hash`): the answer carries the plan unless it names the server's. */
+  readonly planHash?: string | null;
+}
+
+/** The largest request body and WebSocket message by default (`bodyLimit`), in bytes. */
+export const DEFAULT_BODY_LIMIT = 16 * 1024 * 1024;
 
 export interface BootstrapOptions {
   /** Only these of the models the load mode sends (a client refetching models whose hash changed). */
@@ -193,8 +206,10 @@ export interface BootstrapOptions {
   readonly batchSize?: number;
   /** Drain pending changes first, so the snapshot's position covers them. Default true. */
   readonly sequenceInline?: boolean;
-  /** The plan the client has: `meta` carries the plan when it differs. */
+  /** The plan the client has: `meta` carries the plan unless it names the server's. */
   readonly planHash?: string | null;
+  /** The server's body limit, announced in `meta` (`limits.bodyBytes`). */
+  readonly bodyLimit?: number;
 }
 
 /** A refused write: who tried what, and why. No row data, so it is safe to log. */
@@ -1612,7 +1627,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   async registerSchema(manifest: unknown): Promise<string> {
     const entries = manifest && typeof manifest === "object" && !Array.isArray(manifest) ? Object.entries(manifest) : null;
     if (!entries || entries.length > MANIFEST_MODEL_LIMIT || entries.some(([model, hash]) => !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(model) || typeof hash !== "string" || !/^[0-9a-f]{1,64}$/.test(hash))) {
-      throw new RequestError("Validation", `models must map at most ${MANIFEST_MODEL_LIMIT} model names to their hashes`);
+      throw new RequestError("BadRequest", `models must map at most ${MANIFEST_MODEL_LIMIT} model names to their hashes`);
     }
     const models: SchemaManifest = Object.fromEntries(entries as [string, string][]);
     const id = schemaIdOf(models);
@@ -1755,17 +1770,30 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     );
   }
 
-  private meta(session: Session, position: string, tokens: readonly string[] | null, planHash: string | null | undefined, manifest: SchemaManifest | undefined): MetaMessage {
+  private meta(session: Session, position: string, tokens: readonly string[] | null, planHash: string | null | undefined, manifest: SchemaManifest | undefined, bodyLimit: number | undefined): MetaMessage {
     return {
-      t: "meta",
-      protocol: PROTOCOL_VERSION,
+      type: "meta",
       syncId: position,
       ...(tokens ? { tokens } : {}),
       planHash: this.plan.hash,
-      ...(planHash !== this.plan.hash ? { plan: this.plan } : {}),
-      ...this.schemaState(manifest),
-      ...this.sessionState(session),
+      ...this.planFor(planHash),
+      ...this.serverState(session, manifest, bodyLimit),
     };
+  }
+
+  /** The access plan for a client that has `planHash`: nothing when it has the server's. */
+  private planFor(planHash: string | null | undefined): { plan?: AccessPlan } {
+    return planHash === this.plan.hash ? {} : { plan: this.plan };
+  }
+
+  /** The limits a client splits its requests by (`meta`, the WebSocket `hello`). */
+  limits(bodyLimit = DEFAULT_BODY_LIMIT): Limits {
+    return { loads: PARTIAL_MAX_LOADS, forceSyncIds: FORCE_SYNC_MAX_IDS, bodyBytes: bodyLimit };
+  }
+
+  /** What a client checks itself against: the schema, its session and the server's limits (`meta`, the WebSocket `hello`). */
+  serverState(session: Session, manifest: SchemaManifest | undefined, bodyLimit?: number): ServerState {
+    return { ...this.schemaState(manifest), ...this.sessionState(session), limits: this.limits(bodyLimit) };
   }
 
   /**
@@ -1815,7 +1843,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       const start = await this.readStart(sql);
       return { ...start, tokens: await this.sessionTokens(session, sql, start.head) };
     });
-    yield this.meta(session, position, tokens, options.planHash, options.manifest);
+    yield this.meta(session, position, tokens, options.planHash, options.manifest, options.bodyLimit);
     const reader = this.reader(sql, session, tokens, head, new Set(wholeModels));
     const counts = new Map<string, number>();
     const roots: { model: string; ids: string[] }[] = [];
@@ -1843,13 +1871,13 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
             ids.push(id);
             for (const relation of Object.values(meta.forward)) wantParents(values[meta.fieldIndex[relation.fk]!], relation);
             out.push([...values, head]);
-            if (out.length >= batchSize) yield { t: "rows", model, rows: out.splice(0) };
+            if (out.length >= batchSize) yield { type: "rows", model, rows: out.splice(0) };
           }
         }
-        if (out.length) yield { t: "rows", model, rows: out };
+        if (out.length) yield { type: "rows", model, rows: out };
         counts.set(model, ids.length);
         roots.push({ model, ids });
-        yield { t: "done", model };
+        yield { type: "done", model };
         continue;
       }
       let after: string | null = null;
@@ -1861,13 +1889,13 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
           ids.push(String(row.row.id));
           for (const relation of Object.values(meta.forward)) wantParents(row.row[relation.fk], relation);
         }
-        yield { t: "rows", model, rows: page.map((row) => wireRow(this.schema, row, head)) };
+        yield { type: "rows", model, rows: page.map((row) => wireRow(this.schema, row, head)) };
         after = String(page[page.length - 1]!.row.id);
         if (page.length < batchSize) break;
       }
       counts.set(model, ids.length);
       roots.push({ model, ids });
-      yield { t: "done", model };
+      yield { type: "done", model };
     }
     if (!options.models) {
       await read(async () => {
@@ -1884,12 +1912,12 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       }
       for (const [model, rows] of byModel) {
         counts.set(model, (counts.get(model) ?? 0) + rows.length);
-        for (let index = 0; index < rows.length; index += batchSize) yield { t: "rows", model, rows: rows.slice(index, index + batchSize) };
+        for (let index = 0; index < rows.length; index += batchSize) yield { type: "rows", model, rows: rows.slice(index, index + batchSize) };
       }
-      if (reader.covered.length) yield { t: "covered", covered: reader.covered };
+      if (reader.covered.length) yield { type: "covered", covered: reader.covered };
     }
     this.warnLargeBootstrap(session, counts, load);
-    yield { t: "end" };
+    yield { type: "end" };
   }
 
   /**
@@ -1901,23 +1929,23 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     if (this.chunkKinds.has(model)) return this.chunkKinds.get(model)!;
     const access = this.plan.models[model];
     const comparesViewer = (condition: Cond): boolean => {
-      if (condition.t === "and" || condition.t === "or") return condition.items.some(comparesViewer);
-      return (condition.t === "eq" || condition.t === "ne") && condition.value !== null && typeof condition.value === "object";
+      if (condition.type === "and" || condition.type === "or") return condition.items.some(comparesViewer);
+      return (condition.type === "eq" || condition.type === "ne") && condition.value !== null && typeof condition.value === "object";
     };
     const shareable =
       access !== undefined &&
       Object.keys(access.fields).length === 0 &&
-      access.read.every((term) => term.atoms.filter(isTokenAtom).length === 1 && term.atoms.every((atom) => isTokenAtom(atom) || (atom.t === "local" && !comparesViewer(atom.condition))));
+      access.read.every((term) => term.atoms.filter(isTokenAtom).length === 1 && term.atoms.every((atom) => isTokenAtom(atom) || (atom.type === "local" && !comparesViewer(atom.condition))));
     let keyed: { kinds: Set<string>; exact: Set<string> } | null = null;
     if (shareable) {
       keyed = { kinds: new Set(), exact: new Set() };
       for (const term of access.read) {
         for (const atom of term.atoms) {
-          if (atom.t === "token" || atom.t === "fkToken" || atom.t === "id") keyed.kinds.add(atom.kind);
-          else if (atom.t === "global") keyed.exact.add(`${atom.kind}|*`);
-          else if (atom.t === "claim") keyed.exact.add(claimToken(atom.name));
-          else if (atom.t === "public") keyed.exact.add("public|*");
-          else if (atom.t === "authenticated") keyed.exact.add("authenticated|*");
+          if (atom.type === "token" || atom.type === "fkToken" || atom.type === "id") keyed.kinds.add(atom.kind);
+          else if (atom.type === "global") keyed.exact.add(`${atom.kind}|*`);
+          else if (atom.type === "claim") keyed.exact.add(claimToken(atom.name));
+          else if (atom.type === "public") keyed.exact.add("public|*");
+          else if (atom.type === "authenticated") keyed.exact.add("authenticated|*");
         }
       }
     }
@@ -2103,20 +2131,20 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }
 
   /**
-   * What `replay.addresses` received in the log after `replay.since`, through `through`, for a viewer whose tokens
-   * were `replay.tokens` then; `actions` null when the log was pruned past `since`.
+   * What `replay.addresses` received in the log after `replay.sinceStamp`, through `through`, for a viewer whose tokens
+   * were `replay.tokens` then; `actions` null when the log was pruned past `sinceStamp`.
    */
   async replay(session: Session, clientIds: ReadonlySet<string>, replay: Replay, through: number): Promise<ReplayResult> {
-    if (replay.since >= through) return { id: replay.id, through, actions: [] };
+    if (replay.sinceStamp >= through) return { id: replay.id, stamp: through, actions: [] };
     return this.withTenant(
       session.tenant,
       async (client) => {
         const oldest = (await client.query(`SELECT min(position) AS oldest FROM clientdb.log`)).rows[0].oldest;
-        if (oldest === null || Number(oldest) > replay.since + 1) return { id: replay.id, through, actions: null };
+        if (oldest === null || Number(oldest) > replay.sinceStamp + 1) return { id: replay.id, stamp: through, actions: null };
         const state: StreamState = { tenantId: session.tenant, viewerId: session.viewer, clientIds, walk: new Set(replay.tokens), interest: new Set(replay.addresses), planHash: this.plan.hash };
         const out: Delivered = { actions: [], confirmed: [] };
-        deliver(this.schema, this.plan, await this.logRange(client, session.tenant, replay.since, through), state, out);
-        return { id: replay.id, through, actions: out.actions };
+        deliver(this.schema, this.plan, await this.logRange(client, session.tenant, replay.sinceStamp, through), state, out);
+        return { id: replay.id, stamp: through, actions: out.actions };
       },
       "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
     );
@@ -2146,6 +2174,8 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     transactions?: readonly WireTransaction[];
     sequenceInline?: boolean;
     chunkSize?: number;
+    /** See `BootstrapOptions.bodyLimit`. */
+    bodyLimit?: number;
   }): AsyncGenerator<PullMessage> {
     const load = input.load ?? "schema";
     assertLoadAllowed(input.session, load);
@@ -2158,7 +2188,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       // A client the server can't catch up loads afresh (or revalidates) and sends again: refuse its transactions unapplied.
       const behind = await this.withTenant(input.session.tenant, async (client) => this.resumeProblem(client, since, (await this.headPosition(client)).head), "BEGIN READ ONLY");
       if (behind) {
-        yield { t: behind.kind, reason: behind.reason };
+        yield { type: behind.kind, reason: behind.reason };
         return;
       }
     }
@@ -2177,13 +2207,13 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       if (problem || since === null) {
         await client.query("COMMIT");
         committed = true;
-        yield { t: problem?.kind ?? "reset", reason: problem?.reason ?? "" };
+        yield { type: problem?.kind ?? "reset", reason: problem?.reason ?? "" };
         return;
       }
       const { tokens, qualified } = await this.heldTokens(input.session, client, head);
       // Without tokens: the client gets changes to its own (`knownTokens`) as actions. Sent after the commit, like the
       // rest: a client that stops reading never holds the transaction.
-      const meta = this.meta(input.session, position, null, input.planHash, input.manifest);
+      const meta = this.meta(input.session, position, null, input.planHash, input.manifest, input.bodyLimit);
       const state: StreamState = {
         tenantId: input.session.tenant,
         viewerId: input.session.viewer,
@@ -2207,27 +2237,27 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
       }
       const replays: ReplayResult[] = [];
       for (const replay of input.replays ?? []) {
-        if (replay.since >= head) {
-          replays.push({ id: replay.id, through: head, actions: [] });
+        if (replay.sinceStamp >= head) {
+          replays.push({ id: replay.id, stamp: head, actions: [] });
           continue;
         }
         const oldest = (await client.query(`SELECT min(position) AS oldest FROM clientdb.log`)).rows[0].oldest;
-        if (oldest === null || Number(oldest) > replay.since + 1) {
-          replays.push({ id: replay.id, through: head, actions: null });
+        if (oldest === null || Number(oldest) > replay.sinceStamp + 1) {
+          replays.push({ id: replay.id, stamp: head, actions: null });
           continue;
         }
         const replayState: StreamState = { ...state, walk: new Set(replay.tokens), interest: new Set(replay.addresses), planHash: this.plan.hash, qualified: qualifiedByToken(qualified) };
         const out: Delivered = { actions: [], confirmed: [] };
-        deliver(this.schema, this.plan, await this.logRange(client, input.session.tenant, replay.since, head), replayState, out);
-        replays.push({ id: replay.id, through: head, actions: out.actions });
+        deliver(this.schema, this.plan, await this.logRange(client, input.session.tenant, replay.sinceStamp, head), replayState, out);
+        replays.push({ id: replay.id, stamp: head, actions: out.actions });
       }
       await client.query("COMMIT");
       committed = true;
       yield meta;
       const size = input.chunkSize ?? 1000;
-      for (let i = 0; i < actions.length; i += size) yield { t: "actions", actions: actions.slice(i, i + size) };
-      for (const replay of replays) yield { t: "replay", ...replay };
-      yield { t: "end", syncId: position, confirmed: confirmed.filter((id) => !rejected.some((r) => r.clientTransactionId === id)), rejected };
+      for (let i = 0; i < actions.length; i += size) yield { type: "actions", actions: actions.slice(i, i + size) };
+      for (const replay of replays) yield { type: "replay", ...replay };
+      yield { type: "end", syncId: position, confirmed: confirmed.filter((id) => !rejected.some((r) => r.clientTransactionId === id)), rejected };
     } finally {
       // Also when the consumer stops reading: a closed response ends the generator at a `yield`, mid-transaction.
       if (!committed) await client.query("ROLLBACK").catch(() => {});
@@ -2264,12 +2294,12 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
    * `partial` for several loads at once (a client's reads in one tick): one snapshot, rows deduplicated, one
    * cascade row limit. `covered` lists every load key the answer completes, the requested ones included.
    */
-  async partialMany(session: Session, loads: readonly LoadKey[], options: { sequenceInline?: boolean } = {}): Promise<LoadResult> {
+  async partialMany(session: Session, loads: readonly LoadKey[], options: ReadOptions = {}): Promise<LoadResult> {
     this.assertWholeAllowed(session, loads);
     if (options.sequenceInline !== false) await this.sequenceNow();
     return this.withReader(session, async (reader) => {
       await reader.load(loads);
-      return reader.result();
+      return { ...(await reader.result()), ...this.planFor(options.planHash) };
     });
   }
 
@@ -2285,12 +2315,12 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
    * model's `query` rules say which fields and operators `where` may use and the largest `limit`; a request
    * outside them throws a `RequestError`.
    */
-  async query(session: Session, request: QueryRequest, options: { sequenceInline?: boolean } = {}): Promise<QueryResult> {
+  async query(session: Session, request: QueryRequest, options: ReadOptions = {}): Promise<QueryResult> {
     const query = this.checkQuery(request);
     if (options.sequenceInline !== false) await this.sequenceNow();
     return this.withReader(session, async (reader) => {
       const { ids, cursor } = await reader.query(request.model, query);
-      return { ...(await reader.result()), ids, cursor };
+      return { ...(await reader.result()), ...this.planFor(options.planHash), ids, cursor };
     });
   }
 
@@ -2298,7 +2328,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
    * Revalidation (`POST …/revalidate`): every item read again at one position, with the viewer's tokens. An item whose
    * rows hash to the client's digest is answered `same`; otherwise with its rows and every row they point at.
    */
-  async revalidate(session: Session, request: RevalidateRequest, options: { sequenceInline?: boolean } = {}): Promise<RevalidateResult> {
+  async revalidate(session: Session, request: RevalidateRequest, options: ReadOptions = {}): Promise<RevalidateResult> {
     const items = this.checkRevalidate(session, request);
     if (options.sequenceInline !== false) await this.sequenceNow();
     return this.withReader(session, async (reader, position) => {
@@ -2333,9 +2363,8 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
         await reader.parents();
         answers.push({ actions: reader.actionsFrom(from), ...(removed?.length ? { removed } : {}) });
       }
-      const plan = request.planHash !== undefined && request.planHash !== this.plan.hash ? { plan: this.plan } : {};
       const covered = reader.covered.length ? { covered: reader.covered } : {};
-      return { stamp: reader.options.stamp, syncId: position, tokens: [...reader.options.tokens].sort(), planHash: this.plan.hash, ...plan, items: answers, ...covered };
+      return { stamp: reader.options.stamp, syncId: position, tokens: [...reader.options.tokens].sort(), planHash: this.plan.hash, ...this.planFor(options.planHash), items: answers, ...covered };
     });
   }
 
@@ -2350,29 +2379,29 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   }
 
   private checkRevalidate(session: Session, request: RevalidateRequest): readonly RevalidateItem[] {
-    if (typeof request !== "object" || request === null || !Array.isArray(request.items)) throw new RequestError("Validation", "the body must be { items, digests? }");
+    if (typeof request !== "object" || request === null || !Array.isArray(request.items)) throw new RequestError("BadRequest", "the body must be { items, digests? }");
     const models = (list: unknown) => {
-      if (!Array.isArray(list) || list.some((model) => typeof model !== "string" || !this.syncs(model))) throw new RequestError("Validation", "models must list synced models");
+      if (!Array.isArray(list) || list.some((model) => typeof model !== "string" || !this.syncs(model))) throw new RequestError("BadRequest", "models must list synced models");
     };
     for (const item of request.items as readonly RevalidateItem[]) {
-      if (typeof item !== "object" || item === null) throw new RequestError("Validation", "every item must be an object");
+      if (typeof item !== "object" || item === null) throw new RequestError("BadRequest", "every item must be an object");
       if ("key" in item) {
         const key = item.key;
-        if (!key || typeof key.model !== "string" || !this.syncs(key.model)) throw new RequestError("Validation", `Unknown model ${JSON.stringify(key?.model)}`);
+        if (!key || typeof key.model !== "string" || !this.syncs(key.model)) throw new RequestError("BadRequest", `Unknown model ${JSON.stringify(key?.model)}`);
         this.assertWholeAllowed(session, [key]);
       } else if ("ids" in item) {
         const { model, ids } = item.ids ?? ({} as { model?: unknown; ids?: unknown });
-        if (typeof model !== "string" || !this.syncs(model)) throw new RequestError("Validation", `Unknown model ${JSON.stringify(model)}`);
-        if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string")) throw new RequestError("Validation", "ids must be a list of row ids");
+        if (typeof model !== "string" || !this.syncs(model)) throw new RequestError("BadRequest", `Unknown model ${JSON.stringify(model)}`);
+        if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string")) throw new RequestError("BadRequest", "ids must be a list of row ids");
       } else if ("token" in item) {
-        if (typeof item.token !== "string") throw new RequestError("Validation", "token must be a string");
-        if (item.heldBefore !== undefined && (!Array.isArray(item.heldBefore) || item.heldBefore.some((token) => typeof token !== "string"))) throw new RequestError("Validation", "heldBefore must be a list of tokens");
+        if (typeof item.token !== "string") throw new RequestError("BadRequest", "token must be a string");
+        if (item.heldBefore !== undefined && (!Array.isArray(item.heldBefore) || item.heldBefore.some((token) => typeof token !== "string"))) throw new RequestError("BadRequest", "heldBefore must be a list of tokens");
         models(item.models);
         if (session.load === "lazy") throw new NotAllowedError("load", `this session loads lazily (load: "lazy" in session()), so it can't load what a token grants at once`);
       } else if ("subtree" in item) {
-        if (!item.subtree || typeof item.subtree.model !== "string" || !this.syncs(item.subtree.model) || typeof item.subtree.id !== "string") throw new RequestError("Validation", "subtree must name a synced model and a row id");
+        if (!item.subtree || typeof item.subtree.model !== "string" || !this.syncs(item.subtree.model) || typeof item.subtree.id !== "string") throw new RequestError("BadRequest", "subtree must name a synced model and a row id");
         models(item.models);
-      } else throw new RequestError("Validation", "an item is one of { key }, { ids }, { token, models } or { subtree, models }");
+      } else throw new RequestError("BadRequest", "an item is one of { key }, { ids }, { token, models } or { subtree, models }");
     }
     return request.items;
   }
@@ -2382,42 +2411,42 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
    * reads them now, a revalidation of those roots; `missing` lists the requested ids it doesn't return (missing and
    * hidden alike). Needs `forceSync: true` on the session (`NotAllowedError`); at most `FORCE_SYNC_MAX_IDS` ids.
    */
-  async forceSync(session: Session, request: ForceSyncRequest, options: { sequenceInline?: boolean } = {}): Promise<ForceSyncResult> {
+  async forceSync(session: Session, request: ForceSyncRequest, options: ReadOptions = {}): Promise<ForceSyncResult> {
     if (!session.forceSync) throw new NotAllowedError("forceSync", "this session may not force sync rows: return forceSync: true from session() for the sessions that may");
     const { model, ids } = this.checkForceSync(request);
     if (options.sequenceInline !== false) await this.sequenceNow();
     return this.withReader(session, async (reader) => {
       await reader.load(ids.map((id) => ({ model, field: "id", key: id })));
       const held = new Set(reader.rows.filter((read) => read.model === model).map((read) => String(read.row.id)));
-      return { ...(await reader.result()), missing: ids.filter((id) => !held.has(id)) };
+      return { ...(await reader.result()), ...this.planFor(options.planHash), missing: ids.filter((id) => !held.has(id)) };
     });
   }
 
   private checkForceSync(request: ForceSyncRequest): { model: string; ids: string[] } {
-    if (typeof request !== "object" || request === null) throw new RequestError("Validation", "the body must be { model, ids }");
+    if (typeof request !== "object" || request === null) throw new RequestError("BadRequest", "the body must be { model, ids }");
     const { model, ids } = request;
-    if (typeof model !== "string" || !this.syncs(model)) throw new RequestError("Validation", `Unknown model ${JSON.stringify(model)}`);
-    if (!Array.isArray(ids) || ids.length === 0 || ids.some((id) => typeof id !== "string" || id === "")) throw new RequestError("Validation", "ids must be a non-empty list of row ids");
-    if (ids.length > FORCE_SYNC_MAX_IDS) throw new RequestError("Validation", `forceSync takes at most ${FORCE_SYNC_MAX_IDS} ids, not ${ids.length}`);
+    if (typeof model !== "string" || !this.syncs(model)) throw new RequestError("BadRequest", `Unknown model ${JSON.stringify(model)}`);
+    if (!Array.isArray(ids) || ids.length === 0 || ids.some((id) => typeof id !== "string" || id === "")) throw new RequestError("BadRequest", "ids must be a non-empty list of row ids");
+    if (ids.length > FORCE_SYNC_MAX_IDS) throw new RequestError("BadRequest", `forceSync takes at most ${FORCE_SYNC_MAX_IDS} ids, not ${ids.length}`);
     return { model, ids: [...new Set(ids as string[])] };
   }
 
   private checkQuery(request: QueryRequest): TableQuery {
-    if (typeof request !== "object" || request === null) throw new RequestError("Validation", "the body must be a query: { model, where, orderBy, limit, after }");
+    if (typeof request !== "object" || request === null) throw new RequestError("BadRequest", "the body must be a query: { model, where, orderBy, limit, after }");
     const { model, where, orderBy, limit, after } = request;
     const meta = typeof model === "string" && this.syncs(model) ? this.schema.meta[model] : undefined;
-    if (!meta) throw new RequestError("Validation", `Unknown model ${JSON.stringify(model)}`);
+    if (!meta) throw new RequestError("BadRequest", `Unknown model ${JSON.stringify(model)}`);
     const rules = this.permissions.query(model);
     if (!rules) throw new RequestError("Forbidden", `${model} can't be queried: add \`query: { fields, maxLimit }\` to defineModelRules(schema, "${model}", …)`);
-    if (!Number.isInteger(limit) || limit < 1) throw new RequestError("Validation", `limit must be a positive integer`);
-    if (limit > rules.maxLimit) throw new RequestError("Validation", `limit ${limit} is over ${model}'s query.maxLimit (${rules.maxLimit})`);
-    if (!Array.isArray(where)) throw new RequestError("Validation", "where must be a list of conditions");
+    if (!Number.isInteger(limit) || limit < 1) throw new RequestError("BadRequest", `limit must be a positive integer`);
+    if (limit > rules.maxLimit) throw new RequestError("BadRequest", `limit ${limit} is over ${model}'s query.maxLimit (${rules.maxLimit})`);
+    if (!Array.isArray(where)) throw new RequestError("BadRequest", "where must be a list of conditions");
     const clauses: readonly QueryClause[] = where;
     for (const clause of clauses) {
       try {
         validateClause(meta, clause);
       } catch (error) {
-        throw new RequestError("Validation", error instanceof Error ? error.message : String(error));
+        throw new RequestError("BadRequest", error instanceof Error ? error.message : String(error));
       }
     }
     for (const condition of clauseConditions(clauses)) {
@@ -2428,16 +2457,16 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
     if (orderBy !== null && orderBy !== undefined) {
       const [field, direction] = Array.isArray(orderBy) ? orderBy : [];
       const kind = typeof field === "string" ? meta.fields[field]?.kind : undefined;
-      if (!kind || !isOrderable(kind)) throw new RequestError("Validation", `can't order ${model} by ${JSON.stringify(field)}`);
+      if (!kind || !isOrderable(kind)) throw new RequestError("BadRequest", `can't order ${model} by ${JSON.stringify(field)}`);
       if (meta.restrictedFields.includes(field as string)) throw new RequestError("Forbidden", `${model}.${field} is restricted, so queries can't order by it`);
-      if (direction !== "asc" && direction !== "desc") throw new RequestError("Validation", `orderBy direction must be "asc" or "desc"`);
+      if (direction !== "asc" && direction !== "desc") throw new RequestError("BadRequest", `orderBy direction must be "asc" or "desc"`);
     }
     if (after !== null && after !== undefined) {
-      if (typeof after !== "object" || typeof after.id !== "string") throw new RequestError("Validation", "after must be a cursor from a previous page: { value, id }");
+      if (typeof after !== "object" || typeof after.id !== "string") throw new RequestError("BadRequest", "after must be a cursor from a previous page: { value, id }");
       try {
         assertFieldValue(meta, orderBy ? orderBy[0] : "id", orderBy ? after.value : after.id, orderBy !== null && orderBy !== undefined);
       } catch (error) {
-        throw new RequestError("Validation", error instanceof Error ? error.message : String(error));
+        throw new RequestError("BadRequest", error instanceof Error ? error.message : String(error));
       }
     }
     return { where: clauses, orderBy: orderBy ?? null, after: after ?? null, limit };
@@ -2504,7 +2533,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
             // Its id isn't kept: either it is new, or it was applied before `pruneTransactions` deleted it. Read after the insert,
             // so a prune that deleted the id has committed its horizon too.
             const horizon = Number((await sql.query(`SELECT transactions_horizon FROM clientdb.head WHERE id = 1`)).rows[0]!.transactions_horizon);
-            const base = parsePosition(tx.base);
+            const base = parsePosition(tx.baseSyncId);
             if (horizon > 0 && (base === null || base.position < horizon)) {
               throw new Finished(refuse("Stale", "the server may have applied this transaction already and no longer keeps its id (retention.transactions); it was not applied again", null));
             }

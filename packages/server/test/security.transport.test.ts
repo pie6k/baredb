@@ -1,4 +1,5 @@
 import { createServer, type Server } from "node:http";
+import { clientHeaders } from "@clientdb/core";
 import type { AddressInfo } from "node:net";
 import { WebSocket as NodeWebSocket } from "ws";
 import { afterEach, expect, it } from "vitest";
@@ -103,28 +104,22 @@ describePg("transport security", () => {
     };
     // What `<form enctype="text/plain">` or `fetch(…, { mode: "no-cors" })` can send without a preflight.
     for (const contentType of ["text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x", null]) {
-      const response = await fetch(`${http}/push`, {
+      const response = await fetch(`${http}/pull`, {
         method: "POST",
-        headers: { cookie: `sid=${ids.alice}`, "clientdb-schema": issuesSchema.id, ...(contentType ? { "content-type": contentType } : {}) },
-        body: JSON.stringify({ clientId: "forged", transactions: [transaction] }),
+        headers: { cookie: `sid=${ids.alice}`, ...clientHeaders({ schema: issuesSchema.id, clientId: "test-client" }), ...(contentType ? { "content-type": contentType } : {}) },
+        body: JSON.stringify({ sinceSyncId: "0", knownTokens: [], transactions: [transaction] }),
       });
       expect(response.status).toBe(415);
-      await response.body?.cancel();
+      expect(await response.json()).toMatchObject({ type: "error", code: "BadRequest" });
     }
-    const pull = await fetch(`${http}/pull`, {
-      method: "POST",
-      headers: { cookie: `sid=${ids.alice}`, "clientdb-schema": issuesSchema.id, "content-type": "text/plain" },
-      body: JSON.stringify({ protocol: 1, clientId: "forged", since: "0", transactions: [transaction] }),
-    });
-    expect(pull.status).toBe(415);
-    await pull.body?.cancel();
     await engine.idle();
-    const pushed = await fetch(`${http}/push`, {
+    const pulled = await fetch(`${http}/pull`, {
       method: "POST",
-      headers: { cookie: `sid=${ids.alice}`, "clientdb-schema": issuesSchema.id, "content-type": "application/json; charset=utf-8" },
-      body: JSON.stringify({ clientId: "app", transactions: [] }),
+      headers: { cookie: `sid=${ids.alice}`, ...clientHeaders({ schema: issuesSchema.id, clientId: "test-client" }), "content-type": "application/json; charset=utf-8" },
+      body: JSON.stringify({ sinceSyncId: "0", knownTokens: [] }),
     });
-    expect(pushed.status).toBe(200);
+    expect(pulled.status).toBe(200);
+    await pulled.body?.cancel();
     const stored = await engine.pool.query(`SELECT title FROM m_issue WHERE id = $1`, [ids.issue]);
     expect(stored.rows[0]?.title).toBe("First");
   });
@@ -132,10 +127,10 @@ describePg("transport security", () => {
   it("reads tokens from the query string on WebSocket upgrades only, where they can't end up in links and Referer headers", async () => {
     const { http, live } = await boot({ tokens: { secret } });
     const { token } = await mintSyncToken(createSession(ids.alice, { tenant }), { secret });
-    const inQuery = await fetch(`${http}/bootstrap?token=${token}`, { headers: { "clientdb-schema": issuesSchema.id } });
+    const inQuery = await fetch(`${http}/bootstrap?token=${token}`, { headers: { ...clientHeaders({ schema: issuesSchema.id, clientId: "test-client" }) } });
     expect(inQuery.status).toBe(401);
     await inQuery.body?.cancel();
-    const inHeader = await fetch(`${http}/bootstrap`, { headers: { authorization: `Bearer ${token}`, "clientdb-schema": issuesSchema.id } });
+    const inHeader = await fetch(`${http}/bootstrap`, { headers: { authorization: `Bearer ${token}`, ...clientHeaders({ schema: issuesSchema.id, clientId: "test-client" }) } });
     expect(inHeader.status).toBe(200);
     await inHeader.body?.cancel();
     expect(await upgradeOutcome(`${live}?token=${token}`, {})).toBe("open");

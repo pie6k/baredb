@@ -11,7 +11,7 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
             "column": "commentId",
             "model": "comment",
             "relation": "comment",
-            "t": "edge",
+            "type": "edge",
           },
         ],
       },
@@ -24,7 +24,7 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
         "atoms": [
           {
             "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin","staff"]]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "ws.staff",
@@ -33,11 +33,11 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
         "atoms": [
           {
             "kind": "org.guest",
-            "t": "id",
+            "type": "id",
           },
           {
             "kind": "viewer[viewer.status="active"]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "org.guest",
@@ -52,16 +52,16 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
           {
             "condition": {
               "field": "internal",
-              "t": "ne",
+              "type": "ne",
               "value": true,
             },
-            "t": "local",
+            "type": "local",
           },
           {
             "column": "taskId",
             "model": "task",
             "relation": "task",
-            "t": "edge",
+            "type": "edge",
           },
         ],
       },
@@ -70,27 +70,27 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
           {
             "condition": {
               "field": "internal",
-              "t": "eq",
+              "type": "eq",
               "value": true,
             },
-            "t": "local",
+            "type": "local",
           },
           {
             "column": "taskId",
             "model": "task",
             "relation": "task",
-            "t": "edge",
+            "type": "edge",
           },
           {
             "column": "taskId",
             "condition": {
               "field": "sensitivity",
-              "t": "ne",
+              "type": "ne",
               "value": "normal",
             },
             "model": "task",
             "relation": "task",
-            "t": "parent",
+            "type": "parent",
           },
         ],
       },
@@ -99,14 +99,14 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
           {
             "condition": {
               "field": "internal",
-              "t": "eq",
+              "type": "eq",
               "value": true,
             },
-            "t": "local",
+            "type": "local",
           },
           {
             "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin"]]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "ws.admin",
@@ -116,15 +116,15 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
           {
             "condition": {
               "field": "internal",
-              "t": "eq",
+              "type": "eq",
               "value": true,
             },
-            "t": "local",
+            "type": "local",
           },
           {
             "column": "taskId",
             "kind": "task.team",
-            "t": "fkToken",
+            "type": "fkToken",
           },
         ],
       },
@@ -137,7 +137,7 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
         "atoms": [
           {
             "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin","staff"]]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "ws.staff",
@@ -147,11 +147,11 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
           {
             "column": "id",
             "kind": "user",
-            "t": "token",
+            "type": "token",
           },
           {
             "kind": "viewer[viewer.status="active"]",
-            "t": "global",
+            "type": "global",
           },
         ],
       },
@@ -160,11 +160,11 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
           {
             "column": "orgId",
             "kind": "org.guest",
-            "t": "fkToken",
+            "type": "fkToken",
           },
           {
             "kind": "viewer[viewer.status="active"]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "org.guest",
@@ -173,7 +173,7 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
         "atoms": [
           {
             "kind": "member.guest",
-            "t": "id",
+            "type": "id",
           },
         ],
         "name": "org.guest",
@@ -188,11 +188,11 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
           {
             "column": "memberId",
             "kind": "user",
-            "t": "token",
+            "type": "token",
           },
           {
             "kind": "viewer[viewer.status="active"]",
-            "t": "global",
+            "type": "global",
           },
         ],
       },
@@ -200,7 +200,7 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
         "atoms": [
           {
             "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin"]]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "ws.admin",
@@ -216,7 +216,7 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
             "column": "teamId",
             "model": "team",
             "relation": "team",
-            "t": "edge",
+            "type": "edge",
           },
         ],
       },
@@ -224,11 +224,11 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
         "atoms": [
           {
             "kind": "org.guest",
-            "t": "id",
+            "type": "id",
           },
           {
             "kind": "viewer[viewer.status="active"]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "org.guest",
@@ -238,13 +238,13 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
           {
             "condition": {
               "field": "publicLink",
-              "t": "eq",
+              "type": "eq",
               "value": true,
             },
-            "t": "local",
+            "type": "local",
           },
           {
-            "t": "public",
+            "type": "public",
           },
         ],
         "name": "public",
@@ -258,7 +258,7 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
         "atoms": [
           {
             "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin"]]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "ws.admin",
@@ -268,7 +268,7 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
           {
             "column": "projectId",
             "kind": "project.team",
-            "t": "fkToken",
+            "type": "fkToken",
           },
         ],
       },
@@ -277,11 +277,11 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
           {
             "column": "projectId",
             "kind": "org.guest",
-            "t": "fkToken",
+            "type": "fkToken",
           },
           {
             "kind": "viewer[viewer.status="active"]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "org.guest",
@@ -296,14 +296,14 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
           {
             "condition": {
               "field": "sensitivity",
-              "t": "eq",
+              "type": "eq",
               "value": "normal",
             },
-            "t": "local",
+            "type": "local",
           },
           {
             "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin"]]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "ws.admin",
@@ -313,15 +313,15 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
           {
             "condition": {
               "field": "sensitivity",
-              "t": "eq",
+              "type": "eq",
               "value": "normal",
             },
-            "t": "local",
+            "type": "local",
           },
           {
             "column": "projectId",
             "kind": "project.team",
-            "t": "fkToken",
+            "type": "fkToken",
           },
         ],
       },
@@ -330,24 +330,24 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
           {
             "condition": {
               "field": "sensitivity",
-              "t": "eq",
+              "type": "eq",
               "value": "normal",
             },
-            "t": "local",
+            "type": "local",
           },
           {
             "condition": {
               "field": "clientVisible",
-              "t": "eq",
+              "type": "eq",
               "value": true,
             },
-            "t": "local",
+            "type": "local",
           },
           {
             "column": "projectId",
             "model": "project",
             "relation": "project",
-            "t": "edge",
+            "type": "edge",
           },
         ],
       },
@@ -356,14 +356,14 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
           {
             "condition": {
               "field": "sensitivity",
-              "t": "eq",
+              "type": "eq",
               "value": "restricted",
             },
-            "t": "local",
+            "type": "local",
           },
           {
             "kind": "task.lead",
-            "t": "id",
+            "type": "id",
           },
         ],
         "name": "team.lead",
@@ -373,19 +373,19 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
           {
             "condition": {
               "field": "sensitivity",
-              "t": "eq",
+              "type": "eq",
               "value": "restricted",
             },
-            "t": "local",
+            "type": "local",
           },
           {
             "column": "assigneeId",
             "kind": "user",
-            "t": "token",
+            "type": "token",
           },
           {
             "kind": "viewer[viewer.status="active"]",
-            "t": "global",
+            "type": "global",
           },
         ],
       },
@@ -394,18 +394,18 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
           {
             "condition": {
               "field": "sensitivity",
-              "t": "eq",
+              "type": "eq",
               "value": "restricted",
             },
-            "t": "local",
+            "type": "local",
           },
           {
             "kind": "task.watcher",
-            "t": "id",
+            "type": "id",
           },
           {
             "kind": "viewer[viewer.status="active"]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "task.watcher",
@@ -415,14 +415,14 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
           {
             "condition": {
               "field": "sensitivity",
-              "t": "ne",
+              "type": "ne",
               "value": "normal",
             },
-            "t": "local",
+            "type": "local",
           },
           {
             "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin"]]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "ws.admin",
@@ -438,18 +438,18 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
             "column": "taskId",
             "model": "task",
             "relation": "task",
-            "t": "edge",
+            "type": "edge",
           },
           {
             "column": "taskId",
             "condition": {
               "field": "sensitivity",
-              "t": "ne",
+              "type": "ne",
               "value": "normal",
             },
             "model": "task",
             "relation": "task",
-            "t": "parent",
+            "type": "parent",
           },
         ],
       },
@@ -457,7 +457,7 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
         "atoms": [
           {
             "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin"]]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "ws.admin",
@@ -467,7 +467,7 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
           {
             "column": "taskId",
             "kind": "task.team",
-            "t": "fkToken",
+            "type": "fkToken",
           },
         ],
       },
@@ -481,14 +481,14 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
           {
             "condition": {
               "field": "visibility",
-              "t": "eq",
+              "type": "eq",
               "value": "open",
             },
-            "t": "local",
+            "type": "local",
           },
           {
             "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin","staff"]]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "ws.staff",
@@ -497,11 +497,11 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
         "atoms": [
           {
             "kind": "team.member",
-            "t": "id",
+            "type": "id",
           },
           {
             "kind": "viewer[viewer.status="active"]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "team.member",
@@ -510,7 +510,7 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
         "atoms": [
           {
             "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin"]]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "ws.admin",
@@ -526,7 +526,7 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
             "column": "teamId",
             "model": "team",
             "relation": "team",
-            "t": "edge",
+            "type": "edge",
           },
         ],
       },
@@ -540,11 +540,11 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
           {
             "column": "memberId",
             "kind": "user",
-            "t": "token",
+            "type": "token",
           },
           {
             "kind": "viewer[viewer.status="active"]",
-            "t": "global",
+            "type": "global",
           },
         ],
       },
@@ -553,7 +553,7 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
           {
             "column": "taskId",
             "kind": "task.lead",
-            "t": "fkToken",
+            "type": "fkToken",
           },
         ],
         "name": "team.lead",
@@ -562,7 +562,7 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
         "atoms": [
           {
             "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin"]]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "ws.admin",
@@ -576,7 +576,7 @@ exports[`compilePlan: the repo's permission fixtures > agency: every model compi
         "atoms": [
           {
             "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin"]]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "ws.admin",
@@ -597,7 +597,7 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
             "column": "commentId",
             "model": "comment",
             "relation": "comment",
-            "t": "edge",
+            "type": "edge",
           },
         ],
       },
@@ -610,7 +610,7 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
         "atoms": [
           {
             "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin","staff"]]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "ws.staff",
@@ -619,11 +619,11 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
         "atoms": [
           {
             "kind": "org.guest",
-            "t": "id",
+            "type": "id",
           },
           {
             "kind": "viewer[viewer.status="active"]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "org.guest",
@@ -638,16 +638,16 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
           {
             "condition": {
               "field": "internal",
-              "t": "ne",
+              "type": "ne",
               "value": true,
             },
-            "t": "local",
+            "type": "local",
           },
           {
             "column": "taskId",
             "model": "task",
             "relation": "task",
-            "t": "edge",
+            "type": "edge",
           },
         ],
       },
@@ -656,27 +656,27 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
           {
             "condition": {
               "field": "internal",
-              "t": "eq",
+              "type": "eq",
               "value": true,
             },
-            "t": "local",
+            "type": "local",
           },
           {
             "column": "taskId",
             "model": "task",
             "relation": "task",
-            "t": "edge",
+            "type": "edge",
           },
           {
             "column": "taskId",
             "condition": {
               "field": "sensitivity",
-              "t": "ne",
+              "type": "ne",
               "value": "normal",
             },
             "model": "task",
             "relation": "task",
-            "t": "parent",
+            "type": "parent",
           },
         ],
       },
@@ -685,14 +685,14 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
           {
             "condition": {
               "field": "internal",
-              "t": "eq",
+              "type": "eq",
               "value": true,
             },
-            "t": "local",
+            "type": "local",
           },
           {
             "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin"]]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "ws.admin",
@@ -702,15 +702,15 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
           {
             "condition": {
               "field": "internal",
-              "t": "eq",
+              "type": "eq",
               "value": true,
             },
-            "t": "local",
+            "type": "local",
           },
           {
             "column": "taskId",
             "kind": "task.team",
-            "t": "fkToken",
+            "type": "fkToken",
           },
         ],
       },
@@ -723,7 +723,7 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
         "atoms": [
           {
             "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin","staff"]]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "ws.staff",
@@ -733,11 +733,11 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
           {
             "column": "id",
             "kind": "user",
-            "t": "token",
+            "type": "token",
           },
           {
             "kind": "viewer[viewer.status="active"]",
-            "t": "global",
+            "type": "global",
           },
         ],
       },
@@ -746,11 +746,11 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
           {
             "column": "orgId",
             "kind": "org.guest",
-            "t": "fkToken",
+            "type": "fkToken",
           },
           {
             "kind": "viewer[viewer.status="active"]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "org.guest",
@@ -759,7 +759,7 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
         "atoms": [
           {
             "kind": "member.guest",
-            "t": "id",
+            "type": "id",
           },
         ],
         "name": "org.guest",
@@ -774,11 +774,11 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
           {
             "column": "memberId",
             "kind": "user",
-            "t": "token",
+            "type": "token",
           },
           {
             "kind": "viewer[viewer.status="active"]",
-            "t": "global",
+            "type": "global",
           },
         ],
       },
@@ -786,7 +786,7 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
         "atoms": [
           {
             "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin"]]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "ws.admin",
@@ -802,7 +802,7 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
             "column": "teamId",
             "model": "team",
             "relation": "team",
-            "t": "edge",
+            "type": "edge",
           },
         ],
       },
@@ -810,11 +810,11 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
         "atoms": [
           {
             "kind": "org.guest",
-            "t": "id",
+            "type": "id",
           },
           {
             "kind": "viewer[viewer.status="active"]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "org.guest",
@@ -824,13 +824,13 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
           {
             "condition": {
               "field": "publicLink",
-              "t": "eq",
+              "type": "eq",
               "value": true,
             },
-            "t": "local",
+            "type": "local",
           },
           {
-            "t": "public",
+            "type": "public",
           },
         ],
         "name": "public",
@@ -844,7 +844,7 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
         "atoms": [
           {
             "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin"]]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "ws.admin",
@@ -854,7 +854,7 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
           {
             "column": "projectId",
             "kind": "project.team",
-            "t": "fkToken",
+            "type": "fkToken",
           },
         ],
       },
@@ -863,11 +863,11 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
           {
             "column": "projectId",
             "kind": "org.guest",
-            "t": "fkToken",
+            "type": "fkToken",
           },
           {
             "kind": "viewer[viewer.status="active"]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "org.guest",
@@ -882,14 +882,14 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
           {
             "condition": {
               "field": "sensitivity",
-              "t": "eq",
+              "type": "eq",
               "value": "normal",
             },
-            "t": "local",
+            "type": "local",
           },
           {
             "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin"]]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "ws.admin",
@@ -899,15 +899,15 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
           {
             "condition": {
               "field": "sensitivity",
-              "t": "eq",
+              "type": "eq",
               "value": "normal",
             },
-            "t": "local",
+            "type": "local",
           },
           {
             "column": "projectId",
             "kind": "project.team",
-            "t": "fkToken",
+            "type": "fkToken",
           },
         ],
       },
@@ -916,24 +916,24 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
           {
             "condition": {
               "field": "sensitivity",
-              "t": "eq",
+              "type": "eq",
               "value": "normal",
             },
-            "t": "local",
+            "type": "local",
           },
           {
             "condition": {
               "field": "clientVisible",
-              "t": "eq",
+              "type": "eq",
               "value": true,
             },
-            "t": "local",
+            "type": "local",
           },
           {
             "column": "projectId",
             "model": "project",
             "relation": "project",
-            "t": "edge",
+            "type": "edge",
           },
         ],
       },
@@ -942,14 +942,14 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
           {
             "condition": {
               "field": "sensitivity",
-              "t": "eq",
+              "type": "eq",
               "value": "restricted",
             },
-            "t": "local",
+            "type": "local",
           },
           {
             "kind": "task.member",
-            "t": "id",
+            "type": "id",
           },
         ],
         "name": "team.member",
@@ -959,19 +959,19 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
           {
             "condition": {
               "field": "sensitivity",
-              "t": "eq",
+              "type": "eq",
               "value": "restricted",
             },
-            "t": "local",
+            "type": "local",
           },
           {
             "column": "assigneeId",
             "kind": "user",
-            "t": "token",
+            "type": "token",
           },
           {
             "kind": "viewer[viewer.status="active"]",
-            "t": "global",
+            "type": "global",
           },
         ],
       },
@@ -980,18 +980,18 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
           {
             "condition": {
               "field": "sensitivity",
-              "t": "eq",
+              "type": "eq",
               "value": "restricted",
             },
-            "t": "local",
+            "type": "local",
           },
           {
             "kind": "task.watcher",
-            "t": "id",
+            "type": "id",
           },
           {
             "kind": "viewer[viewer.status="active"]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "task.watcher",
@@ -1001,14 +1001,14 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
           {
             "condition": {
               "field": "sensitivity",
-              "t": "ne",
+              "type": "ne",
               "value": "normal",
             },
-            "t": "local",
+            "type": "local",
           },
           {
             "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin"]]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "ws.admin",
@@ -1024,18 +1024,18 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
             "column": "taskId",
             "model": "task",
             "relation": "task",
-            "t": "edge",
+            "type": "edge",
           },
           {
             "column": "taskId",
             "condition": {
               "field": "sensitivity",
-              "t": "ne",
+              "type": "ne",
               "value": "normal",
             },
             "model": "task",
             "relation": "task",
-            "t": "parent",
+            "type": "parent",
           },
         ],
       },
@@ -1043,7 +1043,7 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
         "atoms": [
           {
             "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin"]]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "ws.admin",
@@ -1053,7 +1053,7 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
           {
             "column": "taskId",
             "kind": "task.team",
-            "t": "fkToken",
+            "type": "fkToken",
           },
         ],
       },
@@ -1067,14 +1067,14 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
           {
             "condition": {
               "field": "visibility",
-              "t": "eq",
+              "type": "eq",
               "value": "open",
             },
-            "t": "local",
+            "type": "local",
           },
           {
             "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin","staff"]]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "ws.staff",
@@ -1083,11 +1083,11 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
         "atoms": [
           {
             "kind": "team.member",
-            "t": "id",
+            "type": "id",
           },
           {
             "kind": "viewer[viewer.status="active"]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "team.member",
@@ -1096,7 +1096,7 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
         "atoms": [
           {
             "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin"]]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "ws.admin",
@@ -1112,7 +1112,7 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
             "column": "teamId",
             "model": "team",
             "relation": "team",
-            "t": "edge",
+            "type": "edge",
           },
         ],
       },
@@ -1126,11 +1126,11 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
           {
             "column": "memberId",
             "kind": "user",
-            "t": "token",
+            "type": "token",
           },
           {
             "kind": "viewer[viewer.status="active"]",
-            "t": "global",
+            "type": "global",
           },
         ],
       },
@@ -1139,7 +1139,7 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
           {
             "column": "taskId",
             "kind": "task.lead",
-            "t": "fkToken",
+            "type": "fkToken",
           },
         ],
         "name": "team.lead",
@@ -1148,7 +1148,7 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
         "atoms": [
           {
             "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin"]]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "ws.admin",
@@ -1162,7 +1162,7 @@ exports[`compilePlan: the repo's permission fixtures > agencyV2: every model com
         "atoms": [
           {
             "kind": "viewer[viewer.status="active" ∧ viewer.role∈["owner","admin"]]",
-            "t": "global",
+            "type": "global",
           },
         ],
         "name": "ws.admin",
@@ -1183,7 +1183,7 @@ exports[`compilePlan: the repo's permission fixtures > benchServer: every model 
             "column": "issueId",
             "model": "issue",
             "relation": "issue",
-            "t": "edge",
+            "type": "edge",
           },
         ],
       },
@@ -1197,15 +1197,15 @@ exports[`compilePlan: the repo's permission fixtures > benchServer: every model 
           {
             "condition": {
               "field": "hidden",
-              "t": "ne",
+              "type": "ne",
               "value": true,
             },
-            "t": "local",
+            "type": "local",
           },
           {
             "column": "teamId",
             "kind": "team.member",
-            "t": "fkToken",
+            "type": "fkToken",
           },
         ],
         "name": "visible",
@@ -1215,15 +1215,15 @@ exports[`compilePlan: the repo's permission fixtures > benchServer: every model 
           {
             "condition": {
               "field": "hidden",
-              "t": "eq",
+              "type": "eq",
               "value": true,
             },
-            "t": "local",
+            "type": "local",
           },
           {
             "column": "teamId",
             "kind": "team.admin",
-            "t": "fkToken",
+            "type": "fkToken",
           },
         ],
         "name": "hidden",
@@ -1237,7 +1237,7 @@ exports[`compilePlan: the repo's permission fixtures > benchServer: every model 
         "atoms": [
           {
             "kind": "team.member",
-            "t": "id",
+            "type": "id",
           },
         ],
         "name": "team.member",
@@ -1252,7 +1252,7 @@ exports[`compilePlan: the repo's permission fixtures > benchServer: every model 
           {
             "column": "teamId",
             "kind": "team.member",
-            "t": "fkToken",
+            "type": "fkToken",
           },
         ],
         "name": "team.member",
@@ -1267,7 +1267,7 @@ exports[`compilePlan: the repo's permission fixtures > benchServer: every model 
           {
             "column": "id",
             "kind": "user",
-            "t": "token",
+            "type": "token",
           },
         ],
       },
@@ -1275,7 +1275,7 @@ exports[`compilePlan: the repo's permission fixtures > benchServer: every model 
         "atoms": [
           {
             "kind": "user.memberships(team.member)",
-            "t": "id",
+            "type": "id",
           },
         ],
       },
@@ -1295,7 +1295,7 @@ exports[`compilePlan: the repo's permission fixtures > framecast: every model co
             "column": "licenseId",
             "model": "license",
             "relation": "license",
-            "t": "edge",
+            "type": "edge",
           },
         ],
       },
@@ -1309,7 +1309,7 @@ exports[`compilePlan: the repo's permission fixtures > framecast: every model co
             {
               "column": "subscriptionId",
               "kind": "subscription.customerId",
-              "t": "fkToken",
+              "type": "fkToken",
             },
           ],
           "name": "customer",
@@ -1319,7 +1319,7 @@ exports[`compilePlan: the repo's permission fixtures > framecast: every model co
             {
               "column": "assigneeId",
               "kind": "user",
-              "t": "token",
+              "type": "token",
             },
           ],
           "name": "assignee",
@@ -1328,7 +1328,7 @@ exports[`compilePlan: the repo's permission fixtures > framecast: every model co
           "atoms": [
             {
               "name": "staff",
-              "t": "claim",
+              "type": "claim",
             },
           ],
           "name": "staff",
@@ -1342,7 +1342,7 @@ exports[`compilePlan: the repo's permission fixtures > framecast: every model co
             "column": "subscriptionId",
             "model": "subscription",
             "relation": "subscription",
-            "t": "edge",
+            "type": "edge",
           },
         ],
         "name": "subscription",
@@ -1352,7 +1352,7 @@ exports[`compilePlan: the repo's permission fixtures > framecast: every model co
           {
             "column": "assigneeId",
             "kind": "user",
-            "t": "token",
+            "type": "token",
           },
         ],
         "name": "assignee",
@@ -1368,7 +1368,7 @@ exports[`compilePlan: the repo's permission fixtures > framecast: every model co
             "column": "subscriptionId",
             "model": "subscription",
             "relation": "subscription",
-            "t": "edge",
+            "type": "edge",
           },
         ],
       },
@@ -1383,7 +1383,7 @@ exports[`compilePlan: the repo's permission fixtures > framecast: every model co
             "column": "paymentId",
             "model": "payment",
             "relation": "payment",
-            "t": "edge",
+            "type": "edge",
           },
         ],
       },
@@ -1397,7 +1397,7 @@ exports[`compilePlan: the repo's permission fixtures > framecast: every model co
           {
             "column": "customerId",
             "kind": "user",
-            "t": "token",
+            "type": "token",
           },
         ],
         "name": "customer",
@@ -1407,7 +1407,7 @@ exports[`compilePlan: the repo's permission fixtures > framecast: every model co
           {
             "column": "teamId",
             "kind": "team.admin",
-            "t": "fkToken",
+            "type": "fkToken",
           },
         ],
         "name": "teamAdmin",
@@ -1416,7 +1416,7 @@ exports[`compilePlan: the repo's permission fixtures > framecast: every model co
         "atoms": [
           {
             "name": "staff",
-            "t": "claim",
+            "type": "claim",
           },
         ],
       },
@@ -1429,7 +1429,7 @@ exports[`compilePlan: the repo's permission fixtures > framecast: every model co
         "atoms": [
           {
             "kind": "team.members",
-            "t": "id",
+            "type": "id",
           },
         ],
       },
@@ -1437,7 +1437,7 @@ exports[`compilePlan: the repo's permission fixtures > framecast: every model co
         "atoms": [
           {
             "name": "staff",
-            "t": "claim",
+            "type": "claim",
           },
         ],
       },
@@ -1452,7 +1452,7 @@ exports[`compilePlan: the repo's permission fixtures > framecast: every model co
             "column": "teamId",
             "model": "team",
             "relation": "team",
-            "t": "edge",
+            "type": "edge",
           },
         ],
       },
@@ -1466,7 +1466,7 @@ exports[`compilePlan: the repo's permission fixtures > framecast: every model co
           {
             "column": "id",
             "kind": "user",
-            "t": "token",
+            "type": "token",
           },
         ],
         "name": "self",
@@ -1475,7 +1475,7 @@ exports[`compilePlan: the repo's permission fixtures > framecast: every model co
         "atoms": [
           {
             "kind": "user.memberships(team.members)",
-            "t": "id",
+            "type": "id",
           },
         ],
         "name": "teammate",
@@ -1484,7 +1484,7 @@ exports[`compilePlan: the repo's permission fixtures > framecast: every model co
         "atoms": [
           {
             "name": "staff",
-            "t": "claim",
+            "type": "claim",
           },
         ],
         "name": "staff",
@@ -1505,7 +1505,7 @@ exports[`compilePlan: the repo's permission fixtures > issues: every model compi
             "column": "issueId",
             "model": "issue",
             "relation": "issue",
-            "t": "edge",
+            "type": "edge",
           },
         ],
       },
@@ -1519,15 +1519,15 @@ exports[`compilePlan: the repo's permission fixtures > issues: every model compi
           {
             "condition": {
               "field": "hidden",
-              "t": "ne",
+              "type": "ne",
               "value": true,
             },
-            "t": "local",
+            "type": "local",
           },
           {
             "column": "teamId",
             "kind": "team.member",
-            "t": "fkToken",
+            "type": "fkToken",
           },
         ],
         "name": "visible",
@@ -1537,15 +1537,15 @@ exports[`compilePlan: the repo's permission fixtures > issues: every model compi
           {
             "condition": {
               "field": "hidden",
-              "t": "eq",
+              "type": "eq",
               "value": true,
             },
-            "t": "local",
+            "type": "local",
           },
           {
             "column": "teamId",
             "kind": "team.admin",
-            "t": "fkToken",
+            "type": "fkToken",
           },
         ],
         "name": "hidden",
@@ -1559,7 +1559,7 @@ exports[`compilePlan: the repo's permission fixtures > issues: every model compi
         "atoms": [
           {
             "kind": "team.member",
-            "t": "id",
+            "type": "id",
           },
         ],
         "name": "team.member",
@@ -1574,7 +1574,7 @@ exports[`compilePlan: the repo's permission fixtures > issues: every model compi
           {
             "column": "teamId",
             "kind": "team.member",
-            "t": "fkToken",
+            "type": "fkToken",
           },
         ],
         "name": "team.member",
@@ -1589,7 +1589,7 @@ exports[`compilePlan: the repo's permission fixtures > issues: every model compi
           {
             "column": "id",
             "kind": "user",
-            "t": "token",
+            "type": "token",
           },
         ],
       },
@@ -1597,7 +1597,7 @@ exports[`compilePlan: the repo's permission fixtures > issues: every model compi
         "atoms": [
           {
             "kind": "user.memberships(team.member)",
-            "t": "id",
+            "type": "id",
           },
         ],
       },
@@ -1617,7 +1617,7 @@ exports[`compilePlan: the repo's permission fixtures > scale: every model compil
             "column": "issueId",
             "model": "issue",
             "relation": "issue",
-            "t": "edge",
+            "type": "edge",
           },
         ],
       },
@@ -1631,7 +1631,7 @@ exports[`compilePlan: the repo's permission fixtures > scale: every model compil
           {
             "column": "teamId",
             "kind": "team.member",
-            "t": "fkToken",
+            "type": "fkToken",
           },
         ],
         "name": "team.member",
@@ -1645,7 +1645,7 @@ exports[`compilePlan: the repo's permission fixtures > scale: every model compil
         "atoms": [
           {
             "kind": "team.member",
-            "t": "id",
+            "type": "id",
           },
         ],
         "name": "team.member",
@@ -1660,7 +1660,7 @@ exports[`compilePlan: the repo's permission fixtures > scale: every model compil
           {
             "column": "teamId",
             "kind": "team.member",
-            "t": "fkToken",
+            "type": "fkToken",
           },
         ],
         "name": "team.member",
@@ -1675,7 +1675,7 @@ exports[`compilePlan: the repo's permission fixtures > scale: every model compil
           {
             "column": "id",
             "kind": "user",
-            "t": "token",
+            "type": "token",
           },
         ],
       },
@@ -1683,7 +1683,7 @@ exports[`compilePlan: the repo's permission fixtures > scale: every model compil
         "atoms": [
           {
             "kind": "user.memberships(team.member)",
-            "t": "id",
+            "type": "id",
           },
         ],
       },
@@ -1702,7 +1702,7 @@ exports[`compilePlan: the repo's permission fixtures > sharekit: every model com
           {
             "column": "userId",
             "kind": "user",
-            "t": "token",
+            "type": "token",
           },
         ],
       },
@@ -1716,7 +1716,7 @@ exports[`compilePlan: the repo's permission fixtures > sharekit: every model com
           {
             "column": "userId",
             "kind": "user",
-            "t": "token",
+            "type": "token",
           },
         ],
       },
@@ -1729,7 +1729,7 @@ exports[`compilePlan: the repo's permission fixtures > sharekit: every model com
         "atoms": [
           {
             "kind": "team.member",
-            "t": "id",
+            "type": "id",
           },
         ],
         "name": "team.member",
@@ -1744,7 +1744,7 @@ exports[`compilePlan: the repo's permission fixtures > sharekit: every model com
           {
             "column": "teamId",
             "kind": "team.admin",
-            "t": "fkToken",
+            "type": "fkToken",
           },
         ],
         "name": "team.admin",
@@ -1759,7 +1759,7 @@ exports[`compilePlan: the repo's permission fixtures > sharekit: every model com
           {
             "column": "teamId",
             "kind": "team.member",
-            "t": "fkToken",
+            "type": "fkToken",
           },
         ],
         "name": "team.member",
@@ -1774,7 +1774,7 @@ exports[`compilePlan: the repo's permission fixtures > sharekit: every model com
           {
             "column": "teamId",
             "kind": "team.member",
-            "t": "fkToken",
+            "type": "fkToken",
           },
         ],
         "name": "team.member",
@@ -1789,7 +1789,7 @@ exports[`compilePlan: the repo's permission fixtures > sharekit: every model com
             {
               "column": "teamId",
               "kind": "team.admin",
-              "t": "fkToken",
+              "type": "fkToken",
             },
           ],
           "name": "team.admin",
@@ -1802,7 +1802,7 @@ exports[`compilePlan: the repo's permission fixtures > sharekit: every model com
           {
             "column": "teamId",
             "kind": "team.member",
-            "t": "fkToken",
+            "type": "fkToken",
           },
         ],
         "name": "team.member",
@@ -1818,7 +1818,7 @@ exports[`compilePlan: the repo's permission fixtures > sharekit: every model com
             "column": "uploadId",
             "model": "upload",
             "relation": "upload",
-            "t": "edge",
+            "type": "edge",
           },
         ],
       },
@@ -1832,7 +1832,7 @@ exports[`compilePlan: the repo's permission fixtures > sharekit: every model com
           {
             "column": "teamId",
             "kind": "team.member",
-            "t": "fkToken",
+            "type": "fkToken",
           },
         ],
         "name": "team.member",
@@ -1848,7 +1848,7 @@ exports[`compilePlan: the repo's permission fixtures > sharekit: every model com
             "column": "linkId",
             "model": "uploadLink",
             "relation": "link",
-            "t": "edge",
+            "type": "edge",
           },
         ],
       },
@@ -1862,7 +1862,7 @@ exports[`compilePlan: the repo's permission fixtures > sharekit: every model com
           {
             "column": "id",
             "kind": "user",
-            "t": "token",
+            "type": "token",
           },
         ],
       },
@@ -1870,7 +1870,7 @@ exports[`compilePlan: the repo's permission fixtures > sharekit: every model com
         "atoms": [
           {
             "kind": "user.teamMemberships(team.member)",
-            "t": "id",
+            "type": "id",
           },
         ],
       },

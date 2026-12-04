@@ -16,9 +16,9 @@ describe("interest cache", () => {
     expect(cache.resolve("c", { interest: ["a:1", "a:2"], interestHash: interestHash(["a:1", "a:2"]) })).toEqual(["a:1", "a:2"]);
     expect(cache.resolve("c", { interestHash: interestHash(["a:1", "a:2"]) })).toEqual(["a:1", "a:2"]);
     const next = interestHash(["a:2", "a:3"]);
-    expect(cache.resolve("c", { interestHash: next, interestChange: { base: interestHash(["a:1", "a:2"]), add: ["a:3"], remove: ["a:1"] } })).toEqual(["a:2", "a:3"]);
-    expect(cache.resolve("c", { interestHash: next, interestChange: { base: "stale", add: [], remove: [] } })).toBe("unknown");
-    expect(cache.resolve("c", { interestHash: "0.bad", interestChange: { base: next, add: ["a:9"], remove: [] } })).toBe("unknown");
+    expect(cache.resolve("c", { interestHash: next, interestChange: { baseHash: interestHash(["a:1", "a:2"]), add: ["a:3"], remove: ["a:1"] } })).toEqual(["a:2", "a:3"]);
+    expect(cache.resolve("c", { interestHash: next, interestChange: { baseHash: "stale", add: [], remove: [] } })).toBe("unknown");
+    expect(cache.resolve("c", { interestHash: "0.bad", interestChange: { baseHash: next, add: ["a:9"], remove: [] } })).toBe("unknown");
     expect(cache.resolve("c", { interestHash: next })).toBe("unknown");
   });
 

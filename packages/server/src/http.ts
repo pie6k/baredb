@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Http2ServerRequest, Http2ServerResponse } from "node:http2";
 import { Readable, type Duplex } from "node:stream";
 import { WebSocketServer, type WebSocket } from "ws";
-import { PROTOCOL_VERSION, type ClientMessage, type ServerMessage, type SyncPacket } from "@clientdb/core";
+import { CLOSE_CODES, PROTOCOL_VERSION, type ClientMessage, type ErrorCode, type ErrorMessage, type ServerMessage, type SessionPermission, type SyncPacket } from "@clientdb/core";
 import type { SchemaManifest } from "@clientdb/schema";
 import { loadRefusal, NotAllowedError, ResetRequired, RevalidateRequired, type Connection, type ConnectOptions, type SyncEngine } from "./engine";
 import { assertSecret, DEFAULT_TOKEN_TTL_SECONDS, isLoadMode, requestToken, resolveSession, sameClaims, verifySyncToken, type Session } from "./auth";
@@ -76,7 +76,7 @@ function packetMessage(packet: SyncPacket): string {
       if (json === undefined) actionJson.set(action, (json = JSON.stringify(action)));
       return json;
     });
-    message = JSON.stringify({ t: "packet", packet: { ...packet, actions: ACTIONS } }).replace(JSON.stringify(ACTIONS), `[${actions.join(",")}]`);
+    message = JSON.stringify({ type: "packet", packet: { ...packet, actions: ACTIONS } }).replace(JSON.stringify(ACTIONS), `[${actions.join(",")}]`);
     packetMessages.set(packet, message);
   }
   return message;
@@ -107,7 +107,10 @@ function sameOrigin(origin: string, host: string | undefined): boolean {
 
 export type { ClientMessage, ServerMessage };
 
-type QueuedMessage = Extract<ClientMessage, { readonly t: "transactions" | "sync" | "interest" }>;
+/** The client messages of this protocol version; any other is answered `ProtocolMismatch`. */
+const CLIENT_MESSAGES: ReadonlySet<unknown> = new Set<ClientMessage["type"]>(["hello", "transactions", "token", "sync", "interest"]);
+
+type QueuedMessage = Extract<ClientMessage, { readonly type: "transactions" | "sync" | "interest" }>;
 
 /** A Node request as Express and Connect hand it over: mounted paths keep the full path in `originalUrl`. */
 export type NodeRequest = IncomingMessage & { readonly originalUrl?: string; readonly body?: unknown };
@@ -136,6 +139,7 @@ export interface FastifyInstanceLike {
     ) => Promise<void>;
   }): unknown;
   addHook(name: "onClose", hook: () => Promise<void>): unknown;
+  setErrorHandler(handler: (error: Error & { readonly statusCode?: number }, request: unknown, reply: { code(status: number): { send(body: unknown): unknown } }) => unknown): unknown;
 }
 
 /** A Node request as a fetch `Request`. A body a framework already read (`req.body`) is passed on as is. */
@@ -192,7 +196,7 @@ async function sendFetchResponse(res: ServerResponse, response: Response) {
 
 /**
  * HTTP + WebSocket front for a `SyncEngine` on Node:
- * - `{base}/bootstrap`, `/pull`, `/push`, `/partial`, `/query` (and `/token`): the fetch handler's endpoints.
+ * - `{base}/bootstrap`, `/pull`, `/partial`, `/query`, `/revalidate`, `/force-sync`, `/schema` (and `/token`): the fetch handler's endpoints.
  * - `WS  {base}/live`: hello (resume point), then packets down and transactions up.
  *
  * Plug it in with `attach(server)` (node:http), `middleware` (Express, Connect), `fastify` (a Fastify
@@ -284,7 +288,7 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
       await sendFetchResponse(res, await fetchHandler(request));
     } catch (error) {
       report(error, req, "clientdb: request failed");
-      if (!res.headersSent) res.writeHead(500, { "content-type": "application/json" }).end(JSON.stringify({ error: "internal error" }));
+      if (!res.headersSent) res.writeHead(500, { "content-type": "application/json" }).end(JSON.stringify({ type: "error", code: "Internal", message: "internal error" } satisfies ErrorMessage));
       else res.destroy();
     }
   }
@@ -314,24 +318,27 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
 
   async function upgrade(req: IncomingMessage, socket: Duplex, head: Buffer) {
     socket.on("error", () => {});
-    const refuse = (status: string) => {
-      socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+    // The same error body as every HTTP answer; browsers can't read it, native clients can.
+    const refuse = (status: string, code: ErrorCode, message: string) => {
+      const body = JSON.stringify({ type: "error", code, message } satisfies ErrorMessage);
+      socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
     };
     try {
-      if (closing) return refuse("503 Service Unavailable");
+      if (closing) return refuse("503 Service Unavailable", "Unavailable", "the server is shutting down");
       const origin = req.headers.origin;
       const crossOrigin = origin !== undefined && !sameOrigin(origin, req.headers.host);
-      if (crossOrigin && options.cors && !originAllowed(options.cors, origin)) return refuse("403 Forbidden");
-      if (await engine.servingProblem()) return refuse("503 Service Unavailable");
+      if (crossOrigin && options.cors && !originAllowed(options.cors, origin)) return refuse("403 Forbidden", "Forbidden", `origin ${origin} is not allowed`);
+      const problem = await engine.servingProblem();
+      if (problem) return refuse("503 Service Unavailable", "NotMigrated", problem);
       const request: AuthRequest = { headers: req.headers, url: new URL(req.url ?? "/", "http://localhost"), raw: req };
       const live = await authenticate(request);
-      if (!live) return refuse("401 Unauthorized");
+      if (!live) return refuse("401 Unauthorized", "Unauthorized", "no signed-in session");
       // Browsers attach cookies to WebSockets that any site opens, without a preflight.
-      if (crossOrigin && !options.cors && !live.fromToken) return refuse("403 Forbidden");
+      if (crossOrigin && !options.cors && !live.fromToken) return refuse("403 Forbidden", "Forbidden", "a WebSocket from another origin needs a sync token or an origin that cors allows");
       wss.handleUpgrade(req, socket, head, (ws) => serveSocket(ws, live, request));
     } catch (error) {
       report(error, req, "clientdb: WebSocket upgrade failed");
-      refuse("500 Internal Server Error");
+      refuse("500 Internal Server Error", "Internal", "internal error");
     }
   }
 
@@ -360,6 +367,12 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
     });
     attachWebSocket(instance.server);
     instance.addHook("onClose", close);
+    // Fastify's own refusals (a body over the limit, a malformed request) in the protocol's error shape.
+    instance.setErrorHandler((error, _request, reply) => {
+      const status = error.statusCode && error.statusCode >= 400 && error.statusCode < 500 ? error.statusCode : 500;
+      const body: ErrorMessage = status === 500 ? { type: "error", code: "Internal", message: "internal error" } : { type: "error", code: "BadRequest", message: error.message };
+      return reply.code(status).send(body);
+    });
   }
 
   /** Closes live sockets (code 1001, so clients reconnect elsewhere) and stops the engine if this server started it. */
@@ -374,7 +387,7 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
                 clearTimeout(timer);
                 resolve();
               });
-              ws.close(1001, "server shutting down");
+              ws.close(CLOSE_CODES.goingAway, "server shutting down");
             }),
         ),
       );
@@ -386,7 +399,7 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
 
   /**
    * One live socket. Its session is checked again while it is open: a token socket must send a renewed token
-   * (`{ t: "token" }`) before its token expires, a socket authenticated by `session()` is re-checked with its
+   * (`{ type: "token" }`) before its token expires, a socket authenticated by `session()` is re-checked with its
    * upgrade request every token lifetime. Changed claims or read-only flag reach the client as `session` and a
    * tokens delta; a session that ended (or became another viewer's) closes the socket with code 4401.
    */
@@ -401,32 +414,31 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
     const send = (message: ServerMessage) => {
       if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(message));
     };
+    /** Sends the error, then closes with its close code: the client decides by the code. */
+    const fail = (code: ErrorCode, message: string, closeCode: number, permission?: SessionPermission) => {
+      send({ type: "error", code, message, ...(permission ? { permission } : {}) });
+      ws.close(closeCode, code);
+    };
     const alive = setInterval(() => ws.ping(), 25_000);
     const handle = (open: Connection, message: QueuedMessage) => {
-      if (message.t === "transactions") {
+      if (message.type === "transactions") {
         void open.mutate(message.transactions);
         return;
       }
-      if (message.t === "interest") {
+      if (message.type === "interest") {
         void open.addInterest(message.add, message.replay);
         return;
       }
       open.barrier().then(
-        (syncId) => send({ t: "synced", id: message.id, syncId }),
+        (syncId) => send({ type: "synced", id: message.id, syncId }),
         (error: Error) => report(error, { method: "GET", url: request.url }, "clientdb: sync barrier failed"),
       );
     };
 
-    const end = (message: string) => {
-      send({ t: "error", code: "Unauthorized", message });
-      ws.close(4401, "session ended");
-    };
+    const end = (message: string) => fail("Unauthorized", message, CLOSE_CODES.unauthorized);
 
     /** The session may not load as the client asked: the client stops instead of reconnecting. */
-    const refuse = (error: NotAllowedError) => {
-      send({ t: "error", code: "NotAllowed", permission: error.permission, message: error.message });
-      ws.close(4403, "not allowed");
-    };
+    const refuse = (error: NotAllowedError) => fail("NotAllowed", error.message, CLOSE_CODES.notAllowed, error.permission);
 
     const apply = async (next: Session | null) => {
       if (ws.readyState !== ws.OPEN) return;
@@ -437,7 +449,7 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
       const changed = next.readOnly !== current.readOnly || !sameClaims(next.claims, current.claims);
       current = next;
       if (!changed) return;
-      send({ t: "session", ...engine.sessionState(next) });
+      send({ type: "session", ...engine.sessionState(next) });
       if (connection) await engine.updateSession(connection, next);
     };
 
@@ -458,8 +470,8 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
       send: (packet) => {
         if (ws.readyState === ws.OPEN) ws.send(packetFrame(packet), { binary: false });
       },
-      sendReplay: (result) => send({ t: "replay", ...result }),
-      abort: () => ws.close(1011, "server error, reconnect"),
+      sendReplay: (result) => send({ type: "replay", ...result }),
+      abort: () => ws.close(CLOSE_CODES.serverError, "server error, reconnect"),
     };
 
     ws.on("message", async (raw) => {
@@ -467,37 +479,45 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
       try {
         message = JSON.parse(String(raw)) as ClientMessage;
       } catch {
-        send({ t: "error", code: "BadMessage", message: "invalid JSON" });
+        send({ type: "error", code: "BadRequest", message: "invalid JSON" });
         return;
       }
-      if (message.t === "hello") {
+      if (typeof message !== "object" || message === null || !CLIENT_MESSAGES.has((message as { type?: unknown }).type)) {
+        return fail(
+          "ProtocolMismatch",
+          `server speaks protocol ${PROTOCOL_VERSION}, which has no ${JSON.stringify((message as { type?: unknown } | null)?.type)} message: reload the app`,
+          CLOSE_CODES.protocolMismatch,
+        );
+      }
+      if (message.type === "hello") {
         if (connection) return;
-        if (message.protocol !== PROTOCOL_VERSION || typeof message.schema !== "string") {
-          send({ t: "error", code: "ProtocolMismatch", message: `server speaks protocol ${PROTOCOL_VERSION}` });
-          ws.close();
-          return;
+        if (message.protocol !== PROTOCOL_VERSION) {
+          return fail(
+            "ProtocolMismatch",
+            `server speaks protocol ${PROTOCOL_VERSION}, the hello speaks ${JSON.stringify(message.protocol)}: reload the app`,
+            CLOSE_CODES.protocolMismatch,
+          );
+        }
+        if (typeof message.schema !== "string" || typeof message.clientId !== "string" || !message.clientId) {
+          return fail("ProtocolMismatch", "a hello names its schema and clientId", CLOSE_CODES.protocolMismatch);
         }
         let manifest: SchemaManifest | null;
         try {
           manifest = await engine.resolveSchema(message.schema);
         } catch (error) {
           report(error, { method: "GET", url: request.url }, "clientdb: resolving a socket's schema failed");
-          ws.close(1011, "server error, reconnect");
+          ws.close(CLOSE_CODES.serverError, "server error, reconnect");
           return;
         }
         if (connection) return;
-        if (!manifest) {
-          send({ t: "error", code: "SchemaUnknown", message: `schema ${message.schema} is unknown here: POST its manifest to /schema, then reconnect` });
-          ws.close(4412, "schema unknown");
-          return;
-        }
-        send({ t: "hello", ...engine.schemaState(manifest), ...engine.sessionState(current) });
+        if (!manifest) return fail("SchemaUnknown", `schema ${message.schema} is unknown here: POST its manifest to /schema, then reconnect`, CLOSE_CODES.schemaUnknown);
+        send({ type: "hello", ...engine.serverState(current, manifest, bodyLimit) });
         try {
           connection = await engine.connect({
             session: current,
             load: isLoadMode(message.load) ? message.load : "schema",
             clientId: message.clientId,
-            since: message.since,
+            since: message.sinceSyncId,
             knownTokens: Array.isArray(message.knownTokens) ? message.knownTokens : [],
             planHash: typeof message.planHash === "string" ? message.planHash : null,
             clientIds: message.clientIds,
@@ -507,13 +527,13 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
           });
         } catch (error) {
           if (error instanceof ResetRequired || error instanceof RevalidateRequired) {
-            send({ t: error instanceof ResetRequired ? "reset" : "revalidate", reason: error.reason });
-            ws.close();
+            send({ type: error instanceof ResetRequired ? "reset" : "revalidate", reason: error.reason });
+            ws.close(CLOSE_CODES.startOver, error instanceof ResetRequired ? "reset" : "revalidate");
             return;
           }
           if (error instanceof NotAllowedError) return refuse(error);
           report(error, { method: "GET", url: request.url }, "clientdb: connecting a socket failed");
-          ws.close(1011, "server error, reconnect");
+          ws.close(CLOSE_CODES.serverError, "server error, reconnect");
           return;
         }
         if (connection.session !== current) {
@@ -527,7 +547,7 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
         const compare = (session: Session) => {
           if (sameSession(session, current)) return;
           connection?.close();
-          ws.close(4409, "session changed, reconnect");
+          ws.close(CLOSE_CODES.sessionChanged, "session changed, reconnect");
         };
         let compares = socketsByClient.get(clientId);
         if (!compares) socketsByClient.set(clientId, (compares = new Set()));
@@ -539,7 +559,7 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
         for (const queued of pending.splice(0)) handle(connection, queued);
         return;
       }
-      if (message.t === "token") {
+      if (message.type === "token") {
         if (live.expiresAt === null) return;
         checking = checking.then(async () => {
           const renewed = typeof message.token === "string" ? await tokenSession(message.token) : null;
@@ -549,13 +569,13 @@ export function createSyncServer(engine: SyncEngine, options: SyncServerOptions)
         });
         return;
       }
-      if (message.t === "transactions" || message.t === "sync" || message.t === "interest") {
-        if (message.t === "sync" && typeof message.id !== "string") {
-          send({ t: "error", code: "BadMessage", message: "sync needs an id" });
+      if (message.type === "transactions" || message.type === "sync" || message.type === "interest") {
+        if (message.type === "sync" && typeof message.id !== "string") {
+          send({ type: "error", code: "BadRequest", message: "sync needs an id" });
           return;
         }
-        if (message.t === "interest" && (!Array.isArray(message.add) || message.add.some((address) => typeof address !== "string"))) {
-          send({ t: "error", code: "BadMessage", message: "interest needs a list of addresses" });
+        if (message.type === "interest" && (!Array.isArray(message.add) || message.add.some((address) => typeof address !== "string"))) {
+          send({ type: "error", code: "BadRequest", message: "interest needs a list of addresses" });
           return;
         }
         if (!connection) pending.push(message);

@@ -1,6 +1,6 @@
 import { afterEach, expect, it } from "vitest";
 import { createDatabaseClient, NotAllowedError, SyncRequestError } from "@clientdb/client";
-import { PROTOCOL_VERSION, type LoadResult, type StreamMessage, type SyncAction } from "@clientdb/core";
+import { type LoadResult, type StreamMessage, type SyncAction } from "@clientdb/core";
 import { issuesSchema } from "@clientdb/fixtures";
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -22,10 +22,10 @@ function fakeServer() {
     const status = state.failures.shift();
     if (status !== undefined) return new Response("unavailable", { status });
     if (requested.endsWith("/partial")) return Response.json(state.partial);
-    const meta: StreamMessage = { t: "meta", protocol: PROTOCOL_VERSION, syncId: String(state.syncId), tokens: ["user:alice"], planHash: "", schema: issuesSchema.id, compatibility: "current", viewer: { model: "user", id: "alice" }, claims: {}, readOnly: false };
+    const meta: StreamMessage = { type: "meta", syncId: String(state.syncId), tokens: ["user:alice"], planHash: "", schema: issuesSchema.id, compatibility: "current", viewer: { model: "user", id: "alice" }, claims: {}, readOnly: false, limits: { loads: 1000, forceSyncIds: 100, bodyBytes: 16777216 } };
     const lines: StreamMessage[] = requested.includes("/bootstrap")
-      ? [meta, ...(requested.includes("load=lazy") ? [] : [{ t: "rows" as const, model: "user", rows: [["alice", "Alice", 1]] }]), { t: "end", syncId: String(state.syncId) }]
-      : [meta, { t: "actions", actions: state.pullActions.splice(0) }, { t: "end", syncId: String(++state.syncId), confirmed: [], rejected: [] }];
+      ? [meta, ...(requested.includes("load=lazy") ? [] : [{ type: "rows" as const, model: "user", rows: [["alice", "Alice", 1]] }]), { type: "end", syncId: String(state.syncId) }]
+      : [meta, { type: "actions", actions: state.pullActions.splice(0) }, { type: "end", syncId: String(++state.syncId), confirmed: [], rejected: [] }];
     return new Response(lines.map((line) => `${JSON.stringify(line)}\n`).join(""), { headers: { "content-type": "application/x-ndjson" } });
   };
   return { state, urls, fetch };
@@ -123,7 +123,7 @@ it('load: "all" asks for every model, and a session that refuses it stops the cl
   const server = fakeServer();
   const refusing: typeof globalThis.fetch = async (input, init) => {
     if (String(input).includes("/bootstrap") && String(input).includes("load=all")) {
-      return Response.json({ t: "error", code: "NotAllowed", permission: "load", message: 'this session may download at most load: "lazy"' }, { status: 403 });
+      return Response.json({ type: "error", code: "NotAllowed", permission: "load", message: 'this session may download at most load: "lazy"' }, { status: 403 });
     }
     return server.fetch(input, init);
   };

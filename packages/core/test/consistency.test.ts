@@ -6,8 +6,8 @@ const team = model({ name: t.string() }, { load: "eager" });
 const license = model({ team: t.belongsTo("team", { inverse: "licenses" }), key: t.string() });
 const schema = createSchema({ team, license });
 const plan = accessPlan({
-  team: { read: [{ atoms: [{ t: "id", kind: "team" }] }], fields: {} },
-  license: { read: [{ atoms: [{ t: "fkToken", kind: "team", column: "teamId" }] }], fields: {} },
+  team: { read: [{ atoms: [{ type: "id", kind: "team" }] }], fields: {} },
+  license: { read: [{ atoms: [{ type: "fkToken", kind: "team", column: "teamId" }] }], fields: {} },
 });
 
 const licenseRow = (id: string, teamId: string, key: string) => {

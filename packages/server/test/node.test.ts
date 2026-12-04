@@ -1,4 +1,5 @@
 import { createServer, type Server } from "node:http";
+import { clientHeaders } from "@clientdb/core";
 import type { AddressInfo } from "node:net";
 import { serve } from "@hono/node-server";
 import express from "express";
@@ -166,15 +167,13 @@ describePg("Node.js servers", () => {
       await alice.issue.get(ids.issue)!.update({ title: "Live" }).confirmed;
       await until(() => bob.issue.get(ids.issue)?.title === "Live");
 
-      const push = await fetch(`${origin}/api/sync/push`, {
+      const transaction = { clientId: "http-client", clientTransactionId: generateId(), operations: [{ type: "create", model: "comment", id: generateId(), data: { issueId: ids.issue, body: "over HTTP" } }] };
+      const push = await fetch(`${origin}/api/sync/pull`, {
         method: "POST",
-        headers: { authorization: `Bearer ${ids.alice}`, "content-type": "application/json", "clientdb-schema": issuesSchema.id },
-        body: JSON.stringify({
-          clientId: "http-client",
-          transactions: [{ clientId: "http-client", clientTransactionId: generateId(), operations: [{ type: "create", model: "comment", id: generateId(), data: { issueId: ids.issue, body: "over HTTP" } }] }],
-        }),
+        headers: { authorization: `Bearer ${ids.alice}`, "content-type": "application/json", ...clientHeaders({ schema: issuesSchema.id, clientId: "http-client" }) },
+        body: JSON.stringify({ sinceSyncId: "0", knownTokens: [], transactions: [transaction] }),
       });
-      expect(await push.json()).toMatchObject({ results: [{ status: "ok" }] });
+      expect(JSON.parse((await push.text()).trim().split("\n").at(-1)!)).toMatchObject({ type: "end", confirmed: [transaction.clientTransactionId] });
 
       const issue = bob.issue.get(ids.issue)!;
       await issue.comments.preload();
@@ -194,7 +193,7 @@ describePg("Node.js servers", () => {
     expect(preflight.headers.get("access-control-allow-credentials")).toBe("true");
     expect(preflight.headers.get("access-control-allow-headers")).toBe("authorization,content-type");
 
-    const allowed = await fetch(`${origin}/api/sync/bootstrap`, { headers: { origin: "https://app.example.com" } });
+    const allowed = await fetch(`${origin}/api/sync/bootstrap`, { headers: { origin: "https://app.example.com", "clientdb-protocol": "4" } });
     expect(allowed.status).toBe(401);
     expect(allowed.headers.get("access-control-allow-origin")).toBe("https://app.example.com");
     await allowed.body?.cancel();
@@ -213,19 +212,21 @@ describePg("Node.js servers", () => {
   for (const name of ["node:http", "fastify"]) {
     it(`${name}: refuses bodies over the limit and answers 500 when session() throws`, async () => {
       const { origin } = await boot(setups[name]!, { bodyLimit: 1024 });
-      const big = await fetch(`${origin}/api/sync/push`, {
+      const big = await fetch(`${origin}/api/sync/pull`, {
         method: "POST",
-        headers: { authorization: `Bearer ${ids.alice}`, "content-type": "application/json", "clientdb-schema": issuesSchema.id },
-        body: JSON.stringify({ clientId: "c", transactions: [], padding: "x".repeat(4096) }),
+        headers: { authorization: `Bearer ${ids.alice}`, "content-type": "application/json", ...clientHeaders({ schema: issuesSchema.id, clientId: "test-client" }) },
+        body: JSON.stringify({ sinceSyncId: "0", knownTokens: [], padding: "x".repeat(4096) }),
       });
       expect(big.status).toBe(413);
+      expect(await big.json()).toMatchObject({ type: "error", code: "BadRequest" });
 
-      const broken = await fetch(`${origin}/api/sync/push`, {
+      const broken = await fetch(`${origin}/api/sync/pull`, {
         method: "POST",
-        headers: { authorization: "Bearer boom", "content-type": "application/json", "clientdb-schema": issuesSchema.id },
-        body: JSON.stringify({ clientId: "c", transactions: [] }),
+        headers: { authorization: "Bearer boom", "content-type": "application/json", ...clientHeaders({ schema: issuesSchema.id, clientId: "test-client" }) },
+        body: JSON.stringify({ sinceSyncId: "0", knownTokens: [] }),
       });
       expect(broken.status).toBe(500);
+      expect(await broken.json()).toMatchObject({ type: "error", code: "Internal" });
     });
   }
 

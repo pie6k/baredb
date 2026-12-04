@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import Ajv2020 from "ajv/dist/2020.js";
 import { afterEach, expect, it } from "vitest";
-import { canonicalRow, Digest, PROTOCOL_VERSION, type SyncAction, type SyncPacket } from "@clientdb/core";
+import { canonicalRow, Digest, clientHeaders, PROTOCOL_VERSION, type SyncAction, type SyncPacket } from "@clientdb/core";
 import { issuesSchema } from "@clientdb/fixtures";
 import { generateId } from "@clientdb/schema";
 import { createFetchHandler, createSession } from "@clientdb/server";
@@ -43,8 +43,8 @@ describePg("wire protocol v4 (spec/protocol.schema.json)", () => {
     const boot: unknown[] = [];
     for await (const m of engine.bootstrap(bobSession)) boot.push(m);
     for (const m of boot) check("StreamMessage", m);
-    expect(boot[0]).toMatchObject({ t: "meta", protocol: PROTOCOL_VERSION, schema: issuesSchema.id, compatibility: "current" });
-    const rows = boot.find((m) => (m as { t: string; model?: string }).t === "rows" && (m as { model: string }).model === "issue") as { rows: unknown[][] };
+    expect(boot[0]).toMatchObject({ type: "meta", schema: issuesSchema.id, compatibility: "current" });
+    const rows = boot.find((m) => (m as { type: string; model?: string }).type === "rows" && (m as { model: string }).model === "issue") as { rows: unknown[][] };
     // The row's values, then its stamp.
     expect(rows.rows[0]!.length).toBe(issuesSchema.meta.issue.fieldNames.length + 1);
 
@@ -68,7 +68,7 @@ describePg("wire protocol v4 (spec/protocol.schema.json)", () => {
     await alice.mutate([{ clientId: "alice", clientTransactionId: "t4", operations: [{ type: "delete", model: "issue", id: ids.i1 }] }]);
     await engine.idle();
     await new Promise((r) => setTimeout(r, 50));
-    for (const packet of packets) check("ServerMessage", { t: "packet", packet });
+    for (const packet of packets) check("ServerMessage", { type: "packet", packet });
     const actions = packets.flatMap((p) => p.actions);
     expect(packets.some((p) => p.rejected?.some((r) => r.clientTransactionId === "t2" && r.code === "Forbidden"))).toBe(true);
     expect(actions.some((a) => a.type === "tokens" && a.add.length)).toBe(true);
@@ -76,26 +76,27 @@ describePg("wire protocol v4 (spec/protocol.schema.json)", () => {
 
     const pulled: unknown[] = [];
     for await (const m of engine.pull({ session: bobSession, clientId: "bob2", since: "0", knownTokens: [] })) pulled.push(m);
+    expect(pulled[0]).toMatchObject({ type: "meta", limits: { loads: 1000, forceSyncIds: 100 } });
     for (const m of pulled) check("StreamMessage", m);
-    check("PullRequest", { protocol: PROTOCOL_VERSION, clientId: "x", since: "0", knownTokens: [], planHash: null, transactions: [{ clientId: "x", clientTransactionId: "y", operations: [{ type: "delete", model: "issue", id: "z" }] }] });
-    const only: { t: string; model?: string }[] = [];
+    check("PullRequest", { sinceSyncId: "0", knownTokens: [], transactions: [{ clientId: "x", clientTransactionId: "y", operations: [{ type: "delete", model: "issue", id: "z" }], baseSyncId: "0" }] });
+    const only: { type: string; model?: string }[] = [];
     for await (const m of engine.bootstrap(bobSession, { models: ["comment"] })) only.push(m as never);
-    expect(only.filter((m) => m.t === "rows" || m.t === "done").every((m) => m.model === "comment")).toBe(true);
+    expect(only.filter((m) => m.type === "rows" || m.type === "done").every((m) => m.model === "comment")).toBe(true);
 
     const handler = createFetchHandler(engine, { session: () => ({ viewer: ids.bob, tenant }) });
-    const old = await handler(new Request("http://x/sync/pull", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ protocol: 2, clientId: "c", since: "0", knownGroups: [] }) }));
+    const old = await handler(new Request("http://x/sync/pull", { method: "POST", headers: { "content-type": "application/json", "clientdb-protocol": "2" }, body: JSON.stringify({ protocol: 2, clientId: "c", since: "0", knownGroups: [] }) }));
     expect(old.status).toBe(409);
-    expect(await old.json()).toMatchObject({ t: "error", code: "ProtocolMismatch" });
-    const schemaHeader = { "clientdb-schema": issuesSchema.id };
+    expect(await old.json()).toMatchObject({ type: "error", code: "ProtocolMismatch" });
+    const schemaHeader = { ...clientHeaders({ schema: issuesSchema.id, clientId: "test-client" }) };
     const models = await handler(new Request("http://x/sync/bootstrap?models=team", { headers: schemaHeader }));
-    const lines = (await models.text()).trim().split("\n").map((l) => JSON.parse(l) as { t: string; model?: string });
+    const lines = (await models.text()).trim().split("\n").map((l) => JSON.parse(l) as { type: string; model?: string });
     expect(lines.filter((m) => m.model).every((m) => m.model === "team")).toBe(true);
 
-    check("PullRequest", { protocol: PROTOCOL_VERSION, clientId: "x", since: "0", knownTokens: [], planHash: "f00d", load: "all", interest: ["issue:i1", "comment.issueId=i1"] });
-    check("ClientMessage", { t: "hello", protocol: PROTOCOL_VERSION, schema: issuesSchema.id, clientId: "x", since: null, knownTokens: [], planHash: null, load: "lazy" });
-    check("ServerMessage", { t: "hello", ...engine.schemaState(issuesSchema.manifest), ...engine.sessionState(bobSession) });
+    check("PullRequest", { sinceSyncId: "0", knownTokens: [], load: "all", interestHash: "2.a.b", interestChange: { baseHash: "1.c.d", add: ["issue:i1"], remove: [] }, replays: [{ id: "r1", addresses: ["issue:i1"], sinceStamp: 1, tokens: [] }], interest: ["issue:i1", "comment.issueId=i1"] });
+    check("ClientMessage", { type: "hello", protocol: PROTOCOL_VERSION, schema: issuesSchema.id, clientId: "x", sinceSyncId: null, knownTokens: [], planHash: null, load: "lazy" });
+    check("ServerMessage", { type: "hello", ...engine.serverState(bobSession, issuesSchema.manifest) });
     check("SchemaRegistration", { models: issuesSchema.manifest });
-    const unknown = await handler(new Request("http://x/sync/bootstrap", { headers: { "clientdb-schema": "0".repeat(32) } }));
+    const unknown = await handler(new Request("http://x/sync/bootstrap", { headers: clientHeaders({ schema: "0".repeat(32), clientId: "test-client" }) }));
     expect(unknown.status).toBe(412);
     check("ErrorMessage", await unknown.json());
     const revalidate = { items: [{ key: { model: "issue", field: null, key: null } }, { ids: { model: "comment", ids: ["c1", "gone"] } }] };

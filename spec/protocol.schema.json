@@ -54,9 +54,9 @@
       "oneOf": [
         {
           "type": "object",
-          "required": ["t", "field", "value"],
+          "required": ["type", "field", "value"],
           "properties": {
-            "t": { "enum": ["eq", "ne"] },
+            "type": { "enum": ["eq", "ne"] },
             "field": { "type": "string" },
             "value": {
               "oneOf": [
@@ -74,9 +74,9 @@
         },
         {
           "type": "object",
-          "required": ["t", "field", "values"],
+          "required": ["type", "field", "values"],
           "properties": {
-            "t": { "enum": ["in", "nin"] },
+            "type": { "enum": ["in", "nin"] },
             "field": { "type": "string" },
             "values": {
               "type": "array",
@@ -87,9 +87,9 @@
         },
         {
           "type": "object",
-          "required": ["t", "items"],
+          "required": ["type", "items"],
           "properties": {
-            "t": { "enum": ["and", "or"] },
+            "type": { "enum": ["and", "or"] },
             "items": { "type": "array", "items": { "$ref": "#/$defs/Cond" } }
           },
           "additionalProperties": false
@@ -100,9 +100,9 @@
       "oneOf": [
         {
           "type": "object",
-          "required": ["t", "kind", "column"],
+          "required": ["type", "kind", "column"],
           "properties": {
-            "t": { "enum": ["token", "fkToken"] },
+            "type": { "enum": ["token", "fkToken"] },
             "kind": { "type": "string" },
             "column": { "type": "string" }
           },
@@ -110,18 +110,18 @@
         },
         {
           "type": "object",
-          "required": ["t", "kind"],
+          "required": ["type", "kind"],
           "properties": {
-            "t": { "enum": ["id", "global"] },
+            "type": { "enum": ["id", "global"] },
             "kind": { "type": "string" }
           },
           "additionalProperties": false
         },
         {
           "type": "object",
-          "required": ["t", "name"],
+          "required": ["type", "name"],
           "properties": {
-            "t": { "const": "claim" },
+            "type": { "const": "claim" },
             "name": { "type": "string" }
           },
           "additionalProperties": false
@@ -133,33 +133,33 @@
         { "$ref": "#/$defs/TokenRef" },
         {
           "type": "object",
-          "required": ["t"],
-          "properties": { "t": { "enum": ["public", "authenticated"] } },
+          "required": ["type"],
+          "properties": { "type": { "enum": ["public", "authenticated"] } },
           "additionalProperties": false
         },
         {
           "type": "object",
-          "required": ["t", "token"],
+          "required": ["type", "token"],
           "properties": {
-            "t": { "const": "deny" },
+            "type": { "const": "deny" },
             "token": { "$ref": "#/$defs/TokenRef" }
           },
           "additionalProperties": false
         },
         {
           "type": "object",
-          "required": ["t", "condition"],
+          "required": ["type", "condition"],
           "properties": {
-            "t": { "const": "local" },
+            "type": { "const": "local" },
             "condition": { "$ref": "#/$defs/Cond" }
           },
           "additionalProperties": false
         },
         {
           "type": "object",
-          "required": ["t", "relation", "column", "model"],
+          "required": ["type", "relation", "column", "model"],
           "properties": {
-            "t": { "const": "edge" },
+            "type": { "const": "edge" },
             "relation": { "type": "string" },
             "column": { "type": "string" },
             "model": { "type": "string" }
@@ -168,9 +168,9 @@
         },
         {
           "type": "object",
-          "required": ["t", "relation", "column", "model", "condition"],
+          "required": ["type", "relation", "column", "model", "condition"],
           "properties": {
-            "t": { "const": "parent" },
+            "type": { "const": "parent" },
             "relation": { "type": "string" },
             "column": { "type": "string" },
             "model": { "type": "string" },
@@ -304,7 +304,7 @@
           "type": "array",
           "items": { "$ref": "#/$defs/Operation" }
         },
-        "base": {
+        "baseSyncId": {
           "type": "string",
           "description": "The syncId the client had when it first tried to send the transaction; a client always sends it (absent: refused as Stale once the server pruned transaction ids)."
         }
@@ -415,20 +415,15 @@
       },
       "additionalProperties": false
     },
-    "Hello": {
+    "StreamStart": {
+      "description": "Where a stream resumes: the body fields of POST …/pull and of the WebSocket hello.",
       "type": "object",
-      "required": ["protocol", "clientId", "since", "knownTokens", "planHash"],
+      "required": ["sinceSyncId", "knownTokens"],
       "properties": {
-        "protocol": { "const": 4 },
-        "clientId": { "type": "string" },
-        "since": { "type": ["string", "null"] },
+        "sinceSyncId": { "type": ["string", "null"], "description": "The last applied syncId; null for a client that needs a bootstrap." },
         "knownTokens": {
           "$ref": "#/$defs/Tokens",
-          "description": "The viewer's tokens as of since."
-        },
-        "planHash": {
-          "type": ["string", "null"],
-          "description": "The access plan the client evaluates with; a plan action follows when it differs."
+          "description": "The viewer's tokens as of sinceSyncId."
         },
         "clientIds": { "type": "array", "items": { "type": "string" } },
         "load": {
@@ -443,24 +438,24 @@
       }
     },
     "Replay": {
-      "description": "What addresses received in the log after since (a lazy answer read behind the stream), walked with the viewer's tokens as of since.",
+      "description": "What addresses received in the log after sinceStamp (a lazy answer read behind the stream), walked with the viewer's tokens as of sinceStamp.",
       "type": "object",
-      "required": ["id", "addresses", "since", "tokens"],
+      "required": ["id", "addresses", "sinceStamp", "tokens"],
       "properties": {
         "id": { "type": "string" },
         "addresses": { "type": "array", "items": { "type": "string" } },
-        "since": { "$ref": "#/$defs/Stamp" },
+        "sinceStamp": { "$ref": "#/$defs/Stamp" },
         "tokens": { "$ref": "#/$defs/Tokens" }
       },
       "additionalProperties": false
     },
     "ReplayResult": {
-      "description": "A replay's answer through the stream position through; actions null: the log was pruned past since (revalidate).",
+      "description": "A replay's answer through the stream position stamp; actions null: the log was pruned past sinceStamp (revalidate).",
       "type": "object",
-      "required": ["id", "through", "actions"],
+      "required": ["id", "stamp", "actions"],
       "properties": {
         "id": { "type": "string" },
-        "through": { "$ref": "#/$defs/Stamp" },
+        "stamp": { "$ref": "#/$defs/Stamp" },
         "actions": {
           "oneOf": [
             { "type": "null" },
@@ -474,7 +469,7 @@
       "enum": ["lazy", "schema", "all"]
     },
     "SchemaId": {
-      "description": "Names a manifest: the first 32 hex digits of the SHA-256 of its canonical JSON (keys sorted, no spaces). Sent as the ClientDB-Schema header on HTTP and as schema in the WebSocket hello.",
+      "description": "Names a manifest: the first 32 hex digits of the SHA-256 of its canonical JSON (keys sorted, no spaces). Sent as the ClientDB-Schema header on HTTP and as schema in the WebSocket hello (spec/hashes.json has examples).",
       "type": "string",
       "pattern": "^[0-9a-f]{32}$"
     },
@@ -494,13 +489,32 @@
       "properties": { "models": { "$ref": "#/$defs/SchemaManifest" } },
       "additionalProperties": false
     },
-    "ErrorMessage": {
-      "description": "A refused request or socket. code NotAllowed (HTTP 403, WebSocket close 4403) names the permission the session lacks; SchemaUnknown (HTTP 412, WebSocket close 4412): register the manifest at POST …/schema and retry.",
+    "ErrorCode": {
+      "description": "What refused a request or socket, with its HTTP status: BadRequest 400 (also 413, 415), Unauthorized 401, Forbidden 403, NotAllowed 403, NotFound 404, ProtocolMismatch 409, SchemaUnknown 412, Internal 500, Unavailable 503, NotMigrated 503. A client that gets a code it doesn't know treats it as ProtocolMismatch.",
+      "enum": ["BadRequest", "Unauthorized", "Forbidden", "NotAllowed", "NotFound", "ProtocolMismatch", "SchemaUnknown", "Internal", "Unavailable", "NotMigrated"]
+    },
+    "CloseCode": {
+      "description": "WebSocket close codes: 1001 going away (reconnect), 1011 server error (reconnect with backoff), 4205 after revalidate or reset (start over, then reconnect), 4300 session changed (reconnect), and 4000 + the HTTP status of an error: 4401 Unauthorized (reconnect with fresh credentials), 4403 NotAllowed (stop), 4409 ProtocolMismatch (stop; reload), 4412 SchemaUnknown (register the manifest, then reconnect).",
+      "enum": [1001, 1011, 4205, 4300, 4401, 4403, 4409, 4412]
+    },
+    "Limits": {
+      "description": "What one request may carry; clients split larger requests.",
       "type": "object",
-      "required": ["t", "code", "message"],
+      "required": ["loads", "forceSyncIds", "bodyBytes"],
       "properties": {
-        "t": { "const": "error" },
-        "code": { "type": "string" },
+        "loads": { "type": "integer", "minimum": 1, "description": "The most load keys one POST …/partial takes." },
+        "forceSyncIds": { "type": "integer", "minimum": 1, "description": "The most ids one POST …/force-sync takes." },
+        "bodyBytes": { "type": "integer", "minimum": 1, "description": "The largest request body or WebSocket message, in bytes." }
+      },
+      "additionalProperties": false
+    },
+    "ErrorMessage": {
+      "description": "The one shape of every refusal: an HTTP error body, an NDJSON line, and the WebSocket message sent before closing. NotAllowed names the permission the session lacks; SchemaUnknown: register the manifest at POST …/schema and retry.",
+      "type": "object",
+      "required": ["type", "code", "message"],
+      "properties": {
+        "type": { "const": "error" },
+        "code": { "$ref": "#/$defs/ErrorCode" },
         "message": { "type": "string" },
         "permission": { "enum": ["load", "forceSync"] }
       },
@@ -508,19 +522,19 @@
     },
     "PullRequest": {
       "allOf": [
-        { "$ref": "#/$defs/Hello" },
+        { "$ref": "#/$defs/StreamStart" },
         {
           "type": "object",
-          "required": ["since"],
+          "required": ["sinceSyncId"],
           "properties": {
-            "since": { "type": "string" },
+            "sinceSyncId": { "type": "string" },
             "interestHash": { "type": "string", "description": "interestHash of the interest the pull asks with: the address count, then two FNV-1a sums. With it, interest may be left out (the server has the set from an earlier pull of this client) or sent as interestChange." },
             "interestChange": {
-              "description": "The interest as a change of the set whose hash is base.",
+              "description": "The interest as a change of the set whose hash is baseHash.",
               "type": "object",
-              "required": ["base", "add", "remove"],
+              "required": ["baseHash", "add", "remove"],
               "properties": {
-                "base": { "type": "string" },
+                "baseHash": { "type": "string" },
                 "add": { "type": "array", "items": { "type": "string" } },
                 "remove": { "type": "array", "items": { "type": "string" } }
               },
@@ -545,39 +559,39 @@
         {
           "type": "object",
           "required": [
-            "t",
-            "protocol",
+            "type",
             "syncId",
             "planHash",
             "schema",
             "compatibility",
             "viewer",
             "claims",
-            "readOnly"
+            "readOnly",
+            "limits"
           ],
           "properties": {
-            "t": { "const": "meta" },
-            "protocol": { "const": 4 },
+            "type": { "const": "meta" },
             "syncId": { "type": "string" },
             "tokens": { "$ref": "#/$defs/Tokens" },
             "planHash": { "type": "string" },
             "plan": {
               "$ref": "#/$defs/AccessPlan",
-              "description": "Sent when the client's plan hash differs."
+              "description": "Sent unless the request's ClientDB-Plan-Hash names the plan."
             },
             "schema": { "$ref": "#/$defs/SchemaId", "description": "The server's schema id." },
             "compatibility": { "$ref": "#/$defs/SchemaCompatibility" },
             "viewer": { "$ref": "#/$defs/SessionViewer" },
             "claims": { "$ref": "#/$defs/Claims" },
-            "readOnly": { "$ref": "#/$defs/ReadOnly" }
+            "readOnly": { "$ref": "#/$defs/ReadOnly" },
+            "limits": { "$ref": "#/$defs/Limits" }
           },
           "additionalProperties": false
         },
         {
           "type": "object",
-          "required": ["t", "model", "rows"],
+          "required": ["type", "model", "rows"],
           "properties": {
-            "t": { "const": "rows" },
+            "type": { "const": "rows" },
             "model": { "type": "string" },
             "rows": { "type": "array", "items": { "$ref": "#/$defs/WireRow" } }
           },
@@ -585,18 +599,18 @@
         },
         {
           "type": "object",
-          "required": ["t", "model"],
+          "required": ["type", "model"],
           "properties": {
-            "t": { "const": "done" },
+            "type": { "const": "done" },
             "model": { "type": "string" }
           },
           "additionalProperties": false
         },
         {
           "type": "object",
-          "required": ["t", "actions"],
+          "required": ["type", "actions"],
           "properties": {
-            "t": { "const": "actions" },
+            "type": { "const": "actions" },
             "actions": {
               "type": "array",
               "items": { "$ref": "#/$defs/SyncAction" }
@@ -608,17 +622,17 @@
           "allOf": [
             {
               "type": "object",
-              "required": ["t"],
-              "properties": { "t": { "const": "replay" } }
+              "required": ["type"],
+              "properties": { "type": { "const": "replay" } }
             },
             { "$ref": "#/$defs/ReplayResult" }
           ]
         },
         {
           "type": "object",
-          "required": ["t"],
+          "required": ["type"],
           "properties": {
-            "t": { "const": "end" },
+            "type": { "const": "end" },
             "syncId": { "type": "string" },
             "confirmed": { "type": "array", "items": { "type": "string" } },
             "rejected": {
@@ -630,9 +644,9 @@
         },
         {
           "type": "object",
-          "required": ["t", "covered"],
+          "required": ["type", "covered"],
           "properties": {
-            "t": { "const": "covered" },
+            "type": { "const": "covered" },
             "covered": {
               "type": "array",
               "items": { "$ref": "#/$defs/LoadKey" }
@@ -643,9 +657,9 @@
         {
           "type": "object",
           "description": "The server can't catch the client up from since (its log was pruned past it): revalidate everything, then pull from the answer.",
-          "required": ["t", "reason"],
+          "required": ["type", "reason"],
           "properties": {
-            "t": { "const": "revalidate" },
+            "type": { "const": "revalidate" },
             "reason": { "type": "string" }
           },
           "additionalProperties": false
@@ -653,9 +667,9 @@
         {
           "type": "object",
           "description": "The server never issued since (restored from a backup): load afresh.",
-          "required": ["t", "reason"],
+          "required": ["type", "reason"],
           "properties": {
-            "t": { "const": "reset" },
+            "type": { "const": "reset" },
             "reason": { "type": "string" }
           },
           "additionalProperties": false
@@ -663,8 +677,8 @@
         {
           "type": "object",
           "description": "The pull named its interest by a hash the server doesn't have: nothing was applied; pull again with the whole set.",
-          "required": ["t"],
-          "properties": { "t": { "const": "interestUnknown" } },
+          "required": ["type"],
+          "properties": { "type": { "const": "interestUnknown" } },
           "additionalProperties": false
         },
         { "$ref": "#/$defs/ErrorMessage" }
@@ -682,7 +696,7 @@
       "additionalProperties": false
     },
     "LoadRequest": {
-      "description": "Body of POST …/partial (at most 1,000 loads; clients split larger requests).",
+      "description": "Body of POST …/partial (at most limits.loads keys; clients split larger requests).",
       "type": "object",
       "required": ["loads"],
       "properties": {
@@ -691,7 +705,7 @@
       "additionalProperties": false
     },
     "LoadResult": {
-      "description": "Response of GET and POST …/partial: rows read at stamp (upserts, with every readable required parent), the load keys the response delivered completely, and the viewer's tokens and plan hash at the read.",
+      "description": "Response of POST …/partial: rows read at stamp (upserts, with every readable required parent), the load keys the response delivered completely, and the viewer's tokens and access plan at the read.",
       "type": "object",
       "required": ["actions", "covered", "stamp", "tokens", "planHash"],
       "properties": {
@@ -702,7 +716,8 @@
         "covered": { "type": "array", "items": { "$ref": "#/$defs/LoadKey" } },
         "stamp": { "$ref": "#/$defs/Stamp" },
         "tokens": { "$ref": "#/$defs/Tokens" },
-        "planHash": { "type": "string" }
+        "planHash": { "type": "string" },
+        "plan": { "$ref": "#/$defs/AccessPlan", "description": "Sent unless the request's ClientDB-Plan-Hash names the plan." }
       },
       "additionalProperties": false
     },
@@ -765,10 +780,6 @@
       "type": "object",
       "required": ["items"],
       "properties": {
-        "clientId": {
-          "type": "string",
-          "description": "The asking client: a server with that client's socket open closes the socket (code 4409) when this request's session differs from the socket's."
-        },
         "items": {
           "type": "array",
           "items": { "$ref": "#/$defs/RevalidateItem" }
@@ -779,8 +790,7 @@
             "type": "string",
             "pattern": "^[0-9a-f]{16}$"
           }
-        },
-        "planHash": { "type": ["string", "null"] }
+        }
       },
       "additionalProperties": false
     },
@@ -815,7 +825,7 @@
         "syncId": { "type": "string" },
         "tokens": { "$ref": "#/$defs/Tokens" },
         "planHash": { "type": "string" },
-        "plan": { "$ref": "#/$defs/AccessPlan" },
+        "plan": { "$ref": "#/$defs/AccessPlan", "description": "Sent unless the request's ClientDB-Plan-Hash names the plan." },
         "items": {
           "type": "array",
           "items": { "$ref": "#/$defs/RevalidateAnswer" }
@@ -833,16 +843,12 @@
       "type": "object",
       "required": ["model", "ids"],
       "properties": {
-        "clientId": {
-          "type": "string",
-          "description": "The asking client: a server with that client's socket open closes the socket (code 4409) when this request's session differs from the socket's."
-        },
         "model": { "type": "string" },
         "ids": {
           "type": "array",
           "items": { "type": "string" },
           "minItems": 1,
-          "maxItems": 100
+          "description": "At most limits.forceSyncIds; clients split larger requests."
         }
       },
       "additionalProperties": false
@@ -867,6 +873,7 @@
         "stamp": { "$ref": "#/$defs/Stamp" },
         "tokens": { "$ref": "#/$defs/Tokens" },
         "planHash": { "type": "string" },
+        "plan": { "$ref": "#/$defs/AccessPlan", "description": "Sent unless the request's ClientDB-Plan-Hash names the plan." },
         "missing": { "type": "array", "items": { "type": "string" } }
       },
       "additionalProperties": false
@@ -973,6 +980,7 @@
         "stamp": { "$ref": "#/$defs/Stamp" },
         "tokens": { "$ref": "#/$defs/Tokens" },
         "planHash": { "type": "string" },
+        "plan": { "$ref": "#/$defs/AccessPlan", "description": "Sent unless the request's ClientDB-Plan-Hash names the plan." },
         "ids": { "type": "array", "items": { "type": "string" } },
         "cursor": {
           "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/QueryCursor" }]
@@ -987,17 +995,24 @@
           "allOf": [
             {
               "type": "object",
-              "required": ["t", "schema"],
-              "properties": { "t": { "const": "hello" }, "schema": { "$ref": "#/$defs/SchemaId" } }
+              "description": "The client, as HTTP requests describe it in the ClientDB-Protocol, ClientDB-Schema, ClientDB-Client-Id and ClientDB-Plan-Hash headers, and where its stream resumes.",
+              "required": ["type", "protocol", "schema", "clientId", "planHash"],
+              "properties": {
+                "type": { "const": "hello" },
+                "protocol": { "const": 4 },
+                "schema": { "$ref": "#/$defs/SchemaId" },
+                "clientId": { "type": "string" },
+                "planHash": { "type": ["string", "null"], "description": "The access plan the client evaluates with; a plan action follows when it differs." }
+              }
             },
-            { "$ref": "#/$defs/Hello" }
+            { "$ref": "#/$defs/StreamStart" }
           ]
         },
         {
           "type": "object",
-          "required": ["t", "transactions"],
+          "required": ["type", "transactions"],
           "properties": {
-            "t": { "const": "transactions" },
+            "type": { "const": "transactions" },
             "transactions": {
               "type": "array",
               "items": { "$ref": "#/$defs/WireTransaction" }
@@ -1008,9 +1023,9 @@
         {
           "type": "object",
           "description": "A renewed sync token, before the one the socket opened with expires.",
-          "required": ["t", "token"],
+          "required": ["type", "token"],
           "properties": {
-            "t": { "const": "token" },
+            "type": { "const": "token" },
             "token": { "type": "string" }
           },
           "additionalProperties": false
@@ -1018,9 +1033,9 @@
         {
           "type": "object",
           "description": "A barrier: the server answers synced with the same id once everything committed before it is delivered on this socket.",
-          "required": ["t", "id"],
+          "required": ["type", "id"],
           "properties": {
-            "t": { "const": "sync" },
+            "type": { "const": "sync" },
             "id": { "type": "string" }
           },
           "additionalProperties": false
@@ -1028,9 +1043,9 @@
         {
           "type": "object",
           "description": "More addresses the client wants changes of from now on; replay asks for what they received behind the stream (answered with replay).",
-          "required": ["t", "add"],
+          "required": ["type", "add"],
           "properties": {
-            "t": { "const": "interest" },
+            "type": { "const": "interest" },
             "add": { "type": "array", "items": { "type": "string" } },
             "replay": { "$ref": "#/$defs/Replay" }
           },
@@ -1043,23 +1058,24 @@
       "oneOf": [
         {
           "type": "object",
-          "required": ["t", "schema", "compatibility", "viewer", "claims", "readOnly"],
+          "required": ["type", "schema", "compatibility", "viewer", "claims", "readOnly", "limits"],
           "properties": {
-            "t": { "const": "hello" },
+            "type": { "const": "hello" },
             "schema": { "$ref": "#/$defs/SchemaId", "description": "The server's schema id." },
             "compatibility": { "$ref": "#/$defs/SchemaCompatibility" },
             "viewer": { "$ref": "#/$defs/SessionViewer" },
             "claims": { "$ref": "#/$defs/Claims" },
-            "readOnly": { "$ref": "#/$defs/ReadOnly" }
+            "readOnly": { "$ref": "#/$defs/ReadOnly" },
+            "limits": { "$ref": "#/$defs/Limits" }
           },
           "additionalProperties": false
         },
         {
           "type": "object",
           "description": "The session changed on a periodic check or a token renewal (claims, read-only); a tokens action follows when the viewer's tokens changed.",
-          "required": ["t", "viewer", "claims", "readOnly"],
+          "required": ["type", "viewer", "claims", "readOnly"],
           "properties": {
-            "t": { "const": "session" },
+            "type": { "const": "session" },
             "viewer": { "$ref": "#/$defs/SessionViewer" },
             "claims": { "$ref": "#/$defs/Claims" },
             "readOnly": { "$ref": "#/$defs/ReadOnly" }
@@ -1068,9 +1084,9 @@
         },
         {
           "type": "object",
-          "required": ["t", "packet"],
+          "required": ["type", "packet"],
           "properties": {
-            "t": { "const": "packet" },
+            "type": { "const": "packet" },
             "packet": { "$ref": "#/$defs/SyncPacket" }
           },
           "additionalProperties": false
@@ -1079,8 +1095,8 @@
           "allOf": [
             {
               "type": "object",
-              "required": ["t"],
-              "properties": { "t": { "const": "replay" } }
+              "required": ["type"],
+              "properties": { "type": { "const": "replay" } }
             },
             { "$ref": "#/$defs/ReplayResult" }
           ]
@@ -1088,9 +1104,9 @@
         {
           "type": "object",
           "description": "Answers the client's sync barrier: every packet it needed came before; the stream is at syncId.",
-          "required": ["t", "id", "syncId"],
+          "required": ["type", "id", "syncId"],
           "properties": {
-            "t": { "const": "synced" },
+            "type": { "const": "synced" },
             "id": { "type": "string" },
             "syncId": { "type": ["string", "null"] }
           },
@@ -1099,9 +1115,9 @@
         {
           "type": "object",
           "description": "Instead of the hello's catch-up: the server's log was pruned past the client's position; the client revalidates everything, then reconnects from the answer.",
-          "required": ["t", "reason"],
+          "required": ["type", "reason"],
           "properties": {
-            "t": { "const": "revalidate" },
+            "type": { "const": "revalidate" },
             "reason": { "type": "string" }
           },
           "additionalProperties": false
@@ -1109,20 +1125,15 @@
         {
           "type": "object",
           "description": "Instead of the hello's catch-up: the server never issued the client's position (restored from a backup); the client loads afresh, keeping its outbox, and reconnects. The server closes the socket.",
-          "required": ["t", "reason"],
+          "required": ["type", "reason"],
           "properties": {
-            "t": { "const": "reset" },
+            "type": { "const": "reset" },
             "reason": { "type": "string" }
           },
           "additionalProperties": false
         },
         { "$ref": "#/$defs/ErrorMessage" }
       ]
-    },
-    "PushResponse": {
-      "type": "object",
-      "required": ["results"],
-      "properties": { "results": { "type": "array" } }
     }
   }
 }

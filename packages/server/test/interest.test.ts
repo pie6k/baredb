@@ -46,10 +46,10 @@ describePg("interest-scoped delivery", () => {
       const response = await handler(new Request(url, init));
       const text = await response.text();
       if (url.includes("/pull")) {
-        pulls.push({ body: JSON.parse(String(init?.body)), first: JSON.parse(text.split("\n")[0]!).t });
+        pulls.push({ body: JSON.parse(String(init?.body)), first: JSON.parse(text.split("\n")[0]!).type });
         for (const line of text.split("\n").filter(Boolean)) {
           const message = JSON.parse(line);
-          if (message.t === "actions") pulled.push(...message.actions);
+          if (message.type === "actions") pulled.push(...message.actions);
         }
       }
       const gate = gates.find((entry) => url.includes(entry.match));
@@ -217,8 +217,8 @@ describePg("interest-scoped delivery", () => {
       await syncServer.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     });
-    const messages: { t: string; packet?: SyncPacket }[] = [];
-    const sent: { t: string; add?: string[] }[] = [];
+    const messages: { type: string; packet?: SyncPacket }[] = [];
+    const sent: { type: string; add?: string[] }[] = [];
     class RecordingWebSocket extends NodeWebSocket {
       constructor(url: string | URL) {
         super(url);
@@ -242,8 +242,8 @@ describePg("interest-scoped delivery", () => {
     cleanups.push(() => db.$close());
     await db.$ready();
     await db.subscription.where({ id: ids.personal }).preload();
-    await until(() => sent.some((message) => message.t === "interest"));
-    expect(sent.filter((message) => message.t === "interest").flatMap((message) => message.add ?? [])).toContain(`subscription:${ids.personal}`);
+    await until(() => sent.some((message) => message.type === "interest"));
+    expect(sent.filter((message) => message.type === "interest").flatMap((message) => message.add ?? [])).toContain(`subscription:${ids.personal}`);
 
     messages.length = 0;
     await seats(engine, ids.adaPlan, 5);

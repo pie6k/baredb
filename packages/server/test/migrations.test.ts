@@ -1,4 +1,5 @@
 import { afterEach, expect, it } from "vitest";
+import { clientHeaders } from "@clientdb/core";
 import { agencySchema, issuesModels, issuesSchema } from "@clientdb/fixtures";
 import { createSchema, generateId, model, t } from "@clientdb/schema";
 import { connectClient, createFetchHandler, defineModelRules, definePermissions, MemoryData, migration, RuleInterpreter, type SyncEngine } from "@clientdb/server";
@@ -208,7 +209,7 @@ describePg("migrations", () => {
     cleanups.push(env.close);
     const ids = await seedIssues(env.engine, "default");
     const bootstrap = async (engine: SyncEngine) => {
-      const response = await createFetchHandler(engine, { session: () => ({ viewer: ids.alice }) })(new Request("http://app/api/sync/bootstrap", { headers: { "clientdb-schema": engine.schema.id } }));
+      const response = await createFetchHandler(engine, { session: () => ({ viewer: ids.alice }) })(new Request("http://app/api/sync/bootstrap", { headers: { ...clientHeaders({ schema: engine.schema.id, clientId: "test-client" }) } }));
       // Drain the stream: an unread bootstrap keeps its read transaction open.
       return { status: response.status, body: await response.text() };
     };

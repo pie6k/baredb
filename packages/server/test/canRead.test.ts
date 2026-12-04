@@ -62,10 +62,10 @@ it("compiles every $.canRead(parent) to an edge to that parent", () => {
   const { plan } = compilePlan(docsSchema, permissions);
   const edges = Object.fromEntries(MODELS.filter((name) => name !== "team").map((name) => [name, plan.models[name]!.read.flatMap((term) => term.atoms)]));
   expect(edges).toEqual({
-    teamMember: [{ t: "edge", relation: "team", column: "teamId", model: "team" }],
-    doc: [{ t: "edge", relation: "team", column: "teamId", model: "team" }],
-    block: [{ t: "edge", relation: "doc", column: "docId", model: "doc" }],
-    note: [{ t: "edge", relation: "doc", column: "docId", model: "doc" }],
+    teamMember: [{ type: "edge", relation: "team", column: "teamId", model: "team" }],
+    doc: [{ type: "edge", relation: "team", column: "teamId", model: "team" }],
+    block: [{ type: "edge", relation: "doc", column: "docId", model: "doc" }],
+    note: [{ type: "edge", relation: "doc", column: "docId", model: "doc" }],
   });
 });
 

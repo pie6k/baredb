@@ -99,7 +99,7 @@ describe("compilePlan: the repo's permission fixtures", () => {
     const compiled = compilePlan(issuesSchema, issuesPermissions);
     const teammate = [...compiled.kinds.values()].find((kind) => kind.anchor.t === "composed")!;
     expect(teammate.anchor).toEqual({ t: "composed", source: "teamMember", fk: "userId", via: "teamId", inner: "team.member", filter: null });
-    expect(compiled.plan.models.user!.read.flatMap((term) => term.atoms)).toContainEqual({ t: "id", kind: teammate.id });
+    expect(compiled.plan.models.user!.read.flatMap((term) => term.atoms)).toContainEqual({ type: "id", kind: teammate.id });
     const data = new MemoryData();
     for (const id of ["u1", "u2", "u3"]) data.put("user", { id, name: id });
     for (const id of ["t1", "t2"]) data.put("team", { id, name: id });
@@ -183,29 +183,29 @@ describe("compilePlan", () => {
     const compiled = compilePlan(schema, fullPermissions);
     const models = compiled.plan.models;
     expect(models.team!.read).toEqual([
-      { atoms: [{ t: "id", kind: "team.member" }], name: "team.member" },
-      { atoms: [{ t: "token", kind: "user", column: "ownerId" }] },
-      { atoms: [{ t: "edge", relation: "org", column: "orgId", model: "org" }, { t: "local", condition: { t: "eq", field: "plan", value: "pro" } }] },
+      { atoms: [{ type: "id", kind: "team.member" }], name: "team.member" },
+      { atoms: [{ type: "token", kind: "user", column: "ownerId" }] },
+      { atoms: [{ type: "edge", relation: "org", column: "orgId", model: "org" }, { type: "local", condition: { type: "eq", field: "plan", value: "pro" } }] },
     ]);
-    expect(models.org!.read).toEqual([{ atoms: [{ t: "id", kind: "orgAdmins" }] }, { atoms: [{ t: "claim", name: "staff" }] }]);
+    expect(models.org!.read).toEqual([{ atoms: [{ type: "id", kind: "orgAdmins" }] }, { atoms: [{ type: "claim", name: "staff" }] }]);
     expect(models.project!.read.map((term) => term.atoms)).toEqual([
-      [{ t: "deny", token: { t: "id", kind: "project.blocks" } }, { t: "edge", relation: "team", column: "teamId", model: "team" }],
-      [{ t: "deny", token: { t: "id", kind: "project.blocks" } }, { t: "token", kind: "user", column: "ownerId" }],
-      [{ t: "deny", token: { t: "id", kind: "project.blocks" } }, { t: "local", condition: { t: "eq", field: "published", value: true } }, { t: "public" }],
+      [{ type: "deny", token: { type: "id", kind: "project.blocks" } }, { type: "edge", relation: "team", column: "teamId", model: "team" }],
+      [{ type: "deny", token: { type: "id", kind: "project.blocks" } }, { type: "token", kind: "user", column: "ownerId" }],
+      [{ type: "deny", token: { type: "id", kind: "project.blocks" } }, { type: "local", condition: { type: "eq", field: "published", value: true } }, { type: "public" }],
     ]);
     expect(models.project!.fields.secret!.map((term) => term.atoms)).toEqual([
-      [{ t: "fkToken", kind: "team.admin", column: "teamId" }],
-      [{ t: "edge", relation: "team", column: "teamId", model: "team" }, { t: "parent", relation: "team", column: "teamId", model: "team", condition: { t: "eq", field: "ownerId", value: { viewerId: true } } }],
+      [{ type: "fkToken", kind: "team.admin", column: "teamId" }],
+      [{ type: "edge", relation: "team", column: "teamId", model: "team" }, { type: "parent", relation: "team", column: "teamId", model: "team", condition: { type: "eq", field: "ownerId", value: { viewerId: true } } }],
       [
-        { t: "edge", relation: "team", column: "teamId", model: "team" },
-        { t: "parent", relation: "team", column: "teamId", model: "team", condition: { t: "eq", field: "plan", value: "pro" } },
-        { t: "global", kind: 'viewer[viewer.role="admin"]' },
+        { type: "edge", relation: "team", column: "teamId", model: "team" },
+        { type: "parent", relation: "team", column: "teamId", model: "team", condition: { type: "eq", field: "plan", value: "pro" } },
+        { type: "global", kind: 'viewer[viewer.role="admin"]' },
       ],
     ]);
     expect(models.task!.read.map((term) => term.atoms)).toEqual([
-      [{ t: "edge", relation: "project", column: "projectId", model: "project" }, { t: "local", condition: { t: "in", field: "status", values: ["open", "done"] } }],
-      [{ t: "token", kind: "user", column: "assigneeId" }, { t: "global", kind: "viewer[viewer.active=true]" }],
-      [{ t: "deny", token: { t: "claim", name: "staff" } }, { t: "local", condition: { t: "eq", field: "status", value: "archived" } }, { t: "edge", relation: "project", column: "projectId", model: "project" }],
+      [{ type: "edge", relation: "project", column: "projectId", model: "project" }, { type: "local", condition: { type: "in", field: "status", values: ["open", "done"] } }],
+      [{ type: "token", kind: "user", column: "assigneeId" }, { type: "global", kind: "viewer[viewer.active=true]" }],
+      [{ type: "deny", token: { type: "claim", name: "staff" } }, { type: "local", condition: { type: "eq", field: "status", value: "archived" } }, { type: "edge", relation: "project", column: "projectId", model: "project" }],
     ]);
     expect([...compiled.kinds.keys()].sort()).toEqual(["orgAdmins", "project.blocks", "team.admin", "team.member", 'viewer[viewer.active=true]', 'viewer[viewer.role="admin"]']);
     expect(compiled.membershipSources.map((source) => `${source.model}.${source.viewerField}`).sort()).toEqual(["block.userId", "member.userId"]);
@@ -256,14 +256,14 @@ describe("compilePlan", () => {
 
   it("compiles row.parent.field.is($.viewer.id) without an edge to a viewer-side kind on the row's own foreign key", () => {
     const compiled = build([rules("project", { read: (row, $) => row.team.ownerId.is($.viewer.id) })]);
-    expect(compiled.plan.models.project!.read[0]!.atoms).toEqual([{ t: "fkToken", kind: "team.ownerId", column: "teamId" }]);
+    expect(compiled.plan.models.project!.read[0]!.atoms).toEqual([{ type: "fkToken", kind: "team.ownerId", column: "teamId" }]);
     expect(compiled.kinds.get("team.ownerId")!.anchor).toEqual({ t: "members", source: "team", fk: "id", viewerField: "ownerId", filter: null });
     expect(compiled.membershipSources).toContainEqual({ model: "team", viewerField: "ownerId", fields: new Set(["id", "ownerId"]) });
   });
 
   it("compiles a membership reached through another membership (teammates) to a composed viewer-side kind", () => {
     const compiled = build([rules("user", { read: (row) => row.memberships.some((m) => isMember(m.team)) })]);
-    expect(compiled.plan.models.user!.read[0]!.atoms).toEqual([{ t: "id", kind: "user.memberships(team.member)" }]);
+    expect(compiled.plan.models.user!.read[0]!.atoms).toEqual([{ type: "id", kind: "user.memberships(team.member)" }]);
     expect(compiled.kinds.get("user.memberships(team.member)")!.anchor).toEqual({ t: "composed", source: "member", fk: "userId", via: "teamId", inner: "team.member", filter: null });
   });
 
@@ -289,7 +289,7 @@ describe("compilePlan", () => {
     it("a parent condition without an edge to the parent in the same term", () => {
       reject([rules("project", { read: (row, $) => $.or($.canRead(row.team), $.and($.authenticated, row.team.plan.is("pro"))) })], /team\.plan="pro" reads the parent "team" without \$\.canRead\(row\.team\)/);
       expect(() => build([rules("project", { read: (row, $) => $.and($.canRead(row.team), row.team.plan.is("pro")) })])).not.toThrow();
-      expect(build([rules("project", { read: (row, $) => $.and($.authenticated, row.team.id.is("t1")) })]).plan.models.project!.read[0]!.atoms).toEqual([{ t: "authenticated" }, { t: "local", condition: { t: "eq", field: "teamId", value: "t1" } }]);
+      expect(build([rules("project", { read: (row, $) => $.and($.authenticated, row.team.id.is("t1")) })]).plan.models.project!.read[0]!.atoms).toEqual([{ type: "authenticated" }, { type: "local", condition: { type: "eq", field: "teamId", value: "t1" } }]);
     });
 
     it("a token or local condition on a restricted column", () => {
@@ -315,7 +315,7 @@ describe("compilePlan", () => {
       reject([rules("member", { read: (row, $) => $.not($.public) })], /\$\.not\(public\) isn't supported/);
       reject([rules("project", { read: (row, $) => $.and($.authenticated, $.not(row.tasks.some((task) => task.status.is("open")))) })], /\$\.not\(∃tasks\(status="open"\)\) isn't supported/);
       const denied = build([rules("org", { read: (row, $) => $.and($.not($.group("orgAdmins", row.id)), $.not($.claim(staffClaim))) })]).plan.models.org!.read;
-      expect(denied).toEqual([{ atoms: [{ t: "deny", token: { t: "id", kind: "orgAdmins" } }, { t: "deny", token: { t: "claim", name: "staff" } }, { t: "authenticated" }] }]);
+      expect(denied).toEqual([{ atoms: [{ type: "deny", token: { type: "id", kind: "orgAdmins" } }, { type: "deny", token: { type: "claim", name: "staff" } }, { type: "authenticated" }] }]);
     });
 
     it("a branch without a viewer condition", () => {

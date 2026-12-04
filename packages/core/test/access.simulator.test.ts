@@ -29,17 +29,17 @@ const fromSimulatorToken = (value: string) => (value === simulator.CLAIM ? CLAIM
 function atom(from: simulator.Atom): Atom {
   switch (from.t) {
     case "own":
-      return { t: "token", kind: from.kind, column: from.column };
+      return { type: "token", kind: from.kind, column: from.column };
     case "ownId":
-      return { t: "id", kind: from.kind };
+      return { type: "id", kind: from.kind };
     case "claim":
-      return { t: "claim", name: "staff" };
+      return { type: "claim", name: "staff" };
     case "local":
-      return { t: "local", condition: { t: "eq", field: from.column, value: from.value } };
+      return { type: "local", condition: { type: "eq", field: from.column, value: from.value } };
     case "edge":
-      return { t: "edge", relation: from.column, column: from.column, model: from.target };
+      return { type: "edge", relation: from.column, column: from.column, model: from.target };
     case "parentCondition":
-      return { t: "parent", relation: from.column, column: from.column, model: from.target, condition: { t: "eq", field: from.field, value: from.value } };
+      return { type: "parent", relation: from.column, column: from.column, model: from.target, condition: { type: "eq", field: from.field, value: from.value } };
   }
 }
 

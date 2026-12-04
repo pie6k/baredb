@@ -142,10 +142,10 @@ class PlanCompiler {
     }
     const renamed = this.finishNames();
     const rename = (kind: string) => renamed.get(kind) ?? kind;
-    const renameRef = (ref: TokenRef): TokenRef => (ref.t === "claim" ? ref : { ...ref, kind: rename(ref.kind) });
+    const renameRef = (ref: TokenRef): TokenRef => (ref.type === "claim" ? ref : { ...ref, kind: rename(ref.kind) });
     const renameTerm = (term: Term): Term => ({
       ...term,
-      atoms: term.atoms.map((atom): Atom => (atom.t === "deny" ? { ...atom, token: renameRef(atom.token) } : atom.t === "token" || atom.t === "id" || atom.t === "fkToken" || atom.t === "global" ? renameRef(atom) : atom)),
+      atoms: term.atoms.map((atom): Atom => (atom.type === "deny" ? { ...atom, token: renameRef(atom.token) } : atom.type === "token" || atom.type === "id" || atom.type === "fkToken" || atom.type === "global" ? renameRef(atom) : atom)),
     });
     const final = Object.fromEntries(
       Object.entries(models).map(([model, access]) => [
@@ -158,7 +158,7 @@ class PlanCompiler {
       const anchor = kind.anchor.t === "composed" ? { ...kind.anchor, inner: rename(kind.anchor.inner) } : kind.anchor;
       kinds.set(rename(kind.id), { ...kind, id: rename(kind.id), anchor });
     }
-    const usesPublic = Object.values(final).some((access) => access.read.some((term) => term.atoms.some((atom) => atom.t === "public")));
+    const usesPublic = Object.values(final).some((access) => access.read.some((term) => term.atoms.some((atom) => atom.type === "public")));
     return { plan: accessPlan(final), kinds, membershipSources: [...this.membership.values()], viewerFields: this.viewerFields, usesPublic };
   }
 
@@ -253,11 +253,11 @@ class PlanCompiler {
       switch (expr.t) {
         case "public":
         case "authenticated":
-          atoms.push({ t: expr.t });
+          atoms.push({ type: expr.t });
           positive = true;
           break;
         case "claim":
-          atoms.push({ t: "claim", name: expr.name });
+          atoms.push({ type: "claim", name: expr.name });
           positive = true;
           break;
         case "explicit":
@@ -274,7 +274,7 @@ class PlanCompiler {
         case "not": {
           const item = expr.item;
           let denied: TokenRef | null;
-          if (item.t === "claim") denied = { t: "claim", name: item.name };
+          if (item.t === "claim") denied = { type: "claim", name: item.name };
           else if (item.t === "explicit") denied = this.explicit(model, item, label);
           else if (item.t === "some" && hasViewer(item.where)) {
             const filters: Expr[] = [];
@@ -283,7 +283,7 @@ class PlanCompiler {
             denied = this.membershipAtom(model, { ...item, where: and(conjuncts[0]!.map(namedWrap)) }, literal.names, label, filters);
             if (filters.length) throw new AccessCompileError(`${label}: a negated membership can't also test the viewer's row (${describe(expr)}); move the viewer condition out of $.not`);
           } else throw notError(label, item);
-          if (denied) atoms.push({ t: "deny", token: denied });
+          if (denied) atoms.push({ type: "deny", token: denied });
           denies = true;
           break;
         }
@@ -296,7 +296,7 @@ class PlanCompiler {
           }
           const relation = meta.forward[expr.rels[0]!];
           if (!relation) throw new AccessCompileError(`Unknown relation "${expr.rels[0]}" on ${model}`);
-          atoms.push({ t: "edge", relation: relation.name, column: relation.fk, model: relation.target });
+          atoms.push({ type: "edge", relation: relation.name, column: relation.fk, model: relation.target });
           break;
         }
         case "cmp": {
@@ -316,12 +316,12 @@ class PlanCompiler {
               );
             }
             this.checkUnrestricted(model, ref.field, label, expr);
-            const named: TokenRef = { t: "token", kind: claimKind(claim), column: ref.field };
+            const named: TokenRef = { type: "token", kind: claimKind(claim), column: ref.field };
             if (expr.op === "eq") {
               atoms.push(named);
               positive = true;
             } else {
-              atoms.push({ t: "deny", token: named });
+              atoms.push({ type: "deny", token: named });
               denies = true;
             }
             break;
@@ -335,17 +335,17 @@ class PlanCompiler {
             const target = this.targetOf(model, ref.rels);
             this.checkUnrestricted(target, ref.field, label, expr);
             const relation = meta.forward[ref.rels[0]!]!;
-            const atom: Atom = { t: "parent", relation: relation.name, column: relation.fk, model: relation.target, condition: this.condition(expr, ref.field, label) };
+            const atom: Atom = { type: "parent", relation: relation.name, column: relation.fk, model: relation.target, condition: this.condition(expr, ref.field, label) };
             atoms.push(atom);
             parents.push({ relation: relation.name, expr, atom, names: literal.names });
             break;
           }
           this.checkUnrestricted(model, ref.field, label, expr);
           if (expr.op === "eq" && isViewerId(expr.value)) {
-            atoms.push({ t: "token", kind: "user", column: ref.field });
+            atoms.push({ type: "token", kind: "user", column: ref.field });
             positive = true;
           } else {
-            atoms.push({ t: "local", condition: this.condition(expr, ref.field, label) });
+            atoms.push({ type: "local", condition: this.condition(expr, ref.field, label) });
             if (isViewerId(expr.value)) positive = true;
           }
           break;
@@ -356,7 +356,7 @@ class PlanCompiler {
     }
 
     for (const parent of parents) {
-      if (atoms.some((atom) => atom.t === "edge" && atom.relation === parent.relation)) continue;
+      if (atoms.some((atom) => atom.type === "edge" && atom.relation === parent.relation)) continue;
       if (parent.expr.op === "eq" && isViewerId(parent.expr.value)) {
         // `row.team.ownerId.is($.viewer.id)` without canRead(row.team): the viewer holds the ids of the teams it owns.
         atoms[atoms.indexOf(parent.atom)] = this.parentViewerAtom(model, parent.relation, this.ownRef(model, parent.expr.ref).field, parent.names);
@@ -370,13 +370,13 @@ class PlanCompiler {
     if (viewerFilters.length) {
       const filter = and(viewerFilters);
       const id = `viewer[${describe(filter)}]`;
-      atoms.push({ t: "global", kind: this.registerKind({ id, anchor: { t: "viewer" }, viewerFilter: filter }, id, null) });
+      atoms.push({ type: "global", kind: this.registerKind({ id, anchor: { t: "viewer" }, viewerFilter: filter }, id, null) });
       positive = true;
     }
-    const edges = atoms.some((atom) => atom.t === "edge");
+    const edges = atoms.some((atom) => atom.type === "edge");
     if (!positive && !edges) {
       // A deny alone reads like "every signed-in viewer but": sessions only gain rows through what they hold.
-      if (denies) atoms.push({ t: "authenticated" });
+      if (denies) atoms.push({ type: "authenticated" });
       else {
         const branch = conjunct.length ? describe(and(conjunct.map((literal) => literal.expr))) : "true";
         throw new AccessCompileError(
@@ -426,15 +426,15 @@ class PlanCompiler {
   }
 
   private condition(expr: Extract<Expr, { t: "cmp" }>, field: string, label: string): Cond {
-    if (expr.op === "in" || expr.op === "nin") return { t: expr.op, field, values: (expr.value as readonly unknown[]).map((value) => scalar(value, label, expr)) };
+    if (expr.op === "in" || expr.op === "nin") return { type: expr.op, field, values: (expr.value as readonly unknown[]).map((value) => scalar(value, label, expr)) };
     const value = expr.value as Value;
     if (value.t === "claim") throw new AccessCompileError(`${label}: ${describe(expr)} compares a claim here; compare claims with the row's own columns`);
-    return { t: expr.op, field, value: value.t === "viewerId" ? { viewerId: true } : scalar(value.v, label, expr) };
+    return { type: expr.op, field, value: value.t === "viewerId" ? { viewerId: true } : scalar(value.v, label, expr) };
   }
 
   private explicit(model: string, expr: Extract<Expr, { t: "explicit" }>, label: string): TokenRef {
     const kind = this.registerKind({ id: expr.name, anchor: { t: "explicit", name: expr.name }, viewerFilter: null }, `explicit:${expr.name}`, null);
-    if (!expr.ref) return { t: "global", kind };
+    if (!expr.ref) return { type: "global", kind };
     const ref = this.ownRef(model, expr.ref);
     if (ref.rels.length) {
       throw new AccessCompileError(
@@ -442,7 +442,7 @@ class PlanCompiler {
       );
     }
     this.checkUnrestricted(model, ref.field, label, expr);
-    return ref.field === "id" ? { t: "id", kind } : { t: "fkToken", kind, column: ref.field };
+    return ref.field === "id" ? { type: "id", kind } : { type: "fkToken", kind, column: ref.field };
   }
 
   /**
@@ -510,8 +510,8 @@ class PlanCompiler {
     const name = allNames.length ? allNames[allNames.length - 1]! : null;
     const description = `${parentModel}.${expr.inverse}${anchor.filter ? `{${describe(anchor.filter)}}` : ""}${describeClaims(anchor.claims)}`;
     const kind = this.registerKind({ id: description, anchor, viewerFilter: null }, stableStringify(anchor), name);
-    if (!expr.rels.length) return { t: "id", kind };
-    return { t: "fkToken", kind, column: this.schema.meta[model]!.forward[expr.rels[0]!]!.fk };
+    if (!expr.rels.length) return { type: "id", kind };
+    return { type: "fkToken", kind, column: this.schema.meta[model]!.forward[expr.rels[0]!]!.fk };
   }
 
   /**
@@ -533,7 +533,7 @@ class PlanCompiler {
     const innerExpr = innerLiteral.expr as Extract<Expr, { t: "some" }>;
     const inner = this.membershipAtom(inverse.source, innerExpr, innerLiteral.names, label, viewerFilters, true);
     if (!inner) return null;
-    if (inner.t !== "id" && inner.t !== "fkToken") throw new AccessCompileError(`${label}: ${describe(expr)} can't be computed for the viewer`);
+    if (inner.type !== "id" && inner.type !== "fkToken") throw new AccessCompileError(`${label}: ${describe(expr)} can't be computed for the viewer`);
     const filters: Expr[] = [];
     const claims: ClaimFilter[] = [];
     for (const literal of literals) {
@@ -557,7 +557,7 @@ class PlanCompiler {
       t: "composed",
       source: inverse.source,
       fk: inverse.fk,
-      via: inner.t === "id" ? "id" : inner.column,
+      via: inner.type === "id" ? "id" : inner.column,
       inner: inner.kind,
       filter: filters.length ? and(filters) : null,
       ...(claims.length ? { claims: sortedClaims(claims) } : {}),
@@ -565,8 +565,8 @@ class PlanCompiler {
     const name = names.length ? names[names.length - 1]! : null;
     const description = `${parentModel}.${expr.inverse}(${inner.kind})${anchor.filter ? `{${describe(anchor.filter)}}` : ""}${describeClaims(anchor.claims)}`;
     const kind = this.registerKind({ id: description, anchor, viewerFilter: null }, stableStringify(anchor), name);
-    if (!expr.rels.length) return { t: "id", kind };
-    return { t: "fkToken", kind, column: this.schema.meta[model]!.forward[expr.rels[0]!]!.fk };
+    if (!expr.rels.length) return { type: "id", kind };
+    return { type: "fkToken", kind, column: this.schema.meta[model]!.forward[expr.rels[0]!]!.fk };
   }
 
   /** `row.rel.field.is($.viewer.id)` outside `$.canRead(row.rel)`: the viewer holds the ids of `rel` rows naming it. */
@@ -576,7 +576,7 @@ class PlanCompiler {
     this.addMembershipSource(anchor);
     const name = names.length ? names[names.length - 1]! : null;
     const kind = this.registerKind({ id: `${relation.target}.${field}`, anchor, viewerFilter: null }, stableStringify(anchor), name);
-    return { t: "fkToken", kind, column: relation.fk };
+    return { type: "fkToken", kind, column: relation.fk };
   }
 
   private addMembershipSource(anchor: Extract<ViewerKindAnchor, { t: "members" }>) {

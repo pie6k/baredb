@@ -2,7 +2,7 @@
 import "fake-indexeddb/auto";
 import { afterEach, expect, it, vi } from "vitest";
 import { createDatabaseClient, indexedDb } from "@clientdb/client";
-import { PROTOCOL_VERSION, type StreamMessage } from "@clientdb/core";
+import { type StreamMessage } from "@clientdb/core";
 import { issuesSchema } from "@clientdb/fixtures";
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -23,10 +23,10 @@ function fakeServer(state: { viewer: string | null } = { viewer: "alice" }) {
     // Every request names the client's model hashes; these tests are about the rest of the address.
     urls.push(url.replace(/[?&]modelHashes=[^&]*/, (match) => (match.startsWith("?") ? "?" : "")).replace(/\?$/, "").replace("?&", "?"));
     const viewer = state.viewer === null ? null : { model: "user", id: state.viewer };
-    const meta: StreamMessage = { t: "meta", protocol: PROTOCOL_VERSION, syncId: "1", tokens: state.viewer ? [`user:${state.viewer}`] : [], planHash: "", schema: issuesSchema.id, compatibility: "current", viewer, claims: {}, readOnly: viewer === null };
+    const meta: StreamMessage = { type: "meta", syncId: "1", tokens: state.viewer ? [`user:${state.viewer}`] : [], planHash: "", schema: issuesSchema.id, compatibility: "current", viewer, claims: {}, readOnly: viewer === null, limits: { loads: 1000, forceSyncIds: 100, bodyBytes: 16777216 } };
     const lines: StreamMessage[] = url.includes("/bootstrap")
-      ? [meta, ...(state.viewer ? [{ t: "rows" as const, model: "user", rows: [[state.viewer, state.viewer.toUpperCase(), 1, [`user|${state.viewer}`]]] }] : []), { t: "end", syncId: "1" }]
-      : [meta, { t: "end", syncId: "1", confirmed: [], rejected: [] }];
+      ? [meta, ...(state.viewer ? [{ type: "rows" as const, model: "user", rows: [[state.viewer, state.viewer.toUpperCase(), 1, [`user|${state.viewer}`]]] }] : []), { type: "end", syncId: "1" }]
+      : [meta, { type: "end", syncId: "1", confirmed: [], rejected: [] }];
     return new Response(lines.map((l) => `${JSON.stringify(l)}\n`).join(""), { headers: { "content-type": "application/x-ndjson" } });
   };
   return { urls, fetch, state };

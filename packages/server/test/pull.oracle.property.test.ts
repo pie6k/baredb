@@ -48,8 +48,8 @@ describePg("oracle property over HTTP pull (serverless, Next.js handlers)", () =
                       else
                         for (const line of text.trim().split("\n")) {
                           const m = JSON.parse(line);
-                          if (m.t === "actions") actions.push(...m.actions);
-                          if (m.t === "rows") for (const row of m.rows) actions.push({ type: "upsert", model: m.model, id: row[0], stamp: 0, row: row.slice(0, agencySchema.meta[m.model as keyof typeof agencySchema.meta].fieldNames.length) });
+                          if (m.type === "actions") actions.push(...m.actions);
+                          if (m.type === "rows") for (const row of m.rows) actions.push({ type: "upsert", model: m.model, id: row[0], stamp: 0, row: row.slice(0, agencySchema.meta[m.model as keyof typeof agencySchema.meta].fieldNames.length) });
                         }
                       received.push({ viewerId, actions });
                     }

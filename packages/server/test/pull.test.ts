@@ -6,7 +6,7 @@ import { generateId } from "@clientdb/schema";
 import { clientdbHandler, connectClient, createSession, type SyncEngine } from "@clientdb/server";
 import { issuesPermissions } from "./issuesPermissions";
 import { describePg, freshEngine } from "./pg";
-import { PROTOCOL_VERSION } from "@clientdb/core";
+import { PROTOCOL_VERSION, clientHeaders } from "@clientdb/core";
 
 const tenant = "pull";
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -59,7 +59,7 @@ async function serverless() {
     const response = await (request.method === "GET" ? route.GET(request) : route.POST(request));
     if (request.nextUrl.pathname.endsWith("/pull")) {
       const text = await response.clone().text();
-      pulls.push(text.trim().split("\n").map((line) => JSON.parse(line).t));
+      pulls.push(text.trim().split("\n").map((line) => JSON.parse(line).type));
     }
     return response;
   };
@@ -75,33 +75,49 @@ async function serverless() {
 const tx = (clientId: string, operations: WireTransaction["operations"]): WireTransaction => ({ clientId, clientTransactionId: generateId(), operations });
 
 describePg("socket-free sync (HTTP pull/push, Next.js route handlers)", () => {
-  it("Next.js route handlers: auth, NDJSON bootstrap, idempotent push, pull with confirmations", async () => {
+  it("Next.js route handlers: auth, NDJSON bootstrap, idempotent writes, pull with confirmations", async () => {
     const { route, ids } = await serverless();
-    const req = (path: string, init?: RequestInit & { token?: string | null }) =>
-      new NextRequest(`http://app.test/api/sync/${path}`, { ...init, headers: { ...(init?.token === null ? {} : { authorization: `Bearer ${init?.token ?? ids.alice}` }), "content-type": "application/json", "clientdb-schema": issuesSchema.id } } as never);
+    const req = (path: string, init?: RequestInit & { token?: string | null; clientId?: string; planHash?: string }) =>
+      new NextRequest(`http://app.test/api/sync/${path}`, {
+        ...init,
+        headers: {
+          ...(init?.token === null ? {} : { authorization: `Bearer ${init?.token ?? ids.alice}` }),
+          "content-type": "application/json",
+          ...clientHeaders({ schema: issuesSchema.id, clientId: init?.clientId ?? "next-client", planHash: init?.planHash }),
+        },
+      } as never);
 
     expect((await route.GET(req("bootstrap", { token: null }))).status).toBe(401);
     const boot = await route.GET(req("bootstrap"));
     expect(boot.headers.get("content-type")).toBe("application/x-ndjson");
     const lines = (await boot.text()).trim().split("\n").map((l) => JSON.parse(l));
-    expect(lines[0].t).toBe("meta");
-    expect(lines.at(-1).t).toBe("end");
+    expect(lines[0].type).toBe("meta");
+    expect(lines.at(-1).type).toBe("end");
     const since = lines[0].syncId as string;
 
     const update = tx("next-client", [{ type: "update", model: "issue", id: ids.i1, data: { title: "From a route handler" } }]);
-    const push = await route.POST(req("push", { method: "POST", body: JSON.stringify({ clientId: "next-client", transactions: [update] }) }));
-    expect((await push.json()).results).toEqual([{ clientTransactionId: update.clientTransactionId, status: "ok" }]);
-    const again = await route.POST(req("push", { method: "POST", body: JSON.stringify({ clientId: "next-client", transactions: [update] }) }));
-    expect((await again.json()).results[0].status).toBe("duplicate");
+    const send = async (transactions: unknown[], token?: string) => {
+      const response = await route.POST(req("pull", { method: "POST", token, body: JSON.stringify({ sinceSyncId: since, knownTokens: [], transactions }) }));
+      return (await response.text()).trim().split("\n").map((l) => JSON.parse(l)).at(-1);
+    };
+    expect(await send([update])).toMatchObject({ type: "end", confirmed: [update.clientTransactionId], rejected: [] });
+    // Sent again (its answer was lost): applied once, confirmed again.
+    expect(await send([update])).toMatchObject({ type: "end", confirmed: [update.clientTransactionId], rejected: [] });
     const forbidden = tx("next-client", [{ type: "update", model: "issue", id: ids.i1, data: { hidden: true } }]);
-    const bobPush = await route.POST(req("push", { method: "POST", token: ids.bob, body: JSON.stringify({ clientId: "bob-client", transactions: [forbidden] }) }));
-    expect((await bobPush.json()).results[0]).toMatchObject({ status: "rejected", rejection: { code: "Forbidden" } });
+    expect(await send([forbidden], ids.bob)).toMatchObject({ type: "end", rejected: [{ clientTransactionId: forbidden.clientTransactionId, code: "Forbidden" }] });
 
-    const pull = await route.POST(req("pull", { method: "POST", body: JSON.stringify({ protocol: PROTOCOL_VERSION, clientId: "next-client", since, knownTokens: lines[0].tokens, planHash: lines[0].planHash, pending: [update.clientTransactionId] }) }));
-    const messages = (await pull.text()).trim().split("\n").map((l) => JSON.parse(l));
-    expect(messages.map((m) => m.t)).toEqual(["meta", "actions", "end"]);
+    const pullFrom = async (clientId: string, pending: string[]) => {
+      const body = JSON.stringify({ sinceSyncId: since, knownTokens: lines[0].tokens, pending });
+      const pull = await route.POST(req("pull", { method: "POST", clientId, planHash: lines[0].planHash, body }));
+      return (await pull.text()).trim().split("\n").map((l) => JSON.parse(l));
+    };
+    // The writer gets its confirmation; another client of the viewer gets the change.
+    const own = await pullFrom("next-client", [update.clientTransactionId]);
+    expect(own.at(-1)).toMatchObject({ type: "end", confirmed: [update.clientTransactionId] });
+    expect(own[0].plan).toBeUndefined();
+    const messages = await pullFrom("other-client", []);
+    expect(messages.map((m) => m.type)).toEqual(["meta", "actions", "end"]);
     expect(messages[1].actions.some((a: { type: string; row?: unknown[] }) => a.type === "upsert" && a.row?.[issuesSchema.meta.issue.fieldIndex.title!] === "From a route handler")).toBe(true);
-    expect(messages[2].confirmed).toEqual([update.clientTransactionId]);
     expect((await route.GET(req("nope"))).status).toBe(404);
   });
 
@@ -171,7 +187,7 @@ describePg("socket-free sync (HTTP pull/push, Next.js route handlers)", () => {
     const row = await env.pool.query(`SELECT title FROM m_issue WHERE id = $1`, [ids.i1]);
     const pulled = [];
     for await (const m of instances[0]!.bootstrap(createSession(ids.bob, { tenant }))) pulled.push(m);
-    const issue = pulled.flatMap((m) => (m.t === "rows" && m.model === "issue" ? m.rows : [])).find((values) => values[0] === ids.i1);
+    const issue = pulled.flatMap((m) => (m.type === "rows" && m.model === "issue" ? m.rows : [])).find((values) => values[0] === ids.i1);
     expect(issue?.[issuesSchema.meta.issue.fieldIndex.title!]).toBe(row.rows[0].title);
   });
 

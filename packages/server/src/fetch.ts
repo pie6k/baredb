@@ -1,7 +1,26 @@
-import { PROTOCOL_VERSION, SCHEMA_HEADER, type ForceSyncRequest, type LoadMode, type PullRequest, type QueryRequest, type RevalidateRequest, type SchemaRegistration, type SyncAction, type WireTransaction } from "@clientdb/core";
+import {
+  CLIENT_ID_HEADER,
+  ERROR_STATUS,
+  PARTIAL_MAX_LOADS,
+  PLAN_HASH_HEADER,
+  PROTOCOL_HEADER,
+  PROTOCOL_VERSION,
+  SCHEMA_HEADER,
+  type ErrorCode,
+  type ErrorMessage,
+  type ForceSyncRequest,
+  type LoadMode,
+  type PartialRequest,
+  type PullRequest,
+  type QueryRequest,
+  type RevalidateRequest,
+  type SchemaRegistration,
+  type SessionPermission,
+  type SyncAction,
+} from "@clientdb/core";
 import type { SchemaManifest } from "@clientdb/schema";
 import { assertSecret, isLoadMode, mintSyncToken, requestToken, resolveSession, verifySyncToken, type Session, type SessionFn, type SyncTokenOptions } from "./auth";
-import { assertLoadAllowed, NotAllowedError, RequestError, Unavailable, type SyncEngine } from "./engine";
+import { assertLoadAllowed, DEFAULT_BODY_LIMIT, NotAllowedError, RequestError, Unavailable, type SyncEngine } from "./engine";
 import { InterestCache } from "./interestCache";
 
 /**
@@ -63,7 +82,7 @@ export interface CorsOptions {
   readonly credentials?: boolean;
 }
 
-export const DEFAULT_BODY_LIMIT = 16 * 1024 * 1024;
+export { DEFAULT_BODY_LIMIT };
 
 /** Whether `cors` lets a browser page on `origin` call the endpoints. */
 export function originAllowed(cors: CorsOptions, origin: string): boolean {
@@ -138,16 +157,7 @@ export function anonymousMismatch(usesPublic: boolean, anonymous: boolean): stri
 export type PullRequestBody = PullRequest;
 
 /** Body of `POST …/partial`: the load keys a client read in one tick. */
-export interface PartialRequestBody {
-  /** The asking client: a server with its socket open closes that socket when this request's session differs. */
-  readonly clientId?: string;
-  readonly loads: readonly { readonly model: string; readonly field: string | null; readonly key: string | null }[];
-}
-
-export interface PushRequestBody {
-  readonly clientId: string;
-  readonly transactions: readonly WireTransaction[];
-}
+export type PartialRequestBody = PartialRequest;
 
 /** A load mode from a query parameter or body: absent means `"schema"`; null when it names none. */
 function loadParameter(value: unknown): LoadMode | null {
@@ -168,6 +178,27 @@ function sharedRows<T>(answer: T, shared: ReadonlySet<string> | null): T {
 }
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
+
+/** An error answer: `{ type: "error", code, message }` with the code's HTTP status (or `status`: 413 and 415 are `BadRequest`). */
+export function errorResponse(code: ErrorCode, message: string, options: { permission?: SessionPermission; status?: number } = {}): Response {
+  const body: ErrorMessage = { type: "error", code, message, ...(options.permission ? { permission: options.permission } : {}) };
+  return json(body, options.status ?? ERROR_STATUS[code]);
+}
+
+/** Request headers a cross-origin preflight must allow. */
+const ALLOWED_HEADERS = ["authorization", "content-type", PROTOCOL_HEADER, SCHEMA_HEADER, CLIENT_ID_HEADER, PLAN_HASH_HEADER].join(", ");
+
+/** The endpoints and their methods; anything else is `NotFound`. */
+const ROUTES: Readonly<Record<string, "GET" | "POST">> = {
+  token: "GET",
+  schema: "POST",
+  bootstrap: "GET",
+  pull: "POST",
+  partial: "POST",
+  query: "POST",
+  revalidate: "POST",
+  "force-sync": "POST",
+};
 
 /** How long a streamed response may wait for the device to take its next chunk before it is ended (see `downloadIdleTimeoutMs`). */
 export const DEFAULT_DOWNLOAD_IDLE_TIMEOUT_MS = 60_000;
@@ -202,28 +233,42 @@ function ndjson(iterator: AsyncIterator<unknown> | Iterator<unknown>, failed: (e
 }
 
 /**
+ * Reads a stream's first message before answering, so what fails before the stream starts (a transaction the pull
+ * carries that can't reach the database, a refused request) is answered with its status instead of a broken stream.
+ */
+async function started<T>(iterator: AsyncIterator<T>): Promise<AsyncIterator<T>> {
+  const first = await iterator.next();
+  let sent = false;
+  return {
+    next: () => {
+      if (sent) return iterator.next();
+      sent = true;
+      return Promise.resolve(first);
+    },
+    return: (value?: unknown) => iterator.return?.(value) ?? Promise.resolve({ done: true, value: undefined as T }),
+  };
+}
+
+/**
  * Fetch-standard (`Request` → `Response`) sync endpoints, usable from any runtime that speaks the Fetch
  * API (Next.js route handlers, Node, Bun, Deno with a Postgres driver). Routes by the last path segment:
- * - `GET  …/bootstrap`: NDJSON bootstrap (`?load=lazy`: only `meta` and `end`; `?load=all`: every model; `?planHash=`:
- *   the plan the client has, `meta` carries the plan when it differs).
- * - `POST …/pull`: NDJSON catch-up from `since` (optionally pushing `transactions` first).
- * - `POST …/push`: apply transactions (idempotent), JSON results.
- * - `GET  …/partial?model=&field=&key=`: JSON `{ actions, covered, stamp, tokens, planHash }` for a lazy load (`field`
- *   one of the model's load keys).
- * - `POST …/partial` with `{ loads: [{ model, field, key }] }`: the same for many loads at once.
+ * - `GET  …/bootstrap`: NDJSON bootstrap (`?load=lazy`: only `meta` and `end`; `?load=all`: every model).
+ * - `POST …/pull`: NDJSON catch-up from `sinceSyncId` (pushing `transactions` first).
+ * - `POST …/partial` with `{ loads: [{ model, field, key }] }`: JSON `{ actions, covered, stamp, tokens, planHash }`
+ *   for lazy loads (`field` one of the model's load keys).
  * - `POST …/query` with `{ model, where, orderBy, limit, after }`: one page of a server query, JSON
- *   `{ actions, covered, stamp, tokens, planHash, ids, cursor }`; 403/400 `{ t: "error", code, message }` outside the model's `query` rules.
- * - `POST …/revalidate` with `{ items, digests?, planHash? }`: the items' rows as of now (see `SyncEngine.revalidate`),
- *   JSON `{ stamp, syncId, tokens, planHash, plan?, items }`.
+ *   `{ actions, covered, stamp, tokens, planHash, ids, cursor }`; 403 `Forbidden` outside the model's `query` rules.
+ * - `POST …/revalidate` with `{ items, digests? }`: the items' rows as of now (see `SyncEngine.revalidate`),
+ *   JSON `{ stamp, syncId, tokens, planHash, items }`.
  * - `POST …/force-sync` with `{ model, ids }`: revalidates those rows (see `SyncEngine.forceSync`), JSON
  *   `{ actions, covered, stamp, tokens, planHash, missing }`.
  * - `POST …/schema` with `{ models }`: records the manifest of a schema id the server answered `SchemaUnknown`, JSON `{ schema }`.
- *
- * Every request but `/token` and `/schema` names the client's schema id in `ClientDB-Schema`: 409 `ProtocolMismatch`
- * without it, 412 `SchemaUnknown` when the server has no manifest for it.
- * A session that may not do what a request asks (`SyncSession.load`, `SyncSession.forceSync`) is answered 403
- * `{ t: "error", code: "NotAllowed", permission, message }`.
  * - `GET  …/token` (with `tokens`): a short-lived sync token carrying the signed-in session.
+ *
+ * Every request names its protocol in `ClientDB-Protocol` (409 `ProtocolMismatch` otherwise); every request but
+ * `/token` and `/schema` names the client's schema id in `ClientDB-Schema` (412 `SchemaUnknown` when the server has no
+ * manifest for it) and the client in `ClientDB-Client-Id`; `ClientDB-Plan-Hash` names the plan the client has, and
+ * every answer carries the plan unless it names the server's. Every error is `{ type: "error", code, message }`.
  */
 /** Internal to `createSyncServer`: told the session each request from a client resolved (its open socket compares). */
 export interface FetchHandlerHooks {
@@ -258,109 +303,101 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
       console.error("clientdb: onError threw", thrown);
     }
   };
-  const seen = (body: unknown, session: Session) => {
-    const clientId = (body as { clientId?: unknown } | null)?.clientId;
-    if (typeof clientId === "string" && hooks.requestSession) hooks.requestSession(clientId, session);
-  };
-
   const handle = async (request: Request): Promise<Response> => {
     const problem = await engine.servingProblem();
-    if (problem) return json({ t: "error", code: "NotMigrated", message: problem }, 503);
+    if (problem) return errorResponse("NotMigrated", problem);
+    const protocol = request.headers.get(PROTOCOL_HEADER);
+    if (protocol !== String(PROTOCOL_VERSION)) {
+      const named = protocol === null ? "names none" : `speaks ${protocol}`;
+      return errorResponse("ProtocolMismatch", `server speaks protocol ${PROTOCOL_VERSION} (ClientDB-Protocol: ${PROTOCOL_VERSION}), the request ${named}: reload the app`);
+    }
     const url = new URL(request.url);
     const route = url.pathname.split("/").filter(Boolean).pop() ?? "";
+    if (!Object.hasOwn(ROUTES, route) || ROUTES[route] !== request.method || (route === "token" && !options.tokens)) {
+      return errorResponse("NotFound", `no ${request.method} …/${route} endpoint`);
+    }
     const session = await resolve(request, route);
-    if (!session) return json({ t: "error", code: "Unauthorized", message: "no signed-in session" }, 401);
-    if (route === "token" && request.method === "GET" && options.tokens) return json(await mintSyncToken(session, options.tokens));
-    if (route === "schema" && request.method === "POST") {
+    if (!session) return errorResponse("Unauthorized", "no signed-in session");
+    if (route === "token") return json(await mintSyncToken(session, options.tokens!));
+    if (route === "schema") {
       const body = (await readJson(request, bodyLimit)) as SchemaRegistration;
       return json({ schema: await engine.registerSchema(body?.models) });
     }
     const schemaId = request.headers.get(SCHEMA_HEADER);
-    if (!schemaId) return json({ t: "error", code: "ProtocolMismatch", message: `server speaks protocol ${PROTOCOL_VERSION}, whose requests name their schema in ClientDB-Schema` }, 409);
+    if (!schemaId) return errorResponse("BadRequest", "ClientDB-Schema is required: the client's schema id");
     const manifest: SchemaManifest | null = await engine.resolveSchema(schemaId);
-    if (!manifest) return json({ t: "error", code: "SchemaUnknown", message: `schema ${schemaId} is unknown here: POST its manifest to /schema, then retry` }, 412);
+    if (!manifest) return errorResponse("SchemaUnknown", `schema ${schemaId} is unknown here: POST its manifest to /schema, then retry`);
+    const clientId = request.headers.get(CLIENT_ID_HEADER);
+    if (!clientId) return errorResponse("BadRequest", "ClientDB-Client-Id is required: the client's id");
+    hooks.requestSession?.(clientId, session);
+    const planHash = request.headers.get(PLAN_HASH_HEADER);
     const shared = engine.sharedModels(manifest);
-    if (route === "bootstrap" && request.method === "GET") {
+    const read = { sequenceInline: inline, planHash };
+    if (route === "bootstrap") {
       const models = url.searchParams.get("models");
       const load = loadParameter(url.searchParams.get("load"));
-      if (!load) return json({ t: "error", code: "Validation", message: 'load must be "lazy", "schema" or "all"' }, 400);
+      if (!load) return errorResponse("BadRequest", 'load must be "lazy", "schema" or "all"');
       assertLoadAllowed(session, load);
       const bootstrap = engine.bootstrap(session, {
         models: models ? models.split(",") : undefined,
         manifest,
         load,
-        planHash: url.searchParams.get("planHash"),
+        planHash,
+        bodyLimit,
         sequenceInline: inline,
       });
       return ndjson(bootstrap[Symbol.asyncIterator](), (error) => report(error, request, "clientdb: bootstrap stream failed"), options.downloadIdleTimeoutMs);
     }
-    if (route === "pull" && request.method === "POST") {
+    if (route === "pull") {
       const body = (await readJson(request, bodyLimit)) as PullRequestBody;
-      if (!body?.clientId || body.since === undefined || body.since === null) return json({ error: "clientId and since are required" }, 400);
-      if (body.protocol !== PROTOCOL_VERSION) return json({ t: "error", code: "ProtocolMismatch", message: `server speaks protocol ${PROTOCOL_VERSION}` }, 409);
-      seen(body, session);
+      if (typeof body?.sinceSyncId !== "string") return errorResponse("BadRequest", "sinceSyncId is required");
       const load = loadParameter(body.load ?? null);
-      if (!load) return json({ t: "error", code: "Validation", message: 'load must be "lazy", "schema" or "all"' }, 400);
+      if (!load) return errorResponse("BadRequest", 'load must be "lazy", "schema" or "all"');
       assertLoadAllowed(session, load);
-      const interest = interests.resolve(`${session.tenant}\0${session.viewer ?? ""}\0${body.clientId}`, body);
-      if (interest === "unknown") return ndjson([{ t: "interestUnknown" }].values());
+      const interest = interests.resolve(`${session.tenant}\0${session.viewer ?? ""}\0${clientId}`, body);
+      if (interest === "unknown") return ndjson([{ type: "interestUnknown" }].values());
       return ndjson(
-        engine
-          .pull({
-            session,
-            load,
-            clientId: body.clientId,
-            since: String(body.since),
-            knownTokens: Array.isArray(body.knownTokens) ? body.knownTokens : [],
-            planHash: typeof body.planHash === "string" ? body.planHash : null,
-            clientIds: body.clientIds,
-            interest,
-            manifest,
-            replays: Array.isArray(body.replays) ? body.replays : undefined,
-            pending: body.pending,
-            transactions: body.transactions,
-            sequenceInline: inline,
-          })
-          [Symbol.asyncIterator](),
+        await started(
+          engine
+            .pull({
+              session,
+              load,
+              clientId,
+              since: body.sinceSyncId,
+              knownTokens: Array.isArray(body.knownTokens) ? body.knownTokens : [],
+              planHash,
+              clientIds: body.clientIds,
+              interest,
+              manifest,
+              replays: Array.isArray(body.replays) ? body.replays : undefined,
+              pending: body.pending,
+              transactions: body.transactions,
+              sequenceInline: inline,
+              bodyLimit,
+            })
+            [Symbol.asyncIterator](),
+        ),
         (error) => report(error, request, "clientdb: pull stream failed"),
         options.downloadIdleTimeoutMs,
       );
     }
-    if (route === "push" && request.method === "POST") {
-      const body = (await readJson(request, bodyLimit)) as PushRequestBody;
-      if (!body?.clientId || !Array.isArray(body.transactions)) return json({ error: "clientId and transactions are required" }, 400);
-      seen(body, session);
-      const results = await engine.push({ session, clientId: body.clientId, transactions: body.transactions, manifest, sequenceInline: inline });
-      return json({ results });
-    }
-    if (route === "partial" && request.method === "GET") {
-      const field = url.searchParams.get("field") || null;
-      const load = { model: url.searchParams.get("model") ?? "", field, key: field === null ? null : url.searchParams.get("key") };
-      return json(sharedRows(await engine.partialMany(session, [load], { sequenceInline: inline }), shared));
-    }
-    if (route === "partial" && request.method === "POST") {
+    if (route === "partial") {
       const body = (await readJson(request, bodyLimit)) as PartialRequestBody;
-      if (!Array.isArray(body?.loads) || body.loads.length > 1000) return json({ error: "loads (at most 1000) are required" }, 400);
-      seen(body, session);
+      if (!Array.isArray(body?.loads) || body.loads.length > PARTIAL_MAX_LOADS) return errorResponse("BadRequest", `loads (at most ${PARTIAL_MAX_LOADS}) are required`);
       const loads = body.loads.map((load) => ({ model: String(load.model), field: load.field ?? null, key: load.field == null ? null : load.key }));
-      return json(sharedRows(await engine.partialMany(session, loads, { sequenceInline: inline }), shared));
+      return json(sharedRows(await engine.partialMany(session, loads, read), shared));
     }
-    if (route === "query" && request.method === "POST") {
+    if (route === "query") {
       const body = (await readJson(request, bodyLimit)) as QueryRequest;
-      return json(sharedRows(await engine.query(session, body, { sequenceInline: inline }), shared));
+      return json(sharedRows(await engine.query(session, body, read), shared));
     }
-    if (route === "revalidate" && request.method === "POST") {
+    if (route === "revalidate") {
       const body = (await readJson(request, bodyLimit)) as RevalidateRequest;
-      if (!Array.isArray(body?.items)) return json({ t: "error", code: "Validation", message: "items are required" }, 400);
-      seen(body, session);
-      return json(sharedRows(await engine.revalidate(session, body, { sequenceInline: inline }), shared));
+      if (!Array.isArray(body?.items)) return errorResponse("BadRequest", "items are required");
+      return json(sharedRows(await engine.revalidate(session, body, read), shared));
     }
-    if (route === "force-sync" && request.method === "POST") {
-      const body = (await readJson(request, bodyLimit)) as ForceSyncRequest;
-      seen(body, session);
-      return json(sharedRows(await engine.forceSync(session, body, { sequenceInline: inline }), shared));
-    }
-    return json({ error: "not found" }, 404);
+    const body = (await readJson(request, bodyLimit)) as ForceSyncRequest;
+    return json(sharedRows(await engine.forceSync(session, body, read), shared));
   };
 
   return async (request) => {
@@ -369,7 +406,7 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
       const preflight: Record<string, string> = cors["access-control-allow-origin"]
         ? {
             "access-control-allow-methods": "GET, POST",
-            "access-control-allow-headers": request.headers.get("access-control-request-headers") ?? `authorization, content-type, ${SCHEMA_HEADER}`,
+            "access-control-allow-headers": request.headers.get("access-control-request-headers") ?? ALLOWED_HEADERS,
             "access-control-max-age": "7200",
           }
         : {};
@@ -379,16 +416,16 @@ export function createFetchHandler(engine: SyncEngine, options: FetchHandlerOpti
     try {
       response = await handle(request);
     } catch (error) {
-      if (error instanceof BodyError) response = json({ error: error.message }, error.status);
-      else if (error instanceof RequestError) response = json({ t: "error", code: error.code, message: error.message }, error.code === "Forbidden" ? 403 : 400);
-      else if (error instanceof NotAllowedError) response = json({ t: "error", code: "NotAllowed", permission: error.permission, message: error.message }, 403);
+      if (error instanceof BodyError) response = errorResponse("BadRequest", error.message, { status: error.status });
+      else if (error instanceof RequestError) response = errorResponse( error.code, error.message);
+      else if (error instanceof NotAllowedError) response = errorResponse("NotAllowed", error.message, { permission: error.permission });
       else if (error instanceof Unavailable) {
         report(error, request, "clientdb: request failed on a transient database error");
-        response = json({ t: "error", code: "Unavailable", message: error.message }, 503);
+        response = errorResponse("Unavailable", error.message);
       } else {
         report(error, request, "clientdb: request failed");
         // Database errors name tables and constraints; outside development, clients only learn that it failed.
-        response = json({ error: isProduction() ? "internal error" : (error as Error).message }, 500);
+        response = errorResponse("Internal", isProduction() ? "internal error" : (error as Error).message);
       }
     }
     for (const [name, value] of Object.entries(cors)) response.headers.set(name, value);

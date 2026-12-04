@@ -175,7 +175,7 @@ describe("access", () => {
     const hidden = seeded.issueRows[0]!;
     const plan = accessPlan({
       issue: {
-        read: [{ atoms: [{ t: "local", condition: { t: "eq", field: "hidden", value: false } }] }, { atoms: [{ t: "fkToken", kind: "team.admin", column: "teamId" }] }],
+        read: [{ atoms: [{ type: "local", condition: { type: "eq", field: "hidden", value: false } }] }, { atoms: [{ type: "fkToken", kind: "team.admin", column: "teamId" }] }],
         fields: {},
       },
     });

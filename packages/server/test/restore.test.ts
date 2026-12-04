@@ -60,7 +60,7 @@ const tokensIn = (packets: readonly SyncPacket[]) => {
 };
 
 const pullMessages = async (engine: SyncEngine, viewer: string, since: string) => {
-  const messages: { t: string }[] = [];
+  const messages: { type: string }[] = [];
   for await (const message of engine.pull({ session: createSession(viewer), clientId: "olga", since, knownTokens: [] })) messages.push(message);
   return messages;
 };
@@ -69,7 +69,7 @@ const pullMessages = async (engine: SyncEngine, viewer: string, since: string) =
 async function backUp(pool: pg.Pool) {
   const tables = (await pool.query(`SELECT schemaname, tablename FROM pg_tables WHERE schemaname IN ('public', 'clientdb')`)).rows.map((row) => `"${row.schemaname}"."${row.tablename}"`);
   await pool.query(`CREATE SCHEMA backup`);
-  const copies = tables.map((table, index) => [table, `backup.t${index}`] as const);
+  const copies = tables.map((table, index) => [table, `backup.type${index}`] as const);
   for (const [table, copy] of copies) await pool.query(`CREATE TABLE ${copy} AS SELECT * FROM ${table}`);
   return async () => {
     const client = await pool.connect();
@@ -107,7 +107,7 @@ describePg("a server restored from a backup", () => {
 
     await expect(connects(engine, ids.olga, pastBackup)).rejects.toThrow(ResetRequired);
     await expect(connects(engine, ids.olga, pastBackup)).rejects.toThrow(/restored/);
-    expect((await pullMessages(engine, ids.olga, pastBackup)).map((message) => message.t)).toEqual(["reset"]);
+    expect((await pullMessages(engine, ids.olga, pastBackup)).map((message) => message.type)).toEqual(["reset"]);
 
     const before = await connects(engine, ids.olga, atBackup, first.packets);
     expect(before.packets[0]!.actions.some((action) => action.type === "upsert" && action.model === "team" && action.id === ids.studio)).toBe(true);
@@ -147,7 +147,7 @@ describePg("a server restored from a backup", () => {
       if (!online) throw new TypeError("fetch failed");
       const request = new NextRequest(input instanceof URL ? input : String(input), init as ConstructorParameters<typeof NextRequest>[1]);
       const response = await (request.method === "GET" ? route.GET(request) : route.POST(request));
-      if (request.nextUrl.pathname.endsWith("/pull")) pulls.push((await response.clone().text()).trim().split("\n").map((line) => JSON.parse(line).t));
+      if (request.nextUrl.pathname.endsWith("/pull")) pulls.push((await response.clone().text()).trim().split("\n").map((line) => JSON.parse(line).type));
       return response;
     };
     const bob = createDatabaseClient({ schema: issuesSchema, url: "http://app.test/api/sync", token: () => ids.bob, fetch: fetchVia, focusTarget: new EventTarget() });

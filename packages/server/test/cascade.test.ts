@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
+import { clientHeaders } from "@clientdb/core";
 import type { LoadKey, SyncAction } from "@clientdb/core";
 import { createSchema, generateId, model, t } from "@clientdb/schema";
 import { type BootstrapMessage, connectClient, createFetchHandler, createSession, defineModelRules, definePermissions, type SyncEngine } from "@clientdb/server";
@@ -216,7 +217,7 @@ describePg("eager-relation cascades", () => {
     const { engine, rows, create } = await accounts();
     await seedAccounts(engine, rows, create);
     const handler = createFetchHandler(engine, { session: () => ({ viewer: rows.ann }) });
-    const response = await handler(new Request("http://x/sync/partial", { method: "POST", headers: { "content-type": "application/json", "clientdb-schema": engine.schema.id }, body: JSON.stringify({ loads: [{ model: "subscription", field: null, key: null }] }) }));
+    const response = await handler(new Request("http://x/sync/partial", { method: "POST", headers: { "content-type": "application/json", ...clientHeaders({ schema: engine.schema.id, clientId: "test-client" }) }, body: JSON.stringify({ loads: [{ model: "subscription", field: null, key: null }] }) }));
     const result = (await response.json()) as { actions: SyncAction[]; covered: LoadKey[] };
     expect(ids(result.actions, "subscription")).toEqual([rows.s1, rows.bobSubscription].sort());
     expect(ids(result.actions, "license")).toEqual([rows.l1, rows.l2]);
@@ -291,8 +292,8 @@ async function workspaces(extra: { bootstrapRowWarning?: number | false } = {}) 
 async function bootstrapOf(engine: SyncEngine, viewer: string, options: Parameters<SyncEngine["bootstrap"]>[1] = {}) {
   const messages: BootstrapMessage[] = [];
   for await (const message of engine.bootstrap(createSession(viewer), options)) messages.push(message);
-  const rows = (model: string) => messages.flatMap((message) => (message.t === "rows" && message.model === model ? message.rows.map((row) => row[0] as string) : [])).sort();
-  const covered = messages.flatMap((message) => (message.t === "covered" ? message.covered : []));
+  const rows = (model: string) => messages.flatMap((message) => (message.type === "rows" && message.model === model ? message.rows.map((row) => row[0] as string) : [])).sort();
+  const covered = messages.flatMap((message) => (message.type === "covered" ? message.covered : []));
   return { messages, rows, covered };
 }
 
@@ -308,8 +309,8 @@ describePg("bootstraps with eager relations", () => {
     expect(covers(covered, "project", "workspaceId", rows.workspace)).toBe(true);
     expect(covers(covered, "task", "projectId", rows.project)).toBe(true);
     // An eager child is sent whole with the eager models, not again by the cascade.
-    expect(messages.filter((message) => message.t === "rows" && message.model === "setting")).toHaveLength(1);
-    expect(messages.at(-1)).toEqual({ t: "end" });
+    expect(messages.filter((message) => message.type === "rows" && message.model === "setting")).toHaveLength(1);
+    expect(messages.at(-1)).toEqual({ type: "end" });
 
     // A live connection's first snapshot carries the same cascade.
     const client = await connectClient(engine, { viewer: rows.ann, schema: workSchema });
@@ -320,13 +321,13 @@ describePg("bootstraps with eager relations", () => {
   it("over HTTP: a client gets the cascade with its bootstrap; ?load=lazy sends only the session's meta", async () => {
     const { engine, rows } = await workspaces();
     const handler = createFetchHandler(engine, { session: () => ({ viewer: rows.ann }) });
-    const lines = async (url: string) => (await (await handler(new Request(url, { headers: { "clientdb-schema": engine.schema.id } }))).text()).trim().split("\n").map((line) => JSON.parse(line) as BootstrapMessage);
+    const lines = async (url: string) => (await (await handler(new Request(url, { headers: { ...clientHeaders({ schema: engine.schema.id, clientId: "test-client" }) } }))).text()).trim().split("\n").map((line) => JSON.parse(line) as BootstrapMessage);
     const full = await lines("http://x/sync/bootstrap");
-    expect(full.some((message) => message.t === "rows" && message.model === "task")).toBe(true);
-    expect(full.some((message) => message.t === "covered")).toBe(true);
+    expect(full.some((message) => message.type === "rows" && message.model === "task")).toBe(true);
+    expect(full.some((message) => message.type === "covered")).toBe(true);
     const lazy = await lines("http://x/sync/bootstrap?load=lazy");
-    expect(lazy.map((message) => message.t)).toEqual(["meta", "end"]);
-    expect(lazy[0]).toMatchObject({ t: "meta", viewer: { model: "user", id: rows.ann } });
+    expect(lazy.map((message) => message.type)).toEqual(["meta", "end"]);
+    expect(lazy[0]).toMatchObject({ type: "meta", viewer: { model: "user", id: rows.ann } });
   });
 
   it("a lazy client skips the eager rows and ignores their upserts until it loads them", async () => {

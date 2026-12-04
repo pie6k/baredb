@@ -47,26 +47,26 @@ for (const [file, s] of Object.entries(schemas)) writeFileSync(`${root}/schemas/
 
 /** Team members read their team's visible issues, team admins every issue of the team; comments follow their issue. */
 const issuesPlan = accessPlan({
-  user: { read: [{ atoms: [{ t: "authenticated" }] }], fields: {} },
-  team: { read: [{ atoms: [{ t: "id", kind: "team.member" }] }], fields: {} },
+  user: { read: [{ atoms: [{ type: "authenticated" }] }], fields: {} },
+  team: { read: [{ atoms: [{ type: "id", kind: "team.member" }] }], fields: {} },
   issue: {
     read: [
-      { atoms: [{ t: "fkToken", kind: "team.member", column: "teamId" }, { t: "local", condition: { t: "eq", field: "hidden", value: false } }] },
-      { atoms: [{ t: "fkToken", kind: "team.admin", column: "teamId" }] },
+      { atoms: [{ type: "fkToken", kind: "team.member", column: "teamId" }, { type: "local", condition: { type: "eq", field: "hidden", value: false } }] },
+      { atoms: [{ type: "fkToken", kind: "team.admin", column: "teamId" }] },
     ],
     fields: {},
   },
-  comment: { read: [{ atoms: [{ t: "edge", relation: "issue", column: "issueId", model: "issue" }] }], fields: {} },
+  comment: { read: [{ atoms: [{ type: "edge", relation: "issue", column: "issueId", model: "issue" }] }], fields: {} },
 });
 /** The same, except hidden issues are readable by team members too. */
-const openPlan = accessPlan({ ...issuesPlan.models, issue: { read: [{ atoms: [{ t: "fkToken", kind: "team.member", column: "teamId" }] }], fields: {} } });
+const openPlan = accessPlan({ ...issuesPlan.models, issue: { read: [{ atoms: [{ type: "fkToken", kind: "team.member", column: "teamId" }] }], fields: {} } });
 /** Members read the issues of the team the session's `currentTeam` claim names (`issue.teamId.is($.claim(currentTeamClaim))`). */
 const currentTeamPlan = accessPlan({
   ...issuesPlan.models,
-  issue: { read: [{ atoms: [{ t: "fkToken", kind: "team.member", column: "teamId" }, { t: "token", kind: "claim:currentTeam", column: "teamId" }] }], fields: {} },
+  issue: { read: [{ atoms: [{ type: "fkToken", kind: "team.member", column: "teamId" }, { type: "token", kind: "claim:currentTeam", column: "teamId" }] }], fields: {} },
 });
 const licensePlan = accessPlan({
-  license: { read: [{ atoms: [{ t: "fkToken", kind: "team.member", column: "teamId" }] }], fields: { key: [{ atoms: [{ t: "id", kind: "license.owner" }] }] } },
+  license: { read: [{ atoms: [{ type: "fkToken", kind: "team.member", column: "teamId" }] }], fields: { key: [{ atoms: [{ type: "id", kind: "license.owner" }] }] } },
 });
 
 const viewer = ["authenticated|*", "public|*", "user|u1"];
@@ -479,8 +479,8 @@ const scenarios: { name: string; description: string; schema?: string; load?: "l
       ...withComments,
       { do: "receive", packet: { syncId: "5", actions: [full("comment", comment("c5", "i1"), 5)] } },
       { do: "finishLoad", result: loaded([full("comment", comment("c1", "i1"), 3)], [{ model: "comment", field: "issueId", key: "i1" }], 3) },
-      { do: "replay", result: { id: "1", through: 6, actions: [full("comment", comment("c1", "i1", "edited behind the stream"), 4)] } },
-      { do: "replay", result: { id: "1", through: 6, actions: [full("comment", comment("c1", "i1", "a replay applies once"), 6)] } },
+      { do: "replay", result: { id: "1", stamp: 6, actions: [full("comment", comment("c1", "i1", "edited behind the stream"), 4)] } },
+      { do: "replay", result: { id: "1", stamp: 6, actions: [full("comment", comment("c1", "i1", "a replay applies once"), 6)] } },
     ],
   },
   {
@@ -493,7 +493,7 @@ const scenarios: { name: string; description: string; schema?: string; load?: "l
       { do: "finishLoad", result: loaded([full("comment", comment("c4", "i3"), 3)], [{ model: "comment", field: "issueId", key: "i3" }], 3) },
       {
         do: "replay",
-        result: { id: "1", through: 6, actions: [full("comment", comment("c9", "i3", "new behind the stream"), 4), full("comment", comment("c9", "i1", "moved"), 5), { type: "invalidate", models: ["comment"] }] },
+        result: { id: "1", stamp: 6, actions: [full("comment", comment("c9", "i3", "new behind the stream"), 4), full("comment", comment("c9", "i1", "moved"), 5), { type: "invalidate", models: ["comment"] }] },
       },
     ],
   },
@@ -504,7 +504,7 @@ const scenarios: { name: string; description: string; schema?: string; load?: "l
       ...withComments,
       { do: "receive", packet: { syncId: "5", actions: [] } },
       { do: "finishLoad", result: loaded([full("comment", comment("c4", "i3"), 3)], [{ model: "comment", field: "issueId", key: "i3" }], 3) },
-      { do: "replay", result: { id: "1", through: 6, actions: null } },
+      { do: "replay", result: { id: "1", stamp: 6, actions: null } },
     ],
   },
   {

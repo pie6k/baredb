@@ -10,10 +10,86 @@ import type { SchemaCompatibility } from "./compatibility";
 export const PROTOCOL_VERSION = 4;
 
 /**
- * The header every HTTP request names its schema id in (`Schema.id`); the WebSocket `hello` carries it as `schema`. A
- * request without it speaks an older protocol (`ProtocolMismatch`).
+ * Headers every HTTP request describes its client with. Each mirrors the WebSocket `hello` field of the same name:
+ * `ClientDB-Protocol` (`protocol`), `ClientDB-Schema` (`schema`, the schema id), `ClientDB-Client-Id` (`clientId`) and
+ * `ClientDB-Plan-Hash` (`planHash`, absent while the client has no plan).
  */
+export const PROTOCOL_HEADER = "clientdb-protocol";
 export const SCHEMA_HEADER = "clientdb-schema";
+export const CLIENT_ID_HEADER = "clientdb-client-id";
+export const PLAN_HASH_HEADER = "clientdb-plan-hash";
+
+/** The headers an HTTP request describes its client with (see `PROTOCOL_HEADER`). */
+export function clientHeaders(client: { readonly schema: string; readonly clientId?: string | null; readonly planHash?: string | null }): Record<string, string> {
+  return {
+    [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
+    [SCHEMA_HEADER]: client.schema,
+    ...(client.clientId ? { [CLIENT_ID_HEADER]: client.clientId } : {}),
+    ...(client.planHash ? { [PLAN_HASH_HEADER]: client.planHash } : {}),
+  };
+}
+
+/** Error codes of `{ type: "error" }` answers, with their HTTP status. A client treats a code it doesn't know as `ProtocolMismatch`. */
+export const ERROR_STATUS = {
+  BadRequest: 400,
+  Unauthorized: 401,
+  Forbidden: 403,
+  NotAllowed: 403,
+  NotFound: 404,
+  ProtocolMismatch: 409,
+  SchemaUnknown: 412,
+  Internal: 500,
+  Unavailable: 503,
+  NotMigrated: 503,
+} as const;
+
+export type ErrorCode = keyof typeof ERROR_STATUS;
+
+/** What a session may not do (`NotAllowed`): download more than its `load`, or `forceSync`. */
+export type SessionPermission = "load" | "forceSync";
+
+/** Every error, as an HTTP body or a WebSocket message. `permission` names what a `NotAllowed` error refused. */
+export interface ErrorMessage {
+  readonly type: "error";
+  readonly code: ErrorCode;
+  readonly message: string;
+  readonly permission?: SessionPermission;
+}
+
+/**
+ * WebSocket close codes: 4000 + the HTTP status of the same error, so a client decides by the code alone. 1001 and
+ * 1011 are the standard codes for a server going away and a server error.
+ */
+export const CLOSE_CODES = {
+  /** The server is shutting down: reconnect. */
+  goingAway: 1001,
+  /** The server failed: reconnect with backoff. */
+  serverError: 1011,
+  /** After `revalidate` or `reset`: start over as the message says, then reconnect. */
+  startOver: 4205,
+  /** The client's requests resolve another session than the socket's: reconnect. */
+  sessionChanged: 4300,
+  /** `Unauthorized`: reconnect with fresh credentials. */
+  unauthorized: 4401,
+  /** `NotAllowed`: stop. */
+  notAllowed: 4403,
+  /** `ProtocolMismatch`: stop; the app must reload. */
+  protocolMismatch: 4409,
+  /** `SchemaUnknown`: register the manifest (`POST …/schema`), then reconnect. */
+  schemaUnknown: 4412,
+} as const;
+
+/** The server's limits, announced in `meta` and the WebSocket `hello`; clients split their requests by them. */
+export interface Limits {
+  /** The most load keys one `POST …/partial` takes. */
+  readonly loads: number;
+  /** The most ids one `POST …/force-sync` takes. */
+  readonly forceSyncIds: number;
+  /** The largest request body or WebSocket message, in bytes. */
+  readonly bodyBytes: number;
+}
+
+export const PARTIAL_MAX_LOADS = 1000;
 
 /** Body of `POST …/schema`: the manifest of a schema id the server answered `SchemaUnknown` for. */
 export interface SchemaRegistration {
@@ -47,7 +123,7 @@ export interface WireTransaction {
    * ever, at that position or later, so once it no longer keeps the transaction's id it can tell a resend it may
    * have applied (refused as `Stale`) from one it never saw.
    */
-  readonly base?: string;
+  readonly baseSyncId?: string;
 }
 
 /**
@@ -114,16 +190,12 @@ export function loadAllowed(requested: LoadMode, allowed: LoadMode): boolean {
   return order.indexOf(requested) <= order.indexOf(allowed);
 }
 
-/** Resume point sent by `POST …/pull` and the WebSocket `hello`. */
-export interface Hello {
-  readonly protocol: number;
-  readonly clientId: string;
+/** Where a client resumes its stream: in `POST …/pull` and the WebSocket `hello`. */
+export interface StreamStart {
   /** Last applied sync id; null for a client that needs a bootstrap. */
-  readonly since: string | null;
-  /** The viewer's tokens as of `since`. */
+  readonly sinceSyncId: string | null;
+  /** The viewer's tokens as of `sinceSyncId`. */
   readonly knownTokens: readonly string[];
-  /** The access plan the client evaluates with. */
-  readonly planHash: string | null;
   /** Other client ids whose transactions this connection carries (multi-tab). */
   readonly clientIds?: readonly string[];
   /** The client's load mode (absent: `"schema"`): what the session must allow. */
@@ -136,32 +208,33 @@ export interface Hello {
 }
 
 /**
- * Changes of `addresses` the stream filtered out after `since` (a lazy answer read behind the stream): the server
- * walks the log from `since` with the client's `tokens` as of then and returns what those addresses received.
+ * Changes of `addresses` the stream filtered out after `sinceStamp` (a lazy answer read behind the stream): the server
+ * walks the log from `sinceStamp` with the client's `tokens` as of then and returns what those addresses received.
  */
 export interface Replay {
   readonly id: string;
   readonly addresses: readonly string[];
-  readonly since: number;
+  readonly sinceStamp: number;
   readonly tokens: readonly string[];
 }
 
-/** An interest set as a change of the set whose hash is `base`. */
+/** An interest set as a change of the set whose hash is `baseHash`. */
 export interface InterestChange {
-  readonly base: string;
+  readonly baseHash: string;
   readonly add: readonly string[];
   readonly remove: readonly string[];
 }
 
-/** A replay's answer, through the stream position `through`; `actions` null: the log was pruned past `since` (revalidate). */
+/** A replay's answer, through the stream position `stamp`; `actions` null: the log was pruned past `sinceStamp` (revalidate). */
 export interface ReplayResult {
   readonly id: string;
-  readonly through: number;
+  readonly stamp: number;
   readonly actions: readonly SyncAction[] | null;
 }
 
-export interface PullRequest extends Hello {
-  readonly since: string;
+/** Body of `POST …/pull`. */
+export interface PullRequest extends StreamStart {
+  readonly sinceSyncId: string;
   /**
    * `interestHash` of the interest the pull asks with. With it, `interest` may be left out (the server has the set
    * from an earlier pull of this client) or sent as `interestChange` against an earlier set's hash. A server that
@@ -212,6 +285,8 @@ export interface LoadResult {
   readonly stamp: number;
   readonly tokens: readonly string[];
   readonly planHash: string;
+  /** Sent unless the request's `ClientDB-Plan-Hash` names the plan. */
+  readonly plan?: AccessPlan;
 }
 
 /**
@@ -233,10 +308,6 @@ export type RevalidateItem =
 export interface RevalidateRequest {
   readonly items: readonly RevalidateItem[];
   readonly digests?: Readonly<Record<string, string>>;
-  /** The access plan the client evaluates with: the answer carries the plan when it differs. */
-  readonly planHash?: string | null;
-  /** The asking client: a server with that client's socket open closes the socket (code 4409) when this request's session differs from the socket's. */
-  readonly clientId?: string;
 }
 
 /** An item's rows (`upsert` actions, required parents included); for `ids`, the requested ids it doesn't return. */
@@ -249,7 +320,7 @@ export interface RevalidateResult {
   readonly syncId: string;
   readonly tokens: readonly string[];
   readonly planHash: string;
-  /** Sent when the request's plan hash differs. */
+  /** Sent unless the request's `ClientDB-Plan-Hash` names the plan. */
   readonly plan?: AccessPlan;
   readonly items: readonly RevalidateAnswer[];
   /** Load keys the eager-relation cascades of the answers delivered completely (absent: none). */
@@ -304,8 +375,6 @@ export interface QueryResult extends LoadResult {
 export interface ForceSyncRequest {
   readonly model: string;
   readonly ids: readonly string[];
-  /** The asking client (see `RevalidateRequest.clientId`). */
-  readonly clientId?: string;
 }
 
 export const FORCE_SYNC_MAX_IDS = 100;
@@ -318,73 +387,74 @@ export interface ForceSyncResult extends LoadResult {
   readonly missing: readonly string[];
 }
 
-/** What a session may not do (`NotAllowed`): download more than its `load`, or `forceSync`. */
-export type SessionPermission = "load" | "forceSync";
+/** Body of `POST …/partial`: the load keys a client read in one tick (at most `Limits.loads`). */
+export interface PartialRequest {
+  readonly loads: readonly LoadKey[];
+}
+
+/** The server's state a client checks itself against (`meta`, the WebSocket `hello`). */
+export type ServerState = SchemaState & SessionState & { readonly limits: Limits };
 
 /** The `meta` line of a bootstrap or pull: where the stream starts, the viewer's tokens and the access plan. */
 export type MetaMessage = {
-  readonly t: "meta";
-  readonly protocol: number;
+  readonly type: "meta";
   readonly syncId: string;
   /** The viewer's tokens; absent in a pull's meta (changes reach the client as `tokens` actions). */
   readonly tokens?: readonly string[];
   readonly planHash: string;
-  /** Sent when the client's plan hash differs. */
+  /** Sent unless `ClientDB-Plan-Hash` names the plan. */
   readonly plan?: AccessPlan;
-} & SchemaState &
-  SessionState;
+} & ServerState;
 
 /** NDJSON lines of `GET …/bootstrap` and `POST …/pull`. */
 export type StreamMessage =
   | MetaMessage
-  | { readonly t: "rows"; readonly model: string; readonly rows: readonly WireRow[] }
-  | { readonly t: "done"; readonly model: string }
+  | { readonly type: "rows"; readonly model: string; readonly rows: readonly WireRow[] }
+  | { readonly type: "done"; readonly model: string }
   /** Load keys the bootstrap's eager-relation cascade delivered completely. */
-  | { readonly t: "covered"; readonly covered: readonly LoadKey[] }
-  | { readonly t: "actions"; readonly actions: readonly SyncAction[] }
-  | ({ readonly t: "replay" } & ReplayResult)
-  | { readonly t: "end"; readonly syncId?: string; readonly confirmed?: readonly string[]; readonly rejected?: readonly TransactionRejection[] }
-  /** The server can't catch the client up from `since` (pruned past it): revalidate everything, then pull from the answer. */
-  | { readonly t: "revalidate"; readonly reason: string }
-  /** The server never issued `since` (restored from a backup): load afresh. */
-  | { readonly t: "reset"; readonly reason: string }
+  | { readonly type: "covered"; readonly covered: readonly LoadKey[] }
+  | { readonly type: "actions"; readonly actions: readonly SyncAction[] }
+  | ({ readonly type: "replay" } & ReplayResult)
+  | { readonly type: "end"; readonly syncId?: string; readonly confirmed?: readonly string[]; readonly rejected?: readonly TransactionRejection[] }
+  /** The server can't catch the client up from `sinceSyncId` (pruned past it): revalidate everything, then pull from the answer. */
+  | { readonly type: "revalidate"; readonly reason: string }
+  /** The server never issued `sinceSyncId` (restored from a backup): load afresh. */
+  | { readonly type: "reset"; readonly reason: string }
   /** The pull named its interest by a hash the server doesn't have: nothing was applied; pull again with the whole set. */
-  | { readonly t: "interestUnknown" }
-  /** `permission` names what a `NotAllowed` error refused. */
-  | { readonly t: "error"; readonly code: string; readonly message: string; readonly permission?: SessionPermission };
+  | { readonly type: "interestUnknown" }
+  | ErrorMessage;
 
 /** WebSocket messages. */
 export type ClientMessage =
-  /** `schema`: the client's schema id, as `ClientDB-Schema` names it on HTTP. */
-  | ({ readonly t: "hello"; readonly schema: string } & Hello)
-  | { readonly t: "transactions"; readonly transactions: readonly WireTransaction[] }
+  /** The client, as HTTP requests describe it in headers (see `PROTOCOL_HEADER`), and where its stream resumes. */
+  | ({ readonly type: "hello"; readonly protocol: number; readonly schema: string; readonly clientId: string; readonly planHash: string | null } & StreamStart)
+  | { readonly type: "transactions"; readonly transactions: readonly WireTransaction[] }
   /** A renewed sync token for a connection opened with one (before the current one expires). */
-  | { readonly t: "token"; readonly token: string }
+  | { readonly type: "token"; readonly token: string }
   /** A barrier: the server answers `synced` with the same id once everything committed before it is delivered. */
-  | { readonly t: "sync"; readonly id: string }
+  | { readonly type: "sync"; readonly id: string }
   /**
    * More addresses the client wants changes of from now on; `replay`, when the answer that brought them was read
    * behind the stream, asks for what they received in between (answered with `replay`).
    */
-  | { readonly t: "interest"; readonly add: readonly string[]; readonly replay?: Replay };
+  | { readonly type: "interest"; readonly add: readonly string[]; readonly replay?: Replay };
 export type ServerMessage =
   /** First message on a WebSocket: the session the server verified this connection as, and the schema it serves. */
-  | ({ readonly t: "hello" } & SchemaState & SessionState)
+  | ({ readonly type: "hello" } & ServerState)
   /** The session changed on a periodic check or a token renewal (claims, read-only). */
-  | ({ readonly t: "session" } & SessionState)
-  | { readonly t: "packet"; readonly packet: SyncPacket }
-  | ({ readonly t: "replay" } & ReplayResult)
+  | ({ readonly type: "session" } & SessionState)
+  | { readonly type: "packet"; readonly packet: SyncPacket }
+  | ({ readonly type: "replay" } & ReplayResult)
   /** Answers the client's `sync` barrier: every packet it needed came before this message; the stream is at `syncId`. */
-  | { readonly t: "synced"; readonly id: string; readonly syncId: string | null }
-  /** Answers a `hello` the server can't catch up from `since` (pruned): revalidate, then reconnect from the answer. */
-  | { readonly t: "revalidate"; readonly reason: string }
+  | { readonly type: "synced"; readonly id: string; readonly syncId: string | null }
+  /** Answers a `hello` the server can't catch up from `sinceSyncId` (pruned), then closes the socket (4205): revalidate, then reconnect from the answer. */
+  | { readonly type: "revalidate"; readonly reason: string }
   /**
-   * Answers a `hello` whose `since` the server never issued (restored from a backup), then closes the socket: the
+   * Answers a `hello` whose `sinceSyncId` the server never issued (restored from a backup), then closes the socket (4205): the
    * client loads afresh, keeping its outbox, and reconnects.
    */
-  | { readonly t: "reset"; readonly reason: string }
-  /** `permission` names what a `NotAllowed` error refused. */
-  | { readonly t: "error"; readonly code: string; readonly message: string; readonly permission?: SessionPermission };
+  | { readonly type: "reset"; readonly reason: string }
+  | ErrorMessage;
 
 /** A position's stamp: the sequence number of `"<sequence>-<nonce>"` (`"0"`: 0). */
 export function positionStamp(position: string | null): number {
@@ -392,4 +462,16 @@ export function positionStamp(position: string | null): number {
   const dash = position.indexOf("-");
   const stamp = Number(dash === -1 ? position : position.slice(0, dash));
   return Number.isFinite(stamp) ? stamp : 0;
+}
+
+const ACTION_TYPES: ReadonlySet<string> = new Set<SyncAction["type"]>(["upsert", "delete", "tokens", "invalidate", "plan"]);
+
+/** Whether this implementation knows the action's type. A client drops an action it doesn't know and revalidates everything. */
+export function isKnownAction(action: { readonly type: string }): action is SyncAction {
+  return ACTION_TYPES.has(action.type);
+}
+
+/** Whether `code` is an error code of this protocol version (others are treated as `ProtocolMismatch`). */
+export function isErrorCode(code: unknown): code is ErrorCode {
+  return typeof code === "string" && Object.hasOwn(ERROR_STATUS, code);
 }

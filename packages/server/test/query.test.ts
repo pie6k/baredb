@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import Ajv2020 from "ajv/dist/2020.js";
 import { afterEach, expect, it } from "vitest";
-import { compareFieldValues, rowMatcher, type LoadKey, type QueryClause, type QueryCondition, type QueryOrder, type QueryRequest, type QueryResult } from "@clientdb/core";
+import { compareFieldValues, rowMatcher, type LoadKey, type QueryClause, type QueryCondition, type QueryOrder, type QueryRequest, type QueryResult, clientHeaders } from "@clientdb/core";
 import { createDatabaseClient } from "@clientdb/client";
 import { createSchema, generateId, model, t } from "@clientdb/schema";
 import { connectClient, createFetchHandler, createSession, defineModelRules, definePermissions, RequestError, type SyncEngine } from "@clientdb/server";
@@ -174,7 +174,7 @@ describePg("server queries", () => {
     const { engine, viewer } = await shop();
     const handler = createFetchHandler(engine, { session: () => ({ viewer }) });
     const post = async (body: unknown) => {
-      const response = await handler(new Request("http://x/sync/query", { method: "POST", headers: { "content-type": "application/json", "clientdb-schema": engine.schema.id }, body: JSON.stringify(body) }));
+      const response = await handler(new Request("http://x/sync/query", { method: "POST", headers: { "content-type": "application/json", ...clientHeaders({ schema: engine.schema.id, clientId: "test-client" }) }, body: JSON.stringify(body) }));
       return { status: response.status, body: (await response.json()) as Record<string, unknown> };
     };
     const ok = await post(request([{ field: "email", op: "is", value: "ann@acme.com" }], null, 5));
@@ -183,22 +183,22 @@ describePg("server queries", () => {
 
     expect(await post({ model: "order", where: [], orderBy: null, limit: 1, after: null })).toEqual({
       status: 403,
-      body: { t: "error", code: "Forbidden", message: 'order can\'t be queried: add `query: { fields, maxLimit }` to defineModelRules(schema, "order", …)' },
+      body: { type: "error", code: "Forbidden", message: 'order can\'t be queried: add `query: { fields, maxLimit }` to defineModelRules(schema, "order", …)' },
     });
     expect(await post(request([{ field: "hidden", op: "is", value: true }], null, 5))).toMatchObject({ status: 403, body: { code: "Forbidden", message: expect.stringContaining("customer.hidden isn't queryable") } });
     expect(await post(request([{ field: "email", op: "startsWith", value: "a" }], null, 5))).toMatchObject({
       status: 403,
       body: { code: "Forbidden", message: '"startsWith" on customer.email isn\'t allowed: its query.fields allow "is", "contains", "endsWith"' },
     });
-    expect(await post(request([], null, 6))).toMatchObject({ status: 400, body: { code: "Validation", message: "limit 6 is over customer's query.maxLimit (5)" } });
-    expect(await post(request([{ field: "revenue", op: "gte", value: "a lot" }], null, 5))).toMatchObject({ status: 400, body: { code: "Validation" } });
-    expect(await post(request([], ["name", "sideways" as "asc"], 5))).toMatchObject({ status: 400, body: { code: "Validation" } });
+    expect(await post(request([], null, 6))).toMatchObject({ status: 400, body: { code: "BadRequest", message: "limit 6 is over customer's query.maxLimit (5)" } });
+    expect(await post(request([{ field: "revenue", op: "gte", value: "a lot" }], null, 5))).toMatchObject({ status: 400, body: { code: "BadRequest" } });
+    expect(await post(request([], ["name", "sideways" as "asc"], 5))).toMatchObject({ status: 400, body: { code: "BadRequest" } });
     // Every condition inside alternatives is held to the same rules.
     expect(await post(request([{ or: [[{ field: "email", op: "contains", value: "a" }], [{ field: "hidden", op: "is", value: false }]] }], null, 5))).toMatchObject({
       status: 403,
       body: { code: "Forbidden", message: expect.stringContaining("customer.hidden isn't queryable") },
     });
-    expect(await post(request([{ or: [{ field: "email", op: "is", value: "a" }] } as never], null, 5))).toMatchObject({ status: 400, body: { code: "Validation" } });
+    expect(await post(request([{ or: [{ field: "email", op: "is", value: "a" }] } as never], null, 5))).toMatchObject({ status: 400, body: { code: "BadRequest" } });
     await expect(engine.query(createSession(viewer), request([{ field: "name", op: "contains", value: "a", mode: "insensitive" }], null, 0))).rejects.toThrow(RequestError);
   });
 

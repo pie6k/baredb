@@ -151,7 +151,7 @@ export interface LocalTransaction {
   readonly mode: TransactionMode;
   undoable: boolean;
   sealed: boolean;
-  /** The sync id when it was first sent (`WireTransaction.base`); null until then. */
+  /** The sync id when it was first sent (`WireTransaction.baseSyncId`); null until then. */
   base: string | null;
 }
 
@@ -920,7 +920,7 @@ export class Replica {
 
   /** Sealed transactions not yet confirmed or rejected, in commit order. */
   outbox(): WireTransaction[] {
-    return this.unsettled().map((tx) => ({ clientId: tx.clientId, clientTransactionId: tx.id, operations: tx.operations, ...(tx.base === null ? {} : { base: tx.base }) }));
+    return this.unsettled().map((tx) => ({ clientId: tx.clientId, clientTransactionId: tx.id, operations: tx.operations, ...(tx.base === null ? {} : { baseSyncId: tx.base }) }));
   }
 
   /**
@@ -1262,6 +1262,7 @@ export class Replica {
    */
   finishLoad(result: LoadResult | null, options: { into?: number; ids?: { readonly model: string; readonly ids: readonly string[] }; askedAt?: number } = {}): LoadOutcome {
     if (!result) return { load: null, retry: false };
+    if (result.plan) this.rememberPlan(result.plan);
     if (this.awaitingFull || this.stale(result.stamp, result.planHash) || (options.askedAt ?? this.requestGeneration) < this.requestGeneration) return { load: null, retry: true };
     const record = this.trackLoads ? this.recordLoad(options.into) : null;
     for (const load of result.covered) this.cover(load.model, load.field, load.key, record);
@@ -1572,6 +1573,12 @@ export class Replica {
     else this.moveTo(syncId);
   }
 
+  /** A plan an answer carried (the server's, when the client named another): adopted if it is the one this replica moved to without having it. */
+  private rememberPlan(plan: AccessPlan) {
+    this.knownPlans.set(plan.hash, plan);
+    if (plan.hash === this.planHash && this.plan !== plan) this.adoptPlan(plan.hash);
+  }
+
   private adoptPlan(hash: string) {
     if (this.planHash !== hash) this.accessAll();
     if (this.planHash !== null && this.planHash !== hash) this.previousPlans.add(this.planHash);
@@ -1846,7 +1853,7 @@ export class Replica {
     if (!tokens.length || !this.plan) return out;
     const kinds = new Set(tokens.map((token) => token.slice(0, token.lastIndexOf("|"))));
     for (const [model, access] of Object.entries(this.plan.models)) {
-      const denies = access.read.some((term) => term.atoms.some((atom) => atom.t === "deny" && kinds.has(atom.token.t === "claim" ? `claim:${atom.token.name}` : atom.token.kind)));
+      const denies = access.read.some((term) => term.atoms.some((atom) => atom.type === "deny" && kinds.has(atom.token.type === "claim" ? `claim:${atom.token.name}` : atom.token.kind)));
       if (!denies || !this.tables[model]) continue;
       out.add(model);
       for (const below of this.modelsBelow(model)) out.add(below);
@@ -2002,7 +2009,7 @@ export class Replica {
       const held = this.itemRows(item);
       if (held) digests[String(index)] = this.digest(held);
     });
-    return { items: record.items, ...(Object.keys(digests).length ? { digests } : {}), planHash: this.plan?.hash ?? null };
+    return { items: record.items, ...(Object.keys(digests).length ? { digests } : {}) };
   }
 
   /** The held server rows an item's answer covers (null for items the server can't compare: token scopes and subtrees). */
@@ -2050,7 +2057,7 @@ export class Replica {
     const record = this.inFlight.get(id);
     if (!record) return;
     this.inFlight.delete(id);
-    if (result.plan) this.knownPlans.set(result.plan.hash, result.plan);
+    if (result.plan) this.rememberPlan(result.plan);
     if (!record.full && this.awaitingFull) {
       this.deferred.push(record);
       return;
@@ -2198,7 +2205,7 @@ export class Replica {
     const id = String(this.nextReplayId++);
     this.replays.set(id, { keys: lazyKeys, rows: lazyRows });
     for (const address of addresses) this.interestAdded.add(address);
-    this.replaysOut.push({ id, addresses: [...addresses], since: stamp, tokens: [...tokens] });
+    this.replaysOut.push({ id, addresses: [...addresses], sinceStamp: stamp, tokens: [...tokens] });
   }
 
   /** The answer to a replay: what its addresses received after the answer was read. */
@@ -2376,7 +2383,7 @@ export class Replica {
         }
         tx = this.seal();
       }
-      if (tx) tx.base = wire.base ?? null;
+      if (tx) tx.base = wire.baseSyncId ?? null;
     }
   }
 
@@ -2479,13 +2486,13 @@ function conditionFields(condition: Cond, into: Set<string>) {
 }
 
 function atomFields(atom: Atom, into: Set<string>) {
-  switch (atom.t) {
+  switch (atom.type) {
     case "token":
     case "fkToken":
       into.add(atom.column);
       break;
     case "deny":
-      if (atom.token.t === "token" || atom.token.t === "fkToken") into.add(atom.token.column);
+      if (atom.token.type === "token" || atom.token.type === "fkToken") into.add(atom.token.column);
       break;
     case "local":
       conditionFields(atom.condition, into);
@@ -2510,7 +2517,7 @@ function planFields(plan: AccessPlan, model: string): { routing: string[]; paren
     const parentConditions = new Set<string>();
     for (const child of Object.values(plan.models)) {
       for (const term of [...child.read, ...Object.values(child.fields).flat()]) {
-        for (const atom of term.atoms) if (atom.t === "parent" && atom.model === model) conditionFields(atom.condition, parentConditions);
+        for (const atom of term.atoms) if (atom.type === "parent" && atom.model === model) conditionFields(atom.condition, parentConditions);
       }
     }
     byModel.set(model, (fields = { routing: [...routing], parentConditions: [...parentConditions] }));

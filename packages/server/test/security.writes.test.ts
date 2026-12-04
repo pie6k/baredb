@@ -133,8 +133,8 @@ describePg("write path security", () => {
       const session = createSession(ids.cara, { tenant });
       expect((await engine.partialMany(session, [{ model: name, field: null, key: null }])).actions).toEqual([]);
       expect((await engine.partialMany(session, [{ model: "subscription", field: name, key: "x" }])).actions).toEqual([]);
-      await expect(engine.query(session, { model: name, where: [], orderBy: null, limit: 10, after: null })).rejects.toMatchObject({ code: "Validation" });
-      await expect(engine.query(session, { model: "subscription", where: [{ field: name, op: "is", value: "x" }], orderBy: null, limit: 10, after: null })).rejects.toMatchObject({ code: "Validation" });
+      await expect(engine.query(session, { model: name, where: [], orderBy: null, limit: 10, after: null })).rejects.toMatchObject({ code: "BadRequest" });
+      await expect(engine.query(session, { model: "subscription", where: [{ field: name, op: "is", value: "x" }], orderBy: null, limit: 10, after: null })).rejects.toMatchObject({ code: "BadRequest" });
     }
   });
 

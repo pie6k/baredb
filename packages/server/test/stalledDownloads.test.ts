@@ -2,6 +2,7 @@ import { createServer, request as httpRequest, type ClientRequest } from "node:h
 import type { AddressInfo } from "node:net";
 import pg from "pg";
 import { afterEach, expect, it } from "vitest";
+import { clientHeaders } from "@clientdb/core";
 import { issuesSchema } from "@clientdb/fixtures";
 import { generateId } from "@clientdb/schema";
 import { createFetchHandler, createSyncServer, type SyncEngine } from "@clientdb/server";
@@ -45,12 +46,16 @@ async function slowDownloadSetup() {
     );
   const push = (send: (request: Request) => Promise<Response>, base: string) =>
     send(
-      new Request(`${base}/push`, {
+      new Request(`${base}/pull`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ clientId: "other", transactions: [{ clientId: "other", clientTransactionId: generateId(), operations: [{ type: "update", model: "team", id: ids.team, data: { name: `Core ${Date.now()}` } }] }] }),
+        headers: { "content-type": "application/json", ...clientHeaders({ schema: engine.schema.id, clientId: "other" }) },
+        body: JSON.stringify({ sinceSyncId: "0", knownTokens: [], transactions: [{ clientId: "other", clientTransactionId: generateId(), operations: [{ type: "update", model: "team", id: ids.team, data: { name: `Core ${Date.now()}` } }] }] }),
       }),
-    ).then((response) => response.text());
+    ).then(async (response) => {
+      const text = await response.text();
+      if (!response.ok) throw new Error(text);
+      return text;
+    });
   return { engine, ids, heldTransactions, push };
 }
 

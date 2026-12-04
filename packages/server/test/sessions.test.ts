@@ -2,7 +2,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { WebSocket as NodeWebSocket } from "ws";
 import { afterEach, expect, it } from "vitest";
-import { PROTOCOL_VERSION, type StreamMessage, type SyncAction, type WireTransaction } from "@clientdb/core";
+import { PROTOCOL_VERSION, type StreamMessage, type SyncAction, type WireTransaction, clientHeaders } from "@clientdb/core";
 import { createDatabaseClient, ReadOnlyError } from "@clientdb/client";
 import { createSchema, declareClaim, generateId, model, t } from "@clientdb/schema";
 import {
@@ -152,14 +152,14 @@ describePg("claims", () => {
     const engine = await work();
     let staff = true;
     const handler = createFetchHandler(engine, { session: () => ({ viewer: ids.ann, claims: [staffClaim(staff)] }) });
-    const granted = await lines(await handler(new Request("http://app/api/sync/bootstrap", { headers: { "clientdb-schema": engine.schema.id } })));
-    expect(granted[0]).toMatchObject({ t: "meta", viewer: { model: "user", id: ids.ann }, claims: { staff: true }, readOnly: false });
-    expect((granted[0] as Extract<StreamMessage, { t: "meta" }>).tokens).toContain("claim:staff|*");
-    expect(granted.some((message) => message.t === "rows" && message.model === "team" && message.rows.length === 2)).toBe(true);
+    const granted = await lines(await handler(new Request("http://app/api/sync/bootstrap", { headers: { ...clientHeaders({ schema: engine.schema.id, clientId: "test-client" }) } })));
+    expect(granted[0]).toMatchObject({ type: "meta", viewer: { model: "user", id: ids.ann }, claims: { staff: true }, readOnly: false });
+    expect((granted[0] as Extract<StreamMessage, { type: "meta" }>).tokens).toContain("claim:staff|*");
+    expect(granted.some((message) => message.type === "rows" && message.model === "team" && message.rows.length === 2)).toBe(true);
     staff = false;
-    const plain = await lines(await handler(new Request("http://app/api/sync/bootstrap", { headers: { "clientdb-schema": engine.schema.id } })));
-    expect(plain[0]).toMatchObject({ t: "meta", claims: {} });
-    expect((plain[0] as Extract<StreamMessage, { t: "meta" }>).tokens).not.toContain("claim:staff|*");
+    const plain = await lines(await handler(new Request("http://app/api/sync/bootstrap", { headers: { ...clientHeaders({ schema: engine.schema.id, clientId: "test-client" }) } })));
+    expect(plain[0]).toMatchObject({ type: "meta", claims: {} });
+    expect((plain[0] as Extract<StreamMessage, { type: "meta" }>).tokens).not.toContain("claim:staff|*");
   });
 
   it("losing one evicts the rows only it granted and tells onAccessRemoved which tokens, without row data", async () => {
@@ -189,8 +189,8 @@ describePg("tokens that change", () => {
     const removed: AccessRemovedEvent[] = [];
     const engine = await work({ onAccessRemoved: (event) => void removed.push(event) });
     const session = createSession(ids.ann);
-    let meta: Extract<StreamMessage, { t: "meta" }> | undefined;
-    for await (const message of engine.bootstrap(session)) if (message.t === "meta") meta = message;
+    let meta: Extract<StreamMessage, { type: "meta" }> | undefined;
+    for await (const message of engine.bootstrap(session)) if (message.type === "meta") meta = message;
 
     const client = await connectClient(engine, { viewer: ids.ann, schema: workSchema });
     const annInB = generateId();
@@ -203,7 +203,7 @@ describePg("tokens that change", () => {
     const pulled: StreamMessage[] = [];
     for await (const message of engine.pull({ session, clientId: "puller", since: meta!.syncId, knownTokens: meta!.tokens ?? [], planHash: meta!.planHash })) pulled.push(message);
     // A pulling client learns the token; it asks for the rows the token grants (a token revalidation).
-    const gained = pulled.flatMap((message) => (message.t === "actions" ? message.actions : [])).find((action) => action.type === "tokens" && action.add.length);
+    const gained = pulled.flatMap((message) => (message.type === "actions" ? message.actions : [])).find((action) => action.type === "tokens" && action.add.length);
     expect(gained).toBeDefined();
     const granted = await engine.revalidate(session, { items: [{ token: (gained as Extract<SyncAction, { type: "tokens" }>).add[0]!, models: ["team", "membership", "project", "task"] }] });
     const answer = granted.items[0]!;
@@ -250,17 +250,14 @@ describePg("read-only sessions", () => {
     const engine = await work({ onWriteRejected: (event) => void rejected.push(event) });
     const handler = createFetchHandler(engine, { session: () => ({ viewer: ids.ann, claims: [staffClaim(true)] }), readOnly: true });
     const post = (path: string, body: object) => {
-      return handler(new Request(`http://app/api/sync/${path}`, { method: "POST", headers: { "content-type": "application/json", "clientdb-schema": engine.schema.id }, body: JSON.stringify({ protocol: PROTOCOL_VERSION, ...body }) }));
+      return handler(new Request(`http://app/api/sync/${path}`, { method: "POST", headers: { "content-type": "application/json", ...clientHeaders({ schema: engine.schema.id, clientId: "test-client" }) }, body: JSON.stringify(body) }));
     };
-    const bootstrap = await lines(await handler(new Request("http://app/api/sync/bootstrap", { headers: { "clientdb-schema": engine.schema.id } })));
-    expect(bootstrap[0]).toMatchObject({ t: "meta", readOnly: true, claims: { staff: true } });
-
-    const pushed = (await (await post("push", { clientId: "c1", transactions: [update("project", ids.projectA, { name: "Pushed" })] })).json()) as { results: { status: string; rejection?: { code: string } }[] };
-    expect(pushed.results[0]).toMatchObject({ status: "rejected", rejection: { code: "ReadOnly" } });
+    const bootstrap = await lines(await handler(new Request("http://app/api/sync/bootstrap", { headers: { ...clientHeaders({ schema: engine.schema.id, clientId: "test-client" }) } })));
+    expect(bootstrap[0]).toMatchObject({ type: "meta", readOnly: true, claims: { staff: true } });
 
     const transaction = update("project", ids.projectA, { name: "Pulled" });
-    const pulled = await lines(await post("pull", { clientId: "c1", since: "0", knownTokens: [], transactions: [transaction] }));
-    expect(pulled.at(-1)).toMatchObject({ t: "end", confirmed: [], rejected: [{ clientTransactionId: transaction.clientTransactionId, code: "ReadOnly" }] });
+    const pulled = await lines(await post("pull", { sinceSyncId: "0", knownTokens: [], transactions: [transaction] }));
+    expect(pulled.at(-1)).toMatchObject({ type: "end", confirmed: [], rejected: [{ clientTransactionId: transaction.clientTransactionId, code: "ReadOnly" }] });
 
     const partial = (await (await post("partial", { loads: [{ model: "task", field: "projectId", key: ids.projectB }] })).json()) as { actions: unknown[] };
     // The task, and the project and team it can't be read without.
@@ -270,7 +267,7 @@ describePg("read-only sessions", () => {
 
     const stored = await engine.pool.query(`SELECT name FROM m_project WHERE id = $1`, [ids.projectA]);
     expect(stored.rows[0].name).toBe("Site");
-    expect(rejected.map((event) => event.code)).toEqual(["ReadOnly", "ReadOnly"]);
+    expect(rejected.map((event) => event.code)).toEqual(["ReadOnly"]);
     expect(Object.keys(rejected[0]!).sort()).toEqual(["code", "failedBranches", "model", "operation", "session"]);
     expect(rejected[0]).toMatchObject({ model: "project", operation: "update", failedBranches: [], session: { viewer: ids.ann, readOnly: true } });
   });
@@ -285,9 +282,12 @@ describePg("read-only sessions", () => {
       },
     });
     const push = async (viewer: string, suspended: boolean, transaction: WireTransaction) => {
-      const headers = { "content-type": "application/json", "clientdb-schema": engine.schema.id, "x-viewer": viewer, "x-suspended": suspended ? "yes" : "no" };
-      const response = await handler(new Request("http://app/api/sync/push", { method: "POST", headers, body: JSON.stringify({ protocol: PROTOCOL_VERSION, clientId: "c1", transactions: [transaction] }) }));
-      return ((await response.json()) as { results: { status: string; rejection?: { code: string } }[] }).results[0]!;
+      const headers = { "content-type": "application/json", ...clientHeaders({ schema: engine.schema.id, clientId: "test-client" }), "x-viewer": viewer, "x-suspended": suspended ? "yes" : "no" };
+      const response = await handler(new Request("http://app/api/sync/pull", { method: "POST", headers, body: JSON.stringify({ sinceSyncId: "0", knownTokens: [], transactions: [transaction] }) }));
+      const end = (await lines(response)).at(-1);
+      if (end?.type !== "end") throw new Error("the pull didn't end");
+      const rejection = end.rejected?.[0];
+      return rejection ? { status: "rejected", rejection } : { status: end.confirmed?.length ? "ok" : "pending" };
     };
     expect(await push(ids.ann, true, update("project", ids.projectA, { name: "Suspended" }))).toMatchObject({ status: "rejected", rejection: { code: "ReadOnly" } });
     expect(await push(ids.ann, false, update("project", ids.projectA, { name: "Renamed" }))).toMatchObject({ status: "ok" });
@@ -377,15 +377,15 @@ describePg("live sessions", () => {
     await db.$close();
 
     const socket = new NodeWebSocket(`${url.replace("http", "ws")}/live?token=${ids.ann}`);
-    const messages: { t: string; code?: string }[] = [];
+    const messages: { type: string; code?: string }[] = [];
     socket.on("message", (data) => void messages.push(JSON.parse(String(data))));
     await new Promise((resolve) => socket.once("open", resolve));
-    socket.send(JSON.stringify({ t: "hello", protocol: PROTOCOL_VERSION, schema: workSchema.id, clientId: "raw", since: null, knownGroups: [] }));
-    await until(() => messages.some((message) => message.t === "hello"));
+    socket.send(JSON.stringify({ type: "hello", protocol: PROTOCOL_VERSION, schema: workSchema.id, clientId: "raw", sinceSyncId: null, knownTokens: [], planHash: null }));
+    await until(() => messages.some((message) => message.type === "hello"));
     signedIn = false;
     const closed = await new Promise<number>((resolve) => socket.once("close", (code) => resolve(code)));
     expect(closed).toBe(4401);
-    expect(messages.at(-1)).toMatchObject({ t: "error", code: "Unauthorized" });
+    expect(messages.at(-1)).toMatchObject({ type: "error", code: "Unauthorized" });
   });
 
   it("a read-only session reaches the client over the socket", async () => {

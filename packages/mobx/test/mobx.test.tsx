@@ -3,7 +3,7 @@ import { act, render } from "@testing-library/react";
 import { observer } from "mobx-react-lite";
 import { afterEach, describe, expect, it } from "vitest";
 import { createDatabaseClient, type QueryRequest, type QueryResult, type SyncAction } from "@clientdb/client";
-import { PROTOCOL_VERSION, type StreamMessage } from "@clientdb/core";
+import { type StreamMessage } from "@clientdb/core";
 import { issuesSchema, staffClaim } from "@clientdb/fixtures";
 import { computed, mobxReactivity } from "@clientdb/mobx";
 
@@ -103,8 +103,8 @@ describe("observer() with mobxReactivity", () => {
   it("re-renders on $status changes", async () => {
     const fetch: typeof globalThis.fetch = async () => {
       const lines: StreamMessage[] = [
-        { t: "meta", protocol: PROTOCOL_VERSION, syncId: "1", tokens: [], planHash: "", schema: issuesSchema.id, compatibility: "current", viewer: null, claims: {}, readOnly: true },
-        { t: "end", syncId: "1" },
+        { type: "meta", syncId: "1", tokens: [], planHash: "", schema: issuesSchema.id, compatibility: "current", viewer: null, claims: {}, readOnly: true, limits: { loads: 1000, forceSyncIds: 100, bodyBytes: 16777216 } },
+        { type: "end", syncId: "1" },
       ];
       return new Response(lines.map((line) => `${JSON.stringify(line)}\n`).join(""));
     };

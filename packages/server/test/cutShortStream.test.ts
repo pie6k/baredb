@@ -16,7 +16,7 @@ const tenant = "cut";
 /** The response with its last line (`end`) dropped, as a connection closing early would leave it. */
 async function cutShort(response: Response): Promise<Response> {
   const lines = (await response.text()).split("\n").filter(Boolean);
-  expect(JSON.parse(lines.at(-1)!)).toMatchObject({ t: "end" });
+  expect(JSON.parse(lines.at(-1)!)).toMatchObject({ type: "end" });
   return new Response(lines.slice(0, -1).join("\n") + "\n", { status: response.status, headers: response.headers });
 }
 

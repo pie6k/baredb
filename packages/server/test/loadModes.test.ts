@@ -6,7 +6,7 @@ import type { BootstrapMessage } from "@clientdb/server";
 import { connectClient, createSession, createSyncServer, mintSyncToken, NotAllowedError as ServerNotAllowedError, requestToken, verifySyncToken } from "@clientdb/server";
 import { staffClaim, framecastPermissions, framecastSchema, seedFramecast } from "./framecast";
 import { describePg, freshEngine } from "./pg";
-import { PROTOCOL_VERSION } from "@clientdb/core";
+import { PROTOCOL_VERSION, clientHeaders } from "@clientdb/core";
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
@@ -23,7 +23,7 @@ async function framecast() {
 
 async function collect(messages: AsyncIterable<BootstrapMessage>): Promise<Record<string, number>> {
   const rows: Record<string, number> = {};
-  for await (const message of messages) if (message.t === "rows") rows[message.model] = (rows[message.model] ?? 0) + message.rows.length;
+  for await (const message of messages) if (message.type === "rows") rows[message.model] = (rows[message.model] ?? 0) + message.rows.length;
   return rows;
 }
 
@@ -119,22 +119,22 @@ describePg("load modes over HTTP and WebSockets", () => {
 
   it("answers 403 NotAllowed with the permission it refused", async () => {
     const { ids, url } = await boot();
-    const headers = { authorization: `Bearer staff:${ids.sam}`, "clientdb-schema": framecastSchema.id };
+    const headers = { authorization: `Bearer staff:${ids.sam}`, ...clientHeaders({ schema: framecastSchema.id, clientId: "test-client" }) };
     const bootstrap = await fetch(`${url}/bootstrap?load=all`, { headers });
     expect(bootstrap.status).toBe(403);
-    expect(await bootstrap.json()).toMatchObject({ t: "error", code: "NotAllowed", permission: "load" });
+    expect(await bootstrap.json()).toMatchObject({ type: "error", code: "NotAllowed", permission: "load" });
     expect((await fetch(`${url}/bootstrap`, { headers })).status).toBe(403);
     expect((await fetch(`${url}/bootstrap?load=lazy`, { headers })).status).toBe(200);
     expect((await fetch(`${url}/bootstrap?load=everything`, { headers })).status).toBe(400);
     const pull = await fetch(`${url}/pull`, {
       method: "POST",
       headers: { ...headers, "content-type": "application/json" },
-      body: JSON.stringify({ protocol: PROTOCOL_VERSION, clientId: "c", since: "0", knownTokens: [], planHash: null }),
+      body: JSON.stringify({ sinceSyncId: "0", knownTokens: [] }),
     });
     expect(await pull.json()).toMatchObject({ code: "NotAllowed", permission: "load" });
     const forceSync = await fetch(`${url}/force-sync`, {
       method: "POST",
-      headers: { authorization: `Bearer ${ids.olga}`, "content-type": "application/json", "clientdb-schema": framecastSchema.id },
+      headers: { authorization: `Bearer ${ids.olga}`, "content-type": "application/json", ...clientHeaders({ schema: framecastSchema.id, clientId: "test-client" }) },
       body: JSON.stringify({ model: "subscription", ids: [ids.personal] }),
     });
     expect(forceSync.status).toBe(403);
@@ -166,13 +166,13 @@ describePg("load modes over HTTP and WebSockets", () => {
   it("a live socket loading more than its session allows is answered NotAllowed and closed with 4403", async () => {
     const { ids, url } = await boot();
     const socket = new WebSocket(`${url.replace("http", "ws")}/live?token=${encodeURIComponent(`staff:${ids.sam}`)}`);
-    const messages: { t: string; code?: string; permission?: string }[] = [];
+    const messages: { type: string; code?: string; permission?: string }[] = [];
     const closed = new Promise<number>((resolve) => socket.addEventListener("close", (event) => resolve(event.code)));
     socket.addEventListener("message", (event) => messages.push(JSON.parse(String(event.data))));
     await new Promise((resolve) => socket.addEventListener("open", resolve));
-    socket.send(JSON.stringify({ t: "hello", protocol: PROTOCOL_VERSION, schema: framecastSchema.id, clientId: "c", since: null, knownTokens: [], planHash: null, load: "all" }));
+    socket.send(JSON.stringify({ type: "hello", protocol: PROTOCOL_VERSION, schema: framecastSchema.id, clientId: "c", sinceSyncId: null, knownTokens: [], planHash: null, load: "all" }));
     expect(await closed).toBe(4403);
-    expect(messages.find((message) => message.t === "error")).toMatchObject({ code: "NotAllowed", permission: "load" });
+    expect(messages.find((message) => message.type === "error")).toMatchObject({ code: "NotAllowed", permission: "load" });
   });
 
   it("a session check that lowers the session's load below the connection's refuses it", async () => {

@@ -49,8 +49,8 @@ describe("access compiler", () => {
   });
 
   it("compiles read rules that are exactly $.canRead(parent) to one edge", () => {
-    expect(compiled.plan.models.attachment!.read).toEqual([{ atoms: [{ t: "edge", relation: "comment", column: "commentId", model: "comment" }] }]);
-    expect(compiled.plan.models.teamMembership!.read).toEqual([{ atoms: [{ t: "edge", relation: "team", column: "teamId", model: "team" }] }]);
+    expect(compiled.plan.models.attachment!.read).toEqual([{ atoms: [{ type: "edge", relation: "comment", column: "commentId", model: "comment" }] }]);
+    expect(compiled.plan.models.teamMembership!.read).toEqual([{ atoms: [{ type: "edge", relation: "team", column: "teamId", model: "team" }] }]);
   });
 
   type IssuesSchema = typeof issuesSchema;
@@ -61,14 +61,14 @@ describe("access compiler", () => {
   it("compiles what group routing refused: viewer paths together, inequality with the viewer, a deny in one branch", () => {
     expect(atoms(define([rules("issue", { read: (i, $) => $.and(i.assigneeId.is($.viewer.id), i.team.members.some((m) => m.userId.is($.viewer.id))) })]), "issue")).toEqual([
       [
-        { t: "token", kind: "user", column: "assigneeId" },
-        { t: "fkToken", kind: "team.members", column: "teamId" },
+        { type: "token", kind: "user", column: "assigneeId" },
+        { type: "fkToken", kind: "team.members", column: "teamId" },
       ],
     ]);
-    expect(atoms(define([rules("issue", { read: (i, $) => i.assigneeId.isNot($.viewer.id) })]), "issue")).toEqual([[{ t: "local", condition: { t: "ne", field: "assigneeId", value: { viewerId: true } } }]]);
+    expect(atoms(define([rules("issue", { read: (i, $) => i.assigneeId.isNot($.viewer.id) })]), "issue")).toEqual([[{ type: "local", condition: { type: "ne", field: "assigneeId", value: { viewerId: true } } }]]);
     expect(atoms(define([rules("issue", { read: (i, $) => $.or(i.assigneeId.is($.viewer.id), $.not(i.team.members.some((m) => m.userId.is($.viewer.id)))) })]), "issue")).toEqual([
-      [{ t: "token", kind: "user", column: "assigneeId" }],
-      [{ t: "deny", token: { t: "fkToken", kind: "team.members", column: "teamId" } }, { t: "authenticated" }],
+      [{ type: "token", kind: "user", column: "assigneeId" }],
+      [{ type: "deny", token: { type: "fkToken", kind: "team.members", column: "teamId" } }, { type: "authenticated" }],
     ]);
     // One name for two access paths: the name labels both terms, and the membership kind takes it.
     const both = compilePlan(issuesSchema, define([rules("issue", { read: (i, $) => $.or($.named("x", i.assigneeId.is($.viewer.id)), $.named("x", i.team.members.some((m) => m.userId.is($.viewer.id)))) })]));
@@ -169,14 +169,14 @@ describe("access compiler", () => {
     const withComment = definePermissions(issuesSchema, [...base, rules("comment", { read: (comment, $) => $.canRead(comment.issue), create: { when: (comment, $) => $.canRead(comment.issue) } })]);
     expect(withComment.read.comment).toEqual({ t: "canRead", rels: ["issue"] });
     expect(withComment.rule("comment", "create")).toEqual({ t: "canRead", rels: ["issue"] });
-    expect(atoms(withComment, "comment")).toEqual([[{ t: "edge", relation: "issue", column: "issueId", model: "issue" }]]);
+    expect(atoms(withComment, "comment")).toEqual([[{ type: "edge", relation: "issue", column: "issueId", model: "issue" }]]);
     // A condition next to $.canRead(parent) stays in the same term.
     const anyIssue = rules("issue", { read: (_issue, $) => $.authenticated });
     const filtered = definePermissions(issuesSchema, [...base.slice(0, 3), anyIssue, rules("comment", { read: (comment, $) => $.and($.canRead(comment.issue), comment.body.is("public")) })]);
     expect(atoms(filtered, "comment")).toEqual([
       [
-        { t: "edge", relation: "issue", column: "issueId", model: "issue" },
-        { t: "local", condition: { t: "eq", field: "body", value: "public" } },
+        { type: "edge", relation: "issue", column: "issueId", model: "issue" },
+        { type: "local", condition: { type: "eq", field: "body", value: "public" } },
       ],
     ]);
     // @ts-expect-error except was removed: a parent's read rule is used whole
@@ -228,7 +228,7 @@ describe("access compiler", () => {
     expect([...kinds.keys()]).toEqual(["team.members"]);
     expect(plan.models.team!.read.map((term) => term.name)).toEqual(["member", "author"]);
     expect(plan.models.issue!.read.map((term) => term.name)).toEqual(["author"]);
-    expect(plan.models.teamMember!.read.map((term) => term.atoms)).toEqual([[{ t: "fkToken", kind: "team.members", column: "teamId" }]]);
+    expect(plan.models.teamMember!.read.map((term) => term.atoms)).toEqual([[{ type: "fkToken", kind: "team.members", column: "teamId" }]]);
     const db = new MemoryData();
     const interpreter = new RuleInterpreter(permissions, db);
     const team = { id: "t1", name: "open" };
@@ -249,7 +249,7 @@ describe("access compiler", () => {
 
     const permissions = define([rules("issue", { read: (i, $) => $.and($.authenticated, $.not(i.hidden)) }), rules("user", { read: (_user, $) => $.authenticated })]);
     const access = compilePlan(issuesSchema, permissions);
-    expect(access.plan.models.issue!.read).toEqual([{ atoms: [{ t: "authenticated" }, { t: "local", condition: { t: "ne", field: "hidden", value: true } }] }]);
+    expect(access.plan.models.issue!.read).toEqual([{ atoms: [{ type: "authenticated" }, { type: "local", condition: { type: "ne", field: "hidden", value: true } }] }]);
 
     const db = new MemoryData();
     const visible = { id: "i1", teamId: "t", title: "a", hidden: false, assigneeId: null, updatedAt: 0, archivedAt: null, archivedBy: null };
@@ -279,11 +279,11 @@ describe("access compiler", () => {
     ]);
     const access = compilePlan(issuesSchema, permissions);
     expect(access.plan.models.issue!.read.map((term) => term.atoms)).toEqual([
-      [{ t: "fkToken", kind: "team.members", column: "teamId" }],
-      [{ t: "claim", name: "staff" }, { t: "local", condition: { t: "ne", field: "hidden", value: true } }],
+      [{ type: "fkToken", kind: "team.members", column: "teamId" }],
+      [{ type: "claim", name: "staff" }, { type: "local", condition: { type: "ne", field: "hidden", value: true } }],
     ]);
     expect(access.plan.models.team!.read.map((term) => term.name)).toEqual(["member", "staff"]);
-    expect(access.plan.models.teamMember!.read.flatMap((term) => term.atoms)).not.toContainEqual({ t: "claim", name: "staff" });
+    expect(access.plan.models.teamMember!.read.flatMap((term) => term.atoms)).not.toContainEqual({ type: "claim", name: "staff" });
 
     const db = new MemoryData();
     const open = { id: "i1", teamId: "t1", title: "a", hidden: false, assigneeId: null, updatedAt: 0, archivedAt: null, archivedBy: null };
@@ -309,10 +309,10 @@ describe("access compiler", () => {
   it("compiles a missing claim to a deny and a claim next to a viewer condition to both atoms", () => {
     const staffClaim = declareClaim("staff");
     expect(atoms(define([rules("issue", { read: (issue, $) => $.and($.authenticated, $.not($.claim(staffClaim)), $.not(issue.hidden)) })]), "issue")).toEqual([
-      [{ t: "authenticated" }, { t: "deny", token: { t: "claim", name: "staff" } }, { t: "local", condition: { t: "ne", field: "hidden", value: true } }],
+      [{ type: "authenticated" }, { type: "deny", token: { type: "claim", name: "staff" } }, { type: "local", condition: { type: "ne", field: "hidden", value: true } }],
     ]);
     expect(atoms(define([rules("issue", { read: (issue, $) => $.and($.claim(staffClaim), $.viewer.row.name.is("Ann"), $.not(issue.hidden)) })]), "issue")).toEqual([
-      [{ t: "claim", name: "staff" }, { t: "local", condition: { t: "ne", field: "hidden", value: true } }, { t: "global", kind: 'viewer[viewer.name="Ann"]' }],
+      [{ type: "claim", name: "staff" }, { type: "local", condition: { type: "ne", field: "hidden", value: true } }, { type: "global", kind: 'viewer[viewer.name="Ann"]' }],
     ]);
     expect(() => declareClaim("not a name")).toThrow();
     // One name is one claim on the wire: two kinds of it are refused.

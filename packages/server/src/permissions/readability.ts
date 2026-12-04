@@ -30,19 +30,19 @@ export function unprovenRelations(schema: AnySchema, compiled: CompiledAccess, m
 type Kinds = ReadonlyMap<string, ViewerKind>;
 
 function termProves(term: Term, relation: string, fk: string, targetTerms: readonly Term[], kinds: Kinds): boolean {
-  if (term.atoms.some((atom) => atom.t === "edge" && atom.relation === relation)) return true;
+  if (term.atoms.some((atom) => atom.type === "edge" && atom.relation === relation)) return true;
   return targetTerms.some((targetTerm) => targetTerm.atoms.every((atom) => implied(atom, term.atoms, fk, kinds)));
 }
 
 function implied(targetAtom: Atom, atoms: readonly Atom[], fk: string, kinds: Kinds): boolean {
-  switch (targetAtom.t) {
+  switch (targetAtom.type) {
     case "public":
       return true;
     case "authenticated":
-      return atoms.some((atom) => atom.t !== "public");
+      return atoms.some((atom) => atom.type !== "public");
     case "claim":
     case "global":
-      return atoms.some((atom) => atom.t === targetAtom.t && sameJson(atom, targetAtom));
+      return atoms.some((atom) => atom.type === targetAtom.type && sameJson(atom, targetAtom));
     case "id":
       return atoms.some((atom) => namesTarget(atom, targetAtom.kind, fk, kinds));
     case "token":
@@ -54,7 +54,7 @@ function implied(targetAtom: Atom, atoms: readonly Atom[], fk: string, kinds: Ki
 
 /** The row's atom is a token `kind|<target id>` (or one implying it), read through the relation's foreign key. */
 function namesTarget(atom: Atom, kind: string, fk: string, kinds: Kinds): boolean {
-  return (atom.t === "token" || atom.t === "fkToken") && atom.column === fk && implies(atom.kind, kind, kinds);
+  return (atom.type === "token" || atom.type === "fkToken") && atom.column === fk && implies(atom.kind, kind, kinds);
 }
 
 /** Every viewer holding `narrow|x` holds `wide|x`: the same anchor, with at most the narrow kind's filters. */

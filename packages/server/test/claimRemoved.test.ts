@@ -259,7 +259,7 @@ describePg("a claim the session loses between requests", () => {
     expect(db.subscription.get(ids.personal)).toBeUndefined();
     expect(db.user.get(ids.sam)).toBeTruthy();
     // The server closed the socket opened with the admin cookie; the client reconnected with the plain one.
-    expect(sockets[0]).toEqual({ cookie: "role=admin", closedWith: 4409 });
+    expect(sockets[0]).toEqual({ cookie: "role=admin", closedWith: 4300 });
     expect(sockets.at(-1)).toMatchObject({ cookie: "role=plain", closedWith: null });
 
     // A staff-only change reaches the client neither as a row nor as a request it must make.

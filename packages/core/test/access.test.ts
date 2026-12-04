@@ -25,20 +25,20 @@ function source(tables: Record<string, readonly AccessRow[]>): AccessRowSource {
 }
 
 const term = (...atoms: Atom[]): Term => ({ atoms });
-const owner: Atom = { t: "token", kind: "user", column: "ownerId" };
-const member: Atom = { t: "id", kind: "team.member" };
-const teamMember: Atom = { t: "fkToken", kind: "team.member", column: "teamId" };
-const toTeam: Atom = { t: "edge", relation: "team", column: "teamId", model: "team" };
-const toParent: Atom = { t: "edge", relation: "parent", column: "parentId", model: "issue" };
-const published: Atom = { t: "local", condition: { t: "eq", field: "published", value: true } };
-const staff: Atom = { t: "claim", name: "staff" };
+const owner: Atom = { type: "token", kind: "user", column: "ownerId" };
+const member: Atom = { type: "id", kind: "team.member" };
+const teamMember: Atom = { type: "fkToken", kind: "team.member", column: "teamId" };
+const toTeam: Atom = { type: "edge", relation: "team", column: "teamId", model: "team" };
+const toParent: Atom = { type: "edge", relation: "parent", column: "parentId", model: "issue" };
+const published: Atom = { type: "local", condition: { type: "eq", field: "published", value: true } };
+const staff: Atom = { type: "claim", name: "staff" };
 
 const plan = (models: Record<string, ModelAccess>) => accessPlan(models);
 const viewer = (id: string | null, ...tokens: string[]) => ({ id, tokens: new Set([...sessionTokens(id), ...tokens]) });
 
 describe("access plan", () => {
   it("names tokens by kind and value", () => {
-    const access = plan({ issue: { read: [term(owner), term(teamMember), term(staff), term({ t: "public" })], fields: { note: [term({ t: "token", kind: "user", column: "assigneeId" })] } } });
+    const access = plan({ issue: { read: [term(owner), term(teamMember), term(staff), term({ type: "public" })], fields: { note: [term({ type: "token", kind: "user", column: "assigneeId" })] } } });
     expect(rowTokens(access, "issue", { id: "i1", ownerId: "u1", teamId: "t1", assigneeId: null })).toEqual(["user|u1", "team.member|t1", "claim:staff|*", PUBLIC_TOKEN]);
     expect(rowTokens(access, "issue", { id: "i1", ownerId: "u1", teamId: "t1", assigneeId: "u2" })).toContain("user|u2");
     expect(sessionTokens("u1", { staff: true })).toEqual([PUBLIC_TOKEN, AUTHENTICATED_TOKEN, "user|u1", claimToken("staff")]);
@@ -68,8 +68,8 @@ describe("access plan", () => {
       issue: {
         read: [
           term(published, toTeam),
-          term(toTeam, { t: "parent", relation: "team", column: "teamId", model: "team", condition: { t: "eq", field: "ownerId", value: { viewerId: true } } }),
-          term(staff, { t: "deny", token: teamMember }),
+          term(toTeam, { type: "parent", relation: "team", column: "teamId", model: "team", condition: { type: "eq", field: "ownerId", value: { viewerId: true } } }),
+          term(staff, { type: "deny", token: teamMember }),
         ],
         fields: {},
       },
@@ -115,7 +115,7 @@ describe("access plan", () => {
   it("evaluates restricted fields of visible rows", () => {
     const access = plan({
       team: { read: [term(member)], fields: {} },
-      issue: { read: [term(toTeam), term(owner)], fields: { note: [term({ t: "token", kind: "user", column: "assigneeId" }), term(toTeam, { t: "parent", relation: "team", column: "teamId", model: "team", condition: { t: "eq", field: "plan", value: "pro" } })] } },
+      issue: { read: [term(toTeam), term(owner)], fields: { note: [term({ type: "token", kind: "user", column: "assigneeId" }), term(toTeam, { type: "parent", relation: "team", column: "teamId", model: "team", condition: { type: "eq", field: "plan", value: "pro" } })] } },
     });
     const rows = source({
       team: [{ id: "t1", plan: "pro" }, { id: "t2", plan: "free" }],
@@ -140,9 +140,9 @@ describe("access plan", () => {
       issue: {
         read: [
           term(published, toTeam),
-          term(owner, { t: "deny", token: teamMember }),
+          term(owner, { type: "deny", token: teamMember }),
           term(toParent),
-          term(toTeam, { t: "parent", relation: "team", column: "teamId", model: "team", condition: { t: "ne", field: "ownerId", value: { viewerId: true } } }),
+          term(toTeam, { type: "parent", relation: "team", column: "teamId", model: "team", condition: { type: "ne", field: "ownerId", value: { viewerId: true } } }),
         ],
         fields: {},
       },
@@ -171,7 +171,7 @@ describe("access plan", () => {
   });
 
   it("holds own facts with edges and parent conditions counted as satisfied", () => {
-    const terms = [term(published, toTeam), term(owner, { t: "deny", token: teamMember })];
+    const terms = [term(published, toTeam), term(owner, { type: "deny", token: teamMember })];
     expect(holdsOwnFacts(terms, { id: "i", published: true, teamId: "t1" }, new Set())).toBe(true);
     expect(holdsOwnFacts(terms, { id: "i", published: true, teamId: null }, new Set())).toBe(false);
     expect(holdsOwnFacts(terms, { id: "i", published: false, teamId: "t1", ownerId: "u1" }, new Set(["user|u1"]))).toBe(true);
@@ -181,7 +181,7 @@ describe("access plan", () => {
   it("over-approximates readers with effective tokens through edges", () => {
     const access = plan({
       team: { read: [term(member), term(owner)], fields: {} },
-      issue: { read: [term(published, toTeam), term(staff), term({ t: "token", kind: "user", column: "assigneeId" })], fields: {} },
+      issue: { read: [term(published, toTeam), term(staff), term({ type: "token", kind: "user", column: "assigneeId" })], fields: {} },
     });
     const rows = source({ team: [{ id: "t1", ownerId: "u1" }], issue: [{ id: "i1", teamId: "t1", published: true, assigneeId: null }] });
     expect([...effectiveTokens(access, rows, "issue", rows.get("issue", "i1")!)]).toEqual(["team.member|t1", "user|u1", "claim:staff|*"]);

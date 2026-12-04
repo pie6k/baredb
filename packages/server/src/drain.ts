@@ -123,7 +123,7 @@ function edgeColumns(context: DrainContext, model: string): { column: string; mo
   if (!access) return [];
   const out = new Map<string, { column: string; model: string }>();
   for (const term of [...access.read, ...Object.values(access.fields).flat()]) {
-    for (const atom of term.atoms as readonly Atom[]) if (atom.t === "edge" || atom.t === "parent") out.set(atom.column, { column: atom.column, model: atom.model });
+    for (const atom of term.atoms as readonly Atom[]) if (atom.type === "edge" || atom.type === "parent") out.set(atom.column, { column: atom.column, model: atom.model });
   }
   return [...out.values()];
 }

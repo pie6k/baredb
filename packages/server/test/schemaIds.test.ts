@@ -3,7 +3,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { WebSocket as NodeWebSocket } from "ws";
 import { afterEach, describe, expect, it } from "vitest";
-import { PROTOCOL_VERSION, schemaCompatibility } from "@clientdb/core";
+import { PROTOCOL_VERSION, schemaCompatibility, clientHeaders } from "@clientdb/core";
 import { createDatabaseClient } from "@clientdb/client";
 import { createSchema, generateId, model, schemaIdOf, t } from "@clientdb/schema";
 import { compilePlan, createSyncServer, defineModelRules, definePermissions, type SyncEngine } from "@clientdb/server";
@@ -109,7 +109,7 @@ describePg("clients older than the server", () => {
     const stored = async () => Object.fromEntries((await engine.pool.query(`SELECT id, models FROM clientdb.schemas`)).rows.map((row) => [row.id, row.models]));
     expect(await stored()).toEqual({ [serverSchema.id]: serverSchema.manifest });
     const post = (path: string, body: unknown, schema?: string) =>
-      fetch(`${url}/${path}`, { method: "POST", headers: { "content-type": "application/json", ...(schema ? { "clientdb-schema": schema } : {}) }, body: JSON.stringify(body) });
+      fetch(`${url}/${path}`, { method: "POST", headers: { "content-type": "application/json", "clientdb-protocol": String(PROTOCOL_VERSION), ...(schema ? clientHeaders({ schema, clientId: "test-client" }) : {}) }, body: JSON.stringify(body) });
     // The id is the server's to compute: a client names only the models.
     const registered = await post("schema", { models: olderSchema.manifest, id: serverSchema.id });
     expect(await registered.json()).toEqual({ schema: olderSchema.id });
@@ -124,19 +124,20 @@ describePg("clients older than the server", () => {
     // A request without the header speaks an older protocol.
     const old = await fetch(`${url}/bootstrap`);
     expect(old.status).toBe(409);
-    expect(await old.json()).toMatchObject({ t: "error", code: "ProtocolMismatch" });
+    expect(await old.json()).toMatchObject({ type: "error", code: "ProtocolMismatch" });
   });
 
   it("refuses writes to a model the client's schema doesn't share with the server (SchemaOutdated), before any rule", async () => {
     const { engine, url } = await serve();
-    await fetch(`${url}/schema`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ models: otherTagSchema.manifest }) });
+    await fetch(`${url}/schema`, { method: "POST", headers: { "content-type": "application/json", "clientdb-protocol": String(PROTOCOL_VERSION) }, body: JSON.stringify({ models: otherTagSchema.manifest }) });
     const push = async (model: string, data: Record<string, unknown>) => {
-      const response = await fetch(`${url}/push`, {
+      const response = await fetch(`${url}/pull`, {
         method: "POST",
-        headers: { "content-type": "application/json", "clientdb-schema": otherTagSchema.id },
-        body: JSON.stringify({ clientId: "old", transactions: [{ clientId: "old", clientTransactionId: generateId(), operations: [{ type: "update", model, id: (await engine.pool.query(`SELECT id FROM m_${model} LIMIT 1`)).rows[0].id, data }] }] }),
+        headers: { "content-type": "application/json", ...clientHeaders({ schema: otherTagSchema.id, clientId: "old" }) },
+        body: JSON.stringify({ sinceSyncId: "0", knownTokens: [], transactions: [{ clientId: "old", clientTransactionId: generateId(), operations: [{ type: "update", model, id: (await engine.pool.query(`SELECT id FROM m_${model} LIMIT 1`)).rows[0].id, data }] }] }),
       });
-      return ((await response.json()) as { results: { status: string; rejection?: { code: string } }[] }).results[0]!;
+      const end = JSON.parse((await response.text()).trim().split("\n").at(-1)!) as { rejected: { code: string }[] };
+      return end.rejected[0] ? { status: "rejected", rejection: end.rejected[0] } : { status: "ok" };
     };
     expect(await push("tag", { name: "Renamed" })).toMatchObject({ status: "rejected", rejection: { code: "SchemaOutdated" } });
     // A model both share passes the schema check; the rules decide (users have no update rule).
@@ -146,12 +147,12 @@ describePg("clients older than the server", () => {
   it("answers a socket whose schema it doesn't know with SchemaUnknown and close code 4412; the client registers and reconnects", async () => {
     const { url } = await serve();
     const socket = new NodeWebSocket(`${url.replace("http", "ws")}/live`);
-    const messages: { t: string; code?: string }[] = [];
+    const messages: { type: string; code?: string }[] = [];
     socket.on("message", (data) => void messages.push(JSON.parse(String(data))));
     await new Promise((resolve) => socket.once("open", resolve));
-    socket.send(JSON.stringify({ t: "hello", protocol: PROTOCOL_VERSION, schema: olderSchema.id, clientId: "raw", since: null, knownTokens: [], planHash: null }));
+    socket.send(JSON.stringify({ type: "hello", protocol: PROTOCOL_VERSION, schema: olderSchema.id, clientId: "raw", sinceSyncId: null, knownTokens: [], planHash: null }));
     expect(await new Promise<number>((resolve) => socket.once("close", (code) => resolve(code)))).toBe(4412);
-    expect(messages).toEqual([expect.objectContaining({ t: "error", code: "SchemaUnknown" })]);
+    expect(messages).toEqual([expect.objectContaining({ type: "error", code: "SchemaUnknown" })]);
 
     const db = createDatabaseClient({ schema: olderSchema, url, live: true, reconnect: { minDelayMs: 20, maxDelayMs: 100 } });
     cleanups.push(() => db.$close());

@@ -34,7 +34,7 @@ export class InterestCache {
       this.store(client, hash, cached.addresses);
       return [...cached.addresses];
     }
-    if (cached.hash !== change.base) return "unknown";
+    if (cached.hash !== change.baseHash) return "unknown";
     const addresses = new Set(cached.addresses);
     for (const address of change.remove) addresses.delete(address);
     for (const address of change.add) addresses.add(address);
@@ -67,8 +67,8 @@ export class InterestCache {
 
 function interestChange(value: unknown): InterestChange | null {
   if (!value || typeof value !== "object") return null;
-  const { base, add, remove } = value as Record<string, unknown>;
-  if (typeof base !== "string" || !Array.isArray(add) || !Array.isArray(remove)) return null;
+  const { baseHash, add, remove } = value as Record<string, unknown>;
+  if (typeof baseHash !== "string" || !Array.isArray(add) || !Array.isArray(remove)) return null;
   const strings = (list: unknown[]) => list.filter((address): address is string => typeof address === "string");
-  return { base, add: strings(add), remove: strings(remove) };
+  return { baseHash, add: strings(add), remove: strings(remove) };
 }

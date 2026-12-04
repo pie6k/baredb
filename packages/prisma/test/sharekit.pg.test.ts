@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { clientHeaders } from "@clientdb/core";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -298,8 +299,8 @@ describePg("ShareKit on Prisma-managed tables", () => {
     engine = createEngine({ schema: sharekitSchema, permissions: sharekitPermissions, database: pool });
     const route = clientdbHandler(engine, { session: () => ({ viewer: ids.carol }) });
     const firstBootstrap = async () => {
-      const lines = (await (await route.GET(new Request("http://app.test/api/sync/bootstrap", { headers: { "clientdb-schema": sharekitSchema.id } }))).text()).trim().split("\n").map((line) => JSON.parse(line) as { t: string; model?: string; rows?: unknown[][] });
-      return (model: string) => lines.flatMap((line) => (line.t === "rows" && line.model === model ? line.rows!.map((row) => row[0]) : []));
+      const lines = (await (await route.GET(new Request("http://app.test/api/sync/bootstrap", { headers: { ...clientHeaders({ schema: sharekitSchema.id, clientId: "test-client" }) } }))).text()).trim().split("\n").map((line) => JSON.parse(line) as { type: string; model?: string; rows?: unknown[][] });
+      return (model: string) => lines.flatMap((line) => (line.type === "rows" && line.model === model ? line.rows!.map((row) => row[0]) : []));
     };
 
     const membership = (await prisma.teamMember.create({ data: { teamId: team1, userId: ids.carol } })).id;

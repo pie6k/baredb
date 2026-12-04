@@ -106,7 +106,7 @@ export { migration, runMigrations, type MigrateResult, type Migration, type Migr
 export { decide, deliver, type Delivered, type StreamState } from "./delivery";
 export type { AnyWrite, CommitHelpers, SqlExecutor, TransactionRunner, Write, Writes } from "./commit";
 export { defineMessages, TransactionRejected, type EngineMessages, type RefusedOperation, type WordedRefusalCode } from "./messages";
-export { createFetchHandler, type CorsOptions, type FetchHandlerOptions, type SessionOptions, type PartialRequestBody, type PullRequestBody, type PushRequestBody } from "./fetch";
+export { createFetchHandler, type CorsOptions, type FetchHandlerOptions, type SessionOptions, type PartialRequestBody, type PullRequestBody } from "./fetch";
 export { clientdbHandler, type ClientdbHandlerOptions } from "./next";
 export { formatPosition, parsePosition, type PullMessage, type PushResult } from "./engine";
 export type { PruneResult, RetentionOptions, RetentionPeriod } from "./retention";

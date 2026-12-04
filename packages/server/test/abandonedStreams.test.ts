@@ -24,7 +24,7 @@ describePg("abandoned streams", () => {
     for (const open of streams) {
       const connect = vi.spyOn(pool, "connect");
       const stream = open();
-      expect((await stream.next()).value).toMatchObject({ t: "meta" });
+      expect((await stream.next()).value).toMatchObject({ type: "meta" });
       await stream.return(undefined);
       const client = (await connect.mock.results[0]!.value) as PoolClient;
       connect.mockRestore();

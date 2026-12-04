@@ -1,4 +1,5 @@
 import { createServer, type Server } from "node:http";
+import { clientHeaders } from "@clientdb/core";
 import type { AddressInfo } from "node:net";
 import { afterEach, expect, it } from "vitest";
 import { createDatabaseClient, SchemaOutdatedError } from "@clientdb/client";
@@ -130,9 +131,9 @@ describePg("HTTP + WebSocket transport", () => {
 
   it("serves anonymous sessions read-only and refuses outdated schemas", async () => {
     const { url, client } = await boot();
-    const anonymous = await fetch(`${url}/bootstrap`, { headers: { "clientdb-schema": issuesSchema.id } });
+    const anonymous = await fetch(`${url}/bootstrap`, { headers: { ...clientHeaders({ schema: issuesSchema.id, clientId: "test-client" }) } });
     expect(anonymous.status).toBe(200);
-    expect(JSON.parse((await anonymous.text()).split("\n")[0]!)).toMatchObject({ t: "meta", viewer: null });
+    expect(JSON.parse((await anonymous.text()).split("\n")[0]!)).toMatchObject({ type: "meta", viewer: null });
     const otherSchema = createSchema({ user: model({ name: t.string(), extra: t.string() }) });
     const outdated = client(ids.alice, otherSchema as never);
     await expect(outdated.$ready()).rejects.toBeInstanceOf(SchemaOutdatedError);

@@ -178,27 +178,27 @@ describe("claims with values in rules", () => {
     const access = compilePlan(chatSchema, chatPermissions);
     expect(access.plan.models.tag!.read.map((term) => term.atoms)).toEqual([
       [
-        { t: "fkToken", kind: "team.member", column: "teamId" },
-        { t: "token", kind: "claim:currentTeam", column: "teamId" },
+        { type: "fkToken", kind: "team.member", column: "teamId" },
+        { type: "token", kind: "claim:currentTeam", column: "teamId" },
       ],
     ]);
     const channelAtom = access.plan.models.channel!.read[0]!.atoms[0]!;
-    expect(channelAtom.t).toBe("id");
+    expect(channelAtom.type).toBe("id");
     const channelKind = access.kinds.get((channelAtom as { kind: string }).kind)!;
     expect(channelKind.anchor).toMatchObject({ t: "composed", source: "channelLink", fk: "channelId", via: "teamId", inner: "team.member", claims: [{ field: "teamId", claim: "currentTeam" }] });
     // The team switcher's rule doesn't use the claim.
-    expect(access.plan.models.team!.read).toEqual([{ atoms: [{ t: "id", kind: "team.member" }], name: "team.member" }]);
+    expect(access.plan.models.team!.read).toEqual([{ atoms: [{ type: "id", kind: "team.member" }], name: "team.member" }]);
   });
 
   it("isNot compiles to a deny of the claim token; the compiler refuses comparisons it can't route", () => {
     const rules = (read: Parameters<typeof defineModelRules<typeof chatSchema, "tag">>[2]["read"]) =>
       compilePlan(chatSchema, definePermissions(chatSchema, [...chatRules.filter((set) => set.model !== "tag"), defineModelRules(chatSchema, "tag", { read })]));
     expect(rules((tag, $) => $.and(memberOfAnyTeam(tag.team), tag.teamId.isNot($.claim(currentTeamClaim)))).plan.models.tag!.read[0]!.atoms).toContainEqual({
-      t: "deny",
-      token: { t: "token", kind: "claim:currentTeam", column: "teamId" },
+      type: "deny",
+      token: { type: "token", kind: "claim:currentTeam", column: "teamId" },
     });
     // A claim alone grants: any session claiming the team reads its tags. Allowed, and documented.
-    expect(rules((tag, $) => tag.teamId.is($.claim(currentTeamClaim))).plan.models.tag!.read).toEqual([{ atoms: [{ t: "token", kind: "claim:currentTeam", column: "teamId" }] }]);
+    expect(rules((tag, $) => tag.teamId.is($.claim(currentTeamClaim))).plan.models.tag!.read).toEqual([{ atoms: [{ type: "token", kind: "claim:currentTeam", column: "teamId" }] }]);
     expect(() => rules((tag, $) => $.and($.canRead(tag.team), tag.team.name.is($.claim(regionClaim))))).toThrow(AccessCompileError);
     expect(() => rules((tag, $) => $.and(memberOfAnyTeam(tag.team), $.viewer.row.name.is($.claim(regionClaim))))).toThrow(/compare viewer fields to literals only/);
     expect(() => rules((_tag, $) => $.claim(currentTeamClaim) as never)).toThrow(/isn't a condition by itself/);

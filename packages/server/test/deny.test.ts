@@ -55,10 +55,10 @@ describe("deny groups and explicit groups (compiler + oracle)", () => {
   const compiled = compilePlan(docsSchema, permissions);
 
   it("compiles a whole-rule deny into every term and an explicit group to a global token", () => {
-    const deny = { t: "deny", token: { t: "id", kind: "doc.blocks" } };
+    const deny = { type: "deny", token: { type: "id", kind: "doc.blocks" } };
     expect(compiled.plan.models.doc!.read.map((term) => term.atoms)).toEqual([
-      [deny, { t: "fkToken", kind: "team.members", column: "teamId" }],
-      [deny, { t: "local", condition: { t: "eq", field: "audited", value: true } }, { t: "global", kind: "auditors" }],
+      [deny, { type: "fkToken", kind: "team.members", column: "teamId" }],
+      [deny, { type: "local", condition: { type: "eq", field: "audited", value: true } }, { type: "global", kind: "auditors" }],
     ]);
     expect(compiled.kinds.get("auditors")!.anchor).toEqual({ t: "explicit", name: "auditors" });
   });

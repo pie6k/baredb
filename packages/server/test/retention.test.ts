@@ -100,8 +100,8 @@ describePg("retention", () => {
     // Resends based before the pruned id's head may have been applied.
     const horizon = Number((await engine.pool.query(`SELECT transactions_horizon FROM clientdb.head`)).rows[0].transactions_horizon);
     expect(horizon).toBeGreaterThan(0);
-    expect(await engine.mutate({ session: createSession(ids.alice, { tenant }), clientId: "alice-client" }, { ...transaction, base: `${horizon - 1}-any` })).toMatchObject({ ok: false, rejection: { code: "Stale" } });
-    expect(await engine.mutate({ session: createSession(ids.alice, { tenant }), clientId: "alice-client" }, { ...transaction, clientTransactionId: generateId(), base: `${horizon}-any` })).toEqual({ ok: true });
+    expect(await engine.mutate({ session: createSession(ids.alice, { tenant }), clientId: "alice-client" }, { ...transaction, baseSyncId: `${horizon - 1}-any` })).toMatchObject({ ok: false, rejection: { code: "Stale" } });
+    expect(await engine.mutate({ session: createSession(ids.alice, { tenant }), clientId: "alice-client" }, { ...transaction, clientTransactionId: generateId(), baseSyncId: `${horizon}-any` })).toEqual({ ok: true });
   });
 
   it("prunes from start() in the background", async () => {
@@ -137,7 +137,7 @@ describePg("retention", () => {
       if (!online) throw new TypeError("fetch failed");
       const request = new NextRequest(input instanceof URL ? input : String(input), init as ConstructorParameters<typeof NextRequest>[1]);
       const response = await (request.method === "GET" ? route.GET(request) : route.POST(request));
-      if (request.nextUrl.pathname.endsWith("/pull")) pulls.push((await response.clone().text()).trim().split("\n").map((line) => JSON.parse(line).t));
+      if (request.nextUrl.pathname.endsWith("/pull")) pulls.push((await response.clone().text()).trim().split("\n").map((line) => JSON.parse(line).type));
       return response;
     };
     const bob = createDatabaseClient({ schema: issuesSchema, url: "http://app.test/api/sync", token: () => ids.bob, fetch: fetchVia, focusTarget: new EventTarget() });

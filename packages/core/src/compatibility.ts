@@ -19,7 +19,7 @@ export function schemaCompatibility(client: SchemaManifest, server: SchemaManife
   for (const [model, access] of Object.entries(plan.models)) {
     if (!(model in client)) continue;
     for (const term of [...access.read, ...Object.values(access.fields).flat()]) {
-      for (const atom of term.atoms) if ((atom.t === "edge" || atom.t === "parent") && !(atom.model in client)) return "reloadRequired";
+      for (const atom of term.atoms) if ((atom.type === "edge" || atom.type === "parent") && !(atom.model in client)) return "reloadRequired";
     }
   }
   return "updateAvailable";

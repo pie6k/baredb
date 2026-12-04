@@ -1,5 +1,15 @@
 import {
+  clientHeaders,
+  CLOSE_CODES,
+  FORCE_SYNC_MAX_IDS,
+  isErrorCode,
+  isKnownAction,
+  PARTIAL_MAX_LOADS,
   PROTOCOL_VERSION,
+  type ErrorMessage,
+  type Limits,
+  type PartialRequest,
+  type PullRequest,
   interestHash,
   persistedWireRow,
   type AccessPlan,
@@ -25,7 +35,6 @@ import {
   type SyncPacket,
   type WireRow,
   type WireTransaction,
-  SCHEMA_HEADER,
   type SchemaCompatibility,
   type SchemaRegistration,
 } from "@clientdb/core";
@@ -296,10 +305,20 @@ export class NotAllowedError extends SyncRequestError {
   }
 }
 
-/** The error for a failed sync request: `NotAllowedError` when the server says so, else `SyncRequestError`. */
-async function requestFailure(res: Response, what: string): Promise<SyncRequestError> {
-  const body = (await res.json().catch(() => null)) as { code?: string; message?: string; permission?: SessionPermission } | null;
-  if (res.status === 403 && body?.code === "NotAllowed" && body.permission) return new NotAllowedError(body.permission, body.message ?? `${what}: not allowed`);
+/** The server speaks another protocol (`ProtocolMismatch`, or a message or error code this client doesn't know): reload. */
+function protocolMismatch(): SchemaOutdatedError {
+  return new SchemaOutdatedError("protocol", String(PROTOCOL_VERSION));
+}
+
+/**
+ * The error for a failed sync request: `SchemaOutdatedError` for another protocol (409, or an error code this client
+ * doesn't know), `NotAllowedError` when the session may not, else `SyncRequestError`.
+ */
+async function requestFailure(res: Response, what: string): Promise<Error> {
+  if (res.status === 409) return protocolMismatch();
+  const body = (await res.json().catch(() => null)) as Partial<ErrorMessage> | null;
+  if (body?.type === "error" && !isErrorCode(body.code)) return protocolMismatch();
+  if (body?.code === "NotAllowed" && body.permission) return new NotAllowedError(body.permission, body.message ?? `${what}: not allowed`);
   return new SyncRequestError(res.status, `${what} failed: ${res.status}${body?.message ? ` ${body.code ? `${body.code}: ` : ""}${body.message}` : ""}`);
 }
 
@@ -393,9 +412,6 @@ function resolveSyncUrl(url: string = DEFAULT_SYNC_URL, base: string | undefined
 
 const randomId = () => Math.random().toString(36).slice(2);
 
-/** The most loads `POST …/partial` takes at once. */
-const PARTIAL_LOADS_PER_REQUEST = 1000;
-
 /** The server reported another viewer than the stored data's: start over. */
 class ViewerChanged extends Error {}
 
@@ -407,8 +423,12 @@ class HttpTransport {
   private readonly doFetch: typeof fetch;
   private resolvedBase: string | null = null;
   private resolvedLiveBase: string | null | undefined;
-  /** Sent with reads, so a server can tell this client's open socket that its session changed. */
+  /** Sent with every request (`ClientDB-Client-Id`), so a server can tell this client's open socket that its session changed. */
   clientId: () => string | null = () => null;
+  /** The plan the client evaluates with (`ClientDB-Plan-Hash`): answers carry the plan when it differs. */
+  planHash: () => string | null = () => null;
+  /** The server's limits, from its last `meta` or `hello` (null before the first). */
+  limits: Limits | null = null;
   private syncToken: { token: string; expiresAt: number } | null = null;
 
   constructor(
@@ -449,7 +469,11 @@ class HttpTransport {
       const token = await this.token();
       const url = new URL(`${this.base}${path}`);
       for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
-      const headers: Record<string, string> = { [SCHEMA_HEADER]: this.schema.id, ...(token ? { authorization: `Bearer ${token}` } : {}), ...(init.headers as Record<string, string> | undefined) };
+      const headers: Record<string, string> = {
+        ...clientHeaders({ schema: this.schema.id, clientId: this.clientId(), planHash: this.planHash() }),
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+        ...(init.headers as Record<string, string> | undefined),
+      };
       const res = await this.doFetch(url, { ...init, headers });
       if (res.status !== 412 || attempt > 0) return res;
       await this.registerSchema();
@@ -480,7 +504,7 @@ class HttpTransport {
   /** A new sync token, sent on the open socket before the old one expires so the server keeps it open. */
   async renewLiveToken(): Promise<string> {
     const res = await this.send("/token", { credentials: "include" });
-    if (!res.ok) throw new SyncRequestError(res.status, `/token failed: ${res.status}`);
+    if (!res.ok) throw await requestFailure(res, "/token");
     this.syncToken = (await res.json()) as { token: string; expiresAt: number };
     return this.syncToken.token;
   }
@@ -500,7 +524,6 @@ class HttpTransport {
 
   private async stream(path: string, init: RequestInit, params?: Record<string, string>): Promise<AsyncGenerator<StreamMessage>> {
     const res = await this.send(path, init, params);
-    if (res.status === 409) throw new SchemaOutdatedError("protocol", String(PROTOCOL_VERSION));
     if (!res.ok) throw await requestFailure(res, path);
     if (!res.body) throw new SyncRequestError(res.status, `${path} failed: empty response`);
     return this.checked(ndjson(res.body));
@@ -508,48 +531,40 @@ class HttpTransport {
 
   private async *checked(messages: AsyncGenerator<StreamMessage>): AsyncGenerator<StreamMessage> {
     for await (const message of messages) {
-      if (message.t === "meta") {
-        if (message.protocol !== PROTOCOL_VERSION) throw new SchemaOutdatedError(message.schema, this.schema.id);
+      if (!STREAM_MESSAGES.has(message.type)) throw protocolMismatch();
+      if (message.type === "meta") {
+        this.limits = message.limits;
         this.versionChanged(message.compatibility, message.schema);
         if (message.compatibility === "reloadRequired") throw new SchemaOutdatedError(message.schema, this.schema.id);
       }
-      if (message.t === "error") throw new Error(`${message.code}: ${message.message}`);
+      if (message.type === "error") throw isErrorCode(message.code) ? new Error(`${message.code}: ${message.message}`) : protocolMismatch();
       yield message;
     }
   }
 
-  /**
-   * `models`: only these of the models `load` holds whole (`"lazy"`: no rows at all, meta only). `planHash`: the plan
-   * the client has (the server sends the plan when it differs).
-   */
-  bootstrap(options: { models?: readonly string[]; load: LoadMode; planHash: string | null }) {
+  /** `models`: only these of the models `load` holds whole (`"lazy"`: no rows at all, meta only). */
+  bootstrap(options: { models?: readonly string[]; load: LoadMode }) {
     const params: Record<string, string> = {};
     if (options.models) params.models = options.models.join(",");
     if (options.load !== "schema") params.load = options.load;
-    if (options.planHash !== null) params.planHash = options.planHash;
     return this.stream("/bootstrap", {}, params);
   }
 
-  pull(body: object) {
-    return this.stream("/pull", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ protocol: PROTOCOL_VERSION, ...body }) });
+  pull(body: PullRequest) {
+    return this.stream("/pull", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   }
 
   /**
-   * Rows of lazy models for every load key in `loads` (with their eager relations): one request per 1,000 loads (the
-   * server's limit), merged into one answer read at the earliest of their stamps.
+   * Rows of lazy models for every load key in `loads` (with their eager relations): one request per `limits.loads`,
+   * merged into one answer read at the earliest of their stamps.
    */
   async partial(loads: readonly LoadKey[]): Promise<LoadResult> {
-    const chunks: LoadKey[][] = [];
-    for (let start = 0; start < loads.length; start += PARTIAL_LOADS_PER_REQUEST) chunks.push(loads.slice(start, start + PARTIAL_LOADS_PER_REQUEST));
-    const results = await Promise.all(chunks.map((chunk) => this.partialChunk(chunk)));
-    if (results.length === 1) return results[0]!;
-    // The earliest stamp keeps the merged answer as conservative as its oldest part: each part's rows carry their own stamps.
-    const earliest = results.reduce((first, result) => (result.stamp < first.stamp ? result : first));
-    return { ...earliest, actions: results.flatMap((result) => result.actions), covered: results.flatMap((result) => result.covered) };
+    const results = await Promise.all(chunked(loads, this.limits?.loads ?? PARTIAL_MAX_LOADS).map((chunk) => this.partialChunk(chunk)));
+    return merged(results, (result) => ({ actions: result.actions, covered: result.covered }));
   }
 
   private async partialChunk(loads: readonly LoadKey[]): Promise<LoadResult> {
-    const body = { clientId: this.clientId() ?? undefined, loads: loads.map((load) => ({ model: load.model, field: load.field, key: load.field === null ? null : String(load.key) })) };
+    const body: PartialRequest = { loads: loads.map((load) => ({ model: load.model, field: load.field, key: load.field === null ? null : String(load.key) })) };
     const res = await this.post("/partial", body);
     if (!res.ok) throw await requestFailure(res, "partial load");
     return (await res.json()) as LoadResult;
@@ -557,7 +572,7 @@ class HttpTransport {
 
   /** Reads held rows again (`POST /revalidate`). */
   async revalidate(request: RevalidateRequest): Promise<RevalidateResult> {
-    const res = await this.post("/revalidate", { ...request, clientId: this.clientId() ?? undefined });
+    const res = await this.post("/revalidate", request);
     if (!res.ok) throw await requestFailure(res, "revalidate");
     return (await res.json()) as RevalidateResult;
   }
@@ -569,13 +584,43 @@ class HttpTransport {
     return (await res.json()) as QueryResult;
   }
 
-  /** Reads rows again (`POST /force-sync`). */
+  /** Reads rows again (`POST /force-sync`): one request per `limits.forceSyncIds` ids, merged like `partial`. */
   async forceSync(request: ForceSyncRequest): Promise<ForceSyncResult> {
-    const res = await this.post("/force-sync", { ...request, clientId: this.clientId() ?? undefined });
-    if (!res.ok) throw await requestFailure(res, "forceSync");
-    return (await res.json()) as ForceSyncResult;
+    const results = await Promise.all(
+      chunked(request.ids, this.limits?.forceSyncIds ?? FORCE_SYNC_MAX_IDS).map(async (ids) => {
+        const res = await this.post("/force-sync", { model: request.model, ids } satisfies ForceSyncRequest);
+        if (!res.ok) throw await requestFailure(res, "forceSync");
+        return (await res.json()) as ForceSyncResult;
+      }),
+    );
+    return merged(results, (result) => ({ actions: result.actions, covered: result.covered, missing: result.missing }));
   }
 }
+
+function chunked<T>(items: readonly T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let start = 0; start < items.length; start += size) chunks.push(items.slice(start, start + size));
+  return chunks.length ? chunks : [[]];
+}
+
+/**
+ * Answers of one request split by the server's limits, as one: read at the earliest of their stamps, which keeps the
+ * merged answer as conservative as its oldest part (each part's rows carry their own stamps).
+ */
+function merged<T extends LoadResult>(results: readonly T[], lists: (result: T) => Partial<Record<keyof T, readonly unknown[]>>): T {
+  if (results.length === 1) return results[0]!;
+  const earliest = results.reduce((first, result) => (result.stamp < first.stamp ? result : first));
+  const combined: Record<string, unknown[]> = {};
+  for (const result of results) for (const [key, list] of Object.entries(lists(result))) (combined[key] ??= []).push(...(list as unknown[]));
+  const plan = results.find((result) => result.plan)?.plan;
+  return { ...earliest, ...(plan ? { plan } : {}), ...combined };
+}
+
+/** Stream lines of this protocol version; any other means the server speaks another (`ProtocolMismatch`). */
+const STREAM_MESSAGES: ReadonlySet<string> = new Set<StreamMessage["type"]>(["meta", "rows", "done", "covered", "actions", "replay", "end", "revalidate", "reset", "interestUnknown", "error"]);
+
+/** Server WebSocket messages of this protocol version. */
+const SERVER_MESSAGES: ReadonlySet<string> = new Set<ServerMessage["type"]>(["hello", "session", "packet", "replay", "synced", "revalidate", "reset", "error"]);
 
 /* ------------------------------------------------------------------------------------------------
  * Driver: one run of loading and syncing (replaced by `$clear()`)
@@ -623,7 +668,6 @@ const SESSION_RECONNECT_MS = 10_000;
 
 function createDriver(host: DriverHost): Driver {
   const { view, http, storage, options } = host;
-  http.clientId = () => view.clientId;
   const realtime = !!options.live;
   const load = options.load ?? "schema";
   const lazy = load === "lazy";
@@ -734,19 +778,19 @@ function createDriver(host: DriverHost): Driver {
 
   /**
    * Everything not yet confirmed, about to be sent: this tab's outbox plus (multi-tab) other tabs' journaled
-   * transactions. Each carries its base (`WireTransaction.base`), stored before it goes out; `firstSent` names those
+   * transactions. Each carries its base (`WireTransaction.baseSyncId`), stored before it goes out; `firstSent` names those
    * this send stamps, which count as never sent again if the server refuses the request unapplied (`unsend`).
    */
   async function outgoing(): Promise<{ transactions: WireTransaction[]; firstSent: FirstSent }> {
     const stored = storage && multiTab ? await storage.outbox() : [];
-    const storedBases = new Map(stored.flatMap((tx) => (tx.base === undefined ? [] : [[tx.clientTransactionId, tx.base] as const])));
+    const storedBases = new Map(stored.flatMap((tx) => (tx.baseSyncId === undefined ? [] : [[tx.clientTransactionId, tx.baseSyncId] as const])));
     const own = view.stampOutbox(storedBases);
     await journal();
     const mine = view.unconfirmed();
     const ids = new Set(mine.map((tx) => tx.clientTransactionId));
     const syncId = view.replica.syncId;
     const others = stored.filter((tx) => !ids.has(tx.clientTransactionId));
-    const stamped = syncId === null ? [] : others.filter((tx) => tx.base === undefined).map((tx) => ({ ...tx, base: syncId }));
+    const stamped = syncId === null ? [] : others.filter((tx) => tx.baseSyncId === undefined).map((tx) => ({ ...tx, baseSyncId: syncId }));
     if (stamped.length) await storage!.outboxPut(stamped);
     const stampedIds = new Set(stamped.map((tx) => tx.clientTransactionId));
     return { transactions: [...mine, ...others.filter((tx) => !stampedIds.has(tx.clientTransactionId)), ...stamped], firstSent: { own, others: stamped } };
@@ -756,7 +800,7 @@ function createDriver(host: DriverHost): Driver {
   async function unsend(firstSent: FirstSent) {
     if (firstSent.own.length) view.unstampOutbox(firstSent.own);
     await journal();
-    if (firstSent.others.length) await storage!.outboxPut(firstSent.others.map(({ base: _base, ...tx }) => tx));
+    if (firstSent.others.length) await storage!.outboxPut(firstSent.others.map(({ baseSyncId: _base, ...tx }) => tx));
   }
 
   /** Keeps the durable outbox in step with this tab's unconfirmed transactions (and their bases). */
@@ -764,9 +808,9 @@ function createDriver(host: DriverHost): Driver {
     if (!storage) return;
     const current = view.unconfirmed();
     const ids = new Set(current.map((tx) => tx.clientTransactionId));
-    const changed = current.filter((tx) => !journaled.has(tx.clientTransactionId) || journaled.get(tx.clientTransactionId) !== tx.base);
+    const changed = current.filter((tx) => !journaled.has(tx.clientTransactionId) || journaled.get(tx.clientTransactionId) !== tx.baseSyncId);
     const removed = [...journaled.keys()].filter((id) => !ids.has(id));
-    for (const tx of changed) journaled.set(tx.clientTransactionId, tx.base);
+    for (const tx of changed) journaled.set(tx.clientTransactionId, tx.baseSyncId);
     for (const id of removed) journaled.delete(id);
     await storage.outboxPut(changed);
     await storage.outboxDelete(removed);
@@ -796,10 +840,11 @@ function createDriver(host: DriverHost): Driver {
     if (!transactions.length) return;
     for (const tx of transactions) sentOnSocket.add(tx.clientTransactionId);
     firstSentOnSocket = { own: [...firstSentOnSocket.own, ...firstSent.own], others: [...firstSentOnSocket.others, ...firstSent.others] };
-    ws.send(JSON.stringify({ t: "transactions", transactions }));
+    ws.send(JSON.stringify({ type: "transactions", transactions } satisfies ClientMessage));
   }
 
-  function onServerPacket(packet: SyncPacket) {
+  function onServerPacket(received: SyncPacket) {
+    const packet = withKnownActions(received);
     view.receive(packet);
     channel?.postMessage({ t: "packet", packet } satisfies TabMessage);
     const settled = [...(packet.confirmed ?? []), ...(packet.rejected ?? []).map((r) => r.clientTransactionId)];
@@ -826,16 +871,28 @@ function createDriver(host: DriverHost): Driver {
     }
     const ws = liveSocket;
     if (!ws) return;
-    if (add.length) ws.send(JSON.stringify({ t: "interest", add } satisfies ClientMessage));
-    for (const replay of asked) ws.send(JSON.stringify({ t: "interest", add: [], replay } satisfies ClientMessage));
+    if (add.length) ws.send(JSON.stringify({ type: "interest", add } satisfies ClientMessage));
+    for (const replay of asked) ws.send(JSON.stringify({ type: "interest", add: [], replay } satisfies ClientMessage));
   }
 
   /** A replay's answer: this tab's applies here, another tab's goes to it. */
-  function onReplay(result: ReplayResult) {
-    if (!replays.delete(result.id) && role === "leader") return;
+  function onReplay(received: ReplayResult) {
+    if (!replays.delete(received.id) && role === "leader") return;
+    const result = received.actions ? withKnownActions(received) : received;
     const prefix = `${tabId}:`;
     if (result.id.startsWith(prefix)) view.applyReplay({ ...result, id: result.id.slice(prefix.length) });
     else if (role === "leader") channel?.postMessage({ t: "replay", result } satisfies TabMessage);
+  }
+
+  /**
+   * Actions of a type this client doesn't know (a newer server) are dropped, and everything held is revalidated, so
+   * the client never keeps rows those actions changed.
+   */
+  function withKnownActions<T extends { readonly actions: readonly { readonly type: string }[] | null }>(answer: T): T {
+    const known = answer.actions?.filter(isKnownAction);
+    if (!known || known.length === answer.actions!.length) return answer;
+    void revalidateAll().catch(report);
+    return { ...answer, actions: known };
   }
 
   /**
@@ -857,15 +914,15 @@ function createDriver(host: DriverHost): Driver {
     setStatus("bootstrapping");
     let syncId: string | null = null;
     let ended = false;
-    for await (const message of await http.bootstrap({ models, load, planHash: view.replica.planHash })) {
-      if (message.t === "meta") {
+    for await (const message of await http.bootstrap({ models, load })) {
+      if (message.type === "meta") {
         await verifiedSession(sessionOf(message), false);
         if (models) continue;
         syncId = message.syncId;
         view.setAccess({ tokens: message.tokens ?? [], planHash: message.planHash, plan: message.plan });
-      } else if (message.t === "rows") view.ingest(message.model, message.rows);
-      else if (message.t === "covered") view.markLoaded(message.covered);
-      else if (message.t === "end") {
+      } else if (message.type === "rows") view.ingest(message.model, message.rows);
+      else if (message.type === "covered") view.markLoaded(message.covered);
+      else if (message.type === "end") {
         ended = true;
         if (!models) view.receive({ syncId, actions: [] });
       }
@@ -948,7 +1005,7 @@ function createDriver(host: DriverHost): Driver {
   }
 
   /** A pull's interest: the whole set the first time, then its hash with what changed since the last answered pull. */
-  function pullInterest(): { fields: object; sent: typeof sentInterest } {
+  function pullInterest(): { fields: Pick<PullRequest, "interest" | "interestHash" | "interestChange">; sent: typeof sentInterest } {
     const list = scoped ? view.replica.interest() : undefined;
     if (!list) return { fields: {}, sent: null };
     const addresses = new Set(list);
@@ -959,7 +1016,7 @@ function createDriver(host: DriverHost): Driver {
     const add = list.filter((address) => !last.addresses.has(address));
     const remove = [...last.addresses].filter((address) => !addresses.has(address));
     if (add.length + remove.length >= addresses.size) return { fields: { interest: list, interestHash: sent.hash }, sent };
-    return { fields: { interestHash: sent.hash, interestChange: { base: last.hash, add, remove } }, sent };
+    return { fields: { interestHash: sent.hash, interestChange: { baseHash: last.hash, add, remove } }, sent };
   }
 
   async function pullOnce() {
@@ -972,32 +1029,30 @@ function createDriver(host: DriverHost): Driver {
     try {
       for await (const message of await http.pull({
         ...(load === "schema" ? {} : { load }),
-        clientId: own,
-        since: view.replica.syncId,
+        sinceSyncId: view.replica.syncId,
         knownTokens: [...view.replica.tokens],
-        planHash: view.replica.planHash,
         ...interest.fields,
         ...(replays.size ? { replays: [...replays.values()] } : {}),
         clientIds: [...new Set(transactions.map((tx) => tx.clientId).filter((id) => id !== own))],
         pending: transactions.map((tx) => tx.clientTransactionId),
         transactions,
       })) {
-        if (message.t === "interestUnknown") {
+        if (message.type === "interestUnknown") {
           sentInterest = null;
           return pullOnce();
         }
         sentInterest = interest.sent;
-        if (message.t === "meta") await verifiedSession(sessionOf(message), true);
-        else if (message.t === "actions") onServerPacket({ syncId: null, actions: message.actions });
-        else if (message.t === "replay") onReplay(message);
-        else if (message.t === "end") {
+        if (message.type === "meta") await verifiedSession(sessionOf(message), true);
+        else if (message.type === "actions") onServerPacket({ syncId: null, actions: message.actions });
+        else if (message.type === "replay") onReplay(message);
+        else if (message.type === "end") {
           ended = true;
           onServerPacket({ syncId: message.syncId ?? null, actions: [], confirmed: message.confirmed ?? [], rejected: message.rejected ?? [] });
-        } else if (message.t === "revalidate") {
+        } else if (message.type === "revalidate") {
           await unsend(firstSent);
           await revalidateAll();
           return pullOnce();
-        } else if (message.t === "reset") {
+        } else if (message.type === "reset") {
           await unsend(firstSent);
           await startOver();
           // The outbox stays: send it now, so its confirmations come from the new position.
@@ -1077,7 +1132,7 @@ function createDriver(host: DriverHost): Driver {
     if (liveSocket !== ws) return false;
     const id = randomId();
     const answered = new Promise<boolean>((resolve) => barriers.set(id, resolve));
-    ws.send(JSON.stringify({ t: "sync", id }));
+    ws.send(JSON.stringify({ type: "sync", id } satisfies ClientMessage));
     return answered;
   }
 
@@ -1191,7 +1246,7 @@ function createDriver(host: DriverHost): Driver {
           if (socket !== ws) return;
           http.renewLiveToken().then((token) => {
             if (socket !== ws || ws.readyState !== 1) return;
-            ws.send(JSON.stringify({ t: "token", token }));
+            ws.send(JSON.stringify({ type: "token", token } satisfies ClientMessage));
             scheduleRenewal();
           }, report);
         },
@@ -1213,23 +1268,23 @@ function createDriver(host: DriverHost): Driver {
         const interest = scoped ? replica.interest() : undefined;
         ws.send(
           JSON.stringify({
-            t: "hello",
+            type: "hello",
             protocol: PROTOCOL_VERSION,
+            schema: http.schemaId,
             clientId: own,
-            since: replica.syncId,
+            planHash: http.planHash(),
+            sinceSyncId: replica.syncId,
             knownTokens: [...replica.tokens],
-            planHash: replica.planHash,
             clientIds,
             ...(load === "schema" ? {} : { load }),
             ...(interest ? { interest } : {}),
-            schema: http.schemaId,
           } satisfies ClientMessage),
         );
         if (transactions.length) {
           for (const tx of transactions) sentOnSocket.add(tx.clientTransactionId);
-          ws.send(JSON.stringify({ t: "transactions", transactions }));
+          ws.send(JSON.stringify({ type: "transactions", transactions } satisfies ClientMessage));
         }
-        for (const replay of replays.values()) ws.send(JSON.stringify({ t: "interest", add: [], replay } satisfies ClientMessage));
+        for (const replay of replays.values()) ws.send(JSON.stringify({ type: "interest", add: [], replay } satisfies ClientMessage));
         liveSocket = ws;
         stopped = false;
         setStatus("online");
@@ -1238,26 +1293,34 @@ function createDriver(host: DriverHost): Driver {
         if (syncWaiters.size) void sync().catch(report);
       }, report);
     };
+    /** The `error` the server sent before closing: the close code decides, the error adds its detail. */
+    let lastError: ErrorMessage | null = null;
     ws.onmessage = (event) => {
       const message = JSON.parse(String(event.data)) as ServerMessage;
-      if (message.t === "packet") onServerPacket(message.packet);
-      else if (message.t === "replay") onReplay(message);
-      else if (message.t === "revalidate") {
+      if (!SERVER_MESSAGES.has(message.type) || (message.type === "error" && !isErrorCode(message.code))) {
+        failed(protocolMismatch());
+        ws.close();
+        return;
+      }
+      if (message.type === "packet") onServerPacket(message.packet);
+      else if (message.type === "replay") onReplay(message);
+      else if (message.type === "revalidate") {
         // The server closes the socket; the reconnect waits for the revalidation and resumes from its answer.
         void unsend(firstSentOnSocket)
           .then(() => revalidateAll())
           .catch(report);
-      } else if (message.t === "reset") {
+      } else if (message.type === "reset") {
         // The server closes the socket, applying nothing it sent; the reconnect resumes from where the fresh load ends.
         void unsend(firstSentOnSocket)
           .then(() => startOver())
           .catch(report);
-      } else if (message.t === "synced") {
+      } else if (message.type === "synced") {
         if (message.syncId !== null) onServerPacket({ syncId: message.syncId, actions: [] });
         barriers.get(message.id)?.(true);
         barriers.delete(message.id);
-      } else if (message.t === "hello" || message.t === "session") {
-        if (message.t === "hello") {
+      } else if (message.type === "hello" || message.type === "session") {
+        if (message.type === "hello") {
+          http.limits = message.limits;
           http.versionChanged(message.compatibility, message.schema);
           if (message.compatibility === "reloadRequired") {
             failed(new SchemaOutdatedError(message.schema, http.schemaId));
@@ -1270,30 +1333,11 @@ function createDriver(host: DriverHost): Driver {
           if (error instanceof ViewerChanged) ws.close();
           else report(error);
         });
-      } else if (message.code === "SchemaUnknown") {
-        // The server closes the socket; the next one opens once the server has this client's manifest.
-        schemaRegistration = http
-          .registerSchema()
-          .catch(report)
-          .finally(() => {
-            schemaRegistration = null;
-          });
-      } else if (message.code === "ProtocolMismatch") {
-        const error = new SchemaOutdatedError("protocol", String(PROTOCOL_VERSION));
-        failed(error);
-        report(error);
-      } else if (message.code === "NotAllowed" && message.permission) {
-        // The server closes the socket; the client stops until something starts it again.
-        const error = new NotAllowedError(message.permission, message.message);
-        failed(error);
-        report(error);
-      } else {
-        // The server ended the session and closes the socket; the reconnect asks for a new token.
-        if (message.code === "Unauthorized") http.forgetLiveToken();
-        report(new Error(`${message.code}: ${message.message}`));
+      } else if (message.code !== "SchemaUnknown") {
+        lastError = message;
       }
     };
-    ws.onclose = () => {
+    ws.onclose = (event: { readonly code?: number }) => {
       if (renewTimer) clearTimeout(renewTimer);
       if (socket === ws) socket = null;
       if (liveSocket === ws) {
@@ -1301,6 +1345,31 @@ function createDriver(host: DriverHost): Driver {
         endBarriers();
       }
       if (closed || stopped || status === "outdated") return;
+      // The close code decides; 4205 (after `revalidate` or `reset`) and 4300 (session changed) reconnect like any other close.
+      if (event.code === CLOSE_CODES.protocolMismatch) {
+        const error = protocolMismatch();
+        failed(error);
+        return report(error);
+      }
+      if (event.code === CLOSE_CODES.notAllowed) {
+        const error = new NotAllowedError(lastError?.permission ?? "load", lastError?.message ?? "not allowed");
+        failed(error);
+        return report(error);
+      }
+      if (event.code === CLOSE_CODES.schemaUnknown) {
+        // The next socket opens once the server has this client's manifest.
+        schemaRegistration = http
+          .registerSchema()
+          .catch(report)
+          .finally(() => {
+            schemaRegistration = null;
+          });
+      }
+      if (event.code === CLOSE_CODES.unauthorized) {
+        // The server ended the session: the reconnect asks for a new token.
+        http.forgetLiveToken();
+        report(new Error(`Unauthorized: ${lastError?.message ?? "the session ended"}`));
+      }
       setStatus("offline");
       if (offline) return;
       reconnectTimer = setTimeout(() => void connect().catch(report), backoff(attempt++));
@@ -1320,7 +1389,7 @@ function createDriver(host: DriverHost): Driver {
       storedSession = state.session;
       if (state.session !== undefined) view.setSession(state.session);
       view.restore({ rows: state.rows, tokens: state.tokens, plan: state.plan, syncId: state.syncId, outbox: state.outbox });
-      for (const tx of state.outbox) journaled.set(tx.clientTransactionId, tx.base);
+      for (const tx of state.outbox) journaled.set(tx.clientTransactionId, tx.baseSyncId);
       if (lazy) await storage!.refetched(state.staleModels);
       else staleModels = state.staleModels;
       ready.resolve();
@@ -1328,7 +1397,7 @@ function createDriver(host: DriverHost): Driver {
     }
     if (state) {
       view.restore({ rows: {}, tokens: [], plan: null, syncId: null, outbox: state.outbox });
-      for (const tx of state.outbox) journaled.set(tx.clientTransactionId, tx.base);
+      for (const tx of state.outbox) journaled.set(tx.clientTransactionId, tx.baseSyncId);
     }
     // A tab that ends up a follower has no network of its own: it bootstraps here. A leader retries on failure.
     if (multiTab) await followerBootstrap(0);
@@ -1578,7 +1647,7 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
     ...options,
     transport: custom
       ? {
-          // A custom transport sends at once: what it sends carries its base (`WireTransaction.base`).
+          // A custom transport sends at once: what it sends carries its base (`WireTransaction.baseSyncId`).
           send: (batch) => {
             view.stampOutbox();
             const outbox = new Map(view.unconfirmed().map((tx) => [tx.clientTransactionId, tx]));
@@ -1600,6 +1669,10 @@ export function createDatabaseClient<S extends AnySchema, const M extends Models
         .catch((error: unknown) => host?.report(error));
     },
   } as ClientOptions<AnySchema, ModelsOption<AnySchema>>);
+  if (http) {
+    http.clientId = () => view.clientId;
+    http.planHash = () => view.replica.plan?.hash ?? null;
+  }
 
   const host: DriverHost | null = http
     ? {

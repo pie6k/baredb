@@ -1,4 +1,5 @@
 import { afterEach, expect, it } from "vitest";
+import { clientHeaders } from "@clientdb/core";
 import { NextRequest } from "next/server";
 import type { SyncPacket, WireTransaction } from "@clientdb/core";
 import { Unavailable, clientdbHandler, createSession } from "@clientdb/server";
@@ -45,23 +46,23 @@ describePg("a write whose database connection fails", () => {
     expect(await nameOf(env)).toBe("Laptop A");
   });
 
-  it("answers a push with 503, so the client keeps the transaction and retries", async () => {
+  it("answers a pull carrying the transaction with 503, so the client keeps the transaction and retries", async () => {
     const env = await framecast();
     const handler = clientdbHandler(env.engine, { session: () => ({ viewer: env.ids.olga }) });
     const push = () =>
       handler.POST(
-        new NextRequest("http://localhost/api/sync/push", {
+        new NextRequest("http://localhost/api/sync/pull", {
           method: "POST",
-          headers: { "content-type": "application/json", "clientdb-schema": env.engine.schema.id },
-          body: JSON.stringify({ clientId: "olga", transactions: [rename(env.ids.olgaLaptop, "Laptop B", "tx-2")] }),
+          headers: { "content-type": "application/json", ...clientHeaders({ schema: env.engine.schema.id, clientId: "olga" }) },
+          body: JSON.stringify({ sinceSyncId: "0", knownTokens: [], transactions: [rename(env.ids.olgaLaptop, "Laptop B", "tx-2")] }),
         }),
       );
     const failed = await push();
     expect(failed.status).toBe(503);
-    expect(await failed.json()).toMatchObject({ t: "error", code: "Unavailable" });
+    expect(await failed.json()).toMatchObject({ type: "error", code: "Unavailable" });
     const retried = await push();
     expect(retried.status).toBe(200);
-    expect((await retried.json()).results).toEqual([{ clientTransactionId: "tx-2", status: "ok" }]);
+    expect(JSON.parse((await retried.text()).trim().split("\n").at(-1)!)).toMatchObject({ type: "end", confirmed: ["tx-2"], rejected: [] });
     expect(await nameOf(env)).toBe("Laptop B");
   });
 

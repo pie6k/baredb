@@ -105,7 +105,7 @@ describePg("forceSync", () => {
     const tooMany = Array.from({ length: 101 }, () => generateId());
     await expect(engine.forceSync(staff, { model: "payment", ids: tooMany })).rejects.toThrow(/at most 100 ids/);
     await expect(engine.forceSync(staff, { model: "nope", ids: [ids.personal] })).rejects.toThrow(RequestError);
-    await expect(engine.forceSync(staff, { model: "payment", ids: [] })).rejects.toMatchObject({ code: "Validation" });
+    await expect(engine.forceSync(staff, { model: "payment", ids: [] })).rejects.toMatchObject({ code: "BadRequest" });
     // Calls of one viewer run one after another.
     const results = await Promise.all([engine.forceSync(staff, { model: "subscription", ids: [ids.personal] }), engine.forceSync(staff, { model: "subscription", ids: [ids.adaPlan] })]);
     expect(results.map((result) => result.missing)).toEqual([[], []]);

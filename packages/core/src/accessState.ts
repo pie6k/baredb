@@ -40,7 +40,7 @@ export class AccessState {
       const seen = new Set<string>();
       const list: EdgeColumn[] = [];
       for (const term of termsOf(plan, model)) for (const atom of term.atoms) {
-        if ((atom.t !== "edge" && atom.t !== "parent") || seen.has(`${atom.column}>${atom.model}`)) continue;
+        if ((atom.type !== "edge" && atom.type !== "parent") || seen.has(`${atom.column}>${atom.model}`)) continue;
         seen.add(`${atom.column}>${atom.model}`);
         list.push({ column: atom.column, model: atom.model });
       }
@@ -151,7 +151,7 @@ export class AccessState {
       // Visible rows: a lost token matters where it is part of the term they passed on.
       if (lost.size) {
         access.read.forEach((term, index) => {
-          const named = matchers(term.atoms.filter((atom) => atom.t !== "deny"), lostByKind);
+          const named = matchers(term.atoms.filter((atom) => atom.type !== "deny"), lostByKind);
           if (!named.length) return;
           for (const id of this.passedBy[model]!.get(index) ?? []) {
             const row = source.get(model, id);
@@ -160,7 +160,7 @@ export class AccessState {
         });
       }
       // A gained token a deny names can hide visible rows; restricted fields can change on any change.
-      const denied = access.read.flatMap((term) => matchers(term.atoms.filter((atom) => atom.t === "deny"), gainedByKind));
+      const denied = access.read.flatMap((term) => matchers(term.atoms.filter((atom) => atom.type === "deny"), gainedByKind));
       if (!denied.length && !fieldMatchers.length) continue;
       const visible = this.rows[model]!;
       for (const row of source.rows(model)) {
@@ -313,8 +313,8 @@ interface Matcher {
 function matchers(atoms: readonly Atom[], tokens: ReadonlyMap<string, ReadonlySet<string>>): Matcher[] {
   const out: Matcher[] = [];
   for (const atom of atoms) {
-    const target = atom.t === "deny" ? atom.token : atom;
-    switch (target.t) {
+    const target = atom.type === "deny" ? atom.token : atom;
+    switch (target.type) {
       case "token":
       case "fkToken": {
         const values = tokens.get(target.kind);

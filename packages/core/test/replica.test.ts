@@ -137,7 +137,7 @@ describe("Replica load tracking (eviction)", () => {
 describe("Replica restricted fields", () => {
   const license = model({ name: t.string(), key: t.string().restricted() }, { load: "eager" });
   const schema = createSchema({ license });
-  const plan = accessPlan({ license: { read: [{ atoms: [{ t: "global", kind: "admin" }] }], fields: { key: [{ atoms: [{ t: "global", kind: "staff" }] }, { atoms: [{ t: "global", kind: "customer" }] }] } } });
+  const plan = accessPlan({ license: { read: [{ atoms: [{ type: "global", kind: "admin" }] }], fields: { key: [{ atoms: [{ type: "global", kind: "staff" }] }, { atoms: [{ type: "global", kind: "customer" }] }] } } });
   const packet = (syncId: string, actions: SyncPacket["actions"]): SyncPacket => ({ syncId, actions });
   const withAccess = (tokens: string[]) => {
     const r = new Replica(schema, { clientId: "c" });
@@ -181,9 +181,9 @@ describe("Replica access evaluation", () => {
   const task = model({ project: t.belongsTo("project", { inverse: "tasks" }), title: t.string() });
   const schema = createSchema({ team, project, task });
   const plan: AccessPlan = accessPlan({
-    team: { read: [{ atoms: [{ t: "id", kind: "team.member" }] }], fields: {} },
-    project: { read: [{ atoms: [{ t: "edge", relation: "team", column: "teamId", model: "team" }] }], fields: {} },
-    task: { read: [{ atoms: [{ t: "edge", relation: "project", column: "projectId", model: "project" }] }], fields: {} },
+    team: { read: [{ atoms: [{ type: "id", kind: "team.member" }] }], fields: {} },
+    project: { read: [{ atoms: [{ type: "edge", relation: "team", column: "teamId", model: "team" }] }], fields: {} },
+    task: { read: [{ atoms: [{ type: "edge", relation: "project", column: "projectId", model: "project" }] }], fields: {} },
   });
   const seeded = () => {
     const r = new Replica(schema, { clientId: "c" });
@@ -236,7 +236,7 @@ describe("Replica access evaluation", () => {
 });
 
 describe("Previews (local-only transactions)", () => {
-  const plan = accessPlan({ issue: { read: [{ atoms: [{ t: "fkToken", kind: "team", column: "teamId" }] }], fields: {} } });
+  const plan = accessPlan({ issue: { read: [{ atoms: [{ type: "fkToken", kind: "team", column: "teamId" }] }], fields: {} } });
   const seeded = () => {
     const r = new Replica(issuesSchema, { clientId: "c" });
     r.setAccess({ tokens: ["team|t1"], planHash: plan.hash, plan });

@@ -88,7 +88,7 @@ export class PredicateCompiler {
    */
   private modelPredicate(model: string, alias: string, context: PredicateContext, path: readonly string[], scope: string | null): string {
     const terms = this.plan.models[model]?.read ?? [];
-    const self = terms.filter((term) => term.atoms.some((atom) => atom.t === "edge" && atom.model === model));
+    const self = terms.filter((term) => term.atoms.some((atom) => atom.type === "edge" && atom.model === model));
     if (self.length === 0) return this.terms(model, terms, alias, context, path, scope);
     // Reachable from a row passing a term without the self-edge, down self-edges whose terms hold.
     const sql = this.tables.sql(model);
@@ -96,9 +96,9 @@ export class PredicateCompiler {
     const child = `c${++aliases}`;
     const rest = terms.filter((term) => !self.includes(term));
     const step = self.map((term) => {
-      const edge = term.atoms.find((atom): atom is Extract<Atom, { t: "edge" }> => atom.t === "edge" && atom.model === model)!;
-      const others = { ...term, atoms: term.atoms.filter((atom) => atom !== edge && !(atom.t === "parent" && atom.relation === edge.relation)) };
-      const parentConditions = term.atoms.filter((atom): atom is Extract<Atom, { t: "parent" }> => atom.t === "parent" && atom.relation === edge.relation);
+      const edge = term.atoms.find((atom): atom is Extract<Atom, { type: "edge" }> => atom.type === "edge" && atom.model === model)!;
+      const others = { ...term, atoms: term.atoms.filter((atom) => atom !== edge && !(atom.type === "parent" && atom.relation === edge.relation)) };
+      const parentConditions = term.atoms.filter((atom): atom is Extract<Atom, { type: "parent" }> => atom.type === "parent" && atom.relation === edge.relation);
       const parentSql = parentConditions.map((atom) => this.condition(atom.condition, sql, "reach_row", context)).join(" AND ");
       // In a token's scope, a row is in when its parent is and its own conditions hold (`effectiveTokens`).
       const holds = scope === null ? this.term(model, others, child, context, path, null) : this.localConditions(others, sql, child, context);
@@ -110,7 +110,7 @@ export class PredicateCompiler {
   }
 
   private localConditions(term: Term, sql: ModelSql, alias: string, context: PredicateContext): string {
-    const parts = term.atoms.filter((atom): atom is Extract<Atom, { t: "local" }> => atom.t === "local").map((atom) => this.condition(atom.condition, sql, alias, context));
+    const parts = term.atoms.filter((atom): atom is Extract<Atom, { type: "local" }> => atom.type === "local").map((atom) => this.condition(atom.condition, sql, alias, context));
     return parts.length ? parts.join(" AND ") : "TRUE";
   }
 
@@ -124,7 +124,7 @@ export class PredicateCompiler {
     const sql = this.tables.sql(model);
     const parts: string[] = [];
     for (const atom of term.atoms) {
-      switch (atom.t) {
+      switch (atom.type) {
         case "local":
           parts.push(this.condition(atom.condition, sql, alias, context));
           break;
@@ -143,7 +143,7 @@ export class PredicateCompiler {
           // With its edge (the compiler requires one in the term).
           break;
         default:
-          parts.push(this.tokenRef(atom as TokenRef | Extract<Atom, { t: "public" | "authenticated" }>, sql, alias, context.tokens, context));
+          parts.push(this.tokenRef(atom as TokenRef | Extract<Atom, { type: "public" | "authenticated" }>, sql, alias, context.tokens, context));
       }
     }
     return parts.length ? parts.join(" AND ") : "TRUE";
@@ -159,17 +159,17 @@ export class PredicateCompiler {
     const ways: string[] = [];
     for (const atom of term.atoms) {
       if (isTokenAtom(atom)) ways.push(this.namesToken(atom, sql, alias, scope, context));
-      else if (atom.t === "edge" && !path.includes(atom.model)) ways.push(this.parentHolds(model, term, atom, alias, context, path, scope));
+      else if (atom.type === "edge" && !path.includes(atom.model)) ways.push(this.parentHolds(model, term, atom, alias, context, path, scope));
     }
     return ways.length ? `${this.localConditions(term, sql, alias, context)} AND (${ways.join(" OR ")})` : "FALSE";
   }
 
-  private parentHolds(model: string, term: Term, atom: Extract<Atom, { t: "edge" }>, alias: string, context: PredicateContext, path: readonly string[], scope: string | null): string {
+  private parentHolds(model: string, term: Term, atom: Extract<Atom, { type: "edge" }>, alias: string, context: PredicateContext, path: readonly string[], scope: string | null): string {
     const sql = this.tables.sql(model);
     const parent = this.tables.sql(atom.model);
     const p = `p${++aliases}`;
     const conditions = term.atoms
-      .filter((other): other is Extract<Atom, { t: "parent" }> => other.t === "parent" && other.relation === atom.relation)
+      .filter((other): other is Extract<Atom, { type: "parent" }> => other.type === "parent" && other.relation === atom.relation)
       .map((other) => this.condition(other.condition, parent, p, context));
     return `EXISTS (SELECT 1 FROM ${parent.table} ${p} WHERE ${parent.idEquals(p, `(${sql.column(atom.column, alias)})::text`)} AND ${this.tenant(parent, p, context)} AND (${this.modelPredicate(atom.model, p, context, [...path, atom.model], scope)})${conditions.map((condition) => ` AND ${condition}`).join("")})`;
   }
@@ -179,7 +179,7 @@ export class PredicateCompiler {
     const bar = token.lastIndexOf("|");
     const kind = token.slice(0, bar);
     const value = token.slice(bar + 1);
-    switch (atom.t) {
+    switch (atom.type) {
       case "token":
       case "fkToken":
         return atom.kind === kind ? `(${sql.column(atom.column, alias)})::text = $${context.params.push(value)}` : "FALSE";
@@ -198,8 +198,8 @@ export class PredicateCompiler {
     }
   }
 
-  private tokenRef(atom: TokenRef | Extract<Atom, { t: "public" | "authenticated" }>, sql: ModelSql, alias: string, tokens: ReadonlySet<string>, context: PredicateContext): string {
-    switch (atom.t) {
+  private tokenRef(atom: TokenRef | Extract<Atom, { type: "public" | "authenticated" }>, sql: ModelSql, alias: string, tokens: ReadonlySet<string>, context: PredicateContext): string {
+    switch (atom.type) {
       case "token":
       case "fkToken": {
         const values = this.tokenValues(tokens, atom.kind);
@@ -224,7 +224,7 @@ export class PredicateCompiler {
 
   /** A condition over one row's columns (`conditionHolds`): values compare by equality, null equal to null. */
   condition(condition: Cond, sql: ModelSql, alias: string, context: PredicateContext): string {
-    switch (condition.t) {
+    switch (condition.type) {
       case "and":
         return condition.items.length ? `(${condition.items.map((item) => this.condition(item, sql, alias, context)).join(" AND ")})` : "TRUE";
       case "or":
@@ -239,7 +239,7 @@ export class PredicateCompiler {
           equal = `COALESCE((${column})::text = $${context.params.push(context.viewerId)}, FALSE)`;
         } else if (value === null) equal = `${column} IS NULL`;
         else equal = `COALESCE(${column} = $${context.params.push(sql.value(condition.field, value))}::${sql.type(condition.field)}, FALSE)`;
-        return condition.t === "eq" ? equal : `NOT ${equal}`;
+        return condition.type === "eq" ? equal : `NOT ${equal}`;
       }
       case "in":
       case "nin": {
@@ -248,12 +248,12 @@ export class PredicateCompiler {
         const parts = present.length ? [`COALESCE(${column} = ANY($${context.params.push(present.map((value) => sql.value(condition.field, value)))}::${sql.type(condition.field)}[]), FALSE)`] : [];
         if (present.length < condition.values.length) parts.push(`${column} IS NULL`);
         const holds = parts.length ? `(${parts.join(" OR ")})` : "FALSE";
-        return condition.t === "in" ? holds : `NOT ${holds}`;
+        return condition.type === "in" ? holds : `NOT ${holds}`;
       }
     }
   }
 }
 
 export function isTokenAtom(atom: Atom): boolean {
-  return atom.t === "token" || atom.t === "id" || atom.t === "fkToken" || atom.t === "global" || atom.t === "claim" || atom.t === "public" || atom.t === "authenticated";
+  return atom.type === "token" || atom.type === "id" || atom.type === "fkToken" || atom.type === "global" || atom.type === "claim" || atom.type === "public" || atom.type === "authenticated";
 }

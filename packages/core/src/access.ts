@@ -28,34 +28,34 @@ export interface ViewerIdValue {
 
 /** A condition over one row's columns: `isNull` is `eq null`, `notNull` is `ne null`, a boolean field is `eq true`. */
 export type Cond =
-  | { readonly t: "eq" | "ne"; readonly field: string; readonly value: Scalar | ViewerIdValue }
-  | { readonly t: "in" | "nin"; readonly field: string; readonly values: readonly Scalar[] }
-  | { readonly t: "and" | "or"; readonly items: readonly Cond[] };
+  | { readonly type: "eq" | "ne"; readonly field: string; readonly value: Scalar | ViewerIdValue }
+  | { readonly type: "in" | "nin"; readonly field: string; readonly values: readonly Scalar[] }
+  | { readonly type: "and" | "or"; readonly items: readonly Cond[] };
 
 /** An atom naming a token the viewer must hold (or, under `deny`, must not hold). */
 export type TokenRef =
   /** `${kind}|${row[column]}`; equality with the viewer's id is kind `user`. */
-  | { readonly t: "token"; readonly kind: string; readonly column: string }
+  | { readonly type: "token"; readonly kind: string; readonly column: string }
   /** `${kind}|${row.id}`, granted viewer-side (a membership through an inverse relation of the row, an explicit group). */
-  | { readonly t: "id"; readonly kind: string }
+  | { readonly type: "id"; readonly kind: string }
   /** `${kind}|${row[column]}`, granted viewer-side and anchored at the row's own foreign key (`isMember(row.team)`). */
-  | { readonly t: "fkToken"; readonly kind: string; readonly column: string }
+  | { readonly type: "fkToken"; readonly kind: string; readonly column: string }
   /** `${kind}|*`: a viewer-side kind anchored at nothing (an unanchored explicit group, a condition on the viewer's row). */
-  | { readonly t: "global"; readonly kind: string }
-  | { readonly t: "claim"; readonly name: string };
+  | { readonly type: "global"; readonly kind: string }
+  | { readonly type: "claim"; readonly name: string };
 
 export type Atom =
   | TokenRef
-  | { readonly t: "public" }
-  | { readonly t: "authenticated" }
+  | { readonly type: "public" }
+  | { readonly type: "authenticated" }
   /** Holds when the viewer lacks the token. */
-  | { readonly t: "deny"; readonly token: TokenRef }
+  | { readonly type: "deny"; readonly token: TokenRef }
   /** A condition over the row's own non-restricted columns. */
-  | { readonly t: "local"; readonly condition: Cond }
+  | { readonly type: "local"; readonly condition: Cond }
   /** `$.canRead(row.relation)`: the parent `model` row that `column` points at is visible. */
-  | { readonly t: "edge"; readonly relation: string; readonly column: string; readonly model: string }
+  | { readonly type: "edge"; readonly relation: string; readonly column: string; readonly model: string }
   /** A condition on the parent's columns (it may compare with the viewer's id); the term also has `edge(relation)`. */
-  | { readonly t: "parent"; readonly relation: string; readonly column: string; readonly model: string; readonly condition: Cond };
+  | { readonly type: "parent"; readonly relation: string; readonly column: string; readonly model: string; readonly condition: Cond };
 
 export interface Term {
   readonly atoms: readonly Atom[];
@@ -129,7 +129,7 @@ export function sessionTokens(viewerId: string | null, claims: SessionClaims = {
 
 /** The token an atom names for a row, or null (a null column names none; other atoms name none). */
 export function atomToken(atom: Atom, row: AccessRow): string | null {
-  switch (atom.t) {
+  switch (atom.type) {
     case "token":
     case "fkToken":
       return row[atom.column] == null ? null : token(atom.kind, row[atom.column]);
@@ -175,20 +175,20 @@ function sameValue(left: unknown, right: unknown): boolean {
  * holding when the viewer is unknown (`undefined`).
  */
 export function conditionHolds(condition: Cond, row: AccessRow, viewerId: string | null | undefined): boolean {
-  switch (condition.t) {
+  switch (condition.type) {
     case "eq":
     case "ne": {
       const value = condition.value;
       if (value !== null && typeof value === "object") {
         if (viewerId === undefined) return true;
         if (viewerId === null) return false;
-        return sameValue(row[condition.field], viewerId) === (condition.t === "eq");
+        return sameValue(row[condition.field], viewerId) === (condition.type === "eq");
       }
-      return sameValue(row[condition.field], value) === (condition.t === "eq");
+      return sameValue(row[condition.field], value) === (condition.type === "eq");
     }
     case "in":
     case "nin":
-      return condition.values.some((value) => sameValue(row[condition.field], value)) === (condition.t === "in");
+      return condition.values.some((value) => sameValue(row[condition.field], value)) === (condition.type === "in");
     case "and":
       return condition.items.every((item) => conditionHolds(item, row, viewerId));
     case "or":
@@ -198,13 +198,13 @@ export function conditionHolds(condition: Cond, row: AccessRow, viewerId: string
 
 /** Token alternatives under which a condition holds for a row: `[]` never, `[[]]` for everyone. */
 function conditionReaders(condition: Cond, row: AccessRow): string[][] {
-  switch (condition.t) {
+  switch (condition.type) {
     case "eq":
     case "ne": {
       const value = condition.value;
       if (value === null || typeof value !== "object") return conditionHolds(condition, row, undefined) ? [[]] : [];
       const column = row[condition.field];
-      if (condition.t === "eq") return column == null ? [] : [[userToken(String(column))]];
+      if (condition.type === "eq") return column == null ? [] : [[userToken(String(column))]];
       return column == null ? [[AUTHENTICATED_TOKEN]] : [[AUTHENTICATED_TOKEN, DENIED + userToken(String(column))]];
     }
     case "in":
@@ -231,14 +231,14 @@ export function effectiveTokens(plan: AccessPlan, source: AccessRowSource, model
   if (seen.has(key)) return out;
   seen.add(key);
   for (const term of plan.models[model]?.read ?? []) {
-    if (!term.atoms.every((atom) => atom.t !== "local" || conditionHolds(atom.condition, row, undefined))) continue;
+    if (!term.atoms.every((atom) => atom.type !== "local" || conditionHolds(atom.condition, row, undefined))) continue;
     const tokenAtom = term.atoms.find(isTokenAtom);
     if (tokenAtom) {
       const named = atomToken(tokenAtom, row);
       if (named) out.add(named);
       continue;
     }
-    const edge = term.atoms.find((atom): atom is Extract<Atom, { t: "edge" }> => atom.t === "edge");
+    const edge = term.atoms.find((atom): atom is Extract<Atom, { type: "edge" }> => atom.type === "edge");
     if (!edge) continue;
     const parentId = row[edge.column];
     const parent = parentId == null ? undefined : source.get(edge.model, String(parentId));
@@ -248,7 +248,7 @@ export function effectiveTokens(plan: AccessPlan, source: AccessRowSource, model
 }
 
 function isTokenAtom(atom: Atom): boolean {
-  switch (atom.t) {
+  switch (atom.type) {
     case "token":
     case "id":
     case "fkToken":
@@ -273,13 +273,13 @@ export function readers(plan: AccessPlan, terms: readonly Term[], source: Access
   for (const term of terms) {
     let alternatives: string[][] = [[]];
     for (const atom of term.atoms) {
-      if (atom.t === "local") {
+      if (atom.type === "local") {
         alternatives = cross(alternatives, conditionReaders(atom.condition, row));
-      } else if (atom.t === "edge" || atom.t === "parent") {
+      } else if (atom.type === "edge" || atom.type === "parent") {
         const parentId = row[atom.column];
         const parent = parentId == null ? undefined : source.get(atom.model, String(parentId));
         if (!parent) alternatives = [];
-        else if (atom.t === "parent") {
+        else if (atom.type === "parent") {
           alternatives = cross(alternatives, conditionReaders(atom.condition, parent));
         } else {
           const key = `${atom.model}:${String(parent.id)}`;
@@ -291,7 +291,7 @@ export function readers(plan: AccessPlan, terms: readonly Term[], source: Access
             alternatives = cross(alternatives, above);
           }
         }
-      } else if (atom.t === "deny") {
+      } else if (atom.type === "deny") {
         const denied = atomToken(atom.token, row);
         if (denied) alternatives = alternatives.map((alternative) => [...alternative, DENIED + denied]);
       } else {
@@ -320,9 +320,9 @@ export function isReader(alternatives: readonly (readonly string[])[], tokens: R
 export function holdsOwnFacts(terms: readonly Term[], routing: AccessRow, tokens: ReadonlySet<string>, viewerId: string | null = null): boolean {
   return terms.some((term) =>
     term.atoms.every((atom) => {
-      if (atom.t === "local") return conditionHolds(atom.condition, routing, viewerId);
-      if (atom.t === "edge" || atom.t === "parent") return routing[atom.column] != null;
-      if (atom.t === "deny") {
+      if (atom.type === "local") return conditionHolds(atom.condition, routing, viewerId);
+      if (atom.type === "edge" || atom.type === "parent") return routing[atom.column] != null;
+      if (atom.type === "deny") {
         const denied = atomToken(atom.token, routing);
         return denied === null || !tokens.has(denied);
       }
@@ -370,7 +370,7 @@ export function termOutcome(term: Term, model: string, row: AccessRow, evaluatio
   const { source, viewer, visible, options } = evaluation;
   let pending = false;
   for (const atom of term.atoms) {
-    switch (atom.t) {
+    switch (atom.type) {
       case "local":
         if (!conditionHolds(atom.condition, row, viewer.id)) return "fail";
         break;
@@ -391,7 +391,7 @@ export function termOutcome(term: Term, model: string, row: AccessRow, evaluatio
           pending = true;
           break;
         }
-        if (atom.t === "parent") {
+        if (atom.type === "parent") {
           if (!conditionHolds(atom.condition, parent, viewer.id)) return "fail";
         } else if (!visible[atom.model]?.has(String(parent.id))) return "fail";
         // Held only through an uncertain parent: uncertain too.
