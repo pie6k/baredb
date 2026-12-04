@@ -1285,7 +1285,7 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
   private checkQueue() {
     if (!this.running || !this.leader || this.passRunning) return;
     this.pool
-      .query(`SELECT EXISTS (SELECT 1 FROM clientdb.changes WHERE id > (SELECT drained FROM clientdb.head WHERE id = 1)) AS queued`)
+      .query(`SELECT EXISTS (SELECT 1 FROM clientdb.changes) AS queued`)
       .then((result) => {
         if (result.rows[0]?.queued) this.wake();
       })
@@ -1352,9 +1352,11 @@ export class SyncEngine<S extends AnySchema = AnySchema> {
           await client.query("ROLLBACK");
           // Waits for the holder, then sees whether anything is still queued: the holder drained what was committed
           // before its snapshot, usually this caller's changes too, and with nothing queued there is nothing left to wait
-          // for (every waiter would otherwise race for the lock again).
+          // for (every waiter would otherwise race for the lock again). Any change row counts, not only ids past
+          // `drained`: ids are drawn at insert, so a change committed after the holder's snapshot can have a lower id
+          // than one the holder took.
           const waited = (await client.query(
-            `BEGIN; SELECT pg_advisory_xact_lock(${DRAIN_LOCK}); COMMIT; SELECT EXISTS (SELECT 1 FROM clientdb.changes WHERE id > (SELECT drained FROM clientdb.head WHERE id = 1)) AS queued`,
+            `BEGIN; SELECT pg_advisory_xact_lock(${DRAIN_LOCK}); COMMIT; SELECT EXISTS (SELECT 1 FROM clientdb.changes) AS queued`,
           )) as unknown as { rows: { queued?: boolean }[] }[];
           if (!waited[3]!.rows[0]?.queued) return 0;
         }

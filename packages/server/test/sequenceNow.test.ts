@@ -45,6 +45,30 @@ describePg("sequenceNow", () => {
     expect(new Set(log.rows.filter((row) => row.kind === "row").map((row) => row.id)).size).toBe(400);
   });
 
+  it("drains a change committed after another process's drain started, though that drain took a later id", async () => {
+    const { engine, pool, logged } = await stoppedEngine();
+    // Change ids are drawn at insert time: "a" draws the earlier id but commits after "b".
+    const writer = await pool.connect();
+    const holder = await pool.connect();
+    try {
+      await writer.query(`BEGIN; INSERT INTO m_note (tenant_id, id, title) VALUES ('default', 'a', 'A')`);
+      await engine.systemWrite([{ type: "create", model: "note", id: "b", data: { id: "b", title: "B" } }]);
+      // Another process's drain holds the lock, with a snapshot from before "a" committed: it takes "b" only.
+      await holder.query(`BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT pg_try_advisory_xact_lock(hashtext('clientdb_drain'))`);
+      const taken = (await holder.query(`DELETE FROM clientdb.changes RETURNING id`)).rows.map((row) => Number(row.id));
+      await writer.query("COMMIT");
+      const waiting = engine.sequenceNow();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      await holder.query(`UPDATE clientdb.head SET drained = GREATEST(drained, $1) WHERE id = 1`, [Math.max(...taken)]);
+      await holder.query("COMMIT");
+      await waiting;
+    } finally {
+      writer.release();
+      holder.release();
+    }
+    expect(await logged()).toEqual(["a"]);
+  });
+
   it("runs once more for every call made while a run is in progress", async () => {
     const { engine, logged } = await stoppedEngine();
     const target = engine as unknown as { sequenceAll: () => Promise<void> };

@@ -16,6 +16,7 @@
 
 ### Patch Changes
 
+- `sequenceNow()` drains everything committed before the call, also when another process holds the drain. A change can commit after one with a later id; a caller that waited for another process's drain could return with its own change still queued until the next drain. The leader's idle check had the same blind spot. Nothing was lost.
 - Updated dependencies [4830812]
   - @clientdb/schema@0.8.0
   - @clientdb/core@0.8.0

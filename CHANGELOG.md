@@ -25,6 +25,10 @@ Claims are declared values. Breaking for code that uses claims; everything else 
   - `claim.idOf`, `idsOf`, `strings` and list values are gone: use `.uuid()` or `.string()`;
   - Swift's `isGranted`, `value(of:)` and `values(of:)` are replaced by `db.session.claim(_:)`.
 
+### Fixes
+
+- **`sequenceNow()` drains everything committed before the call, also when another process holds the drain.** Change ids are drawn at insert, so a change can commit after one with a later id. A caller that waited for another process's drain could find nothing past the last drained id and return with its own change still queued; it went into the log only with the next drain. The leader's idle check had the same blind spot. Nothing was lost.
+
 ## 0.7.0
 
 Claims with values, server logic in the client's transaction, refusals in the app's words, open tabs that survive deploys, and connections no slow download can hold. Two breaking changes, in the claims API and the client; the session's `claims` changed shape in the protocol, so update clients and server together.
