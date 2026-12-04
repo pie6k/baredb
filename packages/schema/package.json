@@ -1,7 +1,7 @@
 {
   "name": "@clientdb/schema",
   "description": "clientdb schema: models, fields and relations in TypeScript, shared by server and clients",
-  "version": "0.6.3",
+  "version": "0.7.0",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",

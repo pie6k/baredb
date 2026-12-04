@@ -1,5 +1,34 @@
 # @clientdb/schema
 
+## 0.7.0
+
+### Minor Changes
+
+- 7a4fd70: Claims can hold values, such as the team a host shows, and are declared in the schema.
+  
+  - The schema declares each claim with its type: `createSchema(models, { claims: { staff: claim.boolean(), currentTeam: claim.idOf("team") } })` (also `fromPrisma(datamodel, { claims })`). `claim.string()`, `claim.strings()` and `claim.idsOf(model)` hold text or lists.
+  - The session callback sets them: `claims: { staff: isStaff, currentTeam: teamId }`, typed from the schema. A claim left out is `false`, `null` or `[]`.
+  - Rules read them explicitly: `$.claims.staff` is a condition, and `tag.teamId.is($.claims.currentTeam)` compares a column (or a membership row inside `some()`) with a claim's values. Nothing applies a claim on its own. `currentTeam` compares only with team ids, so `tag.name.is($.claims.currentTeam)` is a compile error. `enforce` takes claims too: `enforce: ($) => ({ teamId: $.claims.currentTeam })`.
+  - A claim is whatever the session callback sets, and grants exactly what the rules using it say: check it in the callback, or check membership in the same rule.
+  - Routing: a column compared with a claim names the token `claim:<name>|<value>`, routed like `user|<id>`. A membership compared with a claim gives its token only to sessions holding that value. When a claim changes on a live session, the device drops the old value's rows and receives the new value's.
+  - The client reads `db.$session.claims.currentTeam`, typed. Swift: `db.session.isGranted("staff")`, `value(of:)` and `values(of:)`.
+  
+  Breaking: `declareClaim`, `$staff(…)` grants and `db.$session.hasClaim` are removed: declare claims in the schema, set them as `claims: { staff: true }`, and read `$.claims.staff` and `db.$session.claims.staff`. The protocol's session `claims` is now a map (`{ "staff": true, "currentTeam": "t1" }`).
+
+### Patch Changes
+
+- 0274bb5: Refusals in the app's words.
+  
+  - **`defineMessages`:** `createEngine({ messages: defineMessages(schema, { conflict, forbidden, fallback }) })` words what devices are told when the server refuses a change.
+    - `conflict` covers duplicates, by model and unique key (`tag: { "teamId,nameKey": "…" }`).
+    - `forbidden` covers rule refusals, by model and operation.
+    - `fallback` covers everything else, by code.
+    - Models, keys and operations are typed, and checked when the module loads.
+  - **Duplicates by key:** they are recognized through Postgres's catalog (the index's table and columns), never by index name. Without the index name, as with Prisma 5 and 6, the failed statement's model and the key columns in Postgres's detail are used.
+  - **`TransactionRejected(code, message)`:** thrown from `beforeCommit`, it refuses with the app's message. `validate`'s messages also pass through as they are.
+  - **Composite unique keys:** schemas declare them with the `unique` model option. Engine-owned tables get a unique index for each. `Field` has a `Unique` type flag, so `.unique()` fields count as keys too.
+  - **Prisma:** the generator emits `@@unique` keys (`uniqueIndexes`, Prisma 5, 6 and 7), and `fromPrisma` reads them and `@unique` foreign keys, plus `models.<Model>.unique` for keys `schema.prisma` can't declare.
+
 ## 0.6.3
 
 No changes in this release.

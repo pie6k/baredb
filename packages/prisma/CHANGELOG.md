@@ -1,5 +1,82 @@
 # @clientdb/prisma
 
+## 0.7.0
+
+### Minor Changes
+
+- 7a4fd70: Claims can hold values, such as the team a host shows, and are declared in the schema.
+  
+  - The schema declares each claim with its type: `createSchema(models, { claims: { staff: claim.boolean(), currentTeam: claim.idOf("team") } })` (also `fromPrisma(datamodel, { claims })`). `claim.string()`, `claim.strings()` and `claim.idsOf(model)` hold text or lists.
+  - The session callback sets them: `claims: { staff: isStaff, currentTeam: teamId }`, typed from the schema. A claim left out is `false`, `null` or `[]`.
+  - Rules read them explicitly: `$.claims.staff` is a condition, and `tag.teamId.is($.claims.currentTeam)` compares a column (or a membership row inside `some()`) with a claim's values. Nothing applies a claim on its own. `currentTeam` compares only with team ids, so `tag.name.is($.claims.currentTeam)` is a compile error. `enforce` takes claims too: `enforce: ($) => ({ teamId: $.claims.currentTeam })`.
+  - A claim is whatever the session callback sets, and grants exactly what the rules using it say: check it in the callback, or check membership in the same rule.
+  - Routing: a column compared with a claim names the token `claim:<name>|<value>`, routed like `user|<id>`. A membership compared with a claim gives its token only to sessions holding that value. When a claim changes on a live session, the device drops the old value's rows and receives the new value's.
+  - The client reads `db.$session.claims.currentTeam`, typed. Swift: `db.session.isGranted("staff")`, `value(of:)` and `values(of:)`.
+  
+  Breaking: `declareClaim`, `$staff(…)` grants and `db.$session.hasClaim` are removed: declare claims in the schema, set them as `claims: { staff: true }`, and read `$.claims.staff` and `db.$session.claims.staff`. The protocol's session `claims` is now a map (`{ "staff": true, "currentTeam": "t1" }`).
+
+### Patch Changes
+
+- 5ea50d7: Devices' changes can run your own server logic in the same transaction.
+  
+  - `createEngine({ transaction })` opens the transaction a client's change is written in. `prismaTransaction(prisma, { timeoutMs, maxWaitMs, isolationLevel })` from `@clientdb/prisma` uses Prisma's interactive transactions on Prisma 5, 6 and 7, and maps Prisma's errors onto Postgres SQLSTATEs, so constraint violations are worded and conflicts retried as before.
+  - `createEngine({ beforeCommit(writes, $) })` sees every row a client transaction wrote (`writes.of(model)`, typed by model, cascades included), before it commits, in the same transaction. It can write with `$.transaction` (your ORM's transaction client) or `$.sql`. Throwing refuses the whole transaction.
+  - `$.afterCommit(work)` runs work once the transaction committed and never for one that rolled back. A failure is logged and never undoes the commit.
+  - Decimal columns of Prisma-managed tables are read as text, exactly as stored, whichever driver runs the query.
+- 78ede58: `fromPrisma` says which models sync one way or the other.
+  
+  - **Choosing models:** `sync: [...]` lists the models that sync, and no others (plus `serverOnly` ones). Without it, every model syncs but those in `exclude` and the auth models. `syncAuthModels` opts auth models in, replacing `include`, which only ever opted them in.
+  - **Loud failures:** contradictory settings fail in types and at startup. That covers `sync` with `exclude` or `syncAuthModels`, an empty `sync`, a model in both `sync` and `serverOnly`, and options for a model that doesn't sync. An `include` option fails and names its replacements.
+  - **clientdb's own tables:** models whose name starts with `Clientdb` or whose table is `clientdb_*` (an earlier version's leftovers) are never app models. Types and runtime agree: they never sync, whatever their ids, and naming them in an option is an error.
+- e506354: `fromPrisma`'s types now refuse what it refuses at startup. Each error is on the offending entry and in the runtime's words.
+  
+  - **Options:**
+    - `omit` and `notSecret` for a model that doesn't sync;
+    - an empty `sync`;
+    - a model in both `sync` (or `exclude`) and `serverOnly`;
+    - a `viewer` that doesn't sync;
+    - omitting a primary-key field;
+    - restricting an id, a foreign key or an omitted field;
+    - `load` on a `serverOnly` model;
+    - omitted or restricted archive columns.
+  - **schema.prisma:** fields that can't sync are a type error naming them until they are omitted:
+    - `Bytes` and other unsupported types;
+    - database-computed defaults;
+    - enum values with `@map`;
+    - implicit many-to-many relations;
+    - composite foreign keys;
+    - non-String ids;
+    - models without a primary key.
+  - **Calls without options:** `fromPrisma(prismaModels)` checks secret-looking columns and the schema too.
+  - **`notSecret` at runtime:** fields the model doesn't have are now refused at startup, as the types already did.
+- 658c4f1: `models.<Model>.unique` in `fromPrisma` now type-checks. It used to be accepted at runtime but refused by the types (TS2322).
+  
+  - Each key's fields are checked against the model's scalar fields. A relation field or a typo is refused on that element: `Upload has no scalar field "linkKey"`.
+  - The unknown-option message now lists `unique` among the model options.
+- 0274bb5: Refusals in the app's words.
+  
+  - **`defineMessages`:** `createEngine({ messages: defineMessages(schema, { conflict, forbidden, fallback }) })` words what devices are told when the server refuses a change.
+    - `conflict` covers duplicates, by model and unique key (`tag: { "teamId,nameKey": "…" }`).
+    - `forbidden` covers rule refusals, by model and operation.
+    - `fallback` covers everything else, by code.
+    - Models, keys and operations are typed, and checked when the module loads.
+  - **Duplicates by key:** they are recognized through Postgres's catalog (the index's table and columns), never by index name. Without the index name, as with Prisma 5 and 6, the failed statement's model and the key columns in Postgres's detail are used.
+  - **`TransactionRejected(code, message)`:** thrown from `beforeCommit`, it refuses with the app's message. `validate`'s messages also pass through as they are.
+  - **Composite unique keys:** schemas declare them with the `unique` model option. Engine-owned tables get a unique index for each. `Field` has a `Unique` type flag, so `.unique()` fields count as keys too.
+  - **Prisma:** the generator emits `@@unique` keys (`uniqueIndexes`, Prisma 5, 6 and 7), and `fromPrisma` reads them and `@unique` foreign keys, plus `models.<Model>.unique` for keys `schema.prisma` can't declare.
+- Updated dependencies [5ea50d7]
+- Updated dependencies [3da4f30]
+- Updated dependencies [7a4fd70]
+- Updated dependencies [a1dabc3]
+- Updated dependencies [0b3d286]
+- Updated dependencies [817ef77]
+- Updated dependencies [c3e3181]
+- Updated dependencies [0274bb5]
+- Updated dependencies [f4a342a]
+- Updated dependencies [dc470f7]
+  - @clientdb/server@0.7.0
+  - @clientdb/schema@0.7.0
+
 ## 0.6.3
 
 ### Patch Changes

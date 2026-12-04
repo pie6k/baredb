@@ -1,5 +1,47 @@
 # @clientdb/client
 
+## 0.7.0
+
+### Minor Changes
+
+- 7a4fd70: Claims can hold values, such as the team a host shows, and are declared in the schema.
+  
+  - The schema declares each claim with its type: `createSchema(models, { claims: { staff: claim.boolean(), currentTeam: claim.idOf("team") } })` (also `fromPrisma(datamodel, { claims })`). `claim.string()`, `claim.strings()` and `claim.idsOf(model)` hold text or lists.
+  - The session callback sets them: `claims: { staff: isStaff, currentTeam: teamId }`, typed from the schema. A claim left out is `false`, `null` or `[]`.
+  - Rules read them explicitly: `$.claims.staff` is a condition, and `tag.teamId.is($.claims.currentTeam)` compares a column (or a membership row inside `some()`) with a claim's values. Nothing applies a claim on its own. `currentTeam` compares only with team ids, so `tag.name.is($.claims.currentTeam)` is a compile error. `enforce` takes claims too: `enforce: ($) => ({ teamId: $.claims.currentTeam })`.
+  - A claim is whatever the session callback sets, and grants exactly what the rules using it say: check it in the callback, or check membership in the same rule.
+  - Routing: a column compared with a claim names the token `claim:<name>|<value>`, routed like `user|<id>`. A membership compared with a claim gives its token only to sessions holding that value. When a claim changes on a live session, the device drops the old value's rows and receives the new value's.
+  - The client reads `db.$session.claims.currentTeam`, typed. Swift: `db.session.isGranted("staff")`, `value(of:)` and `values(of:)`.
+  
+  Breaking: `declareClaim`, `$staff(…)` grants and `db.$session.hasClaim` are removed: declare claims in the schema, set them as `claims: { staff: true }`, and read `$.claims.staff` and `db.$session.claims.staff`. The protocol's session `claims` is now a map (`{ "staff": true, "currentTeam": "t1" }`).
+- 3ff7eb9: `db.$viewerId` is the signed-in viewer's id, as the server verified it (null when anonymous or not known yet). It's available before their row loads, for creator columns that rules `enforce`: `db.tag.create({ …, createdByUserId: db.$viewerId! })`. It pairs with `db.$viewer`, the viewer's row.
+  
+  Breaking: `db.$session.viewerId` is removed, so there's one way to read the id. `db.$session` keeps `claims` and `readOnly`.
+
+### Patch Changes
+
+- 3861e3f: `indexedDb()` storage can't hang or block.
+  
+  - Opening, loading and writing time out after 10 seconds (`indexedDb({ timeoutMs })`).
+  - A load that times out or can't read what is stored deletes the local database. The client then downloads its data again and reports a `LocalStorageError` through `onError`.
+  - A write that times out fails, and the next one reopens.
+  - Connections close when another tab upgrades or deletes the database (`versionchange`), so signing out in one tab is never blocked by another, and reopen after the browser closes them.
+- f4a342a: Open tabs survive deploys that only add models.
+  
+  - **Per-model hashes:** `meta` carries the server's `modelHashes`. Clients send theirs in the bootstrap query, in pulls and in the WebSocket `hello`. The server sends each client only the models whose hash matches. A client that sends none gets every model, as before.
+  - **`db.$version`:** it is `"current"`, `"updateAvailable"` or `"reloadRequired"`.
+    - `"updateAvailable"` means the server only added models. The client keeps syncing and writing.
+    - `"reloadRequired"` means a model the client has changed or is gone on the server, or a read rule of one of its models now depends on a model it lacks. The client stops syncing (`$status` is `"outdated"`), and every local write throws `SchemaOutdatedError`.
+  - **`onReloadRequired({ reload })`:** it runs once when the client needs a reload. By default the client asks with `confirm()` and reloads.
+  - **`schemaVersion(client, server, plan)`:** `@clientdb/core` exports the comparison.
+  - **Swift:** `db.version`, `SyncOptions(onReloadRequired:)` and the same protocol fields.
+  - **Deploys:** the docs now say to run setup when the new release starts serving (the default `setup: "auto"`), not in the build. Once setup runs, the release still serving refuses sync requests, so run in the build, that would last the whole build.
+- Updated dependencies [7a4fd70]
+- Updated dependencies [0274bb5]
+- Updated dependencies [f4a342a]
+  - @clientdb/schema@0.7.0
+  - @clientdb/core@0.7.0
+
 ## 0.6.3
 
 ### Patch Changes
