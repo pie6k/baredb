@@ -181,6 +181,7 @@ describe("archivable models in fromPrisma", () => {
     expect(() => fromPrisma(withArchivedAt, { models: { Invoice: { archivable: true } } })).toThrow(
       "models.Invoice.archivable: Invoice can't be archivable without the column archivedBy String?: add it to schema.prisma",
     );
+    // @ts-expect-error Team.archivedBy is omitted, but every reader needs it to hide archived rows
     expect(() => fromPrisma(prismaModels, { ...teamsOnly, omit: { Team: ["archivedBy"] }, models: { Team: { archivable: true } } })).toThrow(
       "models.Team.archivable: Team.archivedBy is omitted",
     );

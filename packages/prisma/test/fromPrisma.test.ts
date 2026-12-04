@@ -119,6 +119,7 @@ describe("fromPrisma (ShareKit schema)", () => {
     expect("tokenHash" in schema.meta.teamInvite.fields).toBe(true);
     expectTypeOf<typeof schema.models.teamInvite.serverOnly>().toEqualTypeOf<true>();
     expectTypeOf<typeof schema.models.team.serverOnly>().toEqualTypeOf<false>();
+    // @ts-expect-error "TeamInvite" is also serverOnly; pick one (and, excluded, it takes no omit)
     expect(() => fromPrisma(datamodel, { serverOnly: ["TeamInvite"], exclude: ["TeamInvite"], omit: SECRETS, notSecret: NOT_SECRET })).toThrow(/also excluded/);
   });
 
@@ -141,10 +142,13 @@ describe("fromPrisma (ShareKit schema)", () => {
     const schema = fromPrisma(datamodel, { omit: SECRETS, notSecret: { Team: ["logoObjectKey"] }, models: { UploadFile: { restricted: ["objectKey"] } } });
     expect(schema.meta.uploadFile.restrictedFields).toEqual(["objectKey"]);
     expectTypeOf<ClientRow<typeof schema, "uploadFile">["objectKey"]>().toEqualTypeOf<string | undefined>();
+    // @ts-expect-error teamId is the key of the relation "team"
     expect(() => fromPrisma(datamodel, { omit: SECRETS, notSecret: NOT_SECRET, models: { Upload: { restricted: ["teamId"] } } })).toThrow(
       'models.Upload.restricted: teamId is the key of the relation "team"; only plain fields can be restricted',
     );
+    // @ts-expect-error Upload.ipHash is also omitted
     expect(() => fromPrisma(datamodel, { omit: SECRETS, notSecret: NOT_SECRET, models: { Upload: { restricted: ["ipHash"] } } })).toThrow("models.Upload.restricted: Upload.ipHash is also omitted");
+    // @ts-expect-error UploadLinkSubscriber.linkId identifies the row
     expect(() => fromPrisma(datamodel, { omit: SECRETS, notSecret: NOT_SECRET, models: { UploadLinkSubscriber: { restricted: ["linkId"] } } })).toThrow("identifies the row");
     // @ts-expect-error fields of the named model only
     expect(() => fromPrisma(datamodel, { omit: SECRETS, notSecret: NOT_SECRET, models: { Upload: { restricted: ["nope"] } } })).toThrow('models.Upload.restricted: Upload has no field "nope"');
@@ -180,11 +184,13 @@ describe("fromPrisma (ShareKit schema)", () => {
   });
 
   it("rejects what cannot sync, with actionable errors", () => {
+    // @ts-expect-error UploadLinkSubscriber.linkId is part of the primary key
     expect(() => fromPrisma(datamodel, { notSecret: NOT_SECRET, omit: { ...SECRETS, UploadLinkSubscriber: ["linkId"] } })).toThrow(/primary key/);
     const autoincrement = {
       models: [{ name: "Counter", dbName: null, primaryKey: null, fields: [{ ...datamodel.models[0]!.fields[0]!, type: "Int", default: { name: "autoincrement", args: [] }, hasDefaultValue: true }] }],
       enums: [],
     } as const;
+    // @ts-expect-error Counter.id: only String ids sync
     expect(() => fromPrisma(autoincrement)).toThrow(/only String ids/);
   });
 
@@ -264,6 +270,7 @@ describe("fromPrisma models", () => {
     expect(() => fromPrisma(datamodel, { ...base, load: { Team: "eager" } })).toThrow('fromPrisma: unknown option "load"');
     // @ts-expect-error restricted moved into models
     expect(() => fromPrisma(datamodel, { ...base, restricted: { Upload: ["uploaderEmail"] } })).toThrow('fromPrisma: unknown option "restricted"');
+    // @ts-expect-error TeamInvite is serverOnly, so it never loads on clients
     expect(() => fromPrisma(datamodel, { ...base, serverOnly: ["TeamInvite"], models: { TeamInvite: { load: "eager" } } })).toThrow("TeamInvite is serverOnly");
   });
 
@@ -328,7 +335,7 @@ describe("fromPrisma models", () => {
   });
 
   it("refuses implicit many-to-many relations with guidance, unless a side is omitted", () => {
-    const field = (name: string, extra: Partial<Record<string, unknown>> = {}) => {
+    const field = <const N extends string>(name: N, extra: Partial<Record<string, unknown>> = {}) => {
       return { name, kind: "scalar", type: "String", isList: false, isRequired: true, isId: false, isUnique: false, isUpdatedAt: false, hasDefaultValue: false, default: null, dbName: null, nativeType: null, relationName: null, relationFromFields: null, relationToFields: null, relationOnDelete: null, documentation: null, ...extra } as const;
     };
     const links = { ...field("teams"), kind: "object", type: "Team", isList: true, relationName: "ShareableLinkToTeam", relationFromFields: [], relationToFields: [] } as const;
@@ -340,6 +347,7 @@ describe("fromPrisma models", () => {
       ],
       enums: [],
     } as const;
+    // @ts-expect-error ShareableLink.teams ↔ Team.shareableLinks is an implicit many-to-many relation
     expect(() => fromPrisma(manyToMany)).toThrow(
       'fromPrisma: ShareableLink.teams ↔ Team.shareableLinks is an implicit many-to-many relation; its rows live in Prisma\'s join table _ShareableLinkToTeam, which has no model, so clientdb can\'t sync it. ' +
         "To sync it, make the join table an explicit model in schema.prisma (a ShareableLinkTeam model with shareableLinkId and teamId, their two relations, and @@id([shareableLinkId, teamId])). " +

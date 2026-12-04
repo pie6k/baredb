@@ -46,7 +46,14 @@ export type Schema = typeof schema;
 
 `prismaModels` is the generator's output, and this file is the only place that uses it. The schema also remembers which table and columns each model uses, so the rest of your code, server and client, only passes `schema` around.
 
-Everything is typed against your Prisma models: a misspelled model (in `models`, `omit`, `notSecret` or a model list), field or relation is a type error on that key, and a runtime error that names it. To keep options in their own constant, check it with `satisfies FromPrismaOptions<typeof prismaModels>`.
+Everything is typed against your Prisma models: a misspelled model (in `models`, `omit`, `notSecret` or a model list), field or relation is a type error on that key, and a runtime error that names it. So is every other option `fromPrisma` refuses at startup:
+- options for a model that doesn't sync;
+- a model in both `sync` (or `exclude`) and `serverOnly`;
+- omitting a primary-key field;
+- restricting an id, a foreign key or an omitted field;
+- `load` on a `serverOnly` model.
+
+Fields of schema.prisma that can't sync (`Bytes`, a database-computed `@default`, an implicit many-to-many relation) are a type error naming them until you omit them, also when you pass no options. To keep options in their own constant, check it with `satisfies FromPrismaOptions<typeof prismaModels>`.
 
 ### Top-level options
 

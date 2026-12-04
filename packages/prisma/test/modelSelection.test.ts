@@ -33,12 +33,15 @@ describe("choosing the models that sync", () => {
     expect(() => fromPrisma(datamodel, { include: ["User"] })).toThrow("fromPrisma: there is no \"include\" option. To sync only some models, list them in `sync`; to sync auth models such as Session, list them in `syncAuthModels`");
     // @ts-expect-error syncAuthModels takes auth models only
     expect(() => fromPrisma(datamodel, { syncAuthModels: ["Team"] })).toThrow("syncAuthModels: Team isn't an auth model");
+    // @ts-expect-error list at least one model
     expect(() => fromPrisma(datamodel, { sync: [] })).toThrow("sync: list at least one model");
     // @ts-expect-error "Uplaod" is not a Prisma model
     expect(() => fromPrisma(datamodel, { sync: ["Uplaod"] })).toThrow('sync: unknown model "Uplaod"');
+    // @ts-expect-error "TeamInvite" is also serverOnly; pick one
     expect(() => fromPrisma(datamodel, { sync: ["User", "TeamInvite"], serverOnly: ["TeamInvite"] })).toThrow('sync: "TeamInvite" is also serverOnly; pick one');
     // @ts-expect-error Upload doesn't sync, so it takes no options
     expect(() => fromPrisma(datamodel, { sync: ["User"], models: { Upload: { load: "eager" } } })).toThrow("models: Upload doesn't sync (it isn't in sync), so it takes no options");
+    // @ts-expect-error Upload doesn't sync, so it takes no omit
     expect(() => fromPrisma(datamodel, { sync: ["User"], omit: { Upload: ["ipHash"] } })).toThrow("omit: Upload doesn't sync, so it takes no omit");
   });
 });

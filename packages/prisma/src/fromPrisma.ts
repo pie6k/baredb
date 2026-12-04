@@ -163,6 +163,83 @@ type UndecidedSecrets<D extends PrismaDatamodel, O> = {
 /** A type error naming the undecided columns (the runtime check names them too). */
 type SecretCheck<D extends PrismaDatamodel, O> = [UndecidedSecrets<D, O>] extends [never] ? unknown : { readonly "add these columns to omit or sync": UndecidedSecrets<D, O> };
 
+/** The fields that identify a row when its key isn't a single `id` column (`idFromOf`). */
+type IdFromOf<M extends PrismaModel> = (
+  M["primaryKey"] extends { readonly fields: readonly (infer Key)[] } ? Key : Extract<M["fields"][number], { readonly isId: true }>["name"]
+) extends infer Key
+  ? string extends Key
+    ? never
+    : [Key] extends ["id"]
+      ? never
+      : Key
+  : never;
+/**
+ * A refused list entry or value, as an object: intersected with the literal it replaces, a message string would make
+ * `never`, and the error would name nothing.
+ */
+type Refused<Message extends string> = { readonly [K in Message]: true };
+type SupportedScalarType = "String" | "Int" | "Float" | "BigInt" | "Boolean" | "DateTime" | "Decimal" | "Json";
+type ClientDefault = "now" | "uuid" | "cuid" | "ulid" | "nanoid" | GeneratedDefault;
+type DefaultFunctionOf<F extends PrismaField> = F["default"] extends { readonly name: infer Name extends string } ? Name : never;
+type ListWithoutKey = { readonly kind: "object"; readonly isList: true; readonly relationFromFields: readonly [] };
+/** What `fromPrisma` refuses in schema.prisma itself for model N, as the runtime words it (omitting a field fixes most). */
+type ModelProblems<D extends PrismaDatamodel, O, N extends string, M extends PrismaModel = ModelNamed<D, N>> =
+  | ([M["primaryKey"]] extends [null] ? ([Exclude<M["fields"][number], { readonly isId: false }>] extends [never] ? `Model ${N} has no primary key` : never) : never)
+  | (Extract<M["fields"][number], { readonly name: "id"; readonly isId: true }>["type"] extends infer Type extends string
+      ? [Type] extends [never]
+        ? never
+        : [IdFromOf<M>] extends [never]
+          ? Type extends "String"
+            ? never
+            : `${N}.id: only String ids sync (clients generate ids offline)`
+          : never
+      : never)
+  | {
+      [F in Exclude<M["fields"][number], { readonly name: OmittedOf<O, N, M> | "id" }> as F["name"]]: F extends { readonly kind: "scalar"; readonly isList: false }
+        ? F["type"] extends SupportedScalarType
+          ? DefaultProblem<N, F>
+          : `${N}.${F["name"]}: ${F["type"]} fields cannot sync; add it to \`omit\``
+        : F extends { readonly kind: "enum" }
+          ? DefaultProblem<N, F> | (F["isList"] extends true ? never : EnumProblem<D, F["type"]>)
+          : F extends { readonly kind: "object"; readonly type: Kept<D, O>; readonly relationFromFields: readonly [string, string, ...string[]] }
+            ? `${N}.${F["name"]}: composite foreign keys are not supported`
+            : F extends ListWithoutKey & { readonly type: Kept<D, O> }
+              ? ManyToManyProblem<D, O, N, F>
+              : never;
+    }[Exclude<M["fields"][number], { readonly name: OmittedOf<O, N, M> | "id" }>["name"]];
+type DefaultProblem<N extends string, F extends PrismaField> = F["isUpdatedAt"] extends true
+  ? never
+  : DefaultFunctionOf<F> extends infer Name extends string
+    ? [Name] extends [never]
+      ? never
+      : Name extends ClientDefault
+        ? never
+        : `${N}.${F["name"]}: @default(${Name}()) is computed by the database, so clients cannot create rows with it; omit the field or exclude the model`
+    : never;
+type EnumProblem<D extends PrismaDatamodel, E> =
+  Extract<D["enums"][number], { readonly name: E }>["values"][number] extends infer Value
+    ? Value extends { readonly name: infer Name; readonly dbName: infer Db extends string }
+      ? Db extends Name
+        ? never
+        : `Enum ${E & string}: @map on enum values is not supported`
+      : never
+    : never;
+type ManyToManyProblem<D extends PrismaDatamodel, O, N extends string, F extends PrismaField> =
+  Extract<ModelNamed<D, F["type"]>["fields"][number], ListWithoutKey & { readonly relationName: F["relationName"] }> extends infer Other extends PrismaField
+    ? [Other] extends [never]
+      ? never
+      : string extends F["name"] | Other["name"]
+        ? never
+        : Other["name"] extends OmittedOf<O, F["type"], ModelNamed<D, F["type"]>>
+        ? never
+        : `${N}.${F["name"]} ↔ ${F["type"]}.${Other["name"]} is an implicit many-to-many relation clientdb can't sync: make the join table a model, or omit the list fields`
+    : never;
+type DatamodelProblems<D extends PrismaDatamodel, O> = { [N in Kept<D, O>]: ModelProblems<D, O, N> }[Kept<D, O>];
+/** A type error naming what can't sync in schema.prisma (the runtime refuses each too). */
+type DatamodelCheck<D extends PrismaDatamodel, O> = [DatamodelProblems<D, O>] extends [never] ? unknown : { readonly "fix these in schema.prisma or omit them": DatamodelProblems<D, O> };
+/** Without options, the datamodel argument carries the checks the options would. */
+type BareDatamodelCheck<D extends PrismaDatamodel, O> = [keyof O] extends [never] ? SecretCheck<D, O> & DatamodelCheck<D, O> : unknown;
+
 /** A single `id` column of type `String` (not `@db.Uuid`): it can hold `<prefix>_<UUIDv7>`. */
 type PrefixableId<M extends PrismaModel> = M["primaryKey"] extends { readonly fields: readonly [unknown, unknown, ...unknown[]] }
   ? false
@@ -205,18 +282,36 @@ type MissingArchiveColumns<M extends PrismaModel> =
   | ([ArchiveColumn<M, "archivedBy", "String">] extends [never] ? "archivedBy String?" : never);
 
 /** An object, not a message string: `true & "…"` would be `never`, and the error would name nothing. */
-type ArchivableCheck<D extends PrismaDatamodel, N extends string, Option> = Option extends true
+type ArchivableCheck<D extends PrismaDatamodel, O, N extends string, Option> = Option extends true
   ? [MissingArchiveColumns<ModelNamed<D, N>>] extends [infer Missing extends string]
     ? [Missing] extends [never]
-      ? Option
+      ? [HiddenArchiveColumns<D, O, N>] extends [never]
+        ? Option
+        : { readonly [Column in HiddenArchiveColumns<D, O, N>]: true }
       : { readonly [Column in Missing as `archivable needs ${Column} in schema.prisma`]: true }
     : Option
   : Option;
+/** Archive columns omitted or restricted: every reader needs them to hide archived rows. */
+type HiddenArchiveColumns<D extends PrismaDatamodel, O, N extends string> =
+  | (Extract<OmittedOf<O, N, ModelNamed<D, N>>, "archivedAt" | "archivedBy"> extends infer Column extends string ? `${N}.${Column} is omitted, but every reader needs it to hide archived rows` : never)
+  | (Extract<RestrictedOf<O, N>, "archivedAt" | "archivedBy"> extends infer Column extends string ? `${N}.${Column} is restricted, but every reader needs it to hide archived rows` : never);
+
+/** Restricted fields must be plain fields that sync and don't identify the row. */
+type RestrictedCheck<D extends PrismaDatamodel, O, N extends string, List> = { readonly [I in keyof List]: RestrictedFieldCheck<D, O, N, List[I]> };
+type RestrictedFieldCheck<D extends PrismaDatamodel, O, N extends string, F> = F extends "id" | IdFromOf<ModelNamed<D, N>>
+  ? Refused<`${N}.${F & string} identifies the row, so it can't be restricted`>
+  : F extends OmittedOf<O, N, ModelNamed<D, N>>
+    ? Refused<`${N}.${F & string} is also omitted; pick one (omit keeps it on the server, restricted sends it to some viewers)`>
+    : Extract<ForeignKeyRelations<ModelNamed<D, N>>, { readonly type: Kept<D, O>; readonly relationFromFields: readonly [F] }> extends infer Relation extends PrismaField
+      ? [Relation] extends [never]
+        ? F
+        : Refused<`${F & string} is the key of the relation "${Relation["name"]}"; only plain fields can be restricted`>
+      : F;
 
 /** Each field of each key must be a scalar field of model N (relation fields hold no column). */
 type UniqueCheck<D extends PrismaDatamodel, N extends string, Option> = { readonly [I in keyof Option]: UniqueKeyCheck<D, N, Option[I]> };
 type UniqueKeyCheck<D extends PrismaDatamodel, N extends string, Key> = {
-  readonly [J in keyof Key]: Key[J] extends ScalarFieldName<D, N> ? Key[J] : `${N} has no scalar field "${Key[J] & string}"`;
+  readonly [J in keyof Key]: Key[J] extends ScalarFieldName<D, N> ? Key[J] : Refused<`${N} has no scalar field "${Key[J] & string}"`>;
 };
 
 type ModelOptionsCheck<D extends PrismaDatamodel, O, N extends string, Options> = {
@@ -227,11 +322,15 @@ type ModelOptionsCheck<D extends PrismaDatamodel, O, N extends string, Options> 
     : K extends "relations"
       ? { readonly [R in keyof Options[K]]: RelationCheck<D, O, N, R & string, Options[K][R]> }
       : K extends "archivable"
-        ? ArchivableCheck<D, N, Options[K]>
+        ? ArchivableCheck<D, O, N, Options[K]>
         : K extends "unique"
           ? UniqueCheck<D, N, Options[K]>
-          : K extends "load" | "restricted"
-            ? Options[K]
+          : K extends "restricted"
+            ? RestrictedCheck<D, O, N, Options[K]>
+            : K extends "load"
+              ? N extends ServerOnlyOf<O>
+                ? Refused<`${N} is serverOnly, so it never loads on clients`>
+                : Options[K]
             : `unknown option "${K & string}" (models take load, id, restricted, archivable, relations and unique)`;
 };
 
@@ -244,8 +343,24 @@ type ModelsCheck<D extends PrismaDatamodel, O, Models> = {
 };
 
 /** `omit` and `notSecret` keys. Inferred options skip excess property checks, so a typo next to a valid key needs this. */
-type ListingCheck<D extends PrismaDatamodel, Listing> = {
-  readonly [N in keyof Listing]: N extends PrismaModelName<D> ? Listing[N] : `"${N & string}" is not a Prisma model`;
+type ListingCheck<D extends PrismaDatamodel, O, Option extends string, Listing> = {
+  readonly [N in keyof Listing]: N extends Kept<D, O>
+    ? Option extends "omit"
+      ? OmitCheck<D, N, Listing[N]>
+      : Listing[N]
+    : N extends PrismaModelName<D>
+      ? `${N} doesn't sync, so it takes no ${Option}`
+      : `"${N & string}" is not a Prisma model`;
+};
+/** Fields that identify the row can't be omitted. */
+type OmitCheck<D extends PrismaDatamodel, N extends string, List> = {
+  readonly [I in keyof List]: List[I] extends IdFromOf<ModelNamed<D, N>> ? Refused<`${N}.${List[I] & string} is part of the primary key`> : List[I];
+};
+type SyncCheck<O, List> = List extends readonly []
+  ? "list at least one model (an empty list would sync nothing)"
+  : { readonly [I in keyof List]: List[I] extends ServerOnlyOf<O> ? Refused<`"${List[I] & string}" is also serverOnly; pick one (sync sends it to devices, serverOnly keeps it on the server for rules)`> : List[I] };
+type ExcludeCheck<O, List> = {
+  readonly [I in keyof List]: List[I] extends ServerOnlyOf<O> ? Refused<`"${List[I] & string}" is also serverOnly; pick one (exclude removes it, serverOnly keeps it for rules)`> : List[I];
 };
 
 /** Type errors, on the offending key, for unknown options and for `models`, `omit` and `notSecret` entries naming unknown or unsynced models, fields or relations. */
@@ -253,14 +368,22 @@ type OptionsCheck<D extends PrismaDatamodel, O> = {
   readonly [K in keyof O]: K extends "models"
     ? ModelsCheck<D, O, O[K]>
     : K extends "omit" | "notSecret"
-      ? ListingCheck<D, O[K]>
+      ? ListingCheck<D, O, K, O[K]>
       : K extends "exclude" | "syncAuthModels"
         ? O extends { readonly sync: readonly unknown[] }
           ? `${K & string} can't be combined with sync: sync lists every model that syncs (auth models included), so list only those`
-          : O[K]
-        : K extends keyof FromPrismaOptions<D>
-          ? O[K]
-          : `unknown option "${K & string}" (${OPTION_LIST})`;
+          : K extends "exclude"
+            ? ExcludeCheck<O, O[K]>
+            : O[K]
+        : K extends "sync"
+          ? SyncCheck<O, O[K]>
+          : K extends "viewer"
+            ? O[K] extends Kept<D, O>
+              ? O[K]
+              : Refused<`"${O[K] & string}" is not a synced model`>
+            : K extends keyof FromPrismaOptions<D>
+              ? O[K]
+              : `unknown option "${K & string}" (${OPTION_LIST})`;
 };
 
 type OPTION_LIST = "fromPrisma takes sync, exclude, syncAuthModels, serverOnly, omit, notSecret, viewer, claims and models";
@@ -469,8 +592,8 @@ type Listing = Readonly<Record<string, readonly string[] | undefined>>;
  * `models` adds what schema.prisma can't say: load modes, id prefixes, restricted fields, archiving and relation options.
  */
 export function fromPrisma<const D extends PrismaDatamodel, const O extends FromPrismaOptions<D> = {}>(
-  datamodel: D,
-  options?: O & SecretCheck<D, O> & OptionsCheck<D, O>,
+  datamodel: D & BareDatamodelCheck<D, O>,
+  options?: O & SecretCheck<D, O> & DatamodelCheck<D, O> & OptionsCheck<D, O>,
 ): PrismaSchema<D, O> {
   for (const key of Object.keys(options ?? {})) {
     if (key === "include") throw new Error(`fromPrisma: there is no "include" option. To sync only some models, list them in \`sync\`; to sync auth models such as Session, list them in \`syncAuthModels\``);
@@ -517,6 +640,12 @@ export function fromPrisma<const D extends PrismaDatamodel, const O extends From
     for (const name of Object.keys(listing)) {
       check(option, name);
       if (excluded.has(name)) throw new Error(`${option}: ${name} doesn't sync, so it takes no ${option}`);
+    }
+  }
+  for (const [name, fields] of Object.entries(notSecret)) {
+    const prismaModel = appModels.find((candidate) => candidate.name === name)!;
+    for (const field of fields ?? []) {
+      if (!prismaModel.fields.some((candidate) => candidate.name === field && (candidate.kind === "scalar" || candidate.kind === "enum"))) throw new Error(`notSecret: ${name} has no field "${field}"`);
     }
   }
   const modelOptions = (options?.models ?? {}) as Readonly<Record<string, PrismaModelOptions | undefined>>;
